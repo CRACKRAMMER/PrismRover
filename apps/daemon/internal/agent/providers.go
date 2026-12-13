@@ -17,6 +17,7 @@ import (
 const (
 	ProtocolCLI = "cli"
 	ProtocolACP = "acp"
+	ProtocolAPI = "api"
 )
 
 // MCP injection strategies for CLI agents.
@@ -80,15 +81,14 @@ var DefaultApprovalPatterns = []string{
 	`(?i)\bdo you want to (proceed|allow|run|make this edit|create|apply|execute)\b`,
 }
 
-// DefaultErrorPatterns detect fatal agent / environment errors.
-var DefaultErrorPatterns = []string{
+// DefaultErrorPatterns detect fatal agent / environment / quota errors.
+var DefaultErrorPatterns = append([]string{
 	`(?i)^\s*(fatal|panic):`,
 	`(?i)command not found`,
 	`(?i)\bAPI Error\b`,
 	`(?i)authentication (failed|error)`,
-	`(?i)rate limit exceeded`,
 	`(?i)invalid api key`,
-}
+}, DefaultQuotaPatterns...)
 
 // DefaultIdlePatterns match a shell-like prompt at the end of the output.
 var DefaultIdlePatterns = []string{`[$#%>❯›»]\s*$`}
@@ -169,9 +169,12 @@ func BuiltinProviders() map[string]ProviderConfig {
 		Name: "acp", DisplayName: "ACP Agent", Protocol: ProtocolACP,
 		Command: acpCmd, Args: acpArgs,
 	}
+	api := ProviderConfig{
+		Name: "api", DisplayName: "Direct LLM API", Protocol: ProtocolAPI,
+	}
 	return map[string]ProviderConfig{
-		claude.Name: claude, codex.Name: codex, opencode.Name: opencode,
-		cursor.Name: cursor, gemini.Name: gemini, acp.Name: acp,
+		claude.Name: claude, codex.Name: codex, api.Name: api, acp.Name: acp,
+		opencode.Name: opencode, cursor.Name: cursor, gemini.Name: gemini,
 	}
 }
 

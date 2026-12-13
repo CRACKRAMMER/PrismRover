@@ -546,10 +546,47 @@ func (s *Server) registerCoreMethods() {
 	})
 
 	// --- Persistent PTY ---
-	s.router.Register(protocol.MethodPTYCreate, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+	s.router.Register(protocol.MethodPTYCreate, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 		var p protocol.PTYCreateParams
 		if err := DecodeParams(raw, &p); err != nil {
 			return nil, err
+		}
+		// Route non-local targetId through lightweight raw SSH PTY bridge when SSH manager is active.
+		if p.TargetID != "" && p.TargetID != "local" && p.TargetID != s.cfg.NodeID && s.sshMgr != nil {
+			cols := p.Cols
+			if cols <= 0 {
+				cols = 120
+			}
+			rows := p.Rows
+			if rows <= 0 {
+				rows = 36
+			}
+			cmdStr := strings.TrimSpace(p.Shell)
+			if cmdStr != "" && len(p.Args) > 0 {
+				cmdStr = cmdStr + " " + strings.Join(p.Args, " ")
+			}
+			rpty, err := s.sshMgr.OpenSSHPTY(ctx, p.TargetID, cols, rows, cmdStr)
+			if err != nil {
+				var rpcErr *protocol.RPCError
+				if errors.As(err, &rpcErr) {
+					return nil, rpcErr
+				}
+				return nil, protocol.NewRPCError(protocol.ErrCodeSSHError, err.Error())
+			}
+			sess, err := s.ptyMgr.CreateCustom(pty.CreateOptions{
+				WorktreeID: p.WorktreeID,
+				TargetID:   p.TargetID,
+				Title:      p.Title,
+				Shell:      p.Shell,
+				Cwd:        p.Cwd,
+				Cols:       cols,
+				Rows:       rows,
+			}, rpty)
+			if err != nil {
+				_ = rpty.Close()
+				return nil, protocol.NewRPCError(protocol.ErrCodePTYError, err.Error())
+			}
+			return protocol.PTYCreateResult{Session: sess.Metadata()}, nil
 		}
 		sess, err := s.ptyMgr.Create(pty.CreateOptions{
 			WorktreeID: p.WorktreeID,

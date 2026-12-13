@@ -83,16 +83,18 @@ type Manager struct {
 }
 
 type threadState struct {
-	mu             sync.Mutex
-	thread         protocol.Thread
-	runtime        Runtime
-	allowRules     map[string]bool
-	pendingCount   int
-	hookToken      string
-	turnActive     bool
-	turnCancel     context.CancelFunc
-	turnDone       chan struct{}
-	pendingHandoff string
+	mu               sync.Mutex
+	thread           protocol.Thread
+	runtime          Runtime
+	allowRules       map[string]bool
+	pendingCount     int
+	hookToken        string
+	turnActive       bool
+	turnCancel       context.CancelFunc
+	turnDone         chan struct{}
+	pendingHandoff   string
+	lastFailedPrompt string
+	lastQuotaFailure *QuotaFailure
 }
 
 func (ts *threadState) currentTurn() int {
@@ -219,7 +221,7 @@ func (m *Manager) HookToken(threadID string) (string, error) {
 	return ts.hookToken, nil
 }
 
-// MirrorSnapshot returns the in-memory synthetic terminal transcript for an ACP thread.
+// MirrorSnapshot returns the in-memory synthetic terminal transcript for an ACP or API thread.
 func (m *Manager) MirrorSnapshot(threadID string) []byte {
 	ts, err := m.state(threadID)
 	if err != nil {
@@ -228,8 +230,8 @@ func (m *Manager) MirrorSnapshot(threadID string) []byte {
 	ts.mu.Lock()
 	rt := ts.runtime
 	ts.mu.Unlock()
-	if acp, ok := rt.(*acpRuntime); ok {
-		return acp.MirrorSnapshot()
+	if snap, ok := rt.(interface{ MirrorSnapshot() []byte }); ok {
+		return snap.MirrorSnapshot()
 	}
 	return nil
 }
@@ -539,23 +541,84 @@ func (m *Manager) runTurn(ctx context.Context, ts *threadState, rt Runtime, turn
 	case cancelled:
 		m.emit(ts, turn, "system", map[string]any{"message": fmt.Sprintf("Turn %d cancelled", turn)})
 		m.setStatus(ts, "idle", "turn cancelled")
-	case err != nil:
+	case err != nil || res.Failed:
 		failed = true
-		m.emit(ts, turn, "error", map[string]any{
-			"code":        "turn_error",
-			"message":     err.Error(),
+		errMsg := ""
+		errCode := "turn_error"
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			errMsg = firstNonEmpty(res.FailReason, "agent turn failed")
+			errCode = firstNonEmpty(res.StopReason, "turn_failed")
+		}
+
+		qf := QuotaFailure{}
+		isQuota := res.QuotaExhausted
+		if isQuota {
+			qf = QuotaFailure{
+				Detected:   true,
+				HTTPStatus: 429,
+				Reason:     errMsg,
+				RetryAfter: res.RetryAfter,
+			}
+		} else if detected, ok := DetectQuotaExhausted(errMsg); ok {
+			isQuota = true
+			qf = detected
+		}
+
+		ts.mu.Lock()
+		curProvider := ts.thread.Provider
+		tid := ts.thread.ID
+		ts.lastFailedPrompt = rawPrompt
+		if isQuota {
+			qf.Suggested = SuggestedHandoffProviders(curProvider)
+			qfCopy := qf
+			ts.lastQuotaFailure = &qfCopy
+		} else {
+			ts.lastQuotaFailure = nil
+		}
+		ts.mu.Unlock()
+
+		evPayload := map[string]any{
+			"code":        errCode,
+			"message":     errMsg,
 			"recoverable": true,
-		})
-		m.setStatus(ts, "error", err.Error())
-	case res.Failed:
-		failed = true
-		m.emit(ts, turn, "error", map[string]any{
-			"code":        firstNonEmpty(res.StopReason, "turn_failed"),
-			"message":     firstNonEmpty(res.FailReason, "agent turn failed"),
-			"recoverable": true,
-		})
-		m.setStatus(ts, "error", firstNonEmpty(res.FailReason, "agent turn failed"))
+		}
+		if isQuota {
+			evPayload["code"] = "quota_exhausted"
+			evPayload["quotaExhausted"] = true
+			if qf.RetryAfter != "" {
+				evPayload["retryAfter"] = qf.RetryAfter
+			}
+			evPayload["suggestedProviders"] = qf.Suggested
+		}
+		m.emit(ts, turn, "error", evPayload)
+		m.setStatus(ts, "error", errMsg)
+
+		if isQuota {
+			alertMsg := fmt.Sprintf("Provider %s hit quota/429 limit (%s). Suggested handoff: %s", curProvider, truncate(errMsg, 140), strings.Join(qf.Suggested, ", "))
+			if qf.RetryAfter != "" {
+				alertMsg += fmt.Sprintf(" (retry-after: %s)", qf.RetryAfter)
+			}
+			actx, acancel := m.storeCtx()
+			_, _ = m.opts.Bus.PublishDurable(actx, "node", protocol.EventNodeAlert, protocol.NodeAlertNotification{
+				Alert: protocol.NodeAlert{
+					ID:        newID("alrt"),
+					NodeID:    m.opts.NodeID,
+					Severity:  "warning",
+					Title:     fmt.Sprintf("Provider %s quota exhausted (429)", curProvider),
+					Message:   alertMsg,
+					ThreadID:  tid,
+					CreatedAt: nowUTC(),
+				},
+			})
+			acancel()
+		}
 	default:
+		ts.mu.Lock()
+		ts.lastFailedPrompt = ""
+		ts.lastQuotaFailure = nil
+		ts.mu.Unlock()
 		m.setStatus(ts, "idle", fmt.Sprintf("turn %d completed", turn))
 	}
 
@@ -770,13 +833,22 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	}
 	th := ts.thread
 	oldRT := ts.runtime
+	failedPrompt := ts.lastFailedPrompt
+	quotaFail := ts.lastQuotaFailure
 	ts.runtime = nil
 	ts.mu.Unlock()
 
-	// Build rich handoff summary from live worktree status + recent turns.
+	// Build portable handoff summary from live worktree status, latest checkpoint,
+	// recent turns, and any interrupted quota-exhausted prompt.
 	wtInfo, _ := m.resolveWorktree(ctx, th.WorktreeID)
 	events, _ := m.opts.Store.ListThreadEvents(ctx, th.ID, 0, 200)
-	summary := buildHandoffSummary(th, wtInfo, events, toProvider, params.ToModel, params.Instructions)
+	checkpoints, _ := m.opts.Store.ListCheckpoints(ctx, th.ID)
+	var latestCP *protocol.Checkpoint
+	if len(checkpoints) > 0 {
+		cp := checkpoints[len(checkpoints)-1]
+		latestCP = &cp
+	}
+	summary := buildPortableHandoffSummary(th, wtInfo, events, latestCP, toProvider, params.ToModel, params.Instructions, failedPrompt, quotaFail)
 
 	if oldRT != nil {
 		_ = oldRT.Close()
@@ -792,6 +864,8 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	ts.thread.Status = "idle"
 	ts.thread.UpdatedAt = nowUTC()
 	ts.pendingHandoff = summary
+	ts.lastFailedPrompt = ""
+	ts.lastQuotaFailure = nil
 	updated := ts.thread
 	ts.mu.Unlock()
 
@@ -1098,9 +1172,12 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 
 	host := &threadHost{mgr: m, ts: ts}
 	var rt Runtime
-	if prov.Protocol == ProtocolACP {
+	switch prov.Protocol {
+	case ProtocolACP:
 		rt = newACPRuntime(host, prov, spec, m.opts.PTY)
-	} else {
+	case ProtocolAPI:
+		rt = newAPIRuntime(host, prov, spec, m.opts.PTY)
+	default:
 		rt = newCLIRuntime(host, prov, spec, m.opts.PTY)
 	}
 
@@ -1277,61 +1354,4 @@ func composePromptText(text, mode string, attachments []protocol.ContextAttachme
 	}
 	sb.WriteString(text)
 	return sb.String()
-}
-
-func buildHandoffSummary(th protocol.Thread, wt WorktreeInfo, events []protocol.ThreadEvent, toProvider, toModel, instructions string) string {
-	var sb strings.Builder
-	target := toProvider
-	if toModel != "" {
-		target += " (" + toModel + ")"
-	}
-	fmt.Fprintf(&sb, "Handoff from %s to %s on worktree %s", th.Provider, target, firstNonEmpty(wt.Worktree.Name, th.WorktreeID))
-	if wt.Worktree.Branch != "" {
-		fmt.Fprintf(&sb, " (branch %s)", wt.Worktree.Branch)
-	}
-	sb.WriteByte('\n')
-	if wt.Worktree.Path != "" {
-		fmt.Fprintf(&sb, "Path: %s\n", wt.Worktree.Path)
-	}
-	if strings.TrimSpace(wt.DiffSummary) != "" {
-		fmt.Fprintf(&sb, "Branch status: %s\n", strings.TrimSpace(wt.DiffSummary))
-	} else if wt.Additions > 0 || wt.Deletions > 0 {
-		fmt.Fprintf(&sb, "Branch changes: +%d -%d\n", wt.Additions, wt.Deletions)
-	}
-
-	// Collect recent conversation highlights (up to 6 most recent user/assistant turns).
-	type highlight struct {
-		turn int
-		role string
-		text string
-	}
-	var highlights []highlight
-	for _, ev := range events {
-		if ev.Kind != "user_message" && ev.Kind != "assistant_message" {
-			continue
-		}
-		var body struct {
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(ev.Payload, &body) == nil && strings.TrimSpace(body.Text) != "" {
-			role := "User"
-			if ev.Kind == "assistant_message" {
-				role = "Assistant"
-			}
-			highlights = append(highlights, highlight{turn: ev.Turn, role: role, text: truncate(strings.TrimSpace(body.Text), 240)})
-		}
-	}
-	if len(highlights) > 6 {
-		highlights = highlights[len(highlights)-6:]
-	}
-	if len(highlights) > 0 {
-		sb.WriteString("Recent turns:\n")
-		for _, h := range highlights {
-			fmt.Fprintf(&sb, "- [Turn %d · %s] %s\n", h.turn, h.role, h.text)
-		}
-	}
-	if strings.TrimSpace(instructions) != "" {
-		fmt.Fprintf(&sb, "Handoff instructions: %s\n", strings.TrimSpace(instructions))
-	}
-	return strings.TrimSpace(sb.String())
 }

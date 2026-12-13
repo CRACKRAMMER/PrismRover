@@ -31,12 +31,14 @@ type PromptInput struct {
 
 // TurnResult summarises a completed turn.
 type TurnResult struct {
-	StopReason   string
-	Text         string
-	InputTokens  int64
-	OutputTokens int64
-	Failed       bool
-	FailReason   string
+	StopReason     string
+	Text           string
+	InputTokens    int64
+	OutputTokens   int64
+	Failed         bool
+	FailReason     string
+	QuotaExhausted bool
+	RetryAfter     string
 }
 
 // runtimeSpec carries per-thread launch parameters.

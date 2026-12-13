@@ -63,13 +63,27 @@ type subscriber struct {
 	ch chan OutputChunk
 }
 
+// CustomPTY is an external PTY transport (such as an SSH RemotePTY) that can
+// be managed with PrismRover's 2 MiB ring-buffer persistence and multi-client attach.
+type CustomPTY interface {
+	io.ReadWriteCloser
+	Resize(cols, rows int) error
+	Wait() (int, error)
+}
+
+type ptyDevice interface {
+	io.ReadWriteCloser
+	Resize(cols, rows int) error
+}
+
 // Session wraps a single cross-platform PTY process with a 2 MiB ring buffer
 // and multi-client fan-out subscriptions.
 type Session struct {
 	mu          sync.RWMutex
 	meta        protocol.PTYSession
-	ptyDev      gopty.Pty
+	ptyDev      ptyDevice
 	cmd         *gopty.Cmd
+	custom      CustomPTY
 	cancel      context.CancelFunc
 	ring        *RingBuffer
 	subscribers map[string]*subscriber
@@ -243,6 +257,78 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 	return sess, nil
 }
 
+// CreateCustom registers an external PTY transport (e.g. an SSH RemotePTY) inside
+// Manager with full 2 MiB ring-buffer persistence, resize, and multi-client attach.
+func (m *Manager) CreateCustom(opts CreateOptions, dev CustomPTY) (*Session, error) {
+	if dev == nil {
+		return nil, errors.New("pty: custom device is nil")
+	}
+	cols := opts.Cols
+	if cols <= 0 {
+		cols = 120
+	}
+	rows := opts.Rows
+	if rows <= 0 {
+		rows = 36
+	}
+	id := opts.ID
+	if id == "" {
+		id = newSessionID()
+	}
+	targetID := opts.TargetID
+	if targetID == "" {
+		targetID = "ssh"
+	}
+	shell := opts.Shell
+	if shell == "" {
+		shell = "ssh"
+	}
+	title := opts.Title
+	if title == "" {
+		title = targetID + " · ssh"
+	}
+	cwd := opts.Cwd
+	if cwd == "" {
+		cwd = "~"
+	}
+
+	_, cancel := context.WithCancel(context.Background())
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	sess := &Session{
+		meta: protocol.PTYSession{
+			ID:         id,
+			WorktreeID: opts.WorktreeID,
+			TargetID:   targetID,
+			Title:      title,
+			Shell:      shell,
+			Cwd:        cwd,
+			Cols:       cols,
+			Rows:       rows,
+			PID:        0,
+			Status:     "running",
+			CreatedAt:  now,
+		},
+		ptyDev:      dev,
+		custom:      dev,
+		cancel:      cancel,
+		ring:        NewRingBuffer(m.bufferBytes),
+		subscribers: make(map[string]*subscriber),
+		done:        make(chan struct{}),
+	}
+
+	m.mu.Lock()
+	m.sessions[id] = sess
+	m.mu.Unlock()
+
+	if m.callbacks.OnCreate != nil {
+		m.callbacks.OnCreate(sess.Metadata())
+	}
+
+	go m.pump(sess)
+
+	return sess, nil
+}
+
 func (m *Manager) pump(sess *Session) {
 	readDone := make(chan struct{})
 	go func() {
@@ -269,19 +355,28 @@ func (m *Manager) pump(sess *Session) {
 		}
 	}()
 
-	waitErr := sess.cmd.Wait()
 	exitCode := 0
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
+	if sess.custom != nil {
+		code, waitErr := sess.custom.Wait()
+		if waitErr != nil && code == 0 {
+			exitCode = -1
+		} else {
+			exitCode = code
+		}
+	} else {
+		waitErr := sess.cmd.Wait()
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else if sess.cmd.ProcessState != nil {
+				exitCode = sess.cmd.ProcessState.ExitCode()
+			} else {
+				exitCode = -1
+			}
 		} else if sess.cmd.ProcessState != nil {
 			exitCode = sess.cmd.ProcessState.ExitCode()
-		} else {
-			exitCode = -1
 		}
-	} else if sess.cmd.ProcessState != nil {
-		exitCode = sess.cmd.ProcessState.ExitCode()
 	}
 
 	// Give the reader a brief moment to drain any final kernel PTY bytes,
@@ -489,10 +584,17 @@ func (m *Manager) Kill(sessionID, signal string) error {
 	}
 	sess.mu.RLock()
 	closed := sess.closed
-	proc := sess.cmd.Process
+	custom := sess.custom
+	var proc *os.Process
+	if sess.cmd != nil {
+		proc = sess.cmd.Process
+	}
 	sess.mu.RUnlock()
 	if closed {
 		return nil
+	}
+	if custom != nil {
+		return custom.Close()
 	}
 	if signal == "" {
 		signal = "SIGTERM"

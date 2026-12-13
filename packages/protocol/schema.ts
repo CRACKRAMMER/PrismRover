@@ -349,6 +349,7 @@ export interface PtySession {
 export type AgentProvider =
   | "claude"
   | "codex"
+  | "api"
   | "opencode"
   | "cursor"
   | "gemini"
@@ -522,6 +523,9 @@ export interface ThreadEventPayloadMap {
     code?: string;
     message: string;
     recoverable?: boolean;
+    quotaExhausted?: boolean;
+    retryAfter?: string;
+    suggestedProviders?: AgentProvider[];
   };
   system: {
     message: string;

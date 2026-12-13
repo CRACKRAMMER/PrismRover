@@ -589,6 +589,15 @@ func (r *cliRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 			res.StopReason = "error"
 			if len(lines) > 0 {
 				res.FailReason = lines[0]
+				for _, line := range lines {
+					if qf, ok := DetectQuotaExhausted(line); ok {
+						res.QuotaExhausted = true
+						res.StopReason = "quota_exhausted"
+						res.FailReason = qf.Reason
+						res.RetryAfter = qf.RetryAfter
+						break
+					}
+				}
 			} else {
 				res.FailReason = "CLI agent reported an error"
 			}

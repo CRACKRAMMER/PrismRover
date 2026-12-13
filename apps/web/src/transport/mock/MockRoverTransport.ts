@@ -77,6 +77,7 @@ const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const MODELS: Record<AgentProvider, string> = {
   claude: "claude-sonnet-4.5",
   codex: "gpt-5-codex",
+  api: "deepseek-reasoner",
   opencode: "opencode/qwen3-coder",
   cursor: "cursor-agent",
   gemini: "gemini-2.5-pro",
@@ -86,6 +87,7 @@ const MODELS: Record<AgentProvider, string> = {
 const PROVIDER_LABEL: Record<AgentProvider, string> = {
   claude: "Claude Code",
   codex: "Codex",
+  api: "Direct API",
   opencode: "OpenCode",
   cursor: "Cursor Agent",
   gemini: "Gemini CLI",

@@ -18,6 +18,7 @@ export function NodeStatusDot({ status }: { status: TargetStatus }) {
 const PROVIDER_META: Record<AgentProvider, { short: string; label: string; cls: string }> = {
   claude: { short: "CLAUDE", label: "Claude Code", cls: "border-amber-500/30 bg-amber-500/10 text-amber-300" },
   codex: { short: "CODEX", label: "Codex", cls: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" },
+  api: { short: "API", label: "Direct API", cls: "border-indigo-500/30 bg-indigo-500/10 text-indigo-300" },
   opencode: { short: "OPENCODE", label: "OpenCode", cls: "border-sky-500/30 bg-sky-500/10 text-sky-300" },
   cursor: { short: "CURSOR", label: "Cursor", cls: "border-violet-500/30 bg-violet-500/10 text-violet-300" },
   gemini: { short: "GEMINI", label: "Gemini CLI", cls: "border-cyan-500/30 bg-cyan-500/10 text-cyan-300" },
