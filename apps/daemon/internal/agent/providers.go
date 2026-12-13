@@ -123,8 +123,9 @@ func BuiltinProviders() map[string]ProviderConfig {
 		Name: "claude_code", DisplayName: "Claude Code", Command: "claude",
 		MCPInjection: MCPInjectClaude, PermissionHook: HookClaude,
 		PolicyArgs: map[string][]string{
-			PolicyAutoEdit:   {"--permission-mode", "acceptEdits"},
-			PolicyFullAccess: {"--dangerously-skip-permissions"},
+			PolicyRequestReview: {"--permission-mode", "default"},
+			PolicyAuto:          {"--permission-mode", "acceptEdits"},
+			PolicyTurbo:         {"--dangerously-skip-permissions"},
 		},
 	})
 	// Claude Code's approval dialog is a selectable menu: Enter accepts the
@@ -135,9 +136,9 @@ func BuiltinProviders() map[string]ProviderConfig {
 		Name: "codex", DisplayName: "OpenAI Codex", Command: "codex",
 		MCPInjection: MCPInjectCodex,
 		PolicyArgs: map[string][]string{
-			PolicySupervised: {"--ask-for-approval", "untrusted", "--sandbox", "workspace-write"},
-			PolicyAutoEdit:   {"--ask-for-approval", "on-request", "--sandbox", "workspace-write"},
-			PolicyFullAccess: {"--dangerously-bypass-approvals-and-sandbox"},
+			PolicyRequestReview: {"--ask-for-approval", "untrusted", "--sandbox", "workspace-write"},
+			PolicyAuto:          {"--ask-for-approval", "on-request", "--sandbox", "workspace-write"},
+			PolicyTurbo:         {"--dangerously-bypass-approvals-and-sandbox"},
 		},
 	})
 	codex.ApproveInput = "y"

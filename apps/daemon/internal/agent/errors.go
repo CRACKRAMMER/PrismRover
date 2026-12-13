@@ -42,9 +42,9 @@ func ToRPCError(err error) *protocol.RPCError {
 		return rpcErr
 	}
 	switch {
-	case errors.Is(err, ErrThreadNotFound), errors.Is(err, ErrPermissionNotFound):
+	case errors.Is(err, ErrThreadNotFound), errors.Is(err, ErrPermissionNotFound), errors.Is(err, ErrQuestionNotFound):
 		return protocol.NewRPCError(protocol.ErrCodeNotFound, err.Error())
-	case errors.Is(err, ErrPermissionResolved), errors.Is(err, ErrTurnInProgress):
+	case errors.Is(err, ErrPermissionResolved), errors.Is(err, ErrQuestionResolved), errors.Is(err, ErrTurnInProgress):
 		return protocol.NewRPCError(protocol.ErrCodeConflict, err.Error())
 	case errors.Is(err, ErrInvalidArgument):
 		return protocol.NewRPCError(protocol.ErrCodeInvalidParams, err.Error())

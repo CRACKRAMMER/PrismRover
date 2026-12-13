@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod local_env;
 pub mod ssh_client;
 pub mod storage;
 pub mod tls_pin;
@@ -6,6 +7,7 @@ pub mod transport;
 pub mod tray;
 
 use crate::commands::AppState;
+use crate::local_env::LocalDaemonController;
 use crate::storage::NativeVault;
 use crate::transport::NativeTransportManager;
 use std::sync::Arc;
@@ -16,14 +18,25 @@ pub fn run() {
         NativeVault::open(NativeVault::default_dir()).expect("initialize PrismRover native vault"),
     );
     let transport = Arc::new(NativeTransportManager::new());
+    let local_daemon = Arc::new(LocalDaemonController::new());
+    let exit_daemon = Arc::clone(&local_daemon);
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState { vault, transport })
+        .manage(AppState {
+            vault,
+            transport,
+            local_daemon,
+        })
         .invoke_handler(tauri::generate_handler![
+            commands::prover_probe_local_env,
+            commands::prover_local_engine_status,
+            commands::prover_local_engine_start,
+            commands::prover_local_engine_stop,
+            commands::prover_pick_local_folder,
             commands::prover_secure_get,
             commands::prover_secure_set,
             commands::prover_secure_delete,
@@ -55,6 +68,11 @@ pub fn run() {
     }
 
     builder
-        .run(tauri::generate_context!())
-        .expect("error while running PrismRover native application");
+        .build(tauri::generate_context!())
+        .expect("error while building PrismRover native application")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                exit_daemon.shutdown_if_local_only();
+            }
+        });
 }

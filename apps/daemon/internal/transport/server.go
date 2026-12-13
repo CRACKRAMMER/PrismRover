@@ -1179,6 +1179,21 @@ func (s *Server) registerMilestone2Methods() {
 			return protocol.FSListTreeResult{Entries: entries}, nil
 		})
 
+		s.router.Register(protocol.MethodFSSearchFiles, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.FSSearchFilesParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			files, err := s.gitMgr.SearchFiles(ctx, p.WorktreeID, p.Query, p.Limit)
+			if err != nil {
+				return nil, err
+			}
+			if files == nil {
+				files = []protocol.FSSearchFileItem{}
+			}
+			return protocol.FSSearchFilesResult{Files: files}, nil
+		})
+
 		s.router.Register(protocol.MethodFSReadFile, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.FSReadFileParams
 			if err := DecodeParams(raw, &p); err != nil {
@@ -1324,11 +1339,51 @@ func (s *Server) registerMilestone2Methods() {
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			th, err := s.agentMgr.SetPolicy(ctx, p.ThreadID, p.Policy)
+			res, err := s.agentMgr.SetPolicy(ctx, p.ThreadID, p.Policy)
 			if err != nil {
 				return nil, agent.ToRPCError(err)
 			}
-			return protocol.ThreadSetPolicyResult{Thread: th}, nil
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodThreadRestart, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadRestartParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			preserve := true
+			if p.PreserveSummary != nil {
+				preserve = *p.PreserveSummary
+			}
+			th, err := s.agentMgr.RestartThread(ctx, p.ThreadID, preserve)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.ThreadRestartResult{Thread: th}, nil
+		})
+
+		s.router.Register(protocol.MethodAgentListCommands, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.AgentListCommandsParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			cmds := s.agentMgr.ListCommands(ctx, p.WorktreeID, p.Provider)
+			if cmds == nil {
+				cmds = []protocol.AgentCommandItem{}
+			}
+			return protocol.AgentListCommandsResult{Commands: cmds}, nil
+		})
+
+		s.router.Register(protocol.MethodQuestionAnswer, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.QuestionAnswerParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			q, err := s.agentMgr.AnswerQuestion(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.QuestionAnswerResult{Question: q}, nil
 		})
 
 		s.router.Register(protocol.MethodThreadHandoff, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {

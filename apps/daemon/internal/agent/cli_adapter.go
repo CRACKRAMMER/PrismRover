@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"github.com/prism-rover/prover/apps/daemon/internal/pty"
 )
 
@@ -320,7 +321,12 @@ func (r *cliRuntime) buildLaunch() ([]string, map[string]string, error) {
 	}
 	// Without a live hook, map the policy onto the CLI's native permission flags.
 	if !hookActive {
-		args = append(args, r.cfg.PolicyArgs[r.spec.Policy]...)
+		normPol := NormalizePolicy(r.spec.Policy)
+		if pa := r.cfg.PolicyArgs[normPol]; len(pa) > 0 {
+			args = append(args, pa...)
+		} else {
+			args = append(args, r.cfg.PolicyArgs[r.spec.Policy]...)
+		}
 	}
 
 	mcp, err := injectMCP(r.cfg.MCPInjection, r.spec.MCPServers, r.spec.RuntimeDir, r.spec.Cwd)
@@ -766,6 +772,29 @@ func (m *Manager) serveHook(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{})
 			return
 		}
+		if toolName, _ := raw["tool_name"].(string); toolName == "AskUserQuestion" {
+			if qReq, ok := questionFromClaudeHook(raw); ok {
+				answered, qErr := m.AskQuestion(r.Context(), ts.thread.ID, qReq)
+				if qErr != nil || answered.Status == "cancelled" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"hookSpecificOutput": map[string]any{
+							"hookEventName":            "PreToolUse",
+							"permissionDecision":       "deny",
+							"permissionDecisionReason": "User dismissed interactive question in PrismRover",
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"hookSpecificOutput": map[string]any{
+						"hookEventName":            "PreToolUse",
+						"permissionDecision":       "deny",
+						"permissionDecisionReason": "User answered via PrismRover:\n" + formatQuestionAnswers(answered, answered.Answers),
+					},
+				})
+				return
+			}
+		}
 		ask := askFromClaudeHook(raw)
 		verdict, err := m.authorize(r.Context(), ts, ask)
 		decision := "allow"
@@ -854,4 +883,74 @@ func askFromClaudeHook(raw map[string]any) PermissionAsk {
 		ask.Title = "Use tool " + tool
 	}
 	return ask
+}
+
+func questionFromClaudeHook(raw map[string]any) (protocol.QuestionRequest, bool) {
+	input, _ := raw["tool_input"].(map[string]any)
+	list, ok := input["questions"].([]any)
+	if !ok || len(list) == 0 {
+		return protocol.QuestionRequest{}, false
+	}
+	items := make([]protocol.QuestionItem, 0, len(list))
+	for i, entry := range list {
+		qm, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		prompt := stringField(qm, "question", "prompt")
+		if prompt == "" {
+			continue
+		}
+		multi, _ := qm["multiSelect"].(bool)
+		if !multi {
+			multi, _ = qm["is_multi_select"].(bool)
+		}
+		var opts []protocol.QuestionOption
+		if rawOpts, ok := qm["options"].([]any); ok {
+			for j, ro := range rawOpts {
+				switch v := ro.(type) {
+				case string:
+					rec := strings.HasPrefix(v, "(Recommended)")
+					opts = append(opts, protocol.QuestionOption{
+						ID:          fmt.Sprintf("opt%d", j+1),
+						Label:       strings.TrimSpace(strings.TrimPrefix(v, "(Recommended)")),
+						Recommended: rec,
+					})
+				case map[string]any:
+					lbl := stringField(v, "label", "title", "value")
+					if lbl == "" {
+						continue
+					}
+					rec := strings.HasPrefix(lbl, "(Recommended)")
+					if b, ok := v["recommended"].(bool); ok {
+						rec = b
+					}
+					opts = append(opts, protocol.QuestionOption{
+						ID:          fmt.Sprintf("opt%d", j+1),
+						Label:       strings.TrimSpace(strings.TrimPrefix(lbl, "(Recommended)")),
+						Description: stringField(v, "description"),
+						Recommended: rec,
+					})
+				}
+			}
+		}
+		items = append(items, protocol.QuestionItem{
+			ID:          fmt.Sprintf("q%d", i+1),
+			Prompt:      prompt,
+			Context:     stringField(qm, "header", "context"),
+			MultiSelect: multi,
+			Options:     opts,
+			AllowCustom: true,
+		})
+	}
+	if len(items) == 0 {
+		return protocol.QuestionRequest{}, false
+	}
+	return protocol.QuestionRequest{
+		Source:     "claude_code",
+		Title:      "Claude Code Question",
+		StepIndex:  1,
+		TotalSteps: len(items),
+		Questions:  items,
+	}, true
 }

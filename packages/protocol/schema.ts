@@ -378,7 +378,13 @@ export type ThreadStatus =
   | "error"
   | "quota_exhausted";
 export type ThreadViewMode = "chat" | "raw_cli";
-export type PermissionPolicy = "supervised" | "auto_edit" | "full_access";
+/**
+ * 3-tier Agent Access Modes (mapped cleanly to Codex / Claude Code / Native API):
+ * - "request_review": strict approval for edits, shell commands, MCP writes & git push (legacy alias: "supervised")
+ * - "auto": auto-allow workspace edits & safe commands; gate deletes, git push, untrusted shell & MCP (legacy alias: "auto_edit")
+ * - "turbo": unattended execution inside isolated worktree with zero pauses (legacy alias: "full_access")
+ */
+export type PermissionPolicy = "request_review" | "auto" | "turbo";
 export type PermissionDecision = "allow_once" | "allow_always" | "deny";
 export type PermissionActionKind =
   | "shell"
@@ -388,6 +394,49 @@ export type PermissionActionKind =
   | "git_push"
   | "other";
 export type ToolSource = "acp" | "mcp" | "native";
+
+export type AgentCommandCategory = "builtin" | "skill" | "command" | "mcp";
+
+export interface AgentCommandItem {
+  name: string;
+  provider: AgentProvider;
+  category: AgentCommandCategory;
+  description: string;
+  sourcePath?: string;
+  serverName?: string;
+}
+
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface QuestionItem {
+  id: string;
+  prompt: string;
+  context?: string;
+  multiSelect: boolean;
+  options: QuestionOption[];
+  allowCustom?: boolean;
+}
+
+export interface QuestionRequest {
+  id: string;
+  threadId: string;
+  worktreeId: string;
+  nodeId: string;
+  source: "grill_me" | "claude_code" | "codex" | "api";
+  title?: string;
+  stepIndex: number;
+  totalSteps?: number;
+  questions: QuestionItem[];
+  status: "pending" | "answered" | "cancelled";
+  answers?: Record<string, string[]>;
+  createdAt: string;
+  answeredAt?: string;
+}
 
 export interface ContextAttachment {
   type: "file" | "terminal" | "diff_comment" | "mcp";
@@ -498,6 +547,8 @@ export type ThreadEventKind =
   | "tool_result"
   | "permission_requested"
   | "permission_resolved"
+  | "question_requested"
+  | "question_resolved"
   | "checkpoint"
   | "status_changed"
   | "handoff"
@@ -554,6 +605,12 @@ export interface ThreadEventPayloadMap {
   };
   permission_resolved: {
     permission: PermissionRequest;
+  };
+  question_requested: {
+    question: QuestionRequest;
+  };
+  question_resolved: {
+    question: QuestionRequest;
   };
   checkpoint: {
     checkpoint: Checkpoint;
@@ -911,6 +968,16 @@ export interface RpcMethodMap {
       entries: FileEntry[];
     };
   };
+  "fs.searchFiles": {
+    params: {
+      worktreeId: string;
+      query?: string;
+      limit?: number;
+    };
+    result: {
+      files: Array<{ path: string; size?: number }>;
+    };
+  };
   "fs.readFile": {
     params: {
       worktreeId: string;
@@ -1082,6 +1149,7 @@ export interface RpcMethodMap {
       events: ThreadEvent[];
       checkpoints: Checkpoint[];
       pendingPermissions: PermissionRequest[];
+      pendingQuestions?: QuestionRequest[];
     };
   };
   "thread.events": {
@@ -1123,7 +1191,39 @@ export interface RpcMethodMap {
       threadId: string;
       policy: PermissionPolicy;
     };
-    result: { thread: Thread };
+    result: {
+      thread: Thread;
+      restartRecommended?: boolean;
+      restartReason?: string;
+    };
+  };
+  "thread.restart": {
+    params: {
+      threadId: string;
+      preserveSummary?: boolean;
+    };
+    result: {
+      thread: Thread;
+    };
+  };
+  "agent.listCommands": {
+    params: {
+      worktreeId?: string;
+      provider: AgentProvider;
+    };
+    result: {
+      commands: AgentCommandItem[];
+    };
+  };
+  "question.answer": {
+    params: {
+      questionId: string;
+      answers: Record<string, string[]>;
+      cancelled?: boolean;
+    };
+    result: {
+      question: QuestionRequest;
+    };
   };
   "thread.handoff": {
     params: {
@@ -1196,6 +1296,12 @@ export interface PushEventMap {
   "permission.resolved": {
     permission: PermissionRequest;
   };
+  "question.requested": {
+    question: QuestionRequest;
+  };
+  "question.resolved": {
+    question: QuestionRequest;
+  };
   "node.alert": {
     alert: NodeAlert;
   };
@@ -1253,6 +1359,7 @@ export const RpcMethods = {
   GitDraftCommit: "git.draftCommit",
   GitPush: "git.push",
   FsListTree: "fs.listTree",
+  FsSearchFiles: "fs.searchFiles",
   FsReadFile: "fs.readFile",
   FsWriteFile: "fs.writeFile",
   CheckpointList: "checkpoint.list",
@@ -1277,7 +1384,10 @@ export const RpcMethods = {
   ThreadCancel: "thread.cancel",
   ThreadSetViewMode: "thread.setViewMode",
   ThreadSetPolicy: "thread.setPolicy",
+  ThreadRestart: "thread.restart",
   ThreadHandoff: "thread.handoff",
+  AgentListCommands: "agent.listCommands",
+  QuestionAnswer: "question.answer",
   ReviewSendInlineComments: "review.sendInlineComments",
   PermissionList: "permission.list",
   PermissionResolve: "permission.resolve",
@@ -1289,6 +1399,8 @@ export const PushEvents = {
   ThreadEvent: "thread.event",
   PermissionRequested: "permission.requested",
   PermissionResolved: "permission.resolved",
+  QuestionRequested: "question.requested",
+  QuestionResolved: "question.resolved",
   NodeAlert: "node.alert",
   NodeTelemetry: "node.telemetry",
   FsChanged: "fs.changed",

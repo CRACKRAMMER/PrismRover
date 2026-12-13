@@ -74,13 +74,15 @@ type Manager struct {
 	ownsTempDir bool
 	profiles    *ProfileStore
 
-	mu          sync.Mutex
-	hookBaseURL string
-	providers   map[string]ProviderConfig
-	threads     map[string]*threadState
-	pending     map[string]*pendingPermission
-	finished    map[string]struct{}
-	closed      bool
+	mu                sync.Mutex
+	hookBaseURL       string
+	providers         map[string]ProviderConfig
+	threads           map[string]*threadState
+	pending           map[string]*pendingPermission
+	finished          map[string]struct{}
+	questions         map[string]*pendingQuestion
+	finishedQuestions map[string]struct{}
+	closed            bool
 
 	bgWG sync.WaitGroup
 }
@@ -169,9 +171,11 @@ func NewManager(opts Options) (*Manager, error) {
 		profiles:    profiles,
 		hookBaseURL: opts.HookBaseURL,
 		providers:   providers,
-		threads:     make(map[string]*threadState),
-		pending:     make(map[string]*pendingPermission),
-		finished:    make(map[string]struct{}),
+		threads:           make(map[string]*threadState),
+		pending:           make(map[string]*pendingPermission),
+		finished:          make(map[string]struct{}),
+		questions:         make(map[string]*pendingQuestion),
+		finishedQuestions: make(map[string]struct{}),
 	}
 
 	// Hydrate previously persisted threads so GetThread / ListThreads / ResolvePermission
@@ -186,6 +190,9 @@ func NewManager(opts Options) (*Manager, error) {
 		return nil, fmt.Errorf("hydrate threads: %w", err)
 	}
 	for _, th := range existing {
+		if np := NormalizePolicy(th.Policy); np != "" {
+			th.Policy = np
+		}
 		m.threads[th.ID] = &threadState{
 			thread:     th,
 			allowRules: make(map[string]bool),
@@ -290,11 +297,12 @@ func (m *Manager) CreateThread(ctx context.Context, params protocol.ThreadCreate
 		policy = strings.TrimSpace(wtInfo.ProjectConfig.Agent.DefaultPolicy)
 	}
 	if policy == "" {
-		policy = PolicySupervised
+		policy = PolicyAuto
 	}
 	if !ValidPolicy(policy) {
-		return protocol.Thread{}, invalidf("invalid policy %q (want supervised | auto_edit | full_access)", policy)
+		return protocol.Thread{}, invalidf("invalid policy %q (want request_review | auto | turbo)", policy)
 	}
+	policy = NormalizePolicy(policy)
 
 	viewMode := strings.TrimSpace(params.ViewMode)
 	if viewMode == "" {
@@ -414,6 +422,7 @@ func (m *Manager) GetThread(ctx context.Context, threadID string) (protocol.Thre
 		Events:             events,
 		Checkpoints:        checkpoints,
 		PendingPermissions: pending,
+		PendingQuestions:   m.PendingQuestions(threadID),
 	}, nil
 }
 
@@ -561,6 +570,9 @@ func (m *Manager) runTurn(ctx context.Context, ts *threadState, rt Runtime, turn
 			msgPayload["outputTokens"] = res.OutputTokens
 		}
 		m.emit(ts, turn, "assistant_message", msgPayload)
+		if qReq, ok := ParseStructuredQuestion(res.Text); ok {
+			m.publishTurnQuestion(ts, *qReq)
+		}
 	}
 
 	cancelled := errors.Is(err, context.Canceled) || res.StopReason == "cancelled"
@@ -752,6 +764,7 @@ func (m *Manager) CancelThread(ctx context.Context, threadID string) (bool, erro
 	ts.mu.Unlock()
 
 	m.denyAllPending(ts, "thread cancelled by user")
+	m.cancelPendingQuestions(ts)
 
 	if cancel != nil {
 		cancel()
@@ -805,37 +818,132 @@ func (m *Manager) SetViewMode(ctx context.Context, threadID, viewMode string) (p
 	}, nil
 }
 
-// SetPolicy updates a thread's 3-tier permission policy ("supervised"|"auto_edit"|"full_access")
-// and immediately auto-resolves any pending permissions no longer gated by the new policy.
-func (m *Manager) SetPolicy(ctx context.Context, threadID, policy string) (protocol.Thread, error) {
+// SetPolicy updates a thread's 3-tier access mode ("request_review"|"auto"|"turbo",
+// accepting legacy aliases) and immediately auto-resolves any pending permissions
+// no longer gated by the new policy. When a live CLI runtime (such as Codex)
+// requires relaunching to apply new sandbox/approval flags (e.g. entering/exiting
+// turbo), RestartRecommended is set to true instead of silently killing the process.
+func (m *Manager) SetPolicy(ctx context.Context, threadID, policy string) (protocol.ThreadSetPolicyResult, error) {
 	if strings.TrimSpace(threadID) == "" {
-		return protocol.Thread{}, invalidf("threadId is required")
+		return protocol.ThreadSetPolicyResult{}, invalidf("threadId is required")
 	}
 	if !ValidPolicy(policy) {
-		return protocol.Thread{}, invalidf("invalid policy %q (want supervised | auto_edit | full_access)", policy)
+		return protocol.ThreadSetPolicyResult{}, invalidf("invalid policy %q (want request_review | auto | turbo)", policy)
+	}
+	norm := NormalizePolicy(policy)
+	ts, err := m.state(threadID)
+	if err != nil {
+		return protocol.ThreadSetPolicyResult{}, err
+	}
+
+	ts.mu.Lock()
+	prev := NormalizePolicy(ts.thread.Policy)
+	if prev == "" {
+		prev = ts.thread.Policy
+	}
+	ts.thread.Policy = norm
+	ts.thread.UpdatedAt = nowUTC()
+	th := ts.thread
+	rtAlive := ts.runtime != nil && ts.runtime.Alive()
+	ts.mu.Unlock()
+
+	if err := m.opts.Store.UpsertThread(ctx, th); err != nil {
+		return protocol.ThreadSetPolicyResult{}, fmt.Errorf("persist thread policy: %w", err)
+	}
+	if prev != norm {
+		m.emit(ts, ts.currentTurn(), "system", map[string]any{
+			"message": fmt.Sprintf("Access mode changed: %s -> %s", prev, norm),
+		})
+	}
+	m.autoResolveForPolicy(ts, norm)
+
+	restartRec := false
+	restartReason := ""
+	if rtAlive && prev != norm {
+		if prov, ok := m.provider(th.Provider); ok && prov.Protocol == ProtocolCLI && prov.PermissionHook == HookNone {
+			if prev == PolicyTurbo || norm == PolicyTurbo {
+				restartRec = true
+				restartReason = fmt.Sprintf("%s requires restarting the CLI session to apply %s sandbox flags.", prov.DisplayName, norm)
+			}
+		}
+	}
+	return protocol.ThreadSetPolicyResult{
+		Thread:             th,
+		RestartRecommended: restartRec,
+		RestartReason:      restartReason,
+	}, nil
+}
+
+// RestartThread cleanly closes the active runtime for threadID (preserving the
+// thread's worktree, history, and updated policy) so the next turn launches with
+// fresh CLI flags and an optional portable context summary.
+func (m *Manager) RestartThread(ctx context.Context, threadID string, preserveSummary bool) (protocol.Thread, error) {
+	if strings.TrimSpace(threadID) == "" {
+		return protocol.Thread{}, invalidf("threadId is required")
 	}
 	ts, err := m.state(threadID)
 	if err != nil {
 		return protocol.Thread{}, err
 	}
-
 	ts.mu.Lock()
-	prev := ts.thread.Policy
-	ts.thread.Policy = policy
-	ts.thread.UpdatedAt = nowUTC()
+	if ts.turnActive {
+		ts.mu.Unlock()
+		return protocol.Thread{}, ErrTurnInProgress
+	}
+	oldRT := ts.runtime
 	th := ts.thread
+	ts.runtime = nil
 	ts.mu.Unlock()
 
-	if err := m.opts.Store.UpsertThread(ctx, th); err != nil {
-		return protocol.Thread{}, fmt.Errorf("persist thread policy: %w", err)
+	summary := ""
+	if preserveSummary {
+		wtInfo, _ := m.resolveWorktree(ctx, th.WorktreeID)
+		events, _ := m.opts.Store.ListThreadEvents(ctx, th.ID, 0, 120)
+		checkpoints, _ := m.opts.Store.ListCheckpoints(ctx, th.ID)
+		var latestCP *protocol.Checkpoint
+		if len(checkpoints) > 0 {
+			cp := checkpoints[len(checkpoints)-1]
+			latestCP = &cp
+		}
+		summary = buildPortableHandoffSummary(th, wtInfo, events, latestCP, th.Provider, th.Model, "Restarted runtime with updated access mode: "+th.Policy, "", nil)
 	}
-	if prev != policy {
-		m.emit(ts, ts.currentTurn(), "system", map[string]any{
-			"message": fmt.Sprintf("Permission policy changed: %s -> %s", prev, policy),
-		})
+	if oldRT != nil {
+		_ = oldRT.Close()
 	}
-	m.autoResolveForPolicy(ts, policy)
-	return th, nil
+
+	ts.mu.Lock()
+	ts.thread.PTYSessionID = ""
+	ts.thread.Status = "idle"
+	ts.thread.UpdatedAt = nowUTC()
+	if summary != "" {
+		ts.pendingHandoff = summary
+	}
+	updated := ts.thread
+	ts.mu.Unlock()
+
+	if err := m.opts.Store.UpsertThread(ctx, updated); err != nil {
+		return protocol.Thread{}, fmt.Errorf("persist restarted thread: %w", err)
+	}
+	m.emit(ts, updated.TurnCount, "system", map[string]any{
+		"message": fmt.Sprintf("Runtime restarted with access mode %s", updated.Policy),
+	})
+	return updated, nil
+}
+
+// ListCommands discovers native slash commands, installed Skills, custom markdown
+// commands, and MCP servers for the specified provider and optional worktree.
+func (m *Manager) ListCommands(ctx context.Context, worktreeID, provider string) []protocol.AgentCommandItem {
+	wtPath := ""
+	var mcp map[string]protocol.MCPServerConfig
+	if strings.TrimSpace(worktreeID) != "" {
+		if info, err := m.resolveWorktree(ctx, worktreeID); err == nil {
+			wtPath = info.Worktree.Path
+			if info.ProjectConfig != nil {
+				mcp = info.ProjectConfig.MCPServers
+			}
+		}
+	}
+	return DiscoverCommands(wtPath, provider, mcp)
 }
 
 // Handoff summarizes the current worktree/branch state and recent conversation turns,
@@ -1074,6 +1182,7 @@ func (m *Manager) Close() error {
 	m.mu.Unlock()
 
 	m.denyAllPending(nil, "agent manager closed")
+	m.cancelPendingQuestions(nil)
 
 	var runtimes []Runtime
 	for _, ts := range states {

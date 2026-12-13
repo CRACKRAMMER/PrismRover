@@ -579,7 +579,7 @@ func TestDaemonMilestone2WiredRPCsAndRoutes(t *testing.T) {
 	if err := cli.Call(ctx, protocol.MethodThreadSetPolicy, protocol.ThreadSetPolicyParams{
 		ThreadID: thID,
 		Policy:   "auto_edit",
-	}, &polRes); err != nil || polRes.Thread.Policy != "auto_edit" {
+	}, &polRes); err != nil || polRes.Thread.Policy != "auto" {
 		t.Fatalf("thread.setPolicy failed: %+v err=%v", polRes, err)
 	}
 

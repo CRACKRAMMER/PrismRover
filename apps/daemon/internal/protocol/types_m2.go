@@ -410,6 +410,7 @@ type ThreadGetResult struct {
 	Events             []ThreadEvent       `json:"events"`
 	Checkpoints        []Checkpoint        `json:"checkpoints"`
 	PendingPermissions []PermissionRequest `json:"pendingPermissions"`
+	PendingQuestions   []QuestionRequest   `json:"pendingQuestions,omitempty"`
 }
 
 type ThreadPromptParams struct {
@@ -444,11 +445,101 @@ type ThreadSetViewModeResult struct {
 
 type ThreadSetPolicyParams struct {
 	ThreadID string `json:"threadId"`
-	Policy   string `json:"policy"` // supervised | auto_edit | full_access
+	Policy   string `json:"policy"` // request_review | auto | turbo (legacy: supervised | auto_edit | full_access)
 }
 
 type ThreadSetPolicyResult struct {
+	Thread             Thread `json:"thread"`
+	RestartRecommended bool   `json:"restartRecommended,omitempty"`
+	RestartReason      string `json:"restartReason,omitempty"`
+}
+
+type ThreadRestartParams struct {
+	ThreadID        string `json:"threadId"`
+	PreserveSummary *bool  `json:"preserveSummary,omitempty"`
+}
+
+type ThreadRestartResult struct {
 	Thread Thread `json:"thread"`
+}
+
+type FSSearchFilesParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Query      string `json:"query,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
+}
+
+type FSSearchFileItem struct {
+	Path string `json:"path"`
+	Size int64  `json:"size,omitempty"`
+}
+
+type FSSearchFilesResult struct {
+	Files []FSSearchFileItem `json:"files"`
+}
+
+type AgentCommandItem struct {
+	Name        string `json:"name"`
+	Provider    string `json:"provider"`
+	Category    string `json:"category"` // builtin | skill | command | mcp
+	Description string `json:"description"`
+	SourcePath  string `json:"sourcePath,omitempty"`
+	ServerName  string `json:"serverName,omitempty"`
+}
+
+type AgentListCommandsParams struct {
+	WorktreeID string `json:"worktreeId,omitempty"`
+	Provider   string `json:"provider"`
+}
+
+type AgentListCommandsResult struct {
+	Commands []AgentCommandItem `json:"commands"`
+}
+
+type QuestionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
+type QuestionItem struct {
+	ID          string           `json:"id"`
+	Prompt      string           `json:"prompt"`
+	Context     string           `json:"context,omitempty"`
+	MultiSelect bool             `json:"multiSelect"`
+	Options     []QuestionOption `json:"options"`
+	AllowCustom bool             `json:"allowCustom,omitempty"`
+}
+
+type QuestionRequest struct {
+	ID         string              `json:"id"`
+	ThreadID   string              `json:"threadId"`
+	WorktreeID string              `json:"worktreeId"`
+	NodeID     string              `json:"nodeId"`
+	Source     string              `json:"source"` // grill_me | claude_code | codex | api
+	Title      string              `json:"title,omitempty"`
+	StepIndex  int                 `json:"stepIndex"`
+	TotalSteps int                 `json:"totalSteps,omitempty"`
+	Questions  []QuestionItem      `json:"questions"`
+	Status     string              `json:"status"` // pending | answered | cancelled
+	Answers    map[string][]string `json:"answers,omitempty"`
+	CreatedAt  string              `json:"createdAt"`
+	AnsweredAt string              `json:"answeredAt,omitempty"`
+}
+
+type QuestionAnswerParams struct {
+	QuestionID string              `json:"questionId"`
+	Answers    map[string][]string `json:"answers"`
+	Cancelled  bool                `json:"cancelled,omitempty"`
+}
+
+type QuestionAnswerResult struct {
+	Question QuestionRequest `json:"question"`
+}
+
+type QuestionNotification struct {
+	Question QuestionRequest `json:"question"`
 }
 
 type ThreadHandoffParams struct {

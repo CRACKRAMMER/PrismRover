@@ -518,3 +518,136 @@ func scanTree(ctx context.Context, root string) map[string]fileSig {
 	})
 	return sigs
 }
+
+// SearchFiles recursively indexes files in a worktree (honoring .gitignore via
+// `git ls-files`, with a bounded WalkDir fallback) and ranks them against query
+// for fast `@` file mention autocomplete.
+func (m *Manager) SearchFiles(ctx context.Context, worktreeID, query string, limit int) ([]protocol.FSSearchFileItem, error) {
+	wt, err := m.GetWorktree(ctx, worktreeID)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	root, _, err := fsRoots(wt)
+	if err != nil {
+		return nil, err
+	}
+
+	var paths []string
+	if out, gerr := m.runGit(ctx, root, runOpts{timeout: 10 * time.Second}, "ls-files", "-z", "--cached", "--others", "--exclude-standard"); gerr == nil && out != "" {
+		for _, entry := range strings.Split(out, "\x00") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" || hasGitDirComponent(entry) {
+				continue
+			}
+			paths = append(paths, filepath.ToSlash(entry))
+			if len(paths) >= 12000 {
+				break
+			}
+		}
+	} else {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil || p == root {
+				return nil
+			}
+			if d.IsDir() {
+				if watchSkipDirs[d.Name()] {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, rerr := filepath.Rel(root, p)
+			if rerr != nil {
+				return nil
+			}
+			slash := filepath.ToSlash(rel)
+			if hasGitDirComponent(slash) {
+				return nil
+			}
+			paths = append(paths, slash)
+			if len(paths) >= 12000 {
+				return filepath.SkipAll
+			}
+			return nil
+		})
+	}
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	type scored struct {
+		path  string
+		score int
+	}
+	matches := make([]scored, 0, min(len(paths), limit*2))
+	for _, p := range paths {
+		if q == "" {
+			matches = append(matches, scored{path: p, score: 100})
+			continue
+		}
+		sc := scoreFileQuery(p, q)
+		if sc >= 0 {
+			matches = append(matches, scored{path: p, score: sc})
+		}
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score < matches[j].score
+		}
+		if len(matches[i].path) != len(matches[j].path) {
+			return len(matches[i].path) < len(matches[j].path)
+		}
+		return strings.ToLower(matches[i].path) < strings.ToLower(matches[j].path)
+	})
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+
+	out := make([]protocol.FSSearchFileItem, 0, len(matches))
+	for _, mItem := range matches {
+		item := protocol.FSSearchFileItem{Path: mItem.path}
+		if fi, serr := os.Stat(filepath.Join(root, filepath.FromSlash(mItem.path))); serr == nil && !fi.IsDir() {
+			item.Size = fi.Size()
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// scoreFileQuery returns a lower-is-better match rank, or -1 if unmatched.
+func scoreFileQuery(path, q string) int {
+	lower := strings.ToLower(path)
+	base := lower
+	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
+		base = lower[idx+1:]
+	}
+	switch {
+	case base == q:
+		return 0
+	case strings.HasPrefix(base, q):
+		return 10
+	case strings.Contains(base, q):
+		return 20 + strings.Index(base, q)
+	case strings.HasPrefix(lower, q):
+		return 40
+	case strings.Contains(lower, q):
+		return 60 + strings.Index(lower, q)
+	}
+	// Fuzzy subsequence match across full path.
+	qi := 0
+	gap := 0
+	last := -1
+	for i := 0; i < len(lower) && qi < len(q); i++ {
+		if lower[i] == q[qi] {
+			if last >= 0 {
+				gap += i - last - 1
+			}
+			last = i
+			qi++
+		}
+	}
+	if qi == len(q) {
+		return 100 + gap
+	}
+	return -1
+}

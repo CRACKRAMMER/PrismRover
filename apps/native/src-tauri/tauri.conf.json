@@ -20,8 +20,7 @@
         "minWidth": 360,
         "minHeight": 600,
         "resizable": true,
-        "decorations": true,
-        "backgroundColor": "#09090B"
+        "decorations": true
       }
     ],
     "security": {

@@ -1,3 +1,4 @@
+use crate::local_env::{pick_local_folder, LocalDaemonController, LocalDaemonStatus, LocalEnvReport};
 use crate::ssh_client::{parse_local_ssh_config, probe_ssh_host, ParsedSshHost, SshProbeResult};
 use crate::storage::{DeviceIdentitySummary, NativeVault};
 use crate::transport::{
@@ -13,6 +14,36 @@ use tauri_plugin_notification::NotificationExt;
 pub struct AppState {
     pub vault: Arc<NativeVault>,
     pub transport: Arc<NativeTransportManager>,
+    pub local_daemon: Arc<LocalDaemonController>,
+}
+
+#[tauri::command]
+pub fn prover_probe_local_env(state: State<'_, AppState>) -> LocalEnvReport {
+    state.local_daemon.probe_env()
+}
+
+#[tauri::command]
+pub fn prover_local_engine_status(state: State<'_, AppState>) -> LocalDaemonStatus {
+    state.local_daemon.status()
+}
+
+#[tauri::command]
+pub fn prover_local_engine_start(
+    state: State<'_, AppState>,
+    remote_enabled: bool,
+    coord_url: Option<String>,
+) -> Result<LocalDaemonStatus, String> {
+    state.local_daemon.start_engine(remote_enabled, coord_url)
+}
+
+#[tauri::command]
+pub fn prover_local_engine_stop(state: State<'_, AppState>) -> Result<(), String> {
+    state.local_daemon.stop_engine()
+}
+
+#[tauri::command]
+pub fn prover_pick_local_folder() -> Result<Option<String>, String> {
+    pick_local_folder()
 }
 
 #[tauri::command]

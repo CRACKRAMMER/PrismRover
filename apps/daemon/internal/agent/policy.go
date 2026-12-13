@@ -10,8 +10,16 @@ import (
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 )
 
-// Permission policies (3-tier).
+// Access modes / permission policies (3-tier).
+// Canonical names: request_review | auto | turbo.
+// Legacy aliases (supervised | auto_edit | full_access) are transparently
+// normalized so existing SQLite threads and prover.yaml configs keep working.
 const (
+	PolicyRequestReview = "request_review"
+	PolicyAuto          = "auto"
+	PolicyTurbo         = "turbo"
+
+	// Legacy policy aliases preserved for backward compatibility.
 	PolicySupervised = "supervised"
 	PolicyAutoEdit   = "auto_edit"
 	PolicyFullAccess = "full_access"
@@ -41,13 +49,24 @@ const (
 	SourceNative = "native"
 )
 
-// ValidPolicy reports whether p is a known permission policy.
-func ValidPolicy(p string) bool {
-	switch p {
-	case PolicySupervised, PolicyAutoEdit, PolicyFullAccess:
-		return true
+// NormalizePolicy maps canonical and legacy policy names to their canonical form:
+// request_review | auto | turbo. Returns "" for unknown values.
+func NormalizePolicy(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case PolicyRequestReview, PolicySupervised:
+		return PolicyRequestReview
+	case PolicyAuto, PolicyAutoEdit:
+		return PolicyAuto
+	case PolicyTurbo, PolicyFullAccess:
+		return PolicyTurbo
+	default:
+		return ""
 	}
-	return false
+}
+
+// ValidPolicy reports whether p is a known canonical or legacy permission policy.
+func ValidPolicy(p string) bool {
+	return NormalizePolicy(p) != ""
 }
 
 // ValidDecision reports whether d is a known permission decision.
@@ -69,26 +88,52 @@ func normalizeActionKind(k string) string {
 
 // IsGated reports whether actionKind requires interactive approval under policy.
 //
-//   - supervised:  gates shell, file_write, file_delete, mcp_tool, git_push
-//   - auto_edit:   auto-allows file_write; gates shell, file_delete, mcp_tool, git_push
-//   - full_access: auto-allows everything
+//   - request_review (supervised): gates shell, file_write, file_delete, mcp_tool, git_push
+//   - auto (auto_edit):            auto-allows file_write; gates shell, file_delete, mcp_tool, git_push
+//   - turbo (full_access):         auto-allows everything
 func IsGated(policy, actionKind string) bool {
-	switch policy {
-	case PolicyFullAccess:
+	switch NormalizePolicy(policy) {
+	case PolicyTurbo:
 		return false
-	case PolicyAutoEdit:
+	case PolicyAuto:
 		switch actionKind {
 		case ActionShell, ActionFileDelete, ActionMCPTool, ActionGitPush:
 			return true
 		}
 		return false
-	default: // supervised (and unknown policies fail closed to supervised)
+	default: // request_review (and unknown policies fail closed)
 		switch actionKind {
 		case ActionShell, ActionFileWrite, ActionFileDelete, ActionMCPTool, ActionGitPush:
 			return true
 		}
 		return false
 	}
+}
+
+var safeReadOnlyShellRE = regexp.MustCompile(`^(?:git\s+(?:status|diff|log|branch|show|rev-parse|ls-files)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|rg\b|grep\b|find\b)`)
+
+// isSafeAutoCommand reports whether a shell command is strictly read-only and has
+// no shell chaining/redirection operators so it may auto-run under PolicyAuto.
+func isSafeAutoCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" {
+		return false
+	}
+	if strings.ContainsAny(trimmed, ";|&><`$") {
+		return false
+	}
+	return safeReadOnlyShellRE.MatchString(trimmed)
+}
+
+// isAskGated evaluates policy gating using both actionKind and command safety.
+func isAskGated(policy string, ask PermissionAsk) bool {
+	if !IsGated(policy, ask.ActionKind) {
+		return false
+	}
+	if NormalizePolicy(policy) == PolicyAuto && ask.ActionKind == ActionShell && isSafeAutoCommand(ask.Command) {
+		return false
+	}
+	return true
 }
 
 // PermissionAsk describes an action an agent wants to perform.
@@ -214,7 +259,7 @@ func (m *Manager) authorize(ctx context.Context, ts *threadState, ask Permission
 	th := ts.thread
 	ts.mu.Unlock()
 
-	if !IsGated(policy, ask.ActionKind) {
+	if !isAskGated(policy, ask) {
 		return Verdict{Decision: DecisionAllowOnce, Reason: "auto-approved by " + policy + " policy", Automatic: true}, nil
 	}
 	if cached {
@@ -438,7 +483,8 @@ func (m *Manager) autoResolveForPolicy(ts *threadState, policy string) {
 	m.mu.Lock()
 	var ids []string
 	for id, pp := range m.pending {
-		if pp.ts == ts && !IsGated(policy, pp.perm.ActionKind) {
+		ask := PermissionAsk{ActionKind: pp.perm.ActionKind, Command: pp.perm.Command}
+		if pp.ts == ts && !isAskGated(policy, ask) {
 			ids = append(ids, id)
 		}
 	}
