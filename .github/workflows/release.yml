@@ -1,0 +1,134 @@
+name: PrismRover Release Build (Manual Only)
+
+# Strictly manual trigger — pushing commits or tags will NEVER automatically run CI.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. 0.2.0)"
+        required: true
+        default: "0.2.0"
+      build_android:
+        description: "Also build Android arm64-v8a APK"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  go-binaries:
+    name: Go Cross-Compile (prover / proverd / prover-coord)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: apps/daemon/go.sum
+
+      - name: Verify Go tests (CGO_ENABLED=0)
+        working-directory: apps/daemon
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Cross-compile Go binaries
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/build-all.sh --skip-web
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismrover-go-binaries-${{ inputs.version }}
+          path: bin/dist/
+
+  linux-native:
+    name: Tauri v2 Linux (AppImage + Binary)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Build apps/web UI bundle
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Tauri v2 Linux AppImage
+        working-directory: apps/native
+        run: |
+          npm install
+          npx tauri build --bundles appimage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismrover-linux-x86_64-${{ inputs.version }}
+          path: |
+            apps/native/src-tauri/target/release/prism-rover-native
+            apps/native/src-tauri/target/release/bundle/appimage/*.AppImage
+
+  android-apk:
+    name: Tauri v2 Android (arm64-v8a APK)
+    if: ${{ inputs.build_android }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & Build-Tools
+        run: |
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build apps/web UI bundle
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Android arm64-v8a APK
+        working-directory: apps/native
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          npm install
+          npx tauri android init --ci
+          npx tauri android build --apk --target aarch64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismrover-android-arm64-${{ inputs.version }}
+          path: apps/native/src-tauri/gen/android/app/build/outputs/apk/**/*.apk

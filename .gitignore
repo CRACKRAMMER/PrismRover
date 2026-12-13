@@ -2,25 +2,53 @@
 node_modules/
 .pnpm-store/
 
-# Build outputs
+# Build outputs & release artifacts (never commit binaries or releases/)
 dist/
 build/
 bin/
+releases/
 *.exe
 *.apk
 *.aab
 *.dmg
 *.AppImage
+*.deb
+*.rpm
 apps/daemon/bin/
 apps/native/src-tauri/target/
+apps/native/src-tauri/gen/android/
 
-# Runtime & local state
+# Signing keystores & credentials (NEVER commit!)
+keystore/
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+
+# Runtime, debug & local state
 *.db
 *.db-shm
 *.db-wal
+*.log
+logs/
+debug/
+tmp/
 .env
 .env.*
 !.env.example
+
+# AI coding agent & IDE scratch/session metadata
+.claude/
+.codex/
+.cursor/
+.gemini/
+.antigravity/
+.agent/
+.agents/
+.mcp.json
+CLAUDE.local.md
+AGENTS.local.md
 
 # OS & Editor
 .DS_Store
