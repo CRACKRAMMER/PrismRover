@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { b64ToBytes } from "@/lib/b64";
+import { useResolvedTheme } from "@/theme/useTheme";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 export interface TerminalHandle {
@@ -18,12 +19,12 @@ interface TerminalViewProps {
 }
 
 const DARK_THEME = {
-  background: "#09090B",
-  foreground: "#E4E4E7",
+  background: "#0E0E11",
+  foreground: "#F4F4F6",
   cursor: "#38BDF8",
-  cursorAccent: "#09090B",
+  cursorAccent: "#0E0E11",
   selectionBackground: "rgba(56, 189, 248, 0.25)",
-  black: "#18181B",
+  black: "#18181D",
   red: "#F43F5E",
   green: "#10B981",
   yellow: "#F59E0B",
@@ -41,14 +42,42 @@ const DARK_THEME = {
   brightWhite: "#FAFAFA",
 };
 
-/**
- * Live `@xterm/xterm` view bound to a persistent `proverd` PTY session.
- * Handles attach + snapshot replay, live `pty.output` base64 decoding,
- * `FitAddon` ResizeObserver -> `pty.resize`, and clean detach on unmount.
- */
+const LIGHT_THEME = {
+  background: "#FFFFFF",
+  foreground: "#111113",
+  cursor: "#0284C7",
+  cursorAccent: "#FFFFFF",
+  selectionBackground: "rgba(2, 132, 199, 0.18)",
+  black: "#18181B",
+  red: "#E11D48",
+  green: "#059669",
+  yellow: "#D97706",
+  blue: "#0284C7",
+  magenta: "#7C3AED",
+  cyan: "#0891B2",
+  white: "#E4E4E7",
+  brightBlack: "#71717A",
+  brightRed: "#F43F5E",
+  brightGreen: "#10B981",
+  brightYellow: "#F59E0B",
+  brightBlue: "#38BDF8",
+  brightMagenta: "#8B5CF6",
+  brightCyan: "#06B6D4",
+  brightWhite: "#FFFFFF",
+};
+
 export function TerminalView({ sessionId, onHandle, className }: TerminalViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
   const transport = useWorkbenchStore((s) => s.transport);
+  const themePreference = useWorkbenchStore((s) => s.themePreference);
+  const { resolved } = useResolvedTheme(themePreference);
+
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = resolved === "light" ? LIGHT_THEME : DARK_THEME;
+    }
+  }, [resolved]);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -61,9 +90,10 @@ export function TerminalView({ sessionId, onHandle, className }: TerminalViewPro
       fontSize: 12.5,
       lineHeight: 1.32,
       scrollback: 5000,
-      theme: DARK_THEME,
+      theme: resolved === "light" ? LIGHT_THEME : DARK_THEME,
       allowProposedApi: true,
     });
+    termRef.current = term;
     const fitAddon = new FitAddon();
     const linksAddon = new WebLinksAddon();
     term.loadAddon(fitAddon);
@@ -124,6 +154,7 @@ export function TerminalView({ sessionId, onHandle, className }: TerminalViewPro
 
     return () => {
       disposed = true;
+      termRef.current = null;
       onHandle?.(null);
       ro.disconnect();
       offOutput();
@@ -136,7 +167,7 @@ export function TerminalView({ sessionId, onHandle, className }: TerminalViewPro
   return (
     <div
       ref={hostRef}
-      className={`h-full w-full overflow-hidden bg-[#09090B] ${className ?? ""}`}
+      className={`h-full w-full overflow-hidden bg-[var(--bg-canvas)] ${className ?? ""}`}
       aria-label="Interactive PTY terminal"
     />
   );

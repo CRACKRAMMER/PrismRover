@@ -31,8 +31,10 @@ export function NodeManagerModal() {
           return (
             <div
               key={n.id}
-              className={`relative overflow-hidden rounded border p-3 ${
-                active ? "border-[#3F3F46] bg-[#18181B]" : "border-[#27272A] bg-[#09090B]"
+              className={`relative overflow-hidden rounded-lg border p-3 ${
+                active
+                  ? "border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
               }`}
             >
               {active && <span aria-hidden="true" className="prism-indicator absolute inset-y-0 left-0 w-[2.5px]" />}
@@ -47,15 +49,15 @@ export function NodeManagerModal() {
                 >
                   <div className="flex items-center gap-2">
                     <NodeStatusDot status={n.status} />
-                    <span className="text-[12.5px] font-semibold text-zinc-100">{n.name}</span>
-                    <span className="font-mono-num rounded border border-[#27272A] bg-[#111114] px-1.5 py-px text-[10px] uppercase text-zinc-400">
+                    <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{n.name}</span>
+                    <span className="font-mono-num rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-px text-[10px] uppercase text-[var(--text-secondary)]">
                       {n.kind}
                     </span>
                     {n.rttMs !== undefined && (
-                      <span className="font-mono-num text-[11px] text-[#10B981]">{n.rttMs}ms</span>
+                      <span className="font-mono-num text-[11px] text-[var(--accent-emerald)]">{n.rttMs}ms</span>
                     )}
                   </div>
-                  <div className="font-mono-num mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-zinc-400">
+                  <div className="font-mono-num mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[var(--text-secondary)]">
                     <span>{n.host}</span>
                     {n.os && n.arch && (
                       <span>
@@ -72,7 +74,7 @@ export function NodeManagerModal() {
                     <button
                       type="button"
                       onClick={() => void runBootstrap(n.sshTargetId!)}
-                      className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#111114] px-2 py-1 text-[10.5px] text-zinc-300 hover:border-[#3F3F46]"
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
                       <RefreshCw className="h-3 w-3" />
                       <span>{t("modal.nodes.bootstrap")}</span>
@@ -82,7 +84,7 @@ export function NodeManagerModal() {
                     type="button"
                     title={t("modal.nodes.remove")}
                     onClick={() => void removeNode(n.id)}
-                    className="flex h-7 w-7 items-center justify-center rounded border border-[#27272A] bg-[#111114] text-zinc-500 hover:text-[#F43F5E]"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--accent-rose)]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -99,7 +101,7 @@ export function NodeManagerModal() {
               setModal("nodeManagerOpen", false);
               setModal("addNodeOpen", true);
             }}
-            className="prism-focus inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3 py-1.5 text-[12px] font-semibold text-[#09090B] hover:bg-white"
+            className="prism-focus inline-flex items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>{t("sidebar.addNode")}</span>
@@ -107,7 +109,7 @@ export function NodeManagerModal() {
           <button
             type="button"
             onClick={() => setModal("nodeManagerOpen", false)}
-            className="rounded border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-[12px] text-zinc-300"
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
             {t("modal.close")}
           </button>

@@ -6,7 +6,7 @@ import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 function highlightLine(line: string): ReactNode {
   // Lightweight tokenizer for Go/TS/Markdown without external highlighter weight
   if (/^\s*(\/\/|#)/.test(line)) {
-    return <span className="text-zinc-500">{line}</span>;
+    return <span className="text-[var(--text-muted)]">{line}</span>;
   }
   const tokens = line.split(
     /(\b(?:package|import|func|type|struct|interface|return|if|else|for|range|defer|go|var|const|nil|true|false|err|error|string|int|int16|bool|export|async|await)\b|"[^"]*"|`[^`]*`)/g,
@@ -14,21 +14,21 @@ function highlightLine(line: string): ReactNode {
   return tokens.map((tok, i) => {
     if (/^(package|import|func|type|struct|interface|return|if|else|for|range|defer|go|var|const|export|async|await)$/.test(tok)) {
       return (
-        <span key={i} className="text-violet-300">
+        <span key={i} className="text-[var(--accent-violet)]">
           {tok}
         </span>
       );
     }
     if (/^(nil|true|false|error|string|int|int16|bool)$/.test(tok)) {
       return (
-        <span key={i} className="text-sky-300">
+        <span key={i} className="text-[var(--accent-sky)]">
           {tok}
         </span>
       );
     }
     if (/^(".*"|`.*`)$/.test(tok)) {
       return (
-        <span key={i} className="text-emerald-300">
+        <span key={i} className="text-[var(--accent-emerald)]">
           {tok}
         </span>
       );
@@ -47,7 +47,7 @@ export function FileBrowserEditor() {
   const showToast = useWorkbenchStore((s) => s.showToast);
 
   const [entriesByDir, setEntriesByDir] = useState<Record<string, FileEntry[]>>({});
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({ internal: true, "internal/pty": true, "internal/ssh": true });
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [content, setContent] = useState("");
   const [savedContent, setSavedContent] = useState("");
   const [editing, setEditing] = useState(false);
@@ -135,19 +135,21 @@ export function FileBrowserEditor() {
               if (entry.isDir) void toggleDir(entry.path);
               else openFileInEditor(entry.path);
             }}
-            className={`font-mono-num flex w-full items-center gap-1.5 py-1 pr-2 text-left text-[11.5px] ${
-              active ? "bg-[#18181B] text-zinc-100" : "text-zinc-400 hover:bg-[#18181B]/50 hover:text-zinc-200"
+            className={`font-mono-num flex w-full items-center gap-1.5 py-1 pr-2 text-left text-[11.5px] transition-colors ${
+              active
+                ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)]"
             }`}
           >
             {entry.isDir ? (
               <>
                 {isOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-                <Folder className="h-3 w-3 shrink-0 text-sky-400/80" />
+                <Folder className="h-3 w-3 shrink-0 text-[var(--accent-sky)]" />
               </>
             ) : (
               <>
                 <span className="w-3 shrink-0" />
-                <FileCode2 className="h-3 w-3 shrink-0 text-zinc-500" />
+                <FileCode2 className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
               </>
             )}
             <span className="truncate">{entry.name}</span>
@@ -161,9 +163,9 @@ export function FileBrowserEditor() {
   const lines = content.split("\n");
 
   return (
-    <div className="flex h-full overflow-hidden bg-[#09090B]">
+    <div className="flex h-full overflow-hidden bg-[var(--bg-canvas)]">
       {/* File Tree */}
-      <div className="w-40 shrink-0 overflow-y-auto border-r border-[#27272A] bg-[#111114] py-1.5 sm:w-44">
+      <div className="w-40 shrink-0 overflow-y-auto border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] py-1.5 sm:w-44">
         {renderTree("")}
       </div>
 
@@ -171,19 +173,19 @@ export function FileBrowserEditor() {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {selectedFilePath ? (
           <>
-            <div className="flex items-center justify-between gap-2 border-b border-[#27272A] bg-[#111114] px-3 py-1.5">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5">
               <div className="font-mono-num flex min-w-0 items-center gap-2 text-[11.5px]">
-                <span className="truncate text-zinc-200">{selectedFilePath}</span>
-                <span className="shrink-0 text-[10px] text-zinc-500">
+                <span className="truncate text-[var(--text-primary)]">{selectedFilePath}</span>
+                <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
                   {lines.length} {t("files.lines")}
                 </span>
-                {dirty && <span className="shrink-0 text-[10px] text-[#F59E0B]">● {t("files.unsaved")}</span>}
+                {dirty && <span className="shrink-0 text-[10px] text-[var(--accent-amber)]">● {t("files.unsaved")}</span>}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setEditing((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2 py-0.5 text-[10.5px] text-zinc-300 hover:border-[#3F3F46]"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 >
                   {editing ? <Eye className="h-3 w-3" /> : <Pencil className="h-3 w-3" />}
                   <span>{editing ? "Highlight" : "Edit"}</span>
@@ -192,7 +194,7 @@ export function FileBrowserEditor() {
                   type="button"
                   disabled={!dirty || saving}
                   onClick={() => void save()}
-                  className="prism-focus inline-flex items-center gap-1 rounded bg-zinc-100 px-2 py-0.5 text-[10.5px] font-semibold text-[#09090B] hover:bg-white disabled:opacity-40"
+                  className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-40"
                 >
                   <Save className="h-3 w-3" />
                   <span>{t("files.save")}</span>
@@ -211,7 +213,7 @@ export function FileBrowserEditor() {
                   }
                 }}
                 spellCheck={false}
-                className="font-mono-num flex-1 resize-none bg-[#09090B] p-3 text-[12px] leading-relaxed text-zinc-200 focus:outline-none"
+                className="font-mono-num flex-1 resize-none bg-[var(--bg-canvas)] p-3 text-[12px] leading-relaxed text-[var(--text-primary)] focus:outline-none"
               />
             ) : (
               <div className="font-mono-num flex-1 overflow-auto py-2 text-[11.5px] leading-[1.55]">
@@ -222,10 +224,12 @@ export function FileBrowserEditor() {
                     <div
                       key={i}
                       onDoubleClick={() => setEditing(true)}
-                      className={`flex px-2 ${hi ? "bg-[#38BDF8]/15" : "hover:bg-[#18181B]/50"}`}
+                      className={`flex px-2 ${hi ? "bg-[var(--accent-sky)]/15" : "hover:bg-[var(--bg-hover)]/50"}`}
                     >
-                      <span className="w-9 shrink-0 select-none pr-3 text-right text-[10.5px] text-zinc-600">{num}</span>
-                      <span className="whitespace-pre text-zinc-200">{highlightLine(line) || " "}</span>
+                      <span className="w-9 shrink-0 select-none pr-3 text-right text-[10.5px] text-[var(--text-muted)]">
+                        {num}
+                      </span>
+                      <span className="whitespace-pre text-[var(--text-primary)]">{highlightLine(line) || " "}</span>
                     </div>
                   );
                 })}
@@ -233,7 +237,9 @@ export function FileBrowserEditor() {
             )}
           </>
         ) : (
-          <div className="flex flex-1 items-center justify-center p-6 text-[12px] text-zinc-500">{t("files.empty")}</div>
+          <div className="flex flex-1 items-center justify-center p-6 text-[12px] text-[var(--text-muted)]">
+            {t("files.empty")}
+          </div>
         )}
       </div>
     </div>

@@ -6,10 +6,13 @@ export function MobileBottomTabs() {
   const mobileTab = useWorkbenchStore((s) => s.mobileTab);
   const setMobileTab = useWorkbenchStore((s) => s.setMobileTab);
   const permissions = useWorkbenchStore((s) => s.permissions);
+  const questions = useWorkbenchStore((s) => s.questions);
   const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
   const gitDiffMap = useWorkbenchStore((s) => s.gitDiff);
 
-  const pendingCount = permissions.filter((p) => p.status === "pending").length;
+  const pendingCount =
+    permissions.filter((p) => p.status === "pending").length +
+    questions.filter((q) => q.status === "pending").length;
   const diffCount = activeWorktreeId ? (gitDiffMap[activeWorktreeId]?.files.length ?? 0) : 0;
 
   const tabs: Array<{ id: MobileTab; label: string; icon: typeof MessageSquare; badge?: number; amber?: boolean }> = [
@@ -21,7 +24,7 @@ export function MobileBottomTabs() {
   return (
     <nav
       aria-label="Mobile workspace tabs"
-      className="grid shrink-0 grid-cols-3 border-t border-[#27272A] bg-[#111114] pb-[env(safe-area-inset-bottom)] md:hidden"
+      className="grid shrink-0 grid-cols-3 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] pb-[env(safe-area-inset-bottom)] md:hidden"
     >
       {tabs.map((tab) => {
         const Icon = tab.icon;
@@ -31,17 +34,19 @@ export function MobileBottomTabs() {
             key={tab.id}
             type="button"
             onClick={() => setMobileTab(tab.id)}
-            className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[10.5px] font-medium ${
-              active ? "text-zinc-100" : "text-zinc-500"
+            className={`relative flex flex-col items-center justify-center gap-0.5 py-2 text-[10.5px] font-medium transition-colors ${
+              active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
             }`}
           >
-            {active && <span className="absolute inset-x-6 top-0 h-[2px] rounded-b bg-[#38BDF8]" />}
+            {active && <span className="absolute inset-x-6 top-0 h-[2px] rounded-b bg-[var(--accent-sky)]" />}
             <div className="relative">
               <Icon className="h-4 w-4" />
               {tab.badge !== undefined && tab.badge > 0 && (
                 <span
                   className={`font-mono-num absolute -top-1.5 -right-3 rounded-full px-1 text-[9px] font-bold ${
-                    tab.amber ? "bg-[#F59E0B] text-[#09090B]" : "bg-[#27272A] text-zinc-200"
+                    tab.amber
+                      ? "bg-[var(--accent-amber)] text-white"
+                      : "bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-subtle)]"
                   }`}
                 >
                   {tab.badge}

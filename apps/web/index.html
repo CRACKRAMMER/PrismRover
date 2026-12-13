@@ -1,13 +1,27 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#09090B" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="description" content="PrismRover — 四端原生远程开发与多 Coding Agent 编排工作台" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("prismrover.theme");
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (pref === "light" || pref === "dark") {
+            if (meta) meta.setAttribute("content", pref);
+            document.documentElement.dataset.theme = pref;
+          } else {
+            if (meta) meta.setAttribute("content", "light dark");
+            delete document.documentElement.dataset.theme;
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <meta name="description" content="PrismRover — 本地优先、零中继多 Coding Agent 编排工作台" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <title>PrismRover · Workbench</title>
+    <title>PrismRover</title>
   </head>
   <body>
     <div id="root"></div>

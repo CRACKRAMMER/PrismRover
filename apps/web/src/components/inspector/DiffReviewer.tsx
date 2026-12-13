@@ -79,20 +79,20 @@ function InlineCommentBox({
   };
 
   return (
-    <div className="fixed inset-x-0 bottom-0 z-40 rounded-t-xl border-t border-[#38BDF8]/60 bg-[#111114] p-3 shadow-2xl md:static md:my-1 md:rounded md:border md:border-[#38BDF8]/50 md:bg-[#18181B] md:p-2.5 md:shadow-lg">
+    <div className="fixed inset-x-0 bottom-0 z-40 rounded-t-xl border-t border-[var(--accent-sky)]/50 bg-[var(--bg-surface)] p-3 shadow-2xl md:static md:my-1 md:rounded-lg md:border md:border-[var(--accent-sky)]/45 md:bg-[var(--bg-surface)] md:p-2.5 md:shadow-md">
       <div className="mb-1.5 flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-sky-300">
+        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--accent-sky)]">
           <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
           <span>{t("inspector.commentTitle")}</span>
-          <span className="font-mono-num truncate text-zinc-400">
+          <span className="font-mono-num truncate text-[var(--text-secondary)]">
             {target.filePath}:{target.line}
           </span>
         </div>
-        <button type="button" onClick={onCancel} className="text-zinc-500 hover:text-zinc-200">
+        <button type="button" onClick={onCancel} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
-      <pre className="font-mono-num mb-2 overflow-x-auto rounded border border-[#27272A] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300">
+      <pre className="font-mono-num mb-2 overflow-x-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-code)] px-2 py-1 text-[11px] text-[var(--text-primary)]">
         {target.snippet}
       </pre>
       <textarea
@@ -108,13 +108,13 @@ function InlineCommentBox({
           if (e.key === "Escape") onCancel();
         }}
         placeholder={t("inspector.commentPlaceholder")}
-        className="prism-focus w-full resize-none rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-500"
+        className="prism-focus w-full resize-none rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
       />
       <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
         <button
           type="button"
           onClick={onCancel}
-          className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
         >
           {t("modal.cancel")}
         </button>
@@ -125,7 +125,7 @@ function InlineCommentBox({
             if (!comment.trim()) return;
             onQueue(comment.trim());
           }}
-          className="prism-focus inline-flex items-center gap-1 rounded border border-[#38BDF8]/40 bg-[#38BDF8]/12 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:bg-[#38BDF8]/20 disabled:opacity-40"
+          className="prism-focus inline-flex items-center gap-1 rounded-md border border-[var(--accent-sky)]/40 bg-[var(--accent-sky)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--accent-sky)] hover:bg-[var(--accent-sky)]/18 disabled:opacity-40"
         >
           <Plus className="h-3 w-3" />
           <span>{t("inspector.queueComment")}</span>
@@ -134,7 +134,7 @@ function InlineCommentBox({
           type="button"
           disabled={!comment.trim() || sending}
           onClick={() => void send()}
-          className="prism-focus inline-flex items-center gap-1 rounded bg-zinc-100 px-2.5 py-1 text-[11px] font-semibold text-[#09090B] hover:bg-white disabled:opacity-40"
+          className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-40"
         >
           <Send className="h-3 w-3" />
           <span>{t("inspector.sendToAgent")}</span>
@@ -244,17 +244,17 @@ export function DiffReviewer() {
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#09090B]">
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Checkpoint diff banner if active */}
       {checkpointDiffView && (
-        <div className="flex items-center justify-between gap-2 border-b border-violet-500/30 bg-violet-500/10 px-3 py-1.5 text-[11px]">
-          <span className="truncate text-violet-200">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--accent-violet)]/30 bg-[var(--accent-violet)]/10 px-3 py-1.5 text-[11px]">
+          <span className="truncate text-[var(--accent-violet)]">
             {t("inspector.viewingCheckpoint")} (T{checkpointDiffView.turn}) · {checkpointDiffView.summary}
           </span>
           <button
             type="button"
             onClick={clearCheckpointDiff}
-            className="shrink-0 rounded border border-violet-400/40 bg-[#111114] px-2 py-0.5 text-[10.5px] font-medium text-violet-200 hover:bg-[#18181B]"
+            className="shrink-0 rounded border border-[var(--accent-violet)]/40 bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-violet)] hover:bg-[var(--bg-hover)]"
           >
             {t("inspector.backToLiveDiff")}
           </button>
@@ -263,22 +263,22 @@ export function DiffReviewer() {
 
       {/* Queued batch inline comments bar */}
       {queuedComments.length > 0 && (
-        <div className="flex items-center justify-between gap-2 border-b border-[#38BDF8]/35 bg-[#38BDF8]/10 px-3 py-1.5 text-[11px]">
-          <span className="font-medium text-sky-200">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--accent-sky)]/35 bg-[var(--accent-sky)]/10 px-3 py-1.5 text-[11px]">
+          <span className="font-medium text-[var(--accent-sky)]">
             {queuedComments.length} queued inline comment{queuedComments.length > 1 ? "s" : ""}
           </span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={clearQueuedComments}
-              className="rounded border border-[#27272A] bg-[#111114] px-2 py-0.5 text-[10.5px] text-zinc-400 hover:text-zinc-200"
+              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               {t("inspector.clearBatch")}
             </button>
             <button
               type="button"
               onClick={() => void flushQueuedComments()}
-              className="inline-flex items-center gap-1 rounded bg-zinc-100 px-2.5 py-0.5 text-[10.5px] font-semibold text-[#09090B] hover:bg-white"
+              className="inline-flex items-center gap-1 rounded bg-[var(--btn-primary-bg)] px-2.5 py-0.5 text-[10.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
             >
               <Send className="h-3 w-3" />
               <span>{t("inspector.sendBatch")}</span>
@@ -288,10 +288,10 @@ export function DiffReviewer() {
       )}
 
       {/* Diff toolbar (Scope selector + Unified/Split) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272A] bg-[#111114] px-3 py-1.5">
-        <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5">
+        <div className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
           {!checkpointDiffView && (
-            <div className="flex items-center rounded border border-[#27272A] bg-[#09090B] p-0.5 text-[10.5px]">
+            <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[10.5px]">
               {(
                 [
                   ["base", t("inspector.scope.base")],
@@ -303,8 +303,10 @@ export function DiffReviewer() {
                   key={scopeId}
                   type="button"
                   onClick={() => setDiffScope(scopeId)}
-                  className={`rounded-sm px-1.5 py-0.5 font-medium ${
-                    diffScope === scopeId ? "bg-[#18181B] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+                  className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                    diffScope === scopeId
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {label}
@@ -312,23 +314,25 @@ export function DiffReviewer() {
               ))}
             </div>
           )}
-          <span className="font-mono-num rounded bg-[#09090B] px-1.5 py-px text-zinc-200">
+          <span className="font-mono-num rounded bg-[var(--bg-elevated)] px-1.5 py-px text-[var(--text-primary)]">
             {diff?.files.length ?? 0}
           </span>
           {diff && (diff.totalAdditions > 0 || diff.totalDeletions > 0) && (
             <span className="font-mono-num text-[11px]">
-              <span className="text-[#10B981]">+{diff.totalAdditions}</span>{" "}
-              <span className="text-[#F43F5E]">-{diff.totalDeletions}</span>
+              <span className="text-[var(--accent-emerald)]">+{diff.totalAdditions}</span>{" "}
+              <span className="text-[var(--accent-rose)]">-{diff.totalDeletions}</span>
             </span>
           )}
         </div>
 
-        <div className="flex items-center rounded border border-[#27272A] bg-[#09090B] p-0.5 text-[10.5px]">
+        <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[10.5px]">
           <button
             type="button"
             onClick={() => setDiffViewMode("unified")}
-            className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 font-medium ${
-              diffViewMode === "unified" ? "bg-[#18181B] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+              diffViewMode === "unified"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
           >
             <Rows3 className="h-3 w-3" />
@@ -337,8 +341,10 @@ export function DiffReviewer() {
           <button
             type="button"
             onClick={() => setDiffViewMode("split")}
-            className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 font-medium ${
-              diffViewMode === "split" ? "bg-[#18181B] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+              diffViewMode === "split"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
           >
             <Columns2 className="h-3 w-3" />
@@ -350,21 +356,23 @@ export function DiffReviewer() {
       {/* Changed files selector */}
       {diff && diff.files.length > 0 ? (
         <>
-          <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto border-b border-[#27272A] bg-[#111114]/60 p-1.5">
+          <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 p-1.5">
             {diff.files.map((f) => {
               const selected = activeFile?.path === f.path;
               const staged = stagedSet.has(f.path);
               const badgeColor =
                 f.status === "added"
-                  ? "text-[#10B981]"
+                  ? "text-[var(--accent-emerald)]"
                   : f.status === "deleted"
-                    ? "text-[#F43F5E]"
-                    : "text-[#F59E0B]";
+                    ? "text-[var(--accent-rose)]"
+                    : "text-[var(--accent-amber)]";
               return (
                 <div
                   key={f.path}
-                  className={`flex items-center justify-between gap-2 rounded px-2 py-1 text-[11.5px] ${
-                    selected ? "bg-[#18181B] text-zinc-100" : "text-zinc-400 hover:bg-[#18181B]/50 hover:text-zinc-200"
+                  className={`flex items-center justify-between gap-2 rounded-md px-2 py-1 text-[11.5px] ${
+                    selected
+                      ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)]"
                   }`}
                 >
                   <button
@@ -380,8 +388,8 @@ export function DiffReviewer() {
                   </button>
                   <div className="flex shrink-0 items-center gap-2">
                     <span className="font-mono-num text-[10.5px]">
-                      <span className="text-[#10B981]">+{f.additions}</span>{" "}
-                      <span className="text-[#F43F5E]">-{f.deletions}</span>
+                      <span className="text-[var(--accent-emerald)]">+{f.additions}</span>{" "}
+                      <span className="text-[var(--accent-rose)]">-{f.deletions}</span>
                     </span>
                     {!checkpointDiffView && activeWorktreeId && (
                       <button
@@ -391,8 +399,8 @@ export function DiffReviewer() {
                         }
                         className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-px text-[10px] font-medium ${
                           staged
-                            ? "border-[#10B981]/40 bg-[#10B981]/12 text-[#10B981]"
-                            : "border-[#27272A] bg-[#09090B] text-zinc-400 hover:text-zinc-200"
+                            ? "border-[var(--accent-emerald)]/40 bg-[var(--accent-emerald)]/10 text-[var(--accent-emerald)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                         }`}
                       >
                         {staged ? <Check className="h-2.5 w-2.5" /> : <Plus className="h-2.5 w-2.5" />}
@@ -407,8 +415,8 @@ export function DiffReviewer() {
 
           {/* Click-to-comment hint */}
           {!checkpointDiffView && (
-            <div className="flex items-center gap-1.5 border-b border-[#27272A]/70 bg-[#09090B] px-3 py-1 text-[10.5px] text-zinc-500">
-              <MessageSquarePlus className="h-3 w-3 text-sky-400" />
+            <div className="flex items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1 text-[10.5px] text-[var(--text-muted)]">
+              <MessageSquarePlus className="h-3 w-3 text-[var(--accent-sky)]" />
               <span>{t("inspector.clickLineHint")}</span>
             </div>
           )}
@@ -417,8 +425,10 @@ export function DiffReviewer() {
           {activeFile && (
             <div className="flex-1 overflow-auto font-mono-num text-[11.5px] leading-[1.5]">
               {activeFile.hunks.map((hunk, hIdx) => (
-                <div key={hIdx} className="border-b border-[#27272A]/60">
-                  <div className="bg-[#18181B]/70 px-3 py-1 text-[10.5px] text-sky-300/80">{hunk.header}</div>
+                <div key={hIdx} className="border-b border-[var(--border-subtle)]">
+                  <div className="bg-[var(--bg-elevated)] px-3 py-1 text-[10.5px] text-[var(--accent-sky)]">
+                    {hunk.header}
+                  </div>
 
                   {diffViewMode === "unified" ? (
                     <div>
@@ -426,28 +436,34 @@ export function DiffReviewer() {
                         const key = `u-${hIdx}-${lIdx}`;
                         const bg =
                           line.type === "add"
-                            ? "bg-[#10B981]/[0.11] text-emerald-100"
+                            ? "bg-[var(--diff-add-bg)] text-[var(--text-primary)]"
                             : line.type === "del"
-                              ? "bg-[#F43F5E]/[0.11] text-rose-200"
-                              : "text-zinc-300";
+                              ? "bg-[var(--diff-del-bg)] text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)]";
                         const sign = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+                        const signColor =
+                          line.type === "add"
+                            ? "text-[var(--accent-emerald)] font-semibold"
+                            : line.type === "del"
+                              ? "text-[var(--accent-rose)] font-semibold"
+                              : "text-[var(--text-muted)]";
                         return (
                           <div key={key}>
                             <button
                               type="button"
                               onClick={() => openLineComment(activeFile.path, line, key)}
-                              className={`group flex w-full items-stretch text-left hover:bg-[#38BDF8]/12 ${bg}`}
+                              className={`group flex w-full items-stretch text-left hover:bg-[var(--accent-sky)]/10 ${bg}`}
                             >
-                              <span className="w-9 shrink-0 select-none border-r border-[#27272A]/60 px-1.5 text-right text-[10.5px] text-zinc-600">
+                              <span className="w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
                                 {line.oldLine ?? ""}
                               </span>
-                              <span className="w-9 shrink-0 select-none border-r border-[#27272A]/60 px-1.5 text-right text-[10.5px] text-zinc-600">
+                              <span className="w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
                                 {line.newLine ?? ""}
                               </span>
-                              <span className="w-5 shrink-0 select-none text-center opacity-70">{sign}</span>
+                              <span className={`w-5 shrink-0 select-none text-center ${signColor}`}>{sign}</span>
                               <span className="flex-1 whitespace-pre pr-2">{line.content || " "}</span>
                               {!checkpointDiffView && (
-                                <span className="hidden shrink-0 items-center px-1.5 text-sky-400 group-hover:inline-flex">
+                                <span className="hidden shrink-0 items-center px-1.5 text-[var(--accent-sky)] group-hover:inline-flex">
                                   <MessageSquarePlus className="h-3 w-3" />
                                 </span>
                               )}
@@ -473,18 +489,18 @@ export function DiffReviewer() {
                         const rKey = `sr-${hIdx}-${rIdx}`;
                         return (
                           <div key={rIdx}>
-                            <div className="grid grid-cols-2 divide-x divide-[#27272A]/70">
+                            <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
                               <button
                                 type="button"
                                 disabled={!row.left}
                                 onClick={() => row.left && openLineComment(activeFile.path, row.left, lKey)}
-                                className={`flex min-w-0 items-stretch text-left hover:bg-[#38BDF8]/10 disabled:pointer-events-none ${
+                                className={`flex min-w-0 items-stretch text-left hover:bg-[var(--accent-sky)]/10 disabled:pointer-events-none ${
                                   row.left?.type === "del"
-                                    ? "bg-[#F43F5E]/[0.11] text-rose-200"
-                                    : "text-zinc-300"
+                                    ? "bg-[var(--diff-del-bg)] text-[var(--text-primary)]"
+                                    : "text-[var(--text-secondary)]"
                                 }`}
                               >
-                                <span className="w-8 shrink-0 select-none border-r border-[#27272A]/60 px-1 text-right text-[10px] text-zinc-600">
+                                <span className="w-8 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
                                   {row.left?.oldLine ?? ""}
                                 </span>
                                 <span className="min-w-0 flex-1 overflow-x-hidden whitespace-pre px-1.5">
@@ -496,13 +512,13 @@ export function DiffReviewer() {
                                 type="button"
                                 disabled={!row.right}
                                 onClick={() => row.right && openLineComment(activeFile.path, row.right, rKey)}
-                                className={`flex min-w-0 items-stretch text-left hover:bg-[#38BDF8]/10 disabled:pointer-events-none ${
+                                className={`flex min-w-0 items-stretch text-left hover:bg-[var(--accent-sky)]/10 disabled:pointer-events-none ${
                                   row.right?.type === "add"
-                                    ? "bg-[#10B981]/[0.11] text-emerald-100"
-                                    : "text-zinc-300"
+                                    ? "bg-[var(--diff-add-bg)] text-[var(--text-primary)]"
+                                    : "text-[var(--text-secondary)]"
                                 }`}
                               >
-                                <span className="w-8 shrink-0 select-none border-r border-[#27272A]/60 px-1 text-right text-[10px] text-zinc-600">
+                                <span className="w-8 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
                                   {row.right?.newLine ?? ""}
                                 </span>
                                 <span className="min-w-0 flex-1 overflow-x-hidden whitespace-pre px-1.5">
@@ -531,21 +547,21 @@ export function DiffReviewer() {
           )}
         </>
       ) : (
-        <div className="flex flex-1 items-center justify-center p-6 text-center text-[12px] text-zinc-500">
+        <div className="flex flex-1 items-center justify-center p-6 text-center text-[12px] text-[var(--text-muted)]">
           {t("inspector.noDiff")}
         </div>
       )}
 
       {/* Bottom Git Stage / AI Draft Commit / Commit & Push Bar */}
       {!checkpointDiffView && activeWorktreeId && (
-        <div className="border-t border-[#27272A] bg-[#111114] p-2.5">
+        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={!diff || diff.files.length === 0}
                 onClick={() => void stageFiles(activeWorktreeId, { all: true })}
-                className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2 py-0.5 text-[10.5px] text-zinc-300 hover:border-[#3F3F46] disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 <Plus className="h-3 w-3" />
                 <span>{t("inspector.stageAll")}</span>
@@ -554,12 +570,12 @@ export function DiffReviewer() {
                 type="button"
                 disabled={stagedSet.size === 0}
                 onClick={() => void stageFiles(activeWorktreeId, { all: true, unstage: true })}
-                className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2 py-0.5 text-[10.5px] text-zinc-400 hover:border-[#3F3F46] hover:text-zinc-200 disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 <Minus className="h-3 w-3" />
                 <span>{t("inspector.unstageAll")}</span>
               </button>
-              <span className="font-mono-num text-[10.5px] text-zinc-500">
+              <span className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
                 {stagedSet.size} {t("inspector.stagedCount")}
               </span>
             </div>
@@ -568,7 +584,7 @@ export function DiffReviewer() {
               type="button"
               disabled={drafting || !diff || diff.files.length === 0}
               onClick={() => void handleDraft()}
-              className="prism-focus inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/12 px-2 py-0.5 text-[10.5px] font-medium text-violet-300 hover:bg-violet-500/20 disabled:opacity-40"
+              className="prism-focus inline-flex items-center gap-1 rounded-md border border-[var(--accent-violet)]/35 bg-[var(--accent-violet)]/10 px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-violet)] hover:bg-[var(--accent-violet)]/18 disabled:opacity-40"
             >
               <Sparkles className="h-3 w-3" />
               <span>{t("inspector.draftCommit")}</span>
@@ -580,7 +596,7 @@ export function DiffReviewer() {
             value={commitMsg}
             onChange={(e) => setCommitMsg(e.target.value)}
             placeholder={t("inspector.commitPlaceholder")}
-            className="font-mono-num prism-focus w-full resize-none rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[11.5px] text-zinc-100 placeholder:text-zinc-500"
+            className="font-mono-num prism-focus w-full resize-none rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
 
           <div className="mt-1.5 flex items-center justify-end gap-1.5">
@@ -588,7 +604,7 @@ export function DiffReviewer() {
               type="button"
               disabled={!commitMsg.trim() || committing}
               onClick={() => void handleCommit(false)}
-              className="prism-focus inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-[#3F3F46] disabled:opacity-40"
+              className="prism-focus inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
             >
               <GitCommit className="h-3 w-3" />
               <span>{t("inspector.commit")}</span>
@@ -597,7 +613,7 @@ export function DiffReviewer() {
               type="button"
               disabled={!commitMsg.trim() || committing}
               onClick={() => void handleCommit(true)}
-              className="prism-focus inline-flex items-center gap-1 rounded bg-zinc-100 px-2.5 py-1 text-[11px] font-semibold text-[#09090B] hover:bg-white disabled:opacity-40"
+              className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-40"
             >
               <Upload className="h-3 w-3" />
               <span>{t("inspector.commitPush")}</span>

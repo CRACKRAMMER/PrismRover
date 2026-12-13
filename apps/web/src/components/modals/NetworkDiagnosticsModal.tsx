@@ -40,11 +40,11 @@ export function NetworkDiagnosticsModal() {
     >
       <div className="space-y-4">
         {/* Strict Zero-Relay Policy Banner */}
-        <div className="flex items-start gap-2.5 rounded border border-[#10B981]/35 bg-[#10B981]/10 p-3 text-[12px] text-emerald-100">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#10B981]" />
+        <div className="flex items-start gap-2.5 rounded-lg border border-[var(--accent-emerald)]/35 bg-[var(--accent-emerald)]/10 p-3 text-[12px] text-[var(--text-primary)]">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-emerald)]" />
           <div>
-            <div className="font-semibold">Fail-Closed No-TURN Enforced</div>
-            <p className="mt-0.5 text-[11.5px] text-emerald-200/80">
+            <div className="font-semibold text-[var(--accent-emerald)]">Fail-Closed No-TURN Enforced</div>
+            <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
               Code, Git diffs, PTY streams, and approvals NEVER traverse public relay servers. Direct LAN / Tailscale /
               ZeroTier routes and IPv6/STUN pure-P2P DataChannels are the only permitted data planes.
             </p>
@@ -53,19 +53,19 @@ export function NetworkDiagnosticsModal() {
 
         {/* Direct UDP STUN Target Input */}
         <div className="flex items-end gap-2">
-          <label className="flex-1 text-[11px] text-zinc-400">
+          <label className="flex-1 text-[11px] text-[var(--text-secondary)]">
             Direct UDP STUN Endpoint (host:3478)
             <input
               value={stunAddr}
               onChange={(e) => setStunAddr(e.target.value)}
-              className="font-mono-num mt-1 w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100"
+              className="font-mono-num prism-focus mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
             />
           </label>
           <button
             type="button"
             disabled={running}
             onClick={() => void run()}
-            className="inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3 py-1.5 text-[11.5px] font-semibold text-[#09090B] hover:bg-white disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${running ? "animate-spin" : ""}`} />
             <span>Retry Direct / ICE</span>
@@ -74,27 +74,29 @@ export function NetworkDiagnosticsModal() {
 
         {/* Diagnostic Results */}
         {lastDiagnosis && (
-          <div className="space-y-2.5 rounded border border-[#27272A] bg-[#09090B] p-3">
+          <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
             <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="rounded border border-[#27272A] bg-[#111114] p-2">
-                <div className="text-[10px] text-zinc-500">TURN Relay</div>
-                <div className="font-mono-num mt-0.5 text-[12px] font-semibold text-[#10B981]">DISABLED</div>
+              <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+                <div className="text-[10px] text-[var(--text-muted)]">TURN Relay</div>
+                <div className="font-mono-num mt-0.5 text-[12px] font-semibold text-[var(--accent-emerald)]">
+                  DISABLED
+                </div>
               </div>
-              <div className="rounded border border-[#27272A] bg-[#111114] p-2">
-                <div className="text-[10px] text-zinc-500">IPv6 Socket</div>
+              <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+                <div className="text-[10px] text-[var(--text-muted)]">IPv6 Socket</div>
                 <div
                   className={`font-mono-num mt-0.5 text-[12px] font-semibold ${
-                    lastDiagnosis.ipv6Available ? "text-[#10B981]" : "text-[#F59E0B]"
+                    lastDiagnosis.ipv6Available ? "text-[var(--accent-emerald)]" : "text-[var(--accent-amber)]"
                   }`}
                 >
                   {lastDiagnosis.ipv6Available ? "AVAILABLE" : "UNAVAILABLE"}
                 </div>
               </div>
-              <div className="rounded border border-[#27272A] bg-[#111114] p-2">
-                <div className="text-[10px] text-zinc-500">UDP STUN</div>
+              <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+                <div className="text-[10px] text-[var(--text-muted)]">UDP STUN</div>
                 <div
                   className={`font-mono-num mt-0.5 text-[12px] font-semibold ${
-                    lastDiagnosis.stun?.reachable ? "text-[#10B981]" : "text-[#F43F5E]"
+                    lastDiagnosis.stun?.reachable ? "text-[var(--accent-emerald)]" : "text-[var(--accent-rose)]"
                   }`}
                 >
                   {lastDiagnosis.stun?.reachable ? `${lastDiagnosis.stun.rttMs}ms` : "BLOCKED"}
@@ -102,16 +104,16 @@ export function NetworkDiagnosticsModal() {
               </div>
             </div>
 
-            <div className="flex items-start gap-2 text-[11.5px] text-zinc-200">
+            <div className="flex items-start gap-2 text-[11.5px] text-[var(--text-primary)]">
               {lastDiagnosis.stun?.reachable ? (
-                <Wifi className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#10B981]" />
+                <Wifi className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-emerald)]" />
               ) : (
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-amber)]" />
               )}
               <span>{lastDiagnosis.summary}</span>
             </div>
 
-            <ul className="space-y-1 pl-5 text-[11px] text-zinc-400 list-disc">
+            <ul className="list-disc space-y-1 pl-5 text-[11px] text-[var(--text-secondary)]">
               {lastDiagnosis.recommendations.map((rec, i) => (
                 <li key={i}>{rec}</li>
               ))}
@@ -119,14 +121,14 @@ export function NetworkDiagnosticsModal() {
           </div>
         )}
 
-        {/* 3 Explicit Recovery Actions (SPEC.md §6.5) */}
+        {/* 3 Explicit Recovery Actions */}
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <button
             type="button"
             onClick={() => void run()}
-            className="flex items-center justify-center gap-1.5 rounded border border-[#27272A] bg-[#18181B] px-2.5 py-2 text-[11.5px] font-medium text-zinc-100 hover:border-[#3F3F46]"
+            className="flex items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
-            <RefreshCw className="h-3.5 w-3.5 text-sky-400" />
+            <RefreshCw className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
             <span>Retry ICE Probe</span>
           </button>
           <button
@@ -135,9 +137,9 @@ export function NetworkDiagnosticsModal() {
               setModal("diagnosticsOpen", false);
               setModal("addNodeOpen", true);
             }}
-            className="flex items-center justify-center gap-1.5 rounded border border-[#27272A] bg-[#18181B] px-2.5 py-2 text-[11.5px] font-medium text-zinc-100 hover:border-[#3F3F46]"
+            className="flex items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
-            <Plus className="h-3.5 w-3.5 text-[#10B981]" />
+            <Plus className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
             <span>Direct LAN / TS / ZT</span>
           </button>
           <button
@@ -146,9 +148,9 @@ export function NetworkDiagnosticsModal() {
               setModal("diagnosticsOpen", false);
               openSettings("coord");
             }}
-            className="flex items-center justify-center gap-1.5 rounded border border-[#27272A] bg-[#18181B] px-2.5 py-2 text-[11.5px] font-medium text-zinc-100 hover:border-[#3F3F46]"
+            className="flex items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
-            <Smartphone className="h-3.5 w-3.5 text-violet-400" />
+            <Smartphone className="h-3.5 w-3.5 text-[var(--accent-violet)]" />
             <span>5G IPv6 / Coord Setup</span>
           </button>
         </div>

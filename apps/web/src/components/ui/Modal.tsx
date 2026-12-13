@@ -74,20 +74,20 @@ export function Modal({ open, onClose, title, subtitle, children, maxWidthClass 
       className={`prism-modal ${maxWidthClass ?? ""}`}
       {...({ closedby: "any" } as Record<string, string>)}
     >
-      <div className="flex items-center justify-between gap-3 border-b border-[#27272A] px-4 py-3">
+      <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
         <div className="min-w-0">
-          <h1 id={titleId} className="text-[13px] font-semibold tracking-tight text-zinc-100">
+          <h1 id={titleId} className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
             {title}
           </h1>
-          {subtitle && <p className="mt-0.5 text-[11px] text-zinc-400">{subtitle}</p>}
+          {subtitle && <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">{subtitle}</p>}
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close"
-          className="prism-focus flex h-6 w-6 items-center justify-center rounded text-zinc-400 hover:bg-[#18181B] hover:text-zinc-100"
+          className="prism-focus flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-4 w-4" />
         </button>
       </div>
       <div className="overflow-y-auto p-4">{children}</div>

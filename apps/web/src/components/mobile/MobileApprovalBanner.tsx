@@ -14,7 +14,7 @@ export function MobileApprovalBanner() {
   const first = pending[0];
 
   return (
-    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#F59E0B]/40 bg-[#F59E0B]/12 px-2.5 py-2 md:hidden">
+    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--accent-amber)]/35 bg-[var(--accent-amber)]/10 px-2.5 py-2 md:hidden">
       <button
         type="button"
         onClick={() => {
@@ -23,12 +23,12 @@ export function MobileApprovalBanner() {
         }}
         className="flex min-w-0 flex-1 items-center gap-2 text-left"
       >
-        <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+        <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--accent-amber)]" />
         <div className="min-w-0">
-          <div className="text-[11.5px] font-semibold text-[#F59E0B]">
+          <div className="text-[11.5px] font-semibold text-[var(--accent-amber)]">
             <span className="font-mono-num">{pending.length}</span> {t("mobile.bannerPending")}
           </div>
-          <div className="font-mono-num truncate text-[10.5px] text-amber-200/80">
+          <div className="font-mono-num truncate text-[10.5px] text-[var(--text-secondary)]">
             {first.command ?? first.title}
           </div>
         </div>
@@ -39,7 +39,7 @@ export function MobileApprovalBanner() {
           type="button"
           onClick={() => void resolvePermission(first.id, "allow_once")}
           aria-label={t("timeline.allowOnce")}
-          className="inline-flex items-center gap-1 rounded bg-[#F59E0B] px-2 py-1 text-[11px] font-semibold text-[#09090B]"
+          className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-amber)] px-2 py-1 text-[11px] font-semibold text-white"
         >
           <Check className="h-3 w-3" />
           <span>{t("timeline.allowOnce")}</span>
@@ -48,7 +48,7 @@ export function MobileApprovalBanner() {
           type="button"
           onClick={() => void resolvePermission(first.id, "deny", "Denied from mobile banner")}
           aria-label={t("timeline.deny")}
-          className="flex h-7 w-7 items-center justify-center rounded border border-[#F43F5E]/40 bg-[#111114] text-[#F43F5E]"
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--accent-rose)]/40 bg-[var(--bg-surface)] text-[var(--accent-rose)]"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -59,7 +59,7 @@ export function MobileApprovalBanner() {
             setMobileTab("chat");
           }}
           aria-label={t("mobile.jump")}
-          className="flex h-7 w-7 items-center justify-center rounded border border-[#F59E0B]/40 bg-[#111114] text-[#F59E0B]"
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--accent-amber)]/40 bg-[var(--bg-surface)] text-[var(--accent-amber)]"
         >
           <ArrowRight className="h-3.5 w-3.5" />
         </button>

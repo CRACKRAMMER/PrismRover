@@ -21,10 +21,10 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
   render() {
     if (this.state.error) {
       return (
-        <div className="flex h-dvh w-screen flex-col items-center justify-center bg-[#09090B] p-6 text-zinc-100">
-          <div className="w-full max-w-lg rounded border border-[#F43F5E]/40 bg-[#111114] p-5">
-            <h1 className="text-[14px] font-semibold text-[#F43F5E]">PrismRover Render Error</h1>
-            <pre className="font-mono-num mt-2 max-h-60 overflow-auto rounded border border-[#27272A] bg-[#09090B] p-3 text-[11px] text-zinc-300">
+        <div className="flex h-dvh w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
+          <div className="w-full max-w-lg rounded-2xl border border-[var(--accent-rose)]/40 bg-[var(--bg-surface)] p-5 shadow-lg">
+            <h1 className="text-[14px] font-semibold text-[var(--accent-rose)]">PrismRover Render Error</h1>
+            <pre className="font-mono-num mt-2 max-h-60 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3 text-[11px] text-[var(--text-secondary)]">
               {this.state.error.message}
               {"\n"}
               {this.state.error.stack}
@@ -32,7 +32,7 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="mt-3 rounded bg-zinc-100 px-3 py-1.5 text-[12px] font-semibold text-[#09090B]"
+              className="mt-3 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)]"
             >
               Reload
             </button>

@@ -71,6 +71,44 @@ export interface NativeConnectParams {
   linkKind?: string;
 }
 
+export interface ToolProbe {
+  installed: boolean;
+  path?: string;
+  version?: string;
+  configured: boolean;
+  authHint?: string;
+  installCmd?: string;
+}
+
+export interface LocalRepoCandidate {
+  name: string;
+  path: string;
+  branch?: string;
+}
+
+export interface LocalDaemonStatus {
+  binaryFound: boolean;
+  binaryPath?: string;
+  running: boolean;
+  remoteEnabled: boolean;
+  mode: "off" | "local_loopback" | "remote";
+  localUrl?: string;
+  authToken?: string;
+  listenAddr?: string;
+}
+
+export interface LocalEnvReport {
+  platform: string;
+  supportsLocal: boolean;
+  homeDir?: string;
+  git: ToolProbe;
+  codex: ToolProbe;
+  claude: ToolProbe;
+  daemon: LocalDaemonStatus;
+  detectedRepos: LocalRepoCandidate[];
+  recommendationCodes: string[];
+}
+
 export interface NativeRpcEventEnvelope {
   nodeId: string;
   method: string;
@@ -95,6 +133,11 @@ export interface PlatformBridge {
   };
   openExternal(url: string): Promise<void>;
   native: {
+    probeLocalEnv(): Promise<LocalEnvReport>;
+    localEngineStatus(): Promise<LocalDaemonStatus>;
+    localEngineStart(remoteEnabled: boolean, coordUrl?: string): Promise<LocalDaemonStatus>;
+    localEngineStop(): Promise<void>;
+    pickLocalFolder(): Promise<string | null>;
     getDeviceIdentity(): Promise<DeviceIdentitySummary | null>;
     rotateDtlsCert(): Promise<DeviceIdentitySummary | null>;
     pinHostFingerprint(hostId: string, fingerprint: string): Promise<string | null>;
@@ -179,6 +222,22 @@ function createDevNativeFallback(): PlatformBridge["native"] {
     needsRotation: false,
   };
   return {
+    probeLocalEnv: async () => ({
+      platform: /android|iphone|ipad/i.test(navigator.userAgent) ? "android" : "web",
+      supportsLocal: !/android|iphone|ipad/i.test(navigator.userAgent),
+      git: { installed: false, configured: false, installCmd: "https://git-scm.com/downloads" },
+      codex: { installed: false, configured: false, authHint: "codex login", installCmd: "npm i -g @openai/codex" },
+      claude: { installed: false, configured: false, authHint: "claude login", installCmd: "npm i -g @anthropic-ai/claude-code" },
+      daemon: { binaryFound: false, running: false, remoteEnabled: false, mode: "off" },
+      detectedRepos: [],
+      recommendationCodes: [/android|iphone|ipad/i.test(navigator.userAgent) ? "mobile_connect_remote" : "install_proverd"],
+    }),
+    localEngineStatus: async () => ({ binaryFound: false, running: false, remoteEnabled: false, mode: "off" }),
+    localEngineStart: async () => {
+      throw new Error("Local engine control requires the Tauri v2 desktop runtime");
+    },
+    localEngineStop: async () => {},
+    pickLocalFolder: async () => null,
     getDeviceIdentity: async () => devIdentity,
     rotateDtlsCert: async () => ({
       ...devIdentity,
@@ -302,6 +361,20 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
     },
     openExternal: (url) => tryInvoke<void>("plugin:opener|open_url", { url }, () => webOpenExternal(url)),
     native: {
+      probeLocalEnv: () =>
+        tryInvoke<LocalEnvReport>("prover_probe_local_env", undefined, () => devFallback.probeLocalEnv()),
+      localEngineStatus: () =>
+        tryInvoke<LocalDaemonStatus>("prover_local_engine_status", undefined, () => devFallback.localEngineStatus()),
+      localEngineStart: (remoteEnabled, coordUrl) =>
+        invoke("prover_local_engine_start", {
+          remoteEnabled,
+          coordUrl: coordUrl ?? null,
+        }) as Promise<LocalDaemonStatus>,
+      localEngineStop: async () => {
+        await invoke("prover_local_engine_stop");
+      },
+      pickLocalFolder: () =>
+        tryInvoke<string | null>("prover_pick_local_folder", undefined, () => devFallback.pickLocalFolder()),
       getDeviceIdentity: () =>
         tryInvoke<DeviceIdentitySummary | null>("prover_device_identity", undefined, () => devFallback.getDeviceIdentity()),
       rotateDtlsCert: () =>

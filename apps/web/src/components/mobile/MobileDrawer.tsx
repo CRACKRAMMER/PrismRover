@@ -101,17 +101,17 @@ export function MobileDrawer() {
     >
       <div ref={scrollerRef} className="prism-drawer-scroller">
         <div ref={sheetRef} className="prism-drawer-sheet">
-          <div className="flex h-10 shrink-0 items-center justify-between border-b border-[#27272A] px-3">
-            <div className="flex items-center gap-1.5">
+          <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3">
+            <div className="flex items-center gap-2">
               <PrismLogo size={16} />
-              <span className="text-[12.5px] font-semibold text-zinc-100">PrismRover</span>
+              <span className="text-[13px] font-semibold text-[var(--text-primary)]">PrismRover</span>
             </div>
             <button
               type="button"
               autoFocus
               aria-label={t("modal.close")}
               onClick={slideClose}
-              className="prism-focus flex h-7 w-7 items-center justify-center rounded text-zinc-400 hover:bg-[#18181B] hover:text-zinc-100"
+              className="prism-focus flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" />
             </button>

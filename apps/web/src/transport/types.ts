@@ -8,7 +8,7 @@ import type {
   TargetStatus,
 } from "@prism-rover/protocol";
 
-export type TransportKind = "mock" | "live";
+export type TransportKind = "live";
 
 export type ConnectionState =
   | { phase: "idle" }
@@ -94,14 +94,13 @@ export interface CallOptions {
 }
 
 /**
- * Transport-agnostic access to one or many `proverd` daemons.
- * Every panel in the workbench talks exclusively through this interface, so the
- * Mock Demo and Live proverd modes exercise the exact same UI code paths.
+ * Transport-agnostic access to one or many `proverd` daemons (local loopback,
+ * LAN / Tailscale / ZeroTier direct TLS, SSH gateway, or pure-P2P WebRTC).
  */
 export interface RoverTransport {
   readonly kind: TransportKind;
   readonly label: string;
-  connect(): Promise<void>;
+  connect(opts?: { url?: string; token?: string }): Promise<void>;
   disconnect(): void;
   getState(): ConnectionState;
   onState(handler: (state: ConnectionState) => void): () => void;

@@ -366,7 +366,19 @@ export class WsRoverTransport implements RoverTransport {
     this.events.emit("__nodes", this.listNodes());
   }
 
-  async connect(): Promise<void> {
+  async connect(opts?: { url?: string; token?: string }): Promise<void> {
+    const savedUrl = opts?.url || (await platform.secureStore.get("live_primary_url")) || undefined;
+    if (savedUrl) {
+      const existing = this.conns.get(PRIMARY_KEY);
+      if (!existing || existing.baseUrl !== savedUrl) {
+        existing?.stop();
+        this.addConnection(PRIMARY_KEY, savedUrl, "proverd");
+      }
+    }
+    if (opts?.token !== undefined) {
+      if (opts.token) await platform.secureStore.set(`token.${PRIMARY_KEY}`, opts.token);
+      else await platform.secureStore.delete(`token.${PRIMARY_KEY}`);
+    }
     window.addEventListener("online", this.onOnline);
     document.addEventListener("visibilitychange", this.onVisible);
     await Promise.all([...this.conns.values()].map((c) => c.start()));

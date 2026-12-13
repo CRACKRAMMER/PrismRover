@@ -28,7 +28,7 @@ function VirtualKeyBar({
     }
   };
 
-  const keys: Array<{ label: string; action: () => void; active?: boolean; tone?: string }> = [
+  const keys: Array<{ label: string; action: () => void; active?: boolean; danger?: boolean }> = [
     { label: "Esc", action: () => sendChar("\x1b") },
     { label: "Tab", action: () => sendChar("\t") },
     { label: "Ctrl", action: () => setCtrlSticky((v) => !v), active: ctrlSticky },
@@ -37,7 +37,7 @@ function VirtualKeyBar({
     { label: "↓", action: () => sendChar("\x1b[B") },
     { label: "←", action: () => sendChar("\x1b[D") },
     { label: "→", action: () => sendChar("\x1b[C") },
-    { label: "Ctrl+C", action: () => onKey("\x03"), tone: "text-[#F43F5E] border-[#F43F5E]/35" },
+    { label: "Ctrl+C", action: () => onKey("\x03"), danger: true },
     { label: "/", action: () => sendChar("/") },
     { label: "|", action: () => sendChar("|") },
     { label: "~", action: () => sendChar("~") },
@@ -45,7 +45,7 @@ function VirtualKeyBar({
 
   return (
     <div
-      className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-[#27272A] bg-[#111114] px-2 py-1.5"
+      className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 py-1.5"
       aria-label="Android virtual terminal keys"
     >
       {keys.map((k) => (
@@ -56,12 +56,12 @@ function VirtualKeyBar({
             e.preventDefault(); // Keep soft keyboard open on Android
             k.action();
           }}
-          className={`font-mono-num shrink-0 rounded border px-2.5 py-1.5 text-[11.5px] font-medium active:scale-95 ${
+          className={`font-mono-num shrink-0 rounded-md border px-2.5 py-1.5 text-[11.5px] font-medium active:scale-95 ${
             k.active
-              ? "border-[#38BDF8] bg-[#38BDF8]/20 text-[#38BDF8]"
-              : k.tone
-                ? `bg-[#18181B] ${k.tone}`
-                : "border-[#27272A] bg-[#18181B] text-zinc-200"
+              ? "border-[var(--accent-sky)] bg-[var(--accent-sky)]/15 text-[var(--accent-sky)]"
+              : k.danger
+                ? "border-[var(--accent-rose)]/35 bg-[var(--bg-surface)] text-[var(--accent-rose)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
           }`}
         >
           {k.label}
@@ -73,9 +73,9 @@ function VirtualKeyBar({
           e.preventDefault();
           onPaste();
         }}
-        className="inline-flex shrink-0 items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-[11.5px] font-medium text-zinc-200 active:scale-95"
+        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] active:scale-95"
       >
-        <ClipboardPaste className="h-3.5 w-3.5 text-sky-400" />
+        <ClipboardPaste className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
         <span>{t("pty.paste")}</span>
       </button>
     </div>
@@ -113,19 +113,19 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#09090B]">
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Tab Bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-[#27272A] bg-[#111114] px-2 py-1">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 py-1">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {ptySessions.map((s) => {
             const active = activeSession?.id === s.id;
             return (
               <div
                 key={s.id}
-                className={`flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-[11px] ${
+                className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition-colors ${
                   active
-                    ? "border-[#3F3F46] bg-[#18181B] text-zinc-100"
-                    : "border-transparent text-zinc-400 hover:bg-[#18181B]/60 hover:text-zinc-200"
+                    ? "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <button
@@ -134,16 +134,18 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
                   className="flex items-center gap-1.5"
                 >
                   <span
-                    className={`h-1.5 w-1.5 rounded-full ${s.status === "running" ? "bg-[#10B981]" : "bg-zinc-600"}`}
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      s.status === "running" ? "bg-[var(--accent-emerald)]" : "bg-[var(--text-muted)]"
+                    }`}
                   />
-                  <Terminal className="h-3 w-3 text-zinc-500" />
+                  <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
                   <span className="font-mono-num max-w-[140px] truncate">{s.title}</span>
                 </button>
                 <button
                   type="button"
                   title={t("pty.closeTab")}
                   onClick={() => void killPty(s.id)}
-                  className="text-zinc-500 hover:text-zinc-200"
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -154,15 +156,15 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
           <button
             type="button"
             onClick={() => void createPty()}
-            className="prism-focus inline-flex shrink-0 items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-[#3F3F46] hover:text-zinc-100"
+            className="prism-focus inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Plus className="h-3 w-3" />
             <span>{t("pty.newTab")}</span>
           </button>
         </div>
 
-        <span className="font-mono-num hidden shrink-0 items-center gap-1.5 rounded border border-[#10B981]/30 bg-[#10B981]/10 px-2 py-0.5 text-[10px] font-medium text-[#10B981] sm:inline-flex">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
+        <span className="font-mono-num hidden shrink-0 items-center gap-1.5 rounded border border-[var(--accent-emerald)]/30 bg-[var(--accent-emerald)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-emerald)] sm:inline-flex">
+          <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-emerald)]" />
           {t("pty.attachedBadge")}
         </span>
       </div>
@@ -172,12 +174,12 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
         {activeSession ? (
           <TerminalView key={activeSession.id} sessionId={activeSession.id} onHandle={onHandle} />
         ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-zinc-500">
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
             <p>{t("pty.empty")}</p>
             <button
               type="button"
               onClick={() => void createPty()}
-              className="prism-focus inline-flex items-center gap-1 rounded bg-zinc-100 px-3 py-1 text-[11.5px] font-semibold text-[#09090B]"
+              className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11.5px] font-semibold text-[var(--btn-primary-fg)]"
             >
               <Plus className="h-3.5 w-3.5" />
               {t("pty.newTab")}

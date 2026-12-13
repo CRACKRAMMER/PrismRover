@@ -47,21 +47,33 @@ export class LiveRoverTransport implements RoverTransport {
     return this.fallbackWs.onResync(handler);
   }
 
-  async connect(): Promise<void> {
+  async connect(opts?: { url?: string; token?: string }): Promise<void> {
     if (!this.useNative) {
-      return this.fallbackWs.connect();
+      if (opts?.url) {
+        await platform.secureStore.set("live_primary_url", opts.url);
+        if (opts.token !== undefined) {
+          if (opts.token) await platform.secureStore.set("live_primary_token", opts.token);
+          else await platform.secureStore.delete("live_primary_token");
+        }
+      }
+      return this.fallbackWs.connect(opts);
     }
     this.setState({ phase: "connecting", attempt: 1 });
-    this.unlistenNative = await platform.native.listenRpcEvents((envelope) => {
-      this.ev.emit(envelope.method, envelope.params, {
-        nodeId: envelope.nodeId,
-        eventId: envelope.eventId,
-        timestamp: envelope.timestamp,
+    if (!this.unlistenNative) {
+      this.unlistenNative = await platform.native.listenRpcEvents((envelope) => {
+        this.ev.emit(envelope.method, envelope.params, {
+          nodeId: envelope.nodeId,
+          eventId: envelope.eventId,
+          timestamp: envelope.timestamp,
+        });
       });
-    });
+    }
 
-    const savedUrl = (await platform.secureStore.get("live_primary_url")) || "http://127.0.0.1:7420";
-    const savedToken = (await platform.secureStore.get("live_primary_token")) || undefined;
+    const savedUrl = opts?.url || (await platform.secureStore.get("live_primary_url")) || "http://127.0.0.1:7420";
+    const savedToken =
+      opts?.token !== undefined
+        ? opts.token || undefined
+        : (await platform.secureStore.get("live_primary_token")) || undefined;
     const pins = await platform.native.listPinnedHosts();
     const pinnedFp = pins["primary"];
 
@@ -87,25 +99,25 @@ export class LiveRoverTransport implements RoverTransport {
       if (info.dtlsFingerprint && !pinnedFp) {
         await platform.native.pinHostFingerprint("primary", info.dtlsFingerprint);
       }
-      this.nativeNodes.set("primary", {
-        id: info.id || "primary",
-        name: info.name || "Local Host",
-        kind: linkKind === "tailscale_direct" ? "tailscale" : "local",
-        linkKind,
-        host: info.hostname || savedUrl,
-        status: "online",
-        rttMs: 2,
-        os: info.os,
-        arch: info.arch,
-        version: info.version,
-        activeAgents: 0,
-        pendingPermissions: 0,
-        url: savedUrl,
-        dtlsFingerprint: info.dtlsFingerprint ?? pinnedFp,
-        pinned: Boolean(info.dtlsFingerprint ?? pinnedFp),
-      });
-      this.emitNodes();
-      this.setState({ phase: "open", latencyMs: 2 });
+    this.nativeNodes.set("primary", {
+      id: info.id || "primary",
+      name: linkKind === "local" ? "本机" : info.name || "Host",
+      kind: linkKind === "tailscale_direct" ? "tailscale" : "local",
+      linkKind,
+      host: info.hostname || savedUrl,
+      status: "online",
+      rttMs: linkKind === "local" ? 1 : 4,
+      os: info.os,
+      arch: info.arch,
+      version: info.version,
+      activeAgents: 0,
+      pendingPermissions: 0,
+      url: savedUrl,
+      dtlsFingerprint: info.dtlsFingerprint ?? pinnedFp,
+      pinned: Boolean(info.dtlsFingerprint ?? pinnedFp),
+    });
+    this.emitNodes();
+    this.setState({ phase: "open", latencyMs: linkKind === "local" ? 1 : 4 });
     } catch (err) {
       // Fall back to WsRoverTransport if local loopback HTTP/WS is active.
       this.setState({

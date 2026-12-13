@@ -5,9 +5,15 @@ import { Modal } from "@/components/ui/Modal";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 const AGENTS: Array<{ id: AgentProvider; label: string }> = [
-  { id: "claude_code", label: "Claude Code" },
   { id: "codex", label: "Codex" },
+  { id: "claude_code", label: "Claude Code" },
   { id: "api", label: "Native API" },
+];
+
+const POLICIES: Array<{ id: PermissionPolicy; labelKey: "thread.policy.request_review" | "thread.policy.auto" | "thread.policy.turbo" }> = [
+  { id: "request_review", labelKey: "thread.policy.request_review" },
+  { id: "auto", labelKey: "thread.policy.auto" },
+  { id: "turbo", labelKey: "thread.policy.turbo" },
 ];
 
 export function NewWorktreeModal() {
@@ -23,8 +29,8 @@ export function NewWorktreeModal() {
   const [branch, setBranch] = useState("wt/feat-");
   const [baseBranch, setBaseBranch] = useState("main");
   const [targetId, setTargetId] = useState("");
-  const [provider, setProvider] = useState<AgentProvider>("claude_code");
-  const [policy, setPolicy] = useState<PermissionPolicy>("supervised");
+  const [provider, setProvider] = useState<AgentProvider>("codex");
+  const [policy, setPolicy] = useState<PermissionPolicy>("auto");
   const [runSetup, setRunSetup] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,11 +66,11 @@ export function NewWorktreeModal() {
       <form onSubmit={(e) => void onSubmit(e)} className="space-y-3">
         <div className="grid grid-cols-2 gap-2.5">
           <div>
-            <label className="mb-1 block text-[11px] text-zinc-400">{t("modal.worktree.repo")}</label>
+            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.worktree.repo")}</label>
             <select
               value={effRepoId}
               onChange={(e) => setRepoId(e.target.value)}
-              className="font-mono-num prism-focus w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100"
+              className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
             >
               {repos.map((r) => (
                 <option key={r.id} value={r.id}>
@@ -74,18 +80,18 @@ export function NewWorktreeModal() {
             </select>
           </div>
           <div>
-            <label className="mb-1 block text-[11px] text-zinc-400">{t("modal.worktree.baseBranch")}</label>
+            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.worktree.baseBranch")}</label>
             <input
               type="text"
               value={baseBranch}
               onChange={(e) => setBaseBranch(e.target.value)}
-              className="font-mono-num prism-focus w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100"
+              className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
             />
           </div>
         </div>
 
         <div>
-          <label className="mb-1 block text-[11px] text-zinc-400">{t("modal.worktree.branch")}</label>
+          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.worktree.branch")}</label>
           <input
             type="text"
             required
@@ -93,17 +99,17 @@ export function NewWorktreeModal() {
             value={branch}
             onChange={(e) => setBranch(e.target.value)}
             placeholder="wt/fix-pty-ringbuffer"
-            className="font-mono-num prism-focus w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100"
+            className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
           />
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
           <div>
-            <label className="mb-1 block text-[11px] text-zinc-400">{t("modal.worktree.target")}</label>
+            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.worktree.target")}</label>
             <select
               value={effTargetId}
               onChange={(e) => setTargetId(e.target.value)}
-              className="prism-focus w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100"
+              className="prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
             >
               {nodes.map((n) => (
                 <option key={n.id} value={n.id}>
@@ -113,11 +119,11 @@ export function NewWorktreeModal() {
             </select>
           </div>
           <div>
-            <label className="mb-1 block text-[11px] text-zinc-400">{t("modal.worktree.agent")}</label>
+            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.worktree.agent")}</label>
             <select
               value={provider}
               onChange={(e) => setProvider(e.target.value as AgentProvider)}
-              className="prism-focus w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100"
+              className="prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
             >
               {AGENTS.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -129,30 +135,32 @@ export function NewWorktreeModal() {
         </div>
 
         <div>
-          <label className="mb-1 block text-[11px] text-zinc-400">{t("modal.worktree.policy")}</label>
-          <div className="grid grid-cols-3 gap-1 rounded border border-[#27272A] bg-[#09090B] p-1 text-[11.5px]">
-            {(["supervised", "auto_edit", "full_access"] as const).map((p) => (
+          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.worktree.policy")}</label>
+          <div className="grid grid-cols-3 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 text-[11.5px]">
+            {POLICIES.map((p) => (
               <button
-                key={p}
+                key={p.id}
                 type="button"
-                onClick={() => setPolicy(p)}
-                className={`rounded py-1 font-medium ${
-                  policy === p ? "bg-[#18181B] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+                onClick={() => setPolicy(p.id)}
+                className={`rounded-md py-1 font-medium transition-colors ${
+                  policy === p.id
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                {p === "supervised" ? "Supervised" : p === "auto_edit" ? "Auto-Edit" : "Full Access"}
+                {t(p.labelKey)}
               </button>
             ))}
           </div>
         </div>
 
-        <label className="flex cursor-pointer items-center gap-2 rounded border border-[#27272A] bg-[#09090B] px-3 py-2 text-[11.5px] text-zinc-300">
-          <input type="checkbox" checked={runSetup} onChange={(e) => setRunSetup(e.target.checked)} className="accent-sky-400" />
+        <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
+          <input type="checkbox" checked={runSetup} onChange={(e) => setRunSetup(e.target.checked)} />
           <span>{t("modal.worktree.runSetup")}</span>
         </label>
 
         {error && (
-          <div className="rounded border border-[#F43F5E]/40 bg-[#F43F5E]/10 px-3 py-2 text-[11.5px] text-[#F43F5E]">
+          <div className="rounded-md border border-[var(--accent-rose)]/40 bg-[var(--accent-rose)]/10 px-3 py-2 text-[11.5px] text-[var(--accent-rose)]">
             {error}
           </div>
         )}
@@ -161,14 +169,14 @@ export function NewWorktreeModal() {
           <button
             type="button"
             onClick={() => setModal("newWorktreeOpen", false)}
-            className="rounded border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-[12px] text-zinc-300"
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
             {t("modal.cancel")}
           </button>
           <button
             type="submit"
             disabled={busy || !branch.trim()}
-            className="prism-focus inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3.5 py-1.5 text-[12px] font-semibold text-[#09090B] hover:bg-white disabled:opacity-50"
+            className="prism-focus inline-flex items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-50"
           >
             {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>{t("modal.create")}</span>

@@ -2,23 +2,232 @@
 @import "@xterm/xterm/css/xterm.css";
 
 @theme {
-  --color-canvas: #09090B;
-  --color-surface: #111114;
-  --color-elevated: #18181B;
-  --color-border: #27272A;
-  --color-border-strong: #3F3F46;
-  --color-working: #38BDF8;
-  --color-pending: #F59E0B;
-  --color-online: #10B981;
-  --color-danger: #F43F5E;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+/* ============================================================================
+ * Codex Pure Neutral Light / Dark / System Semantic Theme Tokens
+ * Follows Modern Web Guidance: `color-scheme: light dark` + `light-dark()` with
+ * `@media (prefers-color-scheme: dark)` & `[data-theme]` fallbacks for WebKit.
+ * ============================================================================ */
 :root {
+  color-scheme: light dark;
+
+  /* Raw Light / Dark palette pairs */
+  --bg-canvas-light: #ffffff;
+  --bg-canvas-dark: #0e0e11;
+
+  --bg-sidebar-light: #f7f7f8;
+  --bg-sidebar-dark: #141418;
+
+  --bg-surface-light: #ffffff;
+  --bg-surface-dark: #18181d;
+
+  --bg-elevated-light: #f3f3f5;
+  --bg-elevated-dark: #1e1e24;
+
+  --bg-hover-light: #ececef;
+  --bg-hover-dark: #25252d;
+
+  --bg-code-light: #f5f5f7;
+  --bg-code-dark: #111115;
+
+  --border-subtle-light: #e5e5e8;
+  --border-subtle-dark: rgba(255, 255, 255, 0.08);
+
+  --border-strong-light: #d1d1d6;
+  --border-strong-dark: rgba(255, 255, 255, 0.15);
+
+  --text-primary-light: #111113;
+  --text-primary-dark: #f4f4f6;
+
+  --text-secondary-light: #52525b;
+  --text-secondary-dark: #a1a1aa;
+
+  --text-muted-light: #71717a;
+  --text-muted-dark: #71717a;
+
+  --btn-primary-bg-light: #111113;
+  --btn-primary-bg-dark: #f4f4f6;
+  --btn-primary-fg-light: #ffffff;
+  --btn-primary-fg-dark: #0e0e11;
+
+  --accent-sky-light: #0284c7;
+  --accent-sky-dark: #38bdf8;
+
+  --accent-violet-light: #7c3aed;
+  --accent-violet-dark: #a78bfa;
+
+  --accent-emerald-light: #059669;
+  --accent-emerald-dark: #10b981;
+
+  --accent-amber-light: #d97706;
+  --accent-amber-dark: #f59e0b;
+
+  --accent-rose-light: #e11d48;
+  --accent-rose-dark: #f43f5e;
+
+  --diff-add-bg-light: rgba(16, 185, 129, 0.11);
+  --diff-add-bg-dark: rgba(16, 185, 129, 0.12);
+  --diff-del-bg-light: rgba(244, 63, 94, 0.1);
+  --diff-del-bg-dark: rgba(244, 63, 94, 0.12);
+
+  --scrollbar-thumb-light: #d4d4d8;
+  --scrollbar-thumb-dark: #2e2e36;
+
+  --shadow-sheet-light: 0 -8px 30px rgba(17, 17, 19, 0.08), 0 1px 3px rgba(17, 17, 19, 0.06);
+  --shadow-sheet-dark: 0 -10px 34px rgba(0, 0, 0, 0.52), 0 1px 4px rgba(0, 0, 0, 0.4);
+
+  --backdrop-light: rgba(17, 17, 19, 0.35);
+  --backdrop-dark: rgba(0, 0, 0, 0.65);
+
+  --prism-grad: linear-gradient(135deg, #fafafa 0%, #38bdf8 55%, #a78bfa 100%);
+  --prism-grad-v: linear-gradient(180deg, #38bdf8 0%, #a78bfa 100%);
+
+  /* Base Light defaults (fallback for engines without light-dark()) */
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-sidebar: var(--bg-sidebar-light);
+  --bg-surface: var(--bg-surface-light);
+  --bg-elevated: var(--bg-elevated-light);
+  --bg-hover: var(--bg-hover-light);
+  --bg-code: var(--bg-code-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-strong: var(--border-strong-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --btn-primary-bg: var(--btn-primary-bg-light);
+  --btn-primary-fg: var(--btn-primary-fg-light);
+  --accent-sky: var(--accent-sky-light);
+  --accent-violet: var(--accent-violet-light);
+  --accent-emerald: var(--accent-emerald-light);
+  --accent-amber: var(--accent-amber-light);
+  --accent-rose: var(--accent-rose-light);
+  --diff-add-bg: var(--diff-add-bg-light);
+  --diff-del-bg: var(--diff-del-bg-light);
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --shadow-sheet: var(--shadow-sheet-light);
+  --backdrop-color: var(--backdrop-light);
+
+  /* Reflect explicit <meta name="color-scheme"> override back to CSS */
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  /* Modern CSS light-dark() auto-adapts to computed color-scheme */
+  @supports (color: light-dark(white, black)) {
+    --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+    --bg-sidebar: light-dark(var(--bg-sidebar-light), var(--bg-sidebar-dark));
+    --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+    --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
+    --bg-hover: light-dark(var(--bg-hover-light), var(--bg-hover-dark));
+    --bg-code: light-dark(var(--bg-code-light), var(--bg-code-dark));
+    --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+    --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --btn-primary-bg: light-dark(var(--btn-primary-bg-light), var(--btn-primary-bg-dark));
+    --btn-primary-fg: light-dark(var(--btn-primary-fg-light), var(--btn-primary-fg-dark));
+    --accent-sky: light-dark(var(--accent-sky-light), var(--accent-sky-dark));
+    --accent-violet: light-dark(var(--accent-violet-light), var(--accent-violet-dark));
+    --accent-emerald: light-dark(var(--accent-emerald-light), var(--accent-emerald-dark));
+    --accent-amber: light-dark(var(--accent-amber-light), var(--accent-amber-dark));
+    --accent-rose: light-dark(var(--accent-rose-light), var(--accent-rose-dark));
+    --diff-add-bg: light-dark(var(--diff-add-bg-light), var(--diff-add-bg-dark));
+    --diff-del-bg: light-dark(var(--diff-del-bg-light), var(--diff-del-bg-dark));
+    --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+    --backdrop-color: light-dark(var(--backdrop-light), var(--backdrop-dark));
+  }
+
+  accent-color: var(--accent-sky);
+}
+
+/* Explicit data-theme overrides (ensures box-shadows & older WebKit builds always sync) */
+:root[data-theme="dark"] {
   color-scheme: dark;
-  --prism-grad: linear-gradient(135deg, #FAFAFA 0%, #38BDF8 55%, #A78BFA 100%);
-  --prism-grad-v: linear-gradient(180deg, #FAFAFA 0%, #38BDF8 52%, #A78BFA 100%);
+  --bg-canvas: var(--bg-canvas-dark);
+  --bg-sidebar: var(--bg-sidebar-dark);
+  --bg-surface: var(--bg-surface-dark);
+  --bg-elevated: var(--bg-elevated-dark);
+  --bg-hover: var(--bg-hover-dark);
+  --bg-code: var(--bg-code-dark);
+  --border-subtle: var(--border-subtle-dark);
+  --border-strong: var(--border-strong-dark);
+  --text-primary: var(--text-primary-dark);
+  --text-secondary: var(--text-secondary-dark);
+  --text-muted: var(--text-muted-dark);
+  --btn-primary-bg: var(--btn-primary-bg-dark);
+  --btn-primary-fg: var(--btn-primary-fg-dark);
+  --accent-sky: var(--accent-sky-dark);
+  --accent-violet: var(--accent-violet-dark);
+  --accent-emerald: var(--accent-emerald-dark);
+  --accent-amber: var(--accent-amber-dark);
+  --accent-rose: var(--accent-rose-dark);
+  --diff-add-bg: var(--diff-add-bg-dark);
+  --diff-del-bg: var(--diff-del-bg-dark);
+  --scrollbar-thumb: var(--scrollbar-thumb-dark);
+  --shadow-sheet: var(--shadow-sheet-dark);
+  --backdrop-color: var(--backdrop-dark);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-sidebar: var(--bg-sidebar-light);
+  --bg-surface: var(--bg-surface-light);
+  --bg-elevated: var(--bg-elevated-light);
+  --bg-hover: var(--bg-hover-light);
+  --bg-code: var(--bg-code-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-strong: var(--border-strong-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --btn-primary-bg: var(--btn-primary-bg-light);
+  --btn-primary-fg: var(--btn-primary-fg-light);
+  --accent-sky: var(--accent-sky-light);
+  --accent-violet: var(--accent-violet-light);
+  --accent-emerald: var(--accent-emerald-light);
+  --accent-amber: var(--accent-amber-light);
+  --accent-rose: var(--accent-rose-light);
+  --diff-add-bg: var(--diff-add-bg-light);
+  --diff-del-bg: var(--diff-del-bg-light);
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --shadow-sheet: var(--shadow-sheet-light);
+  --backdrop-color: var(--backdrop-light);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-sidebar: var(--bg-sidebar-dark);
+    --bg-surface: var(--bg-surface-dark);
+    --bg-elevated: var(--bg-elevated-dark);
+    --bg-hover: var(--bg-hover-dark);
+    --bg-code: var(--bg-code-dark);
+    --border-subtle: var(--border-subtle-dark);
+    --border-strong: var(--border-strong-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-secondary: var(--text-secondary-dark);
+    --text-muted: var(--text-muted-dark);
+    --btn-primary-bg: var(--btn-primary-bg-dark);
+    --btn-primary-fg: var(--btn-primary-fg-dark);
+    --accent-sky: var(--accent-sky-dark);
+    --accent-violet: var(--accent-violet-dark);
+    --accent-emerald: var(--accent-emerald-dark);
+    --accent-amber: var(--accent-amber-dark);
+    --accent-rose: var(--accent-rose-dark);
+    --diff-add-bg: var(--diff-add-bg-dark);
+    --diff-del-bg: var(--diff-del-bg-dark);
+    --scrollbar-thumb: var(--scrollbar-thumb-dark);
+    --shadow-sheet: var(--shadow-sheet-dark);
+    --backdrop-color: var(--backdrop-dark);
+  }
 }
 
 html,
@@ -26,11 +235,11 @@ body,
 #root {
   height: 100%;
   margin: 0;
-  background-color: #09090B;
-  color: #FAFAFA;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 13.5px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
@@ -40,24 +249,24 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Prismatic hairline — restricted to logo, active node indicator bar, and primary focus ring. */
+/* Prismatic hairline — restricted to logo, active focus ring, and active marker. */
 .prism-indicator {
   background: var(--prism-grad-v);
 }
 
 .prism-focus:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 1px #09090B, 0 0 0 2.5px #38BDF8, 0 0 0 3.5px #A78BFA;
+  box-shadow: 0 0 0 1.5px var(--bg-canvas), 0 0 0 3px var(--accent-sky);
 }
 
 /* Breathing status dot for working agents */
 @keyframes prism-breathe {
   0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.82); }
+  50% { opacity: 0.42; transform: scale(0.84); }
 }
 
 .dot-working {
-  background-color: #38BDF8;
+  background-color: var(--accent-sky);
   animation: prism-breathe 1.6s ease-in-out infinite;
 }
 
@@ -67,53 +276,121 @@ body,
   }
 }
 
-/* Subtle dark scrollbars */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: #27272A transparent;
-}
-*::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
-*::-webkit-scrollbar-thumb {
-  background: #27272A;
-  border-radius: 3px;
-}
-*::-webkit-scrollbar-thumb:hover {
-  background: #3F3F46;
+/* Bottom-docked Approval & !grill-me sheet slide-up transition */
+.prism-bottom-sheet {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-sheet);
+  opacity: 1;
+  transition-property: opacity, transform;
+  transition-duration: 0.2s;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0);
+
+    @starting-style {
+      transform: translateY(14px);
+    }
+  }
 }
 
-/* Native <dialog> modal scroll containment (Modern Web Guidance) */
+@media (prefers-reduced-motion: reduce) {
+  .prism-bottom-sheet {
+    transition-duration: 0.08s;
+  }
+}
+
+/* Subtle adaptive scrollbars (never transition scrollbar-color per WebKit #311752) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 3px;
+  }
+}
+
+/* Native <dialog> modals with @starting-style top-layer entry transitions */
 dialog:modal {
   overscroll-behavior: contain;
 }
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background: rgba(9, 9, 11, 0.72);
+  background-color: transparent;
+  transition-property: background-color, display, overlay;
+  transition-duration: 0.22s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
 }
+dialog[open]::backdrop {
+  background-color: var(--backdrop-color);
+  @starting-style {
+    background-color: transparent;
+  }
+}
+
 dialog.prism-modal {
   margin: auto;
   padding: 0;
-  border: 1px solid #27272A;
-  border-radius: 8px;
-  background: #111114;
-  color: #FAFAFA;
-  max-width: min(560px, calc(100vw - 24px));
-  max-height: min(85dvh, 720px);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  max-width: min(620px, calc(100vw - 24px));
+  max-height: min(86dvh, 740px);
   width: 100%;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  transition-behavior: allow-discrete;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(8px) scale(0.98);
+  }
 }
 dialog.prism-modal[open] {
   display: flex;
   flex-direction: column;
+  opacity: 1;
+  @starting-style {
+    opacity: 0;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+    @starting-style {
+      transform: translateY(8px) scale(0.98);
+    }
+  }
 }
 
-/* Mobile native <dialog> swipe navigation drawer (Modern Web Guidance) */
+@media (prefers-reduced-motion: reduce) {
+  dialog.prism-modal,
+  dialog::backdrop {
+    transition-duration: 0.08s;
+  }
+}
+
+/* Mobile native <dialog> swipe navigation drawer */
 dialog.prism-drawer {
   --drawer-width: min(290px, 84dvw);
   --drawer-backdrop: 0;
@@ -129,8 +406,7 @@ dialog.prism-drawer {
   overflow: visible;
 }
 dialog.prism-drawer::backdrop {
-  background: #000000;
-  opacity: calc(var(--drawer-backdrop) * 0.68);
+  background: var(--backdrop-color);
 }
 .prism-drawer-scroller {
   position: relative;
@@ -144,11 +420,6 @@ dialog.prism-drawer::backdrop {
 .prism-drawer-scroller::-webkit-scrollbar {
   display: none;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .prism-drawer-scroller {
-    scroll-behavior: smooth;
-  }
-}
 .prism-drawer-scroller::after {
   content: "";
   scroll-snap-align: end;
@@ -158,37 +429,17 @@ dialog.prism-drawer::backdrop {
   display: flex;
   flex-direction: column;
   height: 100svh;
-  background: #111114;
-  border-right: 1px solid #27272A;
-  color: #FAFAFA;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border-subtle);
+  color: var(--text-primary);
   overflow-y: auto;
   scroll-snap-align: start;
-}
-
-@supports (animation-timeline: scroll()) {
-  dialog.prism-drawer {
-    timeline-scope: --prism-drawer-fade;
-    animation: prism-drawer-backdrop-fade linear both;
-    animation-timeline: --prism-drawer-fade;
-  }
-  .prism-drawer-scroller {
-    scroll-timeline: --prism-drawer-fade x;
-  }
-  @property --drawer-backdrop {
-    syntax: "<number>";
-    inherits: true;
-    initial-value: 0;
-  }
-  @keyframes prism-drawer-backdrop-fade {
-    0% { --drawer-backdrop: 1; }
-    100% { --drawer-backdrop: 0; }
-  }
 }
 
 /* xterm.js container hygiene */
 .xterm {
   height: 100%;
-  padding: 6px 8px;
+  padding: 8px 10px;
 }
 .xterm-viewport {
   overflow-y: auto !important;
