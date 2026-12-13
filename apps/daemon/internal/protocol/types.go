@@ -78,20 +78,22 @@ type NodeCapabilities struct {
 }
 
 type NodeInfo struct {
-	ID              string           `json:"id"`
-	Name            string           `json:"name"`
-	Hostname        string           `json:"hostname"`
-	OS              string           `json:"os"`
-	Arch            string           `json:"arch"`
-	Version         string           `json:"version"`
-	Commit          string           `json:"commit"`
-	ProtocolVersion string           `json:"protocolVersion"`
-	Mode            string           `json:"mode"` // local | tailscale | ssh
-	ListenAddr      string           `json:"listenAddr"`
-	TsnetURL        string           `json:"tsnetUrl,omitempty"`
-	StartedAt       string           `json:"startedAt"`
-	UptimeSec       int64            `json:"uptimeSec"`
-	Capabilities    NodeCapabilities `json:"capabilities"`
+	ID                  string           `json:"id"`
+	Name                string           `json:"name"`
+	Hostname            string           `json:"hostname"`
+	OS                  string           `json:"os"`
+	Arch                string           `json:"arch"`
+	Version             string           `json:"version"`
+	Commit              string           `json:"commit"`
+	ProtocolVersion     string           `json:"protocolVersion"`
+	Mode                string           `json:"mode"` // local | tailscale | ssh
+	ListenAddr          string           `json:"listenAddr"`
+	TsnetURL            string           `json:"tsnetUrl,omitempty"`
+	DTLSFingerprint     string           `json:"dtlsFingerprint,omitempty"`
+	AdvertisedEndpoints []string         `json:"advertisedEndpoints,omitempty"`
+	StartedAt           string           `json:"startedAt"`
+	UptimeSec           int64            `json:"uptimeSec"`
+	Capabilities        NodeCapabilities `json:"capabilities"`
 }
 
 type NodeTelemetry struct {

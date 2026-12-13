@@ -32,6 +32,14 @@ type TailscaleConfig struct {
 	Ephemeral bool   `yaml:"ephemeral,omitempty" json:"ephemeral,omitempty"`
 }
 
+// CoordConfig holds optional prover-coord and multi-network bind settings.
+type CoordConfig struct {
+	URL        string `yaml:"url,omitempty" json:"url,omitempty"`
+	DirectOnly bool   `yaml:"directOnly,omitempty" json:"directOnly,omitempty"`
+	BindMode   string `yaml:"bindMode,omitempty" json:"bindMode,omitempty"` // local | auto | lan | tailscale | zerotier
+	EnableTLS  bool   `yaml:"enableTls,omitempty" json:"enableTls,omitempty"`
+}
+
 // Config is the global PrismRover configuration persisted at ~/.config/prism-rover/config.yaml.
 type Config struct {
 	NodeID         string          `yaml:"nodeId"`
@@ -44,6 +52,7 @@ type Config struct {
 	PTYBufferBytes int             `yaml:"ptyBufferBytes"`
 	AllowedOrigins []string        `yaml:"allowedOrigins,omitempty"`
 	Tailscale      TailscaleConfig `yaml:"tailscale"`
+	Coord          CoordConfig     `yaml:"coord,omitempty"`
 }
 
 // ConfigDir returns the directory for global configuration (~/.config/prism-rover).

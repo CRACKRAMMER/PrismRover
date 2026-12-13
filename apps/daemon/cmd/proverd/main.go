@@ -26,19 +26,29 @@ func run(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	var (
-		listenAddr  string
-		enableTsnet bool
-		tsHostname  string
-		tsAuthKey   string
-		tsEphemeral bool
-		configDir   string
-		dataDir     string
-		authToken   string
-		noAuth      bool
-		showVersion bool
+		listenAddr   string
+		bindMode     string
+		enableTLS    bool
+		coordURL     string
+		directOnly   bool
+		pairingToken string
+		enableTsnet  bool
+		tsHostname   string
+		tsAuthKey    string
+		tsEphemeral  bool
+		configDir    string
+		dataDir      string
+		authToken    string
+		noAuth       bool
+		showVersion  bool
 	)
 
 	fs.StringVar(&listenAddr, "listen", "", "Local TCP listen address host:port (default from config or 127.0.0.1:7420)")
+	fs.StringVar(&bindMode, "bind", "", "Multi-network bind mode: local | auto | lan | tailscale | zerotier")
+	fs.BoolVar(&enableTLS, "tls", false, "Enable pinned ECDSA P-256 TLS directly on the listener")
+	fs.StringVar(&coordURL, "coord", "", "Optional prover-coord URL for pure-P2P signaling & blind wakeup push")
+	fs.BoolVar(&directOnly, "direct-only", false, "Disable prover-coord signaling (direct LAN/Tailscale/ZeroTier only)")
+	fs.StringVar(&pairingToken, "pairing-token", "", "Single-use 5-minute pairing token for prover-coord registration")
 	fs.BoolVar(&enableTsnet, "tsnet", false, "Enable embedded Tailscale tsnet HTTPS/WSS listener")
 	fs.StringVar(&tsHostname, "hostname", "", "Tailscale node hostname (used with --tsnet)")
 	fs.StringVar(&tsAuthKey, "ts-authkey", "", "Tailscale auth key for headless login (or set TS_AUTHKEY)")
@@ -89,6 +99,11 @@ func run(args []string) int {
 		ConfigDir:      configDir,
 		DataDir:        dataDir,
 		ListenAddr:     listenAddr,
+		BindMode:       bindMode,
+		EnableTLS:      enableTLS,
+		CoordURL:       coordURL,
+		DirectOnly:     directOnly,
+		PairingToken:   pairingToken,
 		AuthToken:      authToken,
 		AuthDisabled:   noAuth,
 		EnableTsnet:    enableTsnet,

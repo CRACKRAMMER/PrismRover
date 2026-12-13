@@ -123,6 +123,8 @@ export interface NodeInfo {
   mode: TargetKind;
   listenAddr: string;
   tsnetUrl?: string;
+  dtlsFingerprint?: string;
+  advertisedEndpoints?: string[];
   startedAt: string;
   uptimeSec: number;
   capabilities: NodeCapabilities;

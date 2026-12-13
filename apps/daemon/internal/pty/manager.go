@@ -79,16 +79,25 @@ type ptyDevice interface {
 // Session wraps a single cross-platform PTY process with a 2 MiB ring buffer
 // and multi-client fan-out subscriptions.
 type Session struct {
-	mu          sync.RWMutex
-	meta        protocol.PTYSession
-	ptyDev      ptyDevice
-	cmd         *gopty.Cmd
-	custom      CustomPTY
-	cancel      context.CancelFunc
-	ring        *RingBuffer
-	subscribers map[string]*subscriber
-	done        chan struct{}
-	closed      bool
+	mu           sync.RWMutex
+	meta         protocol.PTYSession
+	ptyDev       ptyDevice
+	closeDevOnce sync.Once
+	cmd          *gopty.Cmd
+	custom       CustomPTY
+	cancel       context.CancelFunc
+	ring         *RingBuffer
+	subscribers  map[string]*subscriber
+	done         chan struct{}
+	closed       bool
+}
+
+func (s *Session) closeDev() {
+	s.closeDevOnce.Do(func() {
+		if s.ptyDev != nil {
+			_ = s.ptyDev.Close()
+		}
+	})
 }
 
 // Metadata returns a snapshot of the session's protocol metadata.
@@ -384,10 +393,10 @@ func (m *Manager) pump(sess *Session) {
 	select {
 	case <-readDone:
 	case <-time.After(250 * time.Millisecond):
-		_ = sess.ptyDev.Close()
+		sess.closeDev()
 		<-readDone
 	}
-	_ = sess.ptyDev.Close()
+	sess.closeDev()
 
 	exitedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	sess.mu.Lock()
@@ -648,7 +657,7 @@ func (m *Manager) CloseAll() {
 
 	for _, s := range list {
 		s.cancel()
-		_ = s.ptyDev.Close()
+		s.closeDev()
 	}
 	for _, s := range list {
 		select {

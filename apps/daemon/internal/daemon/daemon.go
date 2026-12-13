@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,8 @@ import (
 	"github.com/prism-rover/prover/apps/daemon/internal/agent"
 	"github.com/prism-rover/prover/apps/daemon/internal/config"
 	"github.com/prism-rover/prover/apps/daemon/internal/git"
+	"github.com/prism-rover/prover/apps/daemon/internal/netroute"
+	"github.com/prism-rover/prover/apps/daemon/internal/p2p"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"github.com/prism-rover/prover/apps/daemon/internal/pty"
 	"github.com/prism-rover/prover/apps/daemon/internal/ssh"
@@ -32,37 +36,49 @@ var (
 
 // Options configures a PrismRover daemon instance started via Start.
 type Options struct {
-	ConfigDir      string
-	DataDir        string
-	ListenAddr     string
-	AuthToken      string
-	AuthDisabled   bool
-	EnableTsnet    bool
-	TsnetHostname  string
-	TsnetAuthKey   string
-	TsnetEphemeral bool
-	OnTsnetAuthURL func(url string)
-	OnLog          func(format string, args ...any)
+	ConfigDir        string
+	DataDir          string
+	ListenAddr       string
+	BindMode         string // local | auto | lan | tailscale | zerotier
+	Port             int    // optional port override when BindMode is used
+	EnableTLS        bool   // enable pinned ECDSA P-256 TLS directly on the listener
+	CoordURL         string // optional prover-coord URL (disabled when DirectOnly=true)
+	DirectOnly       bool   // skip prover-coord signaling completely
+	PairingToken     string // optional single-use pairing token for coord registration
+	CoordBearerToken string // optional Citadel/OIDC bearer token for coord registration
+	AuthToken        string
+	AuthDisabled     bool
+	EnableTsnet      bool
+	TsnetHostname    string
+	TsnetAuthKey     string
+	TsnetEphemeral   bool
+	OnTsnetAuthURL   func(url string)
+	OnLog            func(format string, args ...any)
 }
 
 // RuntimeInfo is persisted atomically to daemon.json (0600) for CLI auto-discovery.
 type RuntimeInfo struct {
-	NodeID       string `json:"nodeId"`
-	NodeName     string `json:"nodeName"`
-	PID          int    `json:"pid"`
-	ListenAddr   string `json:"listenAddr"`
-	LocalHTTPURL string `json:"localHttpUrl"`
-	LocalWSURL   string `json:"localWsUrl"`
-	TsnetURL     string `json:"tsnetUrl,omitempty"`
-	TsnetWSURL   string `json:"tsnetWsUrl,omitempty"`
-	AuthToken    string `json:"authToken,omitempty"`
-	AuthDisabled bool   `json:"authDisabled,omitempty"`
-	StartedAt    string `json:"startedAt"`
+	NodeID              string   `json:"nodeId"`
+	NodeName            string   `json:"nodeName"`
+	PID                 int      `json:"pid"`
+	ListenAddr          string   `json:"listenAddr"`
+	LocalHTTPURL        string   `json:"localHttpUrl"`
+	LocalWSURL          string   `json:"localWsUrl"`
+	TsnetURL            string   `json:"tsnetUrl,omitempty"`
+	TsnetWSURL          string   `json:"tsnetWsUrl,omitempty"`
+	DTLSFingerprint     string   `json:"dtlsFingerprint,omitempty"`
+	AdvertisedEndpoints []string `json:"advertisedEndpoints,omitempty"`
+	CoordURL            string   `json:"coordUrl,omitempty"`
+	CoordDeviceID       string   `json:"coordDeviceId,omitempty"`
+	DirectOnly          bool     `json:"directOnly,omitempty"`
+	AuthToken           string   `json:"authToken,omitempty"`
+	AuthDisabled        bool     `json:"authDisabled,omitempty"`
+	StartedAt           string   `json:"startedAt"`
 }
 
 // App represents a running PrismRover daemon orchestrating SQLite persistence,
-// EventBus fan-out, persistent PTY sessions, SSH/Git/Agent engines, local HTTP/WS
-// serving, and optional tsnet TLS.
+// EventBus fan-out, persistent PTY sessions, SSH/Git/Agent engines, local/pinned TLS HTTP/WS
+// serving, pure-P2P WebRTC DataChannels, and optional tsnet TLS.
 type App struct {
 	cfg             *config.Config
 	store           *store.Store
@@ -74,6 +90,10 @@ type App struct {
 	gitMgr          *git.Manager
 	agentMgr        *agent.Manager
 	server          *transport.Server
+	p2pIdentity     *p2p.DeviceIdentity
+	p2pEngine       *p2p.HostEngine
+	coordClient     *p2p.CoordClient
+	blindPushUnsub  func()
 	localHTTP       *http.Server
 	tsHTTP          *http.Server
 	tsNode          *transport.TsnetNode
@@ -133,9 +153,48 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	if opts.TsnetEphemeral {
 		cfg.Tailscale.Ephemeral = true
 	}
+	if opts.CoordURL != "" {
+		cfg.Coord.URL = opts.CoordURL
+	}
+	if opts.DirectOnly {
+		cfg.Coord.DirectOnly = true
+	}
+	if opts.BindMode != "" {
+		cfg.Coord.BindMode = opts.BindMode
+	}
+	if opts.EnableTLS {
+		cfg.Coord.EnableTLS = true
+	}
 
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir %s: %w", cfg.DataDir, err)
+	}
+
+	// Non-intrusive multi-network discovery (LAN / Tailscale / ZeroTier / IPv6).
+	netDisc := netroute.Discover(ctx)
+	if opts.ListenAddr == "" && cfg.Coord.BindMode != "" && cfg.Coord.BindMode != "local" {
+		bindPort := opts.Port
+		if bindPort <= 0 {
+			if _, pStr, err := net.SplitHostPort(cfg.ListenAddr); err == nil {
+				if parsed, perr := strconv.Atoi(pStr); perr == nil && parsed > 0 {
+					bindPort = parsed
+				}
+			}
+			if bindPort <= 0 {
+				bindPort = config.DefaultListenPort
+			}
+		}
+		resolvedAddr, err := netroute.ResolveBindAddr(cfg.Coord.BindMode, bindPort, netDisc)
+		if err != nil {
+			return nil, fmt.Errorf("resolve --bind %s: %w", cfg.Coord.BindMode, err)
+		}
+		cfg.ListenAddr = resolvedAddr
+	}
+
+	// Persistent Ed25519 + ECDSA P-256 certificate for direct TLS pinning & WebRTC DTLS pinning.
+	p2pIdentity, err := p2p.LoadOrCreateIdentity(cfg.DataDir, cfg.NodeName)
+	if err != nil {
+		return nil, fmt.Errorf("load p2p identity: %w", err)
 	}
 
 	st, err := store.Open(cfg.DBPath())
@@ -263,8 +322,25 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 
 	actualAddr := localLn.Addr().String()
 	cfg.ListenAddr = actualAddr
-	localHTTPURL, localWSURL := localEndpointURLs(actualAddr)
+	actualPort := config.DefaultListenPort
+	if tcpAddr, ok := localLn.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		actualPort = tcpAddr.Port
+	}
+
+	useTLS := cfg.Coord.EnableTLS
+	serveLn := localLn
+	if useTLS {
+		serveLn = tls.NewListener(localLn, p2pIdentity.ServerTLSConfig())
+	}
+
+	localHTTPURL, localWSURL := localEndpointURLs(actualAddr, useTLS)
 	agentMgr.SetHookBaseURL(localHTTPURL + "/internal/agent/hook")
+
+	wsScheme := "ws"
+	if useTLS {
+		wsScheme = "wss"
+	}
+	advertisedEps := netroute.BuildAdvertisedEndpoints(netDisc, actualPort, wsScheme)
 
 	startedAt := time.Now().UTC()
 	srv := transport.NewServer(transport.ServerConfig{
@@ -280,7 +356,73 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		Mode:      "local",
 		StartedAt: startedAt,
 	})
+	srv.SetP2PInfo(true, p2pIdentity.Fingerprint(), advertisedEps)
 	app.server = srv
+	app.p2pIdentity = p2pIdentity
+
+	p2pEngine, err := p2p.NewHostEngine(p2pIdentity, srv, ptyMgr, nil, nil)
+	if err != nil {
+		appCancel()
+		_ = agentMgr.Close()
+		gitMgr.Stop()
+		_ = sshMgr.Close()
+		ptyMgr.CloseAll()
+		return nil, fmt.Errorf("init p2p host engine: %w", err)
+	}
+	app.p2pEngine = p2pEngine
+
+	var coordDeviceID string
+	if cfg.Coord.URL != "" && !cfg.Coord.DirectOnly {
+		cc, cerr := p2p.NewCoordClient(p2p.CoordClientConfig{
+			CoordURL:            cfg.Coord.URL,
+			DataDir:             cfg.DataDir,
+			Alias:               cfg.NodeName,
+			Role:                "host",
+			PairingToken:        opts.PairingToken,
+			BearerToken:         opts.CoordBearerToken,
+			AdvertisedEndpoints: advertisedEps,
+			Identity:            p2pIdentity,
+			HostEngine:          p2pEngine,
+			OnLog:               app.logf,
+		})
+		if cerr != nil {
+			app.logf("warning: init coord client: %v", cerr)
+		} else if serr := cc.Start(appCtx); serr != nil {
+			if opts.PairingToken != "" || opts.CoordBearerToken != "" {
+				appCancel()
+				p2pEngine.CloseAll()
+				_ = agentMgr.Close()
+				gitMgr.Stop()
+				_ = sshMgr.Close()
+				ptyMgr.CloseAll()
+				return nil, fmt.Errorf("connect prover-coord: %w", serr)
+			}
+			app.logf("warning: prover-coord unavailable (%v); continuing in local/direct mode", serr)
+		} else {
+			app.coordClient = cc
+			coordDeviceID = cc.State().DeviceID
+			// Zero-content blind push wakeup when any agent blocks on permission approval.
+			evCh, unsub := bus.Subscribe("coord_blind_push", 32)
+			app.blindPushUnsub = unsub
+			go func() {
+				for {
+					select {
+					case <-appCtx.Done():
+						return
+					case ev, ok := <-evCh:
+						if !ok {
+							return
+						}
+						if ev.Method == protocol.EventPermissionRequested {
+							bctx, bcancel := context.WithTimeout(appCtx, 5*time.Second)
+							_ = cc.SendBlindNotify(bctx, "approval_waiting")
+							bcancel()
+						}
+					}
+				}
+			}()
+		}
+	}
 
 	localHTTP := &http.Server{
 		Handler:           srv,
@@ -336,15 +478,20 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		authToken = ""
 	}
 	info := RuntimeInfo{
-		NodeID:       cfg.NodeID,
-		NodeName:     cfg.NodeName,
-		PID:          os.Getpid(),
-		ListenAddr:   actualAddr,
-		LocalHTTPURL: localHTTPURL,
-		LocalWSURL:   localWSURL,
-		AuthToken:    authToken,
-		AuthDisabled: cfg.AuthDisabled,
-		StartedAt:    startedAt.Format(time.RFC3339),
+		NodeID:              cfg.NodeID,
+		NodeName:            cfg.NodeName,
+		PID:                 os.Getpid(),
+		ListenAddr:          actualAddr,
+		LocalHTTPURL:        localHTTPURL,
+		LocalWSURL:          localWSURL,
+		DTLSFingerprint:     p2pIdentity.Fingerprint(),
+		AdvertisedEndpoints: advertisedEps,
+		CoordURL:            cfg.Coord.URL,
+		CoordDeviceID:       coordDeviceID,
+		DirectOnly:          cfg.Coord.DirectOnly,
+		AuthToken:           authToken,
+		AuthDisabled:        cfg.AuthDisabled,
+		StartedAt:           startedAt.Format(time.RFC3339),
 	}
 	if tsNode != nil {
 		info.TsnetURL = tsNode.HTTPSURL
@@ -370,7 +517,7 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	app.serveWG.Add(1)
 	go func() {
 		defer app.serveWG.Done()
-		if err := localHTTP.Serve(localLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		if err := localHTTP.Serve(serveLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			app.reportServeErr(fmt.Errorf("local http server: %w", err))
 		}
 	}()
@@ -479,6 +626,15 @@ func (a *App) Shutdown(ctx context.Context) error {
 			<-a.doneCh
 		}
 
+		if a.blindPushUnsub != nil {
+			a.blindPushUnsub()
+		}
+		if a.coordClient != nil {
+			a.coordClient.Close()
+		}
+		if a.p2pEngine != nil {
+			a.p2pEngine.CloseAll()
+		}
 		if a.agentMgr != nil {
 			if err := a.agentMgr.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("close agent manager: %w", err))
@@ -593,16 +749,20 @@ func (r *gitWorktreeResolver) ResolveWorktree(ctx context.Context, worktreeID st
 	return info, nil
 }
 
-func localEndpointURLs(listenAddr string) (httpURL, wsURL string) {
+func localEndpointURLs(listenAddr string, useTLS bool) (httpURL, wsURL string) {
+	httpScheme, wsScheme := "http://", "ws://"
+	if useTLS {
+		httpScheme, wsScheme = "https://", "wss://"
+	}
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
-		return "http://" + listenAddr, "ws://" + listenAddr + "/ws"
+		return httpScheme + listenAddr, wsScheme + listenAddr + "/ws"
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
 	authority := net.JoinHostPort(host, port)
-	return "http://" + authority, "ws://" + authority + "/ws"
+	return httpScheme + authority, wsScheme + authority + "/ws"
 }
 
 func writeRuntimeInfoAtomic(path string, info RuntimeInfo) error {

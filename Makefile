@@ -32,6 +32,7 @@ build-daemon:
 	@mkdir -p $(BIN_DIR)
 	cd $(DAEMON_DIR) && CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/prover ./cmd/prover
 	cd $(DAEMON_DIR) && CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/proverd ./cmd/proverd
+	cd $(DAEMON_DIR) && CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/prover-coord ./cmd/prover-coord
 
 build-all:
 	@mkdir -p $(BIN_DIR)/dist
@@ -42,6 +43,7 @@ build-all:
 		echo "Building $$os/$$arch..."; \
 		(cd $(DAEMON_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/dist/prover-$$os-$$arch$$ext ./cmd/prover); \
 		(cd $(DAEMON_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/dist/proverd-$$os-$$arch$$ext ./cmd/proverd); \
+		(cd $(DAEMON_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/dist/prover-coord-$$os-$$arch$$ext ./cmd/prover-coord); \
 	done
 
 run-up:

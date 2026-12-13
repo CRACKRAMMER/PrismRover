@@ -60,9 +60,12 @@ type Server struct {
 	mode      string
 	startedAt time.Time
 
-	mu       sync.RWMutex
-	tsnetURL string
-	conns    map[string]*ClientConn
+	mu                  sync.RWMutex
+	tsnetURL            string
+	p2pEnabled          bool
+	dtlsFingerprint     string
+	advertisedEndpoints []string
+	conns               map[string]*ClientConn
 }
 
 // ClientConn represents a single authenticated WebSocket client connection.
@@ -247,6 +250,15 @@ func (s *Server) SetTsnetURL(u string) {
 	s.mu.Unlock()
 }
 
+// SetP2PInfo configures P2P capability, pinned DTLS fingerprint, and advertised direct endpoints.
+func (s *Server) SetP2PInfo(enabled bool, dtlsFingerprint string, advertisedEndpoints []string) {
+	s.mu.Lock()
+	s.p2pEnabled = enabled
+	s.dtlsFingerprint = dtlsFingerprint
+	s.advertisedEndpoints = append([]string(nil), advertisedEndpoints...)
+	s.mu.Unlock()
+}
+
 // RegisterMethod allows higher-level subsystems (SSH, Git, Agent) to bind JSON-RPC methods.
 func (s *Server) RegisterMethod(method string, fn HandlerFunc) {
 	s.router.Register(method, fn)
@@ -290,29 +302,34 @@ func (s *Server) NodeInfo() protocol.NodeInfo {
 	s.mu.RLock()
 	mode := s.mode
 	tsURL := s.tsnetURL
+	p2pOn := s.p2pEnabled
+	dtlsFP := s.dtlsFingerprint
+	advEps := append([]string(nil), s.advertisedEndpoints...)
 	s.mu.RUnlock()
 
 	return protocol.NodeInfo{
-		ID:              s.cfg.NodeID,
-		Name:            s.cfg.NodeName,
-		Hostname:        hostname,
-		OS:              runtime.GOOS,
-		Arch:            runtime.GOARCH,
-		Version:         s.version,
-		Commit:          s.commit,
-		ProtocolVersion: protocol.ProtocolVersion,
-		Mode:            mode,
-		ListenAddr:      s.cfg.ListenAddr,
-		TsnetURL:        tsURL,
-		StartedAt:       s.startedAt.Format(time.RFC3339),
-		UptimeSec:       int64(time.Since(s.startedAt).Seconds()),
+		ID:                  s.cfg.NodeID,
+		Name:                s.cfg.NodeName,
+		Hostname:            hostname,
+		OS:                  runtime.GOOS,
+		Arch:                runtime.GOARCH,
+		Version:             s.version,
+		Commit:              s.commit,
+		ProtocolVersion:     protocol.ProtocolVersion,
+		Mode:                mode,
+		ListenAddr:          s.cfg.ListenAddr,
+		TsnetURL:            tsURL,
+		DTLSFingerprint:     dtlsFP,
+		AdvertisedEndpoints: advEps,
+		StartedAt:           s.startedAt.Format(time.RFC3339),
+		UptimeSec:           int64(time.Since(s.startedAt).Seconds()),
 		Capabilities: protocol.NodeCapabilities{
 			Tsnet:       true,
 			SSH:         true,
 			PTY:         true,
 			GitWorktree: true,
 			ACP:         true,
-			P2P:         false,
+			P2P:         p2pOn,
 			APIProfiles: true,
 		},
 	}

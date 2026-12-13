@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -80,7 +81,7 @@ func TestDaemonLifecycleAndLiveWS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadRuntimeInfo failed: %v", err)
 	}
-	if *diskInfo != info {
+	if !reflect.DeepEqual(*diskInfo, info) {
 		t.Fatalf("ReadRuntimeInfo mismatch:\ngot:  %+v\nwant: %+v", *diskInfo, info)
 	}
 
