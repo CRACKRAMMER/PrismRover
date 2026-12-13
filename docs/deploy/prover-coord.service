@@ -1,0 +1,45 @@
+[Unit]
+Description=PrismRover Zero-Log Coordination Node (STUN + WSS Signaling + Citadel Auth)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=prover-coord
+Group=prover-coord
+ExecStart=/usr/local/bin/prover-coord serve --config /etc/prism-rover/prover-coord.yaml
+Restart=on-failure
+RestartSec=3s
+
+# Environment file holding runtime secrets (0600, never committed to git)
+EnvironmentFile=-/etc/prism-rover/prover-coord.env
+
+# Low-memory VPS budget (fits comfortably alongside Citadel on 2GB VPS)
+Environment=GOMEMLIMIT=96MiB
+MemoryMax=128M
+MemoryHigh=112M
+
+# Zero business logging
+StandardOutput=null
+StandardError=journal
+
+# Strict read-only filesystem & privilege sandbox
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+RuntimeDirectory=prism-rover
+RuntimeDirectoryMode=0700
+StateDirectory=prism-rover-coord
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/prism-rover-coord /run/prism-rover
+
+[Install]
+WantedBy=multi-user.target

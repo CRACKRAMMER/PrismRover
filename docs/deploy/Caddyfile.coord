@@ -1,0 +1,19 @@
+# PrismRover prover-coord — Standalone Zero-Log Caddyfile (TCP 443 HTTPS/WSS ONLY)
+#
+# Reminder: UDP 3478 STUN binds directly on the VPS public interface inside prover-coord
+# and is NEVER proxied by Caddy.
+
+coord.example.com {
+    # Zero-Log Guarantee: discard all HTTP access logs.
+    log {
+        output discard
+    }
+
+    request_body {
+        max_size 256KB
+    }
+
+    reverse_proxy 127.0.0.1:8092 {
+        header_up X-Real-IP {remote_host}
+    }
+}

@@ -1,0 +1,51 @@
+# PrismRover prover-coord configuration example (copy to /etc/prism-rover/prover-coord.yaml)
+# Keep real secrets in /etc/prism-rover/prover-coord.env (chmod 0600), NEVER in git.
+
+# Local TCP listener proxied by Nginx/Caddy on TCP 443 (HTTPS + WSS)
+listenAddr: "127.0.0.1:8092"
+
+# Direct public UDP STUN listener (NEVER behind Nginx UDP or Cloudflare Tunnel)
+stunListenAddr: ":3478"
+disableStun: false
+
+# Local-only VPS admin CLI socket (0600) — zero standalone public Admin HTML UI
+unixSocketPath: "/run/prism-rover/prover-coord.sock"
+
+# Minimal SQLite database storing ONLY `devices` and single-use `pairing_tokens`
+dbPath: "/var/lib/prism-rover-coord/coord.db"
+
+# Public endpoints advertised to PrismRover clients (separate WSS domain vs direct UDP STUN host)
+signalingUrl: "wss://coord.example.com/ws/signal"
+publicStunAddr: "stun.example.com:3478"
+
+# Authentication backend: "citadel" (default) or "oidc"
+authMode: "citadel"
+
+citadel:
+  appId: "prismrover"
+  appName: "PrismRover"
+  publicUrl: "https://auth.example.com"
+  internalUrl: "http://127.0.0.1:8082"
+  # Inject via CITADEL_INTERNAL_SECRET and CITADEL_HEADER_HMAC_SECRET env vars:
+  internalSecret: ""
+  headerHmacSecret: ""
+  coordPublicUrl: "https://coord.example.com"
+  coordUpstreamUrl: "http://127.0.0.1:8092"
+  oauthRedirectUris:
+    - "prismrover://auth/callback"
+    - "http://127.0.0.1:14291/auth/callback"
+  autoRegister: true
+  allowForwardAuth: true
+
+# Optional generic OIDC/JWKS mode (used when authMode: "oidc")
+oidc:
+  issuerUrl: "https://idp.example.com"
+  clientId: "prismrover"
+  audience: "prismrover"
+  adminRole: "admin"
+
+# Optional zero-content Android wakeup webhook (UnifiedPush / ntfy / FCM bridge)
+# Payload contains ONLY {"device_id":"...","event_type":"approval_waiting","ts":"..."}
+blindPush:
+  webhookUrl: ""
+  authHeader: ""
