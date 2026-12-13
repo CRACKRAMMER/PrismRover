@@ -1,0 +1,1149 @@
+/**
+ * PrismRover (`prover` / `proverd`) WebSocket JSON-RPC 2.0 Protocol Contract.
+ *
+ * Single Source of Truth shared between the Go daemon (`apps/daemon/internal/protocol`)
+ * and the TypeScript/React/Tauri clients (`apps/web`, `apps/native`).
+ */
+
+export const PROTOCOL_VERSION = "1.0.0" as const;
+export const DEFAULT_DAEMON_PORT = 7420 as const;
+export const DEFAULT_PTY_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+// ============================================================================
+// 1. JSON-RPC 2.0 Transport Envelope & Error Codes
+// ============================================================================
+
+export type JsonRpcVersion = "2.0";
+export type JsonRpcId = string | number;
+
+export const JsonRpcErrorCode = {
+  // Standard JSON-RPC 2.0 errors
+  ParseError: -32700,
+  InvalidRequest: -32600,
+  MethodNotFound: -32601,
+  InvalidParams: -32602,
+  InternalError: -32603,
+
+  // PrismRover application errors (-32000 to -32099)
+  Unauthorized: -32001,
+  NotFound: -32004,
+  Conflict: -32009,
+  NotImplemented: -32010,
+  PermissionDenied: -32013,
+  PtyError: -32020,
+  SshError: -32030,
+  BootstrapFailed: -32031,
+  GitError: -32040,
+  AgentError: -32050,
+  FilesystemError: -32060,
+} as const;
+
+export type JsonRpcErrorCodeValue =
+  (typeof JsonRpcErrorCode)[keyof typeof JsonRpcErrorCode];
+
+export interface JsonRpcError {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JsonRpcRequest<
+  M extends RpcMethodName = RpcMethodName,
+  P = RpcParams<M>,
+> {
+  jsonrpc: JsonRpcVersion;
+  id: JsonRpcId;
+  method: M;
+  params?: P;
+}
+
+export interface JsonRpcSuccessResponse<R = unknown> {
+  jsonrpc: JsonRpcVersion;
+  id: JsonRpcId;
+  result: R;
+}
+
+export interface JsonRpcErrorResponse {
+  jsonrpc: JsonRpcVersion;
+  id: JsonRpcId | null;
+  error: JsonRpcError;
+}
+
+export type JsonRpcResponse<R = unknown> =
+  | JsonRpcSuccessResponse<R>
+  | JsonRpcErrorResponse;
+
+/**
+ * Server-initiated push notification over WebSocket.
+ * Durable domain events carry a monotonically increasing `eventId` so clients
+ * can seamlessly catch up via `lastEventId` after reconnect.
+ */
+export interface JsonRpcNotification<
+  E extends PushEventName = PushEventName,
+  D = PushEventPayload<E>,
+> {
+  jsonrpc: JsonRpcVersion;
+  method: E;
+  params: D;
+  eventId?: number;
+  timestamp?: string;
+}
+
+export type JsonRpcMessage =
+  | JsonRpcRequest
+  | JsonRpcResponse
+  | JsonRpcNotification;
+
+// ============================================================================
+// 2. Core Domain Models
+// ============================================================================
+
+export type TargetKind = "local" | "tailscale" | "ssh";
+export type TargetStatus = "online" | "connecting" | "offline" | "error";
+
+export interface NodeCapabilities {
+  tsnet: boolean;
+  ssh: boolean;
+  pty: boolean;
+  gitWorktree: boolean;
+  acp: boolean;
+  embeddedWebUi: boolean;
+}
+
+export interface NodeInfo {
+  id: string;
+  name: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  version: string;
+  commit: string;
+  protocolVersion: string;
+  mode: TargetKind;
+  listenAddr: string;
+  tsnetUrl?: string;
+  startedAt: string;
+  uptimeSec: number;
+  capabilities: NodeCapabilities;
+}
+
+export interface NodeTelemetry {
+  nodeId: string;
+  cpuPercent: number;
+  memoryUsedBytes: number;
+  memoryTotalBytes: number;
+  goroutines: number;
+  rttMs?: number;
+  activePtys: number;
+  activeThreads: number;
+  blockedThreads: number;
+  pendingPermissions: number;
+  worktreeCount: number;
+  collectedAt: string;
+}
+
+export interface SshTargetConfig {
+  id: string;
+  name: string;
+  host: string;
+  hostname: string;
+  user: string;
+  port: number;
+  identityFile?: string;
+  proxyJump?: string;
+  controlMaster: boolean;
+  autoBootstrap: boolean;
+  remoteBinPath?: string;
+  source: "ssh_config" | "manual";
+  status: TargetStatus;
+  rttMs?: number;
+  remoteOs?: string;
+  remoteArch?: string;
+  remoteVersion?: string;
+  lastError?: string;
+  updatedAt?: string;
+}
+
+export interface PortForward {
+  id: string;
+  targetId: string;
+  worktreeId?: string;
+  remoteHost: string;
+  remotePort: number;
+  localPort: number;
+  proxyUrl: string;
+  label?: string;
+  autoDetected: boolean;
+  status: "active" | "closed" | "error";
+  createdAt: string;
+}
+
+export interface McpServerConfig {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  enabled?: boolean;
+}
+
+export interface ProverProjectConfig {
+  worktree?: {
+    sharedDirectories?: string[];
+    setupCommands?: string[];
+    baseDir?: string;
+  };
+  agent?: {
+    defaultProvider?: AgentProvider;
+    defaultPolicy?: PermissionPolicy;
+  };
+  mcpServers?: Record<string, McpServerConfig>;
+}
+
+export interface Repository {
+  id: string;
+  name: string;
+  path: string;
+  defaultBranch: string;
+  remoteUrl?: string;
+  addedAt: string;
+  config?: ProverProjectConfig;
+}
+
+export interface SharedDirectoryLink {
+  relativePath: string;
+  sourcePath: string;
+  linkPath: string;
+  kind: "symlink" | "junction";
+}
+
+export interface Worktree {
+  id: string;
+  repoId: string;
+  name: string;
+  branch: string;
+  baseBranch: string;
+  path: string;
+  targetId: string;
+  isMain: boolean;
+  sharedLinks?: SharedDirectoryLink[];
+  status: "ready" | "creating" | "removing" | "error";
+  ahead: number;
+  behind: number;
+  additions: number;
+  deletions: number;
+  createdAt: string;
+}
+
+export type GitFileChangeCode =
+  | "M"
+  | "A"
+  | "D"
+  | "R"
+  | "C"
+  | "U"
+  | "?"
+  | " ";
+
+export interface GitFileStatus {
+  path: string;
+  oldPath?: string;
+  indexStatus: GitFileChangeCode;
+  worktreeStatus: GitFileChangeCode;
+  staged: boolean;
+  additions: number;
+  deletions: number;
+  binary?: boolean;
+}
+
+export interface GitStatusResult {
+  worktreeId: string;
+  branch: string;
+  headSha: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  clean: boolean;
+  files: GitFileStatus[];
+}
+
+export interface GitDiffLine {
+  type: "context" | "add" | "del" | "hunk";
+  oldLine?: number;
+  newLine?: number;
+  content: string;
+}
+
+export interface GitDiffHunk {
+  header: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  lines: GitDiffLine[];
+}
+
+export interface GitFileDiff {
+  path: string;
+  oldPath?: string;
+  status: "modified" | "added" | "deleted" | "renamed" | "binary";
+  additions: number;
+  deletions: number;
+  language?: string;
+  hunks: GitDiffHunk[];
+  rawPatch?: string;
+}
+
+export interface GitDiffResult {
+  worktreeId: string;
+  baseRef?: string;
+  staged: boolean;
+  files: GitFileDiff[];
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+export interface FileEntry {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  modTime: string;
+}
+
+export interface Checkpoint {
+  id: string;
+  threadId: string;
+  worktreeId: string;
+  turn: number;
+  ref: string;
+  commitSha: string;
+  summary: string;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  createdAt: string;
+}
+
+export interface PtySession {
+  id: string;
+  worktreeId?: string;
+  targetId: string;
+  title: string;
+  shell: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+  pid: number;
+  status: "running" | "exited";
+  exitCode?: number;
+  attachedClients: number;
+  bufferBytes: number;
+  createdAt: string;
+  exitedAt?: string;
+}
+
+// ============================================================================
+// 3. Multi-Coding-Agent, Events & Permission Models
+// ============================================================================
+
+export type AgentProvider =
+  | "claude"
+  | "codex"
+  | "opencode"
+  | "cursor"
+  | "gemini"
+  | "acp";
+
+export type ThreadStatus = "working" | "blocked" | "idle" | "error";
+export type ThreadViewMode = "chat" | "raw_cli";
+export type PermissionPolicy = "supervised" | "auto_edit" | "full_access";
+export type PermissionDecision = "allow_once" | "allow_always" | "deny";
+export type PermissionActionKind =
+  | "shell"
+  | "file_write"
+  | "file_delete"
+  | "mcp_tool"
+  | "git_push"
+  | "other";
+export type ToolSource = "acp" | "mcp" | "native";
+
+export interface ContextAttachment {
+  type: "file" | "terminal" | "diff_comment" | "mcp";
+  label: string;
+  path?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  snippet?: string;
+  content?: string;
+}
+
+export interface InlineDiffComment {
+  id: string;
+  threadId: string;
+  worktreeId: string;
+  filePath: string;
+  side: "old" | "new";
+  lineStart: number;
+  lineEnd: number;
+  codeSnippet: string;
+  comment: string;
+  createdAt: string;
+}
+
+export interface PermissionRequest {
+  id: string;
+  threadId: string;
+  worktreeId: string;
+  nodeId: string;
+  actionKind: PermissionActionKind;
+  title: string;
+  description?: string;
+  command?: string;
+  filePath?: string;
+  diffPreview?: string;
+  toolName?: string;
+  source: ToolSource;
+  status: "pending" | "resolved";
+  decision?: PermissionDecision;
+  reason?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface Thread {
+  id: string;
+  worktreeId: string;
+  repoId: string;
+  targetId: string;
+  title: string;
+  provider: AgentProvider;
+  model: string;
+  status: ThreadStatus;
+  viewMode: ThreadViewMode;
+  policy: PermissionPolicy;
+  ptySessionId?: string;
+  turnCount: number;
+  additions: number;
+  deletions: number;
+  inputTokens: number;
+  outputTokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlanStep {
+  id: string;
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped";
+}
+
+export type ThreadEventKind =
+  | "user_message"
+  | "assistant_message"
+  | "assistant_delta"
+  | "reasoning"
+  | "plan"
+  | "tool_call"
+  | "tool_result"
+  | "permission_requested"
+  | "permission_resolved"
+  | "checkpoint"
+  | "status_changed"
+  | "handoff"
+  | "error"
+  | "system";
+
+export interface ThreadEventPayloadMap {
+  user_message: {
+    text: string;
+    mode?: "plan" | "execute";
+    attachments?: ContextAttachment[];
+  };
+  assistant_message: {
+    text: string;
+    model?: string;
+    inputTokens?: number;
+    outputTokens?: number;
+  };
+  assistant_delta: {
+    messageId: string;
+    delta: string;
+    done?: boolean;
+  };
+  reasoning: {
+    summary: string;
+    content: string;
+    durationMs: number;
+  };
+  plan: {
+    title: string;
+    steps: PlanStep[];
+  };
+  tool_call: {
+    callId: string;
+    toolName: string;
+    source: ToolSource;
+    summary: string;
+    input?: Record<string, unknown>;
+    filePath?: string;
+    line?: number;
+    command?: string;
+  };
+  tool_result: {
+    callId: string;
+    toolName: string;
+    source: ToolSource;
+    ok: boolean;
+    output: string;
+    durationMs?: number;
+    filePath?: string;
+  };
+  permission_requested: {
+    permission: PermissionRequest;
+  };
+  permission_resolved: {
+    permission: PermissionRequest;
+  };
+  checkpoint: {
+    checkpoint: Checkpoint;
+  };
+  status_changed: {
+    previous: ThreadStatus;
+    current: ThreadStatus;
+    reason?: string;
+  };
+  handoff: {
+    fromProvider: AgentProvider;
+    toProvider: AgentProvider;
+    toModel?: string;
+    summary: string;
+  };
+  error: {
+    code?: string;
+    message: string;
+    recoverable?: boolean;
+  };
+  system: {
+    message: string;
+  };
+}
+
+export type ThreadEvent<K extends ThreadEventKind = ThreadEventKind> = {
+  [P in K]: {
+    id: string;
+    eventId?: number;
+    threadId: string;
+    turn: number;
+    kind: P;
+    timestamp: string;
+    payload: ThreadEventPayloadMap[P];
+  };
+}[K];
+
+export interface NodeAlert {
+  id: string;
+  nodeId: string;
+  severity: "info" | "warning" | "error";
+  title: string;
+  message: string;
+  threadId?: string;
+  permissionId?: string;
+  createdAt: string;
+}
+
+export interface StoredEvent {
+  eventId: number;
+  stream: string;
+  method: PushEventName;
+  payload: unknown;
+  createdAt: string;
+}
+
+// ============================================================================
+// 4. RPC Method Definitions (Request Params -> Result)
+// ============================================================================
+
+export interface RpcMethodMap {
+  // --- Sync & Reconnect Catch-Up ---
+  "sync.hello": {
+    params: {
+      clientName: string;
+      clientVersion: string;
+      lastEventId?: number;
+    };
+    result: {
+      node: NodeInfo;
+      latestEventId: number;
+      missedEvents: StoredEvent[];
+      truncated: boolean;
+    };
+  };
+  "sync.replay": {
+    params: {
+      lastEventId: number;
+      limit?: number;
+    };
+    result: {
+      events: StoredEvent[];
+      latestEventId: number;
+      hasMore: boolean;
+    };
+  };
+
+  // --- Node & Network ---
+  "node.info": {
+    params: Record<string, never> | undefined;
+    result: NodeInfo;
+  };
+  "node.telemetry": {
+    params: Record<string, never> | undefined;
+    result: NodeTelemetry;
+  };
+  "ssh.listTargets": {
+    params: { includeConfig?: boolean } | undefined;
+    result: { targets: SshTargetConfig[] };
+  };
+  "ssh.upsertTarget": {
+    params: {
+      id?: string;
+      name: string;
+      host: string;
+      hostname: string;
+      user: string;
+      port?: number;
+      identityFile?: string;
+      proxyJump?: string;
+      controlMaster?: boolean;
+      autoBootstrap?: boolean;
+      remoteBinPath?: string;
+    };
+    result: { target: SshTargetConfig };
+  };
+  "ssh.deleteTarget": {
+    params: { id: string };
+    result: { deleted: boolean };
+  };
+  "ssh.connect": {
+    params: {
+      targetId: string;
+      passphrase?: string;
+      autoBootstrap?: boolean;
+    };
+    result: {
+      target: SshTargetConfig;
+      connected: boolean;
+      remoteUrl?: string;
+      rttMs: number;
+    };
+  };
+  "ssh.bootstrap": {
+    params: {
+      targetId: string;
+      forceUpgrade?: boolean;
+    };
+    result: {
+      targetId: string;
+      remoteOs: string;
+      remoteArch: string;
+      remoteBinPath: string;
+      version: string;
+      started: boolean;
+      logs: string[];
+    };
+  };
+  "ssh.remoteAction": {
+    params: {
+      targetId: string;
+      action: "status" | "upgrade" | "stop" | "clean";
+    };
+    result: {
+      targetId: string;
+      action: "status" | "upgrade" | "stop" | "clean";
+      ok: boolean;
+      version?: string;
+      running?: boolean;
+      output: string;
+    };
+  };
+  "port.forward": {
+    params: {
+      targetId?: string;
+      worktreeId?: string;
+      remoteHost?: string;
+      remotePort: number;
+      localPort?: number;
+      label?: string;
+    };
+    result: { forward: PortForward };
+  };
+  "port.list": {
+    params: { worktreeId?: string; targetId?: string } | undefined;
+    result: { forwards: PortForward[] };
+  };
+  "port.close": {
+    params: { id: string };
+    result: { closed: boolean };
+  };
+
+  // --- Repository, Worktree, Git & Filesystem ---
+  "repo.list": {
+    params: Record<string, never> | undefined;
+    result: { repositories: Repository[] };
+  };
+  "repo.add": {
+    params: {
+      path: string;
+      name?: string;
+    };
+    result: { repository: Repository };
+  };
+  "repo.remove": {
+    params: { id: string };
+    result: { removed: boolean };
+  };
+  "worktree.create": {
+    params: {
+      repoId: string;
+      branch: string;
+      baseBranch?: string;
+      name?: string;
+      targetId?: string;
+      runSetupCommands?: boolean;
+    };
+    result: {
+      worktree: Worktree;
+      setupLogs?: string[];
+    };
+  };
+  "worktree.list": {
+    params: { repoId?: string } | undefined;
+    result: { worktrees: Worktree[] };
+  };
+  "worktree.remove": {
+    params: {
+      worktreeId: string;
+      force?: boolean;
+      deleteBranch?: boolean;
+    };
+    result: { removed: boolean };
+  };
+  "git.status": {
+    params: { worktreeId: string };
+    result: GitStatusResult;
+  };
+  "git.diff": {
+    params: {
+      worktreeId: string;
+      staged?: boolean;
+      path?: string;
+      baseRef?: string;
+    };
+    result: GitDiffResult;
+  };
+  "git.stage": {
+    params: {
+      worktreeId: string;
+      paths?: string[];
+      unstage?: boolean;
+      all?: boolean;
+      patch?: string;
+    };
+    result: GitStatusResult;
+  };
+  "git.commit": {
+    params: {
+      worktreeId: string;
+      message: string;
+      amend?: boolean;
+    };
+    result: {
+      commitSha: string;
+      summary: string;
+    };
+  };
+  "git.draftCommit": {
+    params: {
+      worktreeId: string;
+      provider?: AgentProvider;
+    };
+    result: {
+      subject: string;
+      body: string;
+    };
+  };
+  "git.push": {
+    params: {
+      worktreeId: string;
+      remote?: string;
+      branch?: string;
+      setUpstream?: boolean;
+    };
+    result: {
+      pushed: boolean;
+      output: string;
+    };
+  };
+  "fs.listDir": {
+    params: {
+      worktreeId: string;
+      path?: string;
+    };
+    result: {
+      entries: FileEntry[];
+    };
+  };
+  "fs.readFile": {
+    params: {
+      worktreeId: string;
+      path: string;
+    };
+    result: {
+      path: string;
+      content: string;
+      encoding: "utf-8" | "base64";
+      size: number;
+    };
+  };
+  "fs.writeFile": {
+    params: {
+      worktreeId: string;
+      path: string;
+      content: string;
+      encoding?: "utf-8" | "base64";
+    };
+    result: {
+      path: string;
+      bytesWritten: number;
+    };
+  };
+  "checkpoint.list": {
+    params: { threadId: string };
+    result: { checkpoints: Checkpoint[] };
+  };
+  "checkpoint.diff": {
+    params: { checkpointId: string };
+    result: GitDiffResult;
+  };
+  "checkpoint.rollback": {
+    params: {
+      threadId: string;
+      checkpointId: string;
+      truncateConversation?: boolean;
+    };
+    result: {
+      rolledBack: boolean;
+      checkpoint: Checkpoint;
+      restoredTurn: number;
+    };
+  };
+
+  // --- Persistent Cross-Platform PTY ---
+  "pty.create": {
+    params: {
+      worktreeId?: string;
+      targetId?: string;
+      title?: string;
+      shell?: string;
+      args?: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+      cols?: number;
+      rows?: number;
+    };
+    result: { session: PtySession };
+  };
+  "pty.list": {
+    params: { worktreeId?: string } | undefined;
+    result: { sessions: PtySession[] };
+  };
+  "pty.attach": {
+    params: {
+      sessionId: string;
+      sinceSeq?: number;
+    };
+    result: {
+      session: PtySession;
+      /** Base64-encoded ring-buffer replay snapshot (up to 2 MiB). */
+      snapshotBase64: string;
+      seq: number;
+      droppedBytes: number;
+    };
+  };
+  "pty.detach": {
+    params: { sessionId: string };
+    result: { detached: boolean };
+  };
+  "pty.input": {
+    params: {
+      sessionId: string;
+      /** Plain UTF-8 input string (mutually exclusive with dataBase64). */
+      data?: string;
+      /** Raw bytes encoded as base64 (for binary/control sequences). */
+      dataBase64?: string;
+    };
+    result: { bytesWritten: number };
+  };
+  "pty.resize": {
+    params: {
+      sessionId: string;
+      cols: number;
+      rows: number;
+    };
+    result: { cols: number; rows: number };
+  };
+  "pty.kill": {
+    params: {
+      sessionId: string;
+      signal?: "SIGTERM" | "SIGKILL" | "SIGINT";
+    };
+    result: { killed: boolean };
+  };
+
+  // --- Multi-Agent Threads, Inline Review & Permissions ---
+  "thread.create": {
+    params: {
+      worktreeId: string;
+      title?: string;
+      provider: AgentProvider;
+      model?: string;
+      policy?: PermissionPolicy;
+      viewMode?: ThreadViewMode;
+    };
+    result: { thread: Thread };
+  };
+  "thread.list": {
+    params: { worktreeId?: string; repoId?: string } | undefined;
+    result: { threads: Thread[] };
+  };
+  "thread.get": {
+    params: { threadId: string };
+    result: {
+      thread: Thread;
+      events: ThreadEvent[];
+      checkpoints: Checkpoint[];
+      pendingPermissions: PermissionRequest[];
+    };
+  };
+  "thread.events": {
+    params: {
+      threadId: string;
+      afterEventId?: number;
+      limit?: number;
+    };
+    result: { events: ThreadEvent[] };
+  };
+  "thread.prompt": {
+    params: {
+      threadId: string;
+      text: string;
+      mode?: "plan" | "execute";
+      attachments?: ContextAttachment[];
+    };
+    result: {
+      turn: number;
+      accepted: boolean;
+    };
+  };
+  "thread.cancel": {
+    params: { threadId: string };
+    result: { cancelled: boolean };
+  };
+  "thread.setViewMode": {
+    params: {
+      threadId: string;
+      viewMode: ThreadViewMode;
+    };
+    result: {
+      thread: Thread;
+      ptySessionId?: string;
+    };
+  };
+  "thread.setPolicy": {
+    params: {
+      threadId: string;
+      policy: PermissionPolicy;
+    };
+    result: { thread: Thread };
+  };
+  "thread.handoff": {
+    params: {
+      threadId: string;
+      toProvider: AgentProvider;
+      toModel?: string;
+      instructions?: string;
+    };
+    result: {
+      thread: Thread;
+      handoffSummary: string;
+    };
+  };
+  "review.sendInlineComment": {
+    params: {
+      threadId: string;
+      worktreeId: string;
+      filePath: string;
+      side: "old" | "new";
+      lineStart: number;
+      lineEnd: number;
+      codeSnippet: string;
+      comment: string;
+    };
+    result: {
+      inlineComment: InlineDiffComment;
+      turn: number;
+    };
+  };
+  "permission.list": {
+    params: {
+      threadId?: string;
+      status?: "pending" | "resolved" | "all";
+    } | undefined;
+    result: { permissions: PermissionRequest[] };
+  };
+  "permission.resolve": {
+    params: {
+      permissionId: string;
+      decision: PermissionDecision;
+      reason?: string;
+    };
+    result: { permission: PermissionRequest };
+  };
+}
+
+export type RpcMethodName = keyof RpcMethodMap;
+export type RpcParams<M extends RpcMethodName> = RpcMethodMap[M]["params"];
+export type RpcResult<M extends RpcMethodName> = RpcMethodMap[M]["result"];
+
+// ============================================================================
+// 5. Push Event Definitions (Server -> Client Notifications)
+// ============================================================================
+
+export interface PushEventMap {
+  "pty.output": {
+    sessionId: string;
+    dataBase64: string;
+    seq: number;
+    droppedBytes?: number;
+  };
+  "pty.exit": {
+    sessionId: string;
+    exitCode: number;
+    signal?: string;
+    exitedAt: string;
+  };
+  "thread.event": {
+    event: ThreadEvent;
+  };
+  "permission.requested": {
+    permission: PermissionRequest;
+  };
+  "permission.resolved": {
+    permission: PermissionRequest;
+  };
+  "node.alert": {
+    alert: NodeAlert;
+  };
+  "node.telemetry": {
+    telemetry: NodeTelemetry;
+  };
+  "fs.changed": {
+    worktreeId: string;
+    paths: string[];
+    timestamp: string;
+  };
+}
+
+export type PushEventName = keyof PushEventMap;
+export type PushEventPayload<E extends PushEventName> = PushEventMap[E];
+
+// ============================================================================
+// 6. Runtime Method Name Constants & Type Guards
+// ============================================================================
+
+export const RpcMethods = {
+  SyncHello: "sync.hello",
+  SyncReplay: "sync.replay",
+  NodeInfo: "node.info",
+  NodeTelemetry: "node.telemetry",
+  SshListTargets: "ssh.listTargets",
+  SshUpsertTarget: "ssh.upsertTarget",
+  SshDeleteTarget: "ssh.deleteTarget",
+  SshConnect: "ssh.connect",
+  SshBootstrap: "ssh.bootstrap",
+  SshRemoteAction: "ssh.remoteAction",
+  PortForward: "port.forward",
+  PortList: "port.list",
+  PortClose: "port.close",
+  RepoList: "repo.list",
+  RepoAdd: "repo.add",
+  RepoRemove: "repo.remove",
+  WorktreeCreate: "worktree.create",
+  WorktreeList: "worktree.list",
+  WorktreeRemove: "worktree.remove",
+  GitStatus: "git.status",
+  GitDiff: "git.diff",
+  GitStage: "git.stage",
+  GitCommit: "git.commit",
+  GitDraftCommit: "git.draftCommit",
+  GitPush: "git.push",
+  FsListDir: "fs.listDir",
+  FsReadFile: "fs.readFile",
+  FsWriteFile: "fs.writeFile",
+  CheckpointList: "checkpoint.list",
+  CheckpointDiff: "checkpoint.diff",
+  CheckpointRollback: "checkpoint.rollback",
+  PtyCreate: "pty.create",
+  PtyList: "pty.list",
+  PtyAttach: "pty.attach",
+  PtyDetach: "pty.detach",
+  PtyInput: "pty.input",
+  PtyResize: "pty.resize",
+  PtyKill: "pty.kill",
+  ThreadCreate: "thread.create",
+  ThreadList: "thread.list",
+  ThreadGet: "thread.get",
+  ThreadEvents: "thread.events",
+  ThreadPrompt: "thread.prompt",
+  ThreadCancel: "thread.cancel",
+  ThreadSetViewMode: "thread.setViewMode",
+  ThreadSetPolicy: "thread.setPolicy",
+  ThreadHandoff: "thread.handoff",
+  ReviewSendInlineComment: "review.sendInlineComment",
+  PermissionList: "permission.list",
+  PermissionResolve: "permission.resolve",
+} as const satisfies Record<string, RpcMethodName>;
+
+export const PushEvents = {
+  PtyOutput: "pty.output",
+  PtyExit: "pty.exit",
+  ThreadEvent: "thread.event",
+  PermissionRequested: "permission.requested",
+  PermissionResolved: "permission.resolved",
+  NodeAlert: "node.alert",
+  NodeTelemetry: "node.telemetry",
+  FsChanged: "fs.changed",
+} as const satisfies Record<string, PushEventName>;
+
+export function isJsonRpcResponse(
+  msg: unknown,
+): msg is JsonRpcResponse {
+  if (typeof msg !== "object" || msg === null) return false;
+  const record = msg as Record<string, unknown>;
+  return (
+    record.jsonrpc === "2.0" &&
+    "id" in record &&
+    ("result" in record || "error" in record)
+  );
+}
+
+export function isJsonRpcNotification(
+  msg: unknown,
+): msg is JsonRpcNotification {
+  if (typeof msg !== "object" || msg === null) return false;
+  const record = msg as Record<string, unknown>;
+  return (
+    record.jsonrpc === "2.0" &&
+    typeof record.method === "string" &&
+    !("id" in record)
+  );
+}

@@ -1,0 +1,15 @@
+{
+  "name": "prism-rover",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PrismRover (prover) — Five-platform remote development & multi-Coding Agent orchestration workbench",
+  "workspaces": [
+    "packages/*",
+    "apps/web"
+  ],
+  "scripts": {
+    "protocol:check": "npm --workspace=@prism-rover/protocol run typecheck",
+    "daemon:test": "cd apps/daemon && go test -v -race ./...",
+    "daemon:build": "cd apps/daemon && CGO_ENABLED=0 go build -o ../../bin/prover ./cmd/prover && CGO_ENABLED=0 go build -o ../../bin/proverd ./cmd/proverd"
+  }
+}
