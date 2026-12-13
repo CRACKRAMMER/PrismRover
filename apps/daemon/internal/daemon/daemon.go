@@ -10,12 +10,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/prism-rover/prover/apps/daemon/internal/agent"
 	"github.com/prism-rover/prover/apps/daemon/internal/config"
+	"github.com/prism-rover/prover/apps/daemon/internal/git"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"github.com/prism-rover/prover/apps/daemon/internal/pty"
+	"github.com/prism-rover/prover/apps/daemon/internal/ssh"
 	"github.com/prism-rover/prover/apps/daemon/internal/store"
 	"github.com/prism-rover/prover/apps/daemon/internal/transport"
 )
@@ -58,7 +62,8 @@ type RuntimeInfo struct {
 }
 
 // App represents a running PrismRover daemon orchestrating SQLite persistence,
-// EventBus fan-out, persistent PTY sessions, local HTTP/WS serving, and optional tsnet TLS.
+// EventBus fan-out, persistent PTY sessions, SSH/Git/Agent engines, local HTTP/WS
+// serving, and optional tsnet TLS.
 type App struct {
 	cfg             *config.Config
 	store           *store.Store
@@ -66,6 +71,9 @@ type App struct {
 	storeClosed     bool
 	bus             *transport.EventBus
 	ptyMgr          *pty.Manager
+	sshMgr          *ssh.Manager
+	gitMgr          *git.Manager
+	agentMgr        *agent.Manager
 	server          *transport.Server
 	localHTTP       *http.Server
 	tsHTTP          *http.Server
@@ -202,9 +210,47 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	})
 	app.ptyMgr = ptyMgr
 
+	gitMgr := git.NewManager(st, cfg, bus)
+	gitMgr.SetLogger(app.logf)
+	app.gitMgr = gitMgr
+
+	sshMgr := ssh.NewManager(ssh.Options{
+		Store:        st,
+		DataDir:      cfg.DataDir,
+		LocalVersion: Version,
+		HostKeyMode:  ssh.HostKeyTOFU,
+		Authorize: func(r *http.Request) bool {
+			return transport.AuthorizeToken(cfg, r)
+		},
+		Logf: app.logf,
+	})
+	app.sshMgr = sshMgr
+
+	agentMgr, err := agent.NewManager(agent.Options{
+		NodeID:      cfg.NodeID,
+		Store:       st,
+		Bus:         bus,
+		PTY:         ptyMgr,
+		Worktrees:   &gitWorktreeResolver{gitMgr: gitMgr},
+		Checkpoints: gitMgr,
+		RuntimeDir:  filepath.Join(cfg.DataDir, "agent-runtime"),
+		OnLog:       app.logf,
+	})
+	if err != nil {
+		appCancel()
+		gitMgr.Stop()
+		_ = sshMgr.Close()
+		ptyMgr.CloseAll()
+		return nil, fmt.Errorf("init agent manager: %w", err)
+	}
+	app.agentMgr = agentMgr
+
 	localLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		appCancel()
+		_ = agentMgr.Close()
+		gitMgr.Stop()
+		_ = sshMgr.Close()
 		ptyMgr.CloseAll()
 		return nil, fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
@@ -218,6 +264,7 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	actualAddr := localLn.Addr().String()
 	cfg.ListenAddr = actualAddr
 	localHTTPURL, localWSURL := localEndpointURLs(actualAddr)
+	agentMgr.SetHookBaseURL(localHTTPURL + "/internal/agent/hook")
 
 	startedAt := time.Now().UTC()
 	srv := transport.NewServer(transport.ServerConfig{
@@ -225,6 +272,9 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		Store:     st,
 		PTY:       ptyMgr,
 		Bus:       bus,
+		SSH:       sshMgr,
+		Git:       gitMgr,
+		Agent:     agentMgr,
 		Version:   Version,
 		Commit:    Commit,
 		WebUIDir:  opts.WebUIDir,
@@ -259,6 +309,9 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		})
 		if err != nil {
 			appCancel()
+			_ = agentMgr.Close()
+			gitMgr.Stop()
+			_ = sshMgr.Close()
 			ptyMgr.CloseAll()
 			return nil, fmt.Errorf("start tailscale tsnet: %w", err)
 		}
@@ -305,6 +358,9 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		if tsNode != nil {
 			_ = tsNode.Close()
 		}
+		_ = agentMgr.Close()
+		gitMgr.Stop()
+		_ = sshMgr.Close()
 		ptyMgr.CloseAll()
 		return nil, fmt.Errorf("write runtime info: %w", err)
 	}
@@ -424,6 +480,19 @@ func (a *App) Shutdown(ctx context.Context) error {
 			<-a.doneCh
 		}
 
+		if a.agentMgr != nil {
+			if err := a.agentMgr.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close agent manager: %w", err))
+			}
+		}
+		if a.gitMgr != nil {
+			a.gitMgr.Stop()
+		}
+		if a.sshMgr != nil {
+			if err := a.sshMgr.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close ssh manager: %w", err))
+			}
+		}
 		if a.ptyMgr != nil {
 			a.ptyMgr.CloseAll()
 		}
@@ -480,6 +549,49 @@ func (a *App) logf(format string, args ...any) {
 	if a.onLog != nil {
 		a.onLog(format, args...)
 	}
+}
+
+type gitWorktreeResolver struct {
+	gitMgr *git.Manager
+}
+
+func (r *gitWorktreeResolver) ResolveWorktree(ctx context.Context, worktreeID string) (agent.WorktreeInfo, error) {
+	wt, err := r.gitMgr.GetWorktree(ctx, worktreeID)
+	if err != nil {
+		return agent.WorktreeInfo{}, err
+	}
+	info := agent.WorktreeInfo{
+		Worktree:  wt,
+		Additions: wt.Additions,
+		Deletions: wt.Deletions,
+	}
+	if repo, err := r.gitMgr.GetRepository(ctx, wt.RepoID); err == nil {
+		info.RepoPath = repo.Path
+		info.ProjectConfig = repo.Config
+	}
+	if info.ProjectConfig == nil && wt.Path != "" {
+		if pc, err := config.LoadProjectConfig(wt.Path); err == nil && pc != nil {
+			info.ProjectConfig = pc
+		}
+	}
+	if st, err := r.gitMgr.Status(ctx, worktreeID); err == nil {
+		var adds, dels int
+		changed := make([]string, 0, len(st.Files))
+		for _, f := range st.Files {
+			adds += f.Additions
+			dels += f.Deletions
+			changed = append(changed, f.Path)
+		}
+		info.Additions = adds
+		info.Deletions = dels
+		if st.Clean {
+			info.DiffSummary = fmt.Sprintf("branch %s (clean)", st.Branch)
+		} else {
+			info.DiffSummary = fmt.Sprintf("branch %s (%d files changed, +%d/-%d: %s)",
+				st.Branch, len(st.Files), adds, dels, strings.Join(changed, ", "))
+		}
+	}
+	return info, nil
 }
 
 func localEndpointURLs(listenAddr string) (httpURL, wsURL string) {

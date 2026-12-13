@@ -1,0 +1,440 @@
+package protocol
+
+// ============================================================================
+// Milestone 2: SSH & Port Forwarding RPC Params / Results
+// ============================================================================
+
+type SSHConnectParams struct {
+	TargetID      string `json:"targetId"`
+	Passphrase    string `json:"passphrase,omitempty"`
+	AutoBootstrap *bool  `json:"autoBootstrap,omitempty"`
+}
+
+type SSHConnectResult struct {
+	Target    SSHTargetConfig `json:"target"`
+	Connected bool            `json:"connected"`
+	RemoteURL string          `json:"remoteUrl,omitempty"`
+	RTTMs     int64           `json:"rttMs"`
+}
+
+type SSHBootstrapParams struct {
+	TargetID     string `json:"targetId"`
+	ForceUpgrade bool   `json:"forceUpgrade,omitempty"`
+}
+
+type SSHBootstrapResult struct {
+	TargetID      string   `json:"targetId"`
+	RemoteOS      string   `json:"remoteOs"`
+	RemoteArch    string   `json:"remoteArch"`
+	RemoteBinPath string   `json:"remoteBinPath"`
+	Version       string   `json:"version"`
+	Started       bool     `json:"started"`
+	Logs          []string `json:"logs"`
+}
+
+type SSHRemoteActionParams struct {
+	TargetID string `json:"targetId"`
+	Action   string `json:"action"` // status | upgrade | stop | clean
+}
+
+type SSHRemoteActionResult struct {
+	TargetID string `json:"targetId"`
+	Action   string `json:"action"` // status | upgrade | stop | clean
+	OK       bool   `json:"ok"`
+	Version  string `json:"version,omitempty"`
+	Running  *bool  `json:"running,omitempty"`
+	Output   string `json:"output"`
+}
+
+type PortForwardParams struct {
+	TargetID   string `json:"targetId,omitempty"`
+	WorktreeID string `json:"worktreeId,omitempty"`
+	RemoteHost string `json:"remoteHost,omitempty"`
+	RemotePort int    `json:"remotePort"`
+	LocalPort  int    `json:"localPort,omitempty"`
+	Label      string `json:"label,omitempty"`
+}
+
+type PortForwardResult struct {
+	Forward PortForward `json:"forward"`
+}
+
+type PortListParams struct {
+	WorktreeID string `json:"worktreeId,omitempty"`
+	TargetID   string `json:"targetId,omitempty"`
+}
+
+type PortListResult struct {
+	Forwards []PortForward `json:"forwards"`
+}
+
+type PortCloseParams struct {
+	ID string `json:"id"`
+}
+
+type PortCloseResult struct {
+	Closed bool `json:"closed"`
+}
+
+// ============================================================================
+// Milestone 2: Worktree, Git Review, Filesystem & Checkpoints
+// ============================================================================
+
+type WorktreeCreateParams struct {
+	RepoID           string `json:"repoId"`
+	Branch           string `json:"branch"`
+	BaseBranch       string `json:"baseBranch,omitempty"`
+	Name             string `json:"name,omitempty"`
+	TargetID         string `json:"targetId,omitempty"`
+	RunSetupCommands *bool  `json:"runSetupCommands,omitempty"`
+}
+
+type WorktreeCreateResult struct {
+	Worktree  Worktree `json:"worktree"`
+	SetupLogs []string `json:"setupLogs,omitempty"`
+}
+
+type WorktreeRemoveParams struct {
+	WorktreeID   string `json:"worktreeId"`
+	Force        bool   `json:"force,omitempty"`
+	DeleteBranch bool   `json:"deleteBranch,omitempty"`
+}
+
+type WorktreeRemoveResult struct {
+	Removed bool `json:"removed"`
+}
+
+type GitFileStatus struct {
+	Path           string `json:"path"`
+	OldPath        string `json:"oldPath,omitempty"`
+	IndexStatus    string `json:"indexStatus"`
+	WorktreeStatus string `json:"worktreeStatus"`
+	Staged         bool   `json:"staged"`
+	Additions      int    `json:"additions"`
+	Deletions      int    `json:"deletions"`
+	Binary         bool   `json:"binary,omitempty"`
+}
+
+type GitStatusParams struct {
+	WorktreeID string `json:"worktreeId"`
+}
+
+type GitStatusResult struct {
+	WorktreeID string          `json:"worktreeId"`
+	Branch     string          `json:"branch"`
+	HeadSHA    string          `json:"headSha"`
+	Upstream   string          `json:"upstream,omitempty"`
+	Ahead      int             `json:"ahead"`
+	Behind     int             `json:"behind"`
+	Clean      bool            `json:"clean"`
+	Files      []GitFileStatus `json:"files"`
+}
+
+type GitDiffLine struct {
+	Type    string `json:"type"` // context | add | del | hunk
+	OldLine int    `json:"oldLine,omitempty"`
+	NewLine int    `json:"newLine,omitempty"`
+	Content string `json:"content"`
+}
+
+type GitDiffHunk struct {
+	Header   string        `json:"header"`
+	OldStart int           `json:"oldStart"`
+	OldCount int           `json:"oldCount"`
+	NewStart int           `json:"newStart"`
+	NewCount int           `json:"newCount"`
+	Lines    []GitDiffLine `json:"lines"`
+}
+
+type GitFileDiff struct {
+	Path      string        `json:"path"`
+	OldPath   string        `json:"oldPath,omitempty"`
+	Status    string        `json:"status"` // modified | added | deleted | renamed | binary
+	Additions int           `json:"additions"`
+	Deletions int           `json:"deletions"`
+	Language  string        `json:"language,omitempty"`
+	Hunks     []GitDiffHunk `json:"hunks"`
+	RawPatch  string        `json:"rawPatch,omitempty"`
+}
+
+type GitDiffParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Staged     bool   `json:"staged,omitempty"`
+	Path       string `json:"path,omitempty"`
+	BaseRef    string `json:"baseRef,omitempty"`
+}
+
+type GitDiffResult struct {
+	WorktreeID     string        `json:"worktreeId"`
+	BaseRef        string        `json:"baseRef,omitempty"`
+	Staged         bool          `json:"staged"`
+	Files          []GitFileDiff `json:"files"`
+	TotalAdditions int           `json:"totalAdditions"`
+	TotalDeletions int           `json:"totalDeletions"`
+}
+
+type GitStageParams struct {
+	WorktreeID string   `json:"worktreeId"`
+	Paths      []string `json:"paths,omitempty"`
+	Unstage    bool     `json:"unstage,omitempty"`
+	All        bool     `json:"all,omitempty"`
+	Patch      string   `json:"patch,omitempty"`
+}
+
+type GitCommitParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Message    string `json:"message"`
+	Amend      bool   `json:"amend,omitempty"`
+}
+
+type GitCommitResult struct {
+	CommitSHA string `json:"commitSha"`
+	Summary   string `json:"summary"`
+}
+
+type GitDraftCommitParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Provider   string `json:"provider,omitempty"`
+}
+
+type GitDraftCommitResult struct {
+	Subject string `json:"subject"`
+	Body    string `json:"body"`
+}
+
+type GitPushParams struct {
+	WorktreeID  string `json:"worktreeId"`
+	Remote      string `json:"remote,omitempty"`
+	Branch      string `json:"branch,omitempty"`
+	SetUpstream bool   `json:"setUpstream,omitempty"`
+}
+
+type GitPushResult struct {
+	Pushed bool   `json:"pushed"`
+	Output string `json:"output"`
+}
+
+type FileEntry struct {
+	Path    string `json:"path"`
+	Name    string `json:"name"`
+	IsDir   bool   `json:"isDir"`
+	Size    int64  `json:"size"`
+	ModTime string `json:"modTime"`
+}
+
+type FSListDirParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Path       string `json:"path,omitempty"`
+}
+
+type FSListDirResult struct {
+	Entries []FileEntry `json:"entries"`
+}
+
+type FSReadFileParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Path       string `json:"path"`
+}
+
+type FSReadFileResult struct {
+	Path     string `json:"path"`
+	Content  string `json:"content"`
+	Encoding string `json:"encoding"` // utf-8 | base64
+	Size     int64  `json:"size"`
+}
+
+type FSWriteFileParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	Encoding   string `json:"encoding,omitempty"` // utf-8 | base64
+}
+
+type FSWriteFileResult struct {
+	Path         string `json:"path"`
+	BytesWritten int    `json:"bytesWritten"`
+}
+
+type CheckpointListParams struct {
+	ThreadID string `json:"threadId"`
+}
+
+type CheckpointListResult struct {
+	Checkpoints []Checkpoint `json:"checkpoints"`
+}
+
+type CheckpointDiffParams struct {
+	CheckpointID string `json:"checkpointId"`
+}
+
+type CheckpointRollbackParams struct {
+	ThreadID             string `json:"threadId"`
+	CheckpointID         string `json:"checkpointId"`
+	TruncateConversation bool   `json:"truncateConversation,omitempty"`
+}
+
+type CheckpointRollbackResult struct {
+	RolledBack   bool       `json:"rolledBack"`
+	Checkpoint   Checkpoint `json:"checkpoint"`
+	RestoredTurn int        `json:"restoredTurn"`
+}
+
+type FSChangedNotification struct {
+	WorktreeID string   `json:"worktreeId"`
+	Paths      []string `json:"paths"`
+	Timestamp  string   `json:"timestamp"`
+}
+
+// ============================================================================
+// Milestone 2: Multi-Agent Threads, Inline Review & Permissions
+// ============================================================================
+
+type ContextAttachment struct {
+	Type      string `json:"type"` // file | terminal | diff_comment | mcp
+	Label     string `json:"label"`
+	Path      string `json:"path,omitempty"`
+	LineStart int    `json:"lineStart,omitempty"`
+	LineEnd   int    `json:"lineEnd,omitempty"`
+	Snippet   string `json:"snippet,omitempty"`
+	Content   string `json:"content,omitempty"`
+}
+
+type InlineDiffComment struct {
+	ID          string `json:"id"`
+	ThreadID    string `json:"threadId"`
+	WorktreeID  string `json:"worktreeId"`
+	FilePath    string `json:"filePath"`
+	Side        string `json:"side"` // old | new
+	LineStart   int    `json:"lineStart"`
+	LineEnd     int    `json:"lineEnd"`
+	CodeSnippet string `json:"codeSnippet"`
+	Comment     string `json:"comment"`
+	CreatedAt   string `json:"createdAt"`
+}
+
+type PlanStep struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"` // pending | in_progress | done | skipped
+}
+
+type ThreadCreateParams struct {
+	WorktreeID string `json:"worktreeId"`
+	Title      string `json:"title,omitempty"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model,omitempty"`
+	Policy     string `json:"policy,omitempty"`
+	ViewMode   string `json:"viewMode,omitempty"`
+}
+
+type ThreadCreateResult struct {
+	Thread Thread `json:"thread"`
+}
+
+type ThreadGetParams struct {
+	ThreadID string `json:"threadId"`
+}
+
+type ThreadGetResult struct {
+	Thread             Thread              `json:"thread"`
+	Events             []ThreadEvent       `json:"events"`
+	Checkpoints        []Checkpoint        `json:"checkpoints"`
+	PendingPermissions []PermissionRequest `json:"pendingPermissions"`
+}
+
+type ThreadPromptParams struct {
+	ThreadID    string              `json:"threadId"`
+	Text        string              `json:"text"`
+	Mode        string              `json:"mode,omitempty"` // plan | execute
+	Attachments []ContextAttachment `json:"attachments,omitempty"`
+}
+
+type ThreadPromptResult struct {
+	Turn     int  `json:"turn"`
+	Accepted bool `json:"accepted"`
+}
+
+type ThreadCancelParams struct {
+	ThreadID string `json:"threadId"`
+}
+
+type ThreadCancelResult struct {
+	Cancelled bool `json:"cancelled"`
+}
+
+type ThreadSetViewModeParams struct {
+	ThreadID string `json:"threadId"`
+	ViewMode string `json:"viewMode"` // chat | raw_cli
+}
+
+type ThreadSetViewModeResult struct {
+	Thread       Thread `json:"thread"`
+	PTYSessionID string `json:"ptySessionId,omitempty"`
+}
+
+type ThreadSetPolicyParams struct {
+	ThreadID string `json:"threadId"`
+	Policy   string `json:"policy"` // supervised | auto_edit | full_access
+}
+
+type ThreadSetPolicyResult struct {
+	Thread Thread `json:"thread"`
+}
+
+type ThreadHandoffParams struct {
+	ThreadID     string `json:"threadId"`
+	ToProvider   string `json:"toProvider"`
+	ToModel      string `json:"toModel,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
+}
+
+type ThreadHandoffResult struct {
+	Thread         Thread `json:"thread"`
+	HandoffSummary string `json:"handoffSummary"`
+}
+
+type ReviewSendInlineCommentParams struct {
+	ThreadID    string `json:"threadId"`
+	WorktreeID  string `json:"worktreeId"`
+	FilePath    string `json:"filePath"`
+	Side        string `json:"side"` // old | new
+	LineStart   int    `json:"lineStart"`
+	LineEnd     int    `json:"lineEnd"`
+	CodeSnippet string `json:"codeSnippet"`
+	Comment     string `json:"comment"`
+}
+
+type ReviewSendInlineCommentResult struct {
+	InlineComment InlineDiffComment `json:"inlineComment"`
+	Turn          int               `json:"turn"`
+}
+
+type PermissionResolveParams struct {
+	PermissionID string `json:"permissionId"`
+	Decision     string `json:"decision"` // allow_once | allow_always | deny
+	Reason       string `json:"reason,omitempty"`
+}
+
+type PermissionResolveResult struct {
+	Permission PermissionRequest `json:"permission"`
+}
+
+// ============================================================================
+// Milestone 2: Push Notification Envelopes
+// ============================================================================
+
+type ThreadEventNotification struct {
+	Event ThreadEvent `json:"event"`
+}
+
+type PermissionNotification struct {
+	Permission PermissionRequest `json:"permission"`
+}
+
+type NodeAlertNotification struct {
+	Alert NodeAlert `json:"alert"`
+}
+
+type NodeTelemetryNotification struct {
+	Telemetry NodeTelemetry `json:"telemetry"`
+}

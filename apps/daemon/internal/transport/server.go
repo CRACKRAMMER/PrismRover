@@ -19,9 +19,12 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/prism-rover/prover/apps/daemon/internal/agent"
 	"github.com/prism-rover/prover/apps/daemon/internal/config"
+	"github.com/prism-rover/prover/apps/daemon/internal/git"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"github.com/prism-rover/prover/apps/daemon/internal/pty"
+	"github.com/prism-rover/prover/apps/daemon/internal/ssh"
 	"github.com/prism-rover/prover/apps/daemon/internal/store"
 	"github.com/prism-rover/prover/apps/daemon/internal/webui"
 )
@@ -32,6 +35,9 @@ type ServerConfig struct {
 	Store     *store.Store
 	PTY       *pty.Manager
 	Bus       *EventBus
+	SSH       *ssh.Manager
+	Git       *git.Manager
+	Agent     *agent.Manager
 	Version   string
 	Commit    string
 	WebUIDir  string
@@ -46,6 +52,9 @@ type Server struct {
 	store     *store.Store
 	ptyMgr    *pty.Manager
 	bus       *EventBus
+	sshMgr    *ssh.Manager
+	gitMgr    *git.Manager
+	agentMgr  *agent.Manager
 	router    *Router
 	mux       *http.ServeMux
 	version   string
@@ -188,6 +197,9 @@ func NewServer(sc ServerConfig) *Server {
 		store:     sc.Store,
 		ptyMgr:    sc.PTY,
 		bus:       sc.Bus,
+		sshMgr:    sc.SSH,
+		gitMgr:    sc.Git,
+		agentMgr:  sc.Agent,
 		router:    NewRouter(),
 		mux:       http.NewServeMux(),
 		version:   sc.Version,
@@ -199,9 +211,17 @@ func NewServer(sc ServerConfig) *Server {
 	}
 
 	s.registerCoreMethods()
+	s.registerMilestone2Methods()
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/api/info", s.handleAPIInfo)
 	s.mux.HandleFunc("/ws", s.handleWS)
+	if s.sshMgr != nil {
+		s.mux.Handle(ssh.ProxyPathPrefix, s.sshMgr.ProxyHandler())
+		s.mux.Handle(ssh.PreviewPathPrefix, s.sshMgr.PreviewHandler())
+	}
+	if s.agentMgr != nil {
+		s.mux.Handle("/internal/agent/hook", s.agentMgr.HookHandler())
+	}
 	s.mux.Handle("/", webui.Handler(sc.WebUIDir))
 	return s
 }
@@ -219,6 +239,29 @@ func (s *Server) SetTsnetURL(u string) {
 // RegisterMethod allows higher-level subsystems (SSH, Git, Agent) to bind JSON-RPC methods.
 func (s *Server) RegisterMethod(method string, fn HandlerFunc) {
 	s.router.Register(method, fn)
+}
+
+// HandleHTTP mounts an additional HTTP handler pattern on the server's mux.
+func (s *Server) HandleHTTP(pattern string, handler http.Handler) {
+	s.mux.Handle(pattern, handler)
+}
+
+// AuthorizeToken validates Bearer header or ?token= query authentication against cfg.
+func AuthorizeToken(cfg *config.Config, r *http.Request) bool {
+	if cfg == nil || cfg.AuthDisabled || cfg.AuthToken == "" {
+		return true
+	}
+	candidate := ""
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		candidate = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if candidate == "" {
+		candidate = r.URL.Query().Get("token")
+	}
+	if candidate == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(cfg.AuthToken)) == 1
 }
 
 // ServeHTTP implements http.Handler.
@@ -315,20 +358,7 @@ func (s *Server) handleAPIInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) authorizeRequest(r *http.Request) bool {
-	if s.cfg.AuthDisabled || s.cfg.AuthToken == "" {
-		return true
-	}
-	candidate := ""
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		candidate = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-	}
-	if candidate == "" {
-		candidate = r.URL.Query().Get("token")
-	}
-	if candidate == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.cfg.AuthToken)) == 1
+	return AuthorizeToken(s.cfg, r)
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -834,6 +864,450 @@ func (s *Server) registerCoreMethods() {
 		}
 		return protocol.PermissionListResult{Permissions: perms}, nil
 	})
+}
+
+func (s *Server) registerMilestone2Methods() {
+	// --- SSH & Port Forwarding ---
+	if s.sshMgr != nil {
+		s.router.Register(protocol.MethodSSHListTargets, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p struct {
+				IncludeConfig *bool `json:"includeConfig"`
+			}
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			includeConfig := true
+			if p.IncludeConfig != nil {
+				includeConfig = *p.IncludeConfig
+			}
+			targets, err := s.sshMgr.ListTargets(ctx, includeConfig)
+			if err != nil {
+				return nil, err
+			}
+			if targets == nil {
+				targets = []protocol.SSHTargetConfig{}
+			}
+			return protocol.SSHListTargetsResult{Targets: targets}, nil
+		})
+
+		s.router.Register(protocol.MethodSSHDeleteTarget, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.SSHDeleteTargetParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			s.sshMgr.CloseForwardsForTarget(p.ID)
+			s.sshMgr.Disconnect(p.ID)
+			deleted, err := s.store.DeleteSSHTarget(ctx, p.ID)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.SSHDeleteTargetResult{Deleted: deleted}, nil
+		})
+
+		s.router.Register(protocol.MethodSSHConnect, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.SSHConnectParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.sshMgr.Connect(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodSSHBootstrap, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.SSHBootstrapParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.sshMgr.Bootstrap(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodSSHRemoteAction, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.SSHRemoteActionParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.sshMgr.RemoteAction(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodPortForward, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.PortForwardParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.sshMgr.ForwardPort(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodPortList, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.PortListParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			forwards := s.sshMgr.ListForwards(p.WorktreeID, p.TargetID)
+			if forwards == nil {
+				forwards = []protocol.PortForward{}
+			}
+			return protocol.PortListResult{Forwards: forwards}, nil
+		})
+
+		s.router.Register(protocol.MethodPortClose, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.PortCloseParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			if p.ID == "" {
+				return nil, protocol.NewRPCError(protocol.ErrCodeInvalidParams, "id is required")
+			}
+			return protocol.PortCloseResult{Closed: s.sshMgr.CloseForward(p.ID)}, nil
+		})
+	}
+
+	// --- Repository, Worktree, Git Review, Filesystem & Checkpoints ---
+	if s.gitMgr != nil {
+		s.router.Register(protocol.MethodRepoList, func(ctx context.Context, _ *ClientConn, _ json.RawMessage) (any, error) {
+			repos, err := s.gitMgr.ListRepositories(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if repos == nil {
+				repos = []protocol.Repository{}
+			}
+			return protocol.RepoListResult{Repositories: repos}, nil
+		})
+
+		s.router.Register(protocol.MethodRepoAdd, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.RepoAddParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			repo, err := s.gitMgr.AddRepository(ctx, p.Path, p.Name)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.RepoAddResult{Repository: repo}, nil
+		})
+
+		s.router.Register(protocol.MethodRepoRemove, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.RepoRemoveParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			if wts, err := s.store.ListWorktrees(ctx, p.ID); err == nil {
+				for _, wt := range wts {
+					s.gitMgr.UnwatchWorktree(wt.ID)
+				}
+			}
+			removed, err := s.store.DeleteRepository(ctx, p.ID)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.RepoRemoveResult{Removed: removed}, nil
+		})
+
+		s.router.Register(protocol.MethodWorktreeCreate, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.WorktreeCreateParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.gitMgr.CreateWorktree(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			_ = s.gitMgr.WatchWorktree(ctx, res.Worktree.ID)
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodWorktreeList, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.WorktreeListParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			wts, err := s.gitMgr.ListWorktrees(ctx, p.RepoID)
+			if err != nil {
+				return nil, err
+			}
+			if wts == nil {
+				wts = []protocol.Worktree{}
+			}
+			return protocol.WorktreeListResult{Worktrees: wts}, nil
+		})
+
+		s.router.Register(protocol.MethodWorktreeRemove, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.WorktreeRemoveParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			removed, err := s.gitMgr.RemoveWorktree(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.WorktreeRemoveResult{Removed: removed}, nil
+		})
+
+		s.router.Register(protocol.MethodGitStatus, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.GitStatusParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.Status(ctx, p.WorktreeID)
+		})
+
+		s.router.Register(protocol.MethodGitDiff, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.GitDiffParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.Diff(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodGitStage, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.GitStageParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.Stage(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodGitCommit, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.GitCommitParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.Commit(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodGitDraftCommit, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.GitDraftCommitParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.DraftCommit(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodGitPush, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.GitPushParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.Push(ctx, p)
+		})
+
+		s.router.Register(protocol.MethodFSListDir, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.FSListDirParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			entries, err := s.gitMgr.ListDir(ctx, p.WorktreeID, p.Path)
+			if err != nil {
+				return nil, err
+			}
+			if entries == nil {
+				entries = []protocol.FileEntry{}
+			}
+			return protocol.FSListDirResult{Entries: entries}, nil
+		})
+
+		s.router.Register(protocol.MethodFSReadFile, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.FSReadFileParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.ReadFile(ctx, p.WorktreeID, p.Path)
+		})
+
+		s.router.Register(protocol.MethodFSWriteFile, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.FSWriteFileParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.WriteFile(ctx, p.WorktreeID, p.Path, p.Content, p.Encoding)
+		})
+
+		s.router.Register(protocol.MethodCheckpointList, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.CheckpointListParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			cps, err := s.gitMgr.ListCheckpoints(ctx, p.ThreadID)
+			if err != nil {
+				return nil, err
+			}
+			if cps == nil {
+				cps = []protocol.Checkpoint{}
+			}
+			return protocol.CheckpointListResult{Checkpoints: cps}, nil
+		})
+
+		s.router.Register(protocol.MethodCheckpointDiff, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.CheckpointDiffParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.DiffCheckpoint(ctx, p.CheckpointID)
+		})
+
+		s.router.Register(protocol.MethodCheckpointRollback, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.CheckpointRollbackParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.RollbackCheckpoint(ctx, p)
+		})
+	}
+
+	// --- Multi-Agent Threads, Inline Review & Permissions ---
+	if s.agentMgr != nil {
+		s.router.Register(protocol.MethodThreadCreate, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadCreateParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			th, err := s.agentMgr.CreateThread(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.ThreadCreateResult{Thread: th}, nil
+		})
+
+		s.router.Register(protocol.MethodThreadList, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadListParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			threads, err := s.agentMgr.ListThreads(ctx, p.WorktreeID, p.RepoID)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			if threads == nil {
+				threads = []protocol.Thread{}
+			}
+			return protocol.ThreadListResult{Threads: threads}, nil
+		})
+
+		s.router.Register(protocol.MethodThreadGet, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadGetParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.GetThread(ctx, p.ThreadID)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodThreadEvents, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadEventsParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			events, err := s.agentMgr.ListThreadEvents(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			if events == nil {
+				events = []protocol.ThreadEvent{}
+			}
+			return protocol.ThreadEventsResult{Events: events}, nil
+		})
+
+		s.router.Register(protocol.MethodThreadPrompt, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadPromptParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.SendPrompt(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodThreadCancel, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadCancelParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			cancelled, err := s.agentMgr.CancelThread(ctx, p.ThreadID)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.ThreadCancelResult{Cancelled: cancelled}, nil
+		})
+
+		s.router.Register(protocol.MethodThreadSetViewMode, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadSetViewModeParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.SetViewMode(ctx, p.ThreadID, p.ViewMode)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodThreadSetPolicy, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadSetPolicyParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			th, err := s.agentMgr.SetPolicy(ctx, p.ThreadID, p.Policy)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.ThreadSetPolicyResult{Thread: th}, nil
+		})
+
+		s.router.Register(protocol.MethodThreadHandoff, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ThreadHandoffParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.Handoff(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodReviewSendInlineComment, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ReviewSendInlineCommentParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.SendInlineComment(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodPermissionList, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.PermissionListParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			perms, err := s.agentMgr.ListPermissions(ctx, p.ThreadID, p.Status)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			if perms == nil {
+				perms = []protocol.PermissionRequest{}
+			}
+			return protocol.PermissionListResult{Permissions: perms}, nil
+		})
+
+		s.router.Register(protocol.MethodPermissionResolve, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.PermissionResolveParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			perm, err := s.agentMgr.ResolvePermission(ctx, p.PermissionID, p.Decision, p.Reason)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.PermissionResolveResult{Permission: perm}, nil
+		})
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
