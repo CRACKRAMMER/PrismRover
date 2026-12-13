@@ -51,6 +51,7 @@ type CheckpointCreator interface {
 // Options configures an agent Manager.
 type Options struct {
 	NodeID      string
+	DataDir     string
 	Store       *store.Store
 	Bus         EventPublisher
 	PTY         *pty.Manager
@@ -63,13 +64,15 @@ type Options struct {
 	OnLog     func(format string, args ...any)
 }
 
-// Manager orchestrates multi-coding-agent threads (ACP and CLI PTY), the 3-tier
-// permission interceptor, local permission hooks, handoffs, inline diff review
-// turns, and asynchronous post-turn checkpoints.
+// Manager orchestrates multi-coding-agent threads (v1: claude_code, codex, api,
+// plus extensible AgentAdapter/ACP registry), named API profiles, the 3-tier
+// permission interceptor, local permission hooks, handoffs, batch inline diff
+// review turns, and asynchronous post-turn checkpoints.
 type Manager struct {
 	opts        Options
 	runtimeDir  string
 	ownsTempDir bool
+	profiles    *ProfileStore
 
 	mu          sync.Mutex
 	hookBaseURL string
@@ -151,10 +154,19 @@ func NewManager(opts Options) (*Manager, error) {
 		}
 	}
 
+	profiles, err := NewProfileStore(opts.DataDir)
+	if err != nil {
+		if ownsTempDir {
+			_ = os.RemoveAll(runtimeDir)
+		}
+		return nil, fmt.Errorf("init api profile store: %w", err)
+	}
+
 	m := &Manager{
 		opts:        opts,
 		runtimeDir:  runtimeDir,
 		ownsTempDir: ownsTempDir,
+		profiles:    profiles,
 		hookBaseURL: opts.HookBaseURL,
 		providers:   providers,
 		threads:     make(map[string]*threadState),
@@ -247,15 +259,30 @@ func (m *Manager) CreateThread(ctx context.Context, params protocol.ThreadCreate
 	}
 
 	providerName := strings.TrimSpace(params.Provider)
-	if providerName == "" && wtInfo.ProjectConfig != nil && wtInfo.ProjectConfig.Agent != nil {
-		providerName = strings.TrimSpace(wtInfo.ProjectConfig.Agent.DefaultProvider)
+	if providerName == "" && wtInfo.ProjectConfig != nil {
+		if wtInfo.ProjectConfig.Worktree != nil && strings.TrimSpace(wtInfo.ProjectConfig.Worktree.DefaultAgent) != "" {
+			providerName = strings.TrimSpace(wtInfo.ProjectConfig.Worktree.DefaultAgent)
+		} else if wtInfo.ProjectConfig.Agent != nil {
+			providerName = strings.TrimSpace(wtInfo.ProjectConfig.Agent.DefaultProvider)
+		}
 	}
 	if providerName == "" {
-		providerName = "claude"
+		providerName = "claude_code"
 	}
 	prov, ok := m.provider(providerName)
 	if !ok {
 		return protocol.Thread{}, invalidf("unknown provider %q", providerName)
+	}
+	profileID := strings.TrimSpace(params.ProfileID)
+	modelName := strings.TrimSpace(params.Model)
+	if profileID != "" {
+		prof, found := m.profiles.getRaw(profileID)
+		if !found {
+			return protocol.Thread{}, protocol.NewRPCError(protocol.ErrCodeNotFound, "api profile not found: "+profileID)
+		}
+		if modelName == "" {
+			modelName = prof.Model
+		}
 	}
 
 	policy := strings.TrimSpace(params.Policy)
@@ -296,7 +323,8 @@ func (m *Manager) CreateThread(ctx context.Context, params protocol.ThreadCreate
 		TargetID:   targetID,
 		Title:      title,
 		Provider:   providerName,
-		Model:      strings.TrimSpace(params.Model),
+		ProfileID:  profileID,
+		Model:      modelName,
 		Status:     "idle",
 		ViewMode:   viewMode,
 		Policy:     policy,
@@ -593,7 +621,11 @@ func (m *Manager) runTurn(ctx context.Context, ts *threadState, rt Runtime, turn
 			evPayload["suggestedProviders"] = qf.Suggested
 		}
 		m.emit(ts, turn, "error", evPayload)
-		m.setStatus(ts, "error", errMsg)
+		if isQuota {
+			m.setStatus(ts, "quota_exhausted", errMsg)
+		} else {
+			m.setStatus(ts, "error", errMsg)
+		}
 
 		if isQuota {
 			alertMsg := fmt.Sprintf("Provider %s hit quota/429 limit (%s). Suggested handoff: %s", curProvider, truncate(errMsg, 140), strings.Join(qf.Suggested, ", "))
@@ -855,10 +887,21 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	}
 
 	fromProvider := th.Provider
+	toProfileID := strings.TrimSpace(params.ToProfileID)
 	toModel := strings.TrimSpace(params.ToModel)
+	if toProfileID != "" {
+		prof, found := m.profiles.getRaw(toProfileID)
+		if !found {
+			return protocol.ThreadHandoffResult{}, protocol.NewRPCError(protocol.ErrCodeNotFound, "api profile not found: "+toProfileID)
+		}
+		if toModel == "" {
+			toModel = prof.Model
+		}
+	}
 
 	ts.mu.Lock()
 	ts.thread.Provider = toProvider
+	ts.thread.ProfileID = toProfileID
 	ts.thread.Model = toModel
 	ts.thread.PTYSessionID = ""
 	ts.thread.Status = "idle"
@@ -889,95 +932,130 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	}, nil
 }
 
-// SendInlineComment converts an inline diff review comment into a structured
-// diff_comment attachment and dispatches it as a prompt turn to the thread's agent.
-func (m *Manager) SendInlineComment(ctx context.Context, params protocol.ReviewSendInlineCommentParams) (protocol.ReviewSendInlineCommentResult, error) {
+// SendInlineComments converts a batch of inline diff review comments into
+// structured diff_comment attachments and dispatches them as one high-signal
+// prompt turn to the thread's agent (SPEC.md §5.1 & §7).
+func (m *Manager) SendInlineComments(ctx context.Context, params protocol.ReviewSendInlineCommentsParams) (protocol.ReviewSendInlineCommentsResult, error) {
 	if strings.TrimSpace(params.ThreadID) == "" {
-		return protocol.ReviewSendInlineCommentResult{}, invalidf("threadId is required")
+		return protocol.ReviewSendInlineCommentsResult{}, invalidf("threadId is required")
 	}
-	if strings.TrimSpace(params.FilePath) == "" {
-		return protocol.ReviewSendInlineCommentResult{}, invalidf("filePath is required")
-	}
-	if strings.TrimSpace(params.Comment) == "" {
-		return protocol.ReviewSendInlineCommentResult{}, invalidf("comment is required")
-	}
-	side := strings.TrimSpace(params.Side)
-	if side == "" {
-		side = "new"
-	}
-	if side != "old" && side != "new" {
-		return protocol.ReviewSendInlineCommentResult{}, invalidf("invalid side %q (want old | new)", side)
+	if len(params.Comments) == 0 {
+		return protocol.ReviewSendInlineCommentsResult{}, invalidf("at least one inline comment is required")
 	}
 
 	ts, err := m.state(params.ThreadID)
 	if err != nil {
-		return protocol.ReviewSendInlineCommentResult{}, err
+		return protocol.ReviewSendInlineCommentsResult{}, err
 	}
 	ts.mu.Lock()
 	wtID := firstNonEmpty(params.WorktreeID, ts.thread.WorktreeID)
 	ts.mu.Unlock()
 
-	lineStart := params.LineStart
-	if lineStart <= 0 {
-		lineStart = 1
-	}
-	lineEnd := params.LineEnd
-	if lineEnd < lineStart {
-		lineEnd = lineStart
-	}
-
-	ic := protocol.InlineDiffComment{
-		ID:          newID("cmt"),
-		ThreadID:    params.ThreadID,
-		WorktreeID:  wtID,
-		FilePath:    params.FilePath,
-		Side:        side,
-		LineStart:   lineStart,
-		LineEnd:     lineEnd,
-		CodeSnippet: params.CodeSnippet,
-		Comment:     params.Comment,
-		CreatedAt:   nowUTC(),
-	}
-
-	label := fmt.Sprintf("%s:%d", ic.FilePath, ic.LineStart)
-	if ic.LineEnd > ic.LineStart {
-		label = fmt.Sprintf("%s:%d-%d", ic.FilePath, ic.LineStart, ic.LineEnd)
-	}
-
-	att := protocol.ContextAttachment{
-		Type:      "diff_comment",
-		Label:     label,
-		Path:      ic.FilePath,
-		LineStart: ic.LineStart,
-		LineEnd:   ic.LineEnd,
-		Snippet:   ic.CodeSnippet,
-		Content:   ic.Comment,
-	}
-
+	comments := make([]protocol.InlineDiffComment, 0, len(params.Comments))
+	attachments := make([]protocol.ContextAttachment, 0, len(params.Comments))
 	var prompt strings.Builder
-	fmt.Fprintf(&prompt, "Inline review comment on %s (%s side, lines %d-%d):\n", ic.FilePath, ic.Side, ic.LineStart, ic.LineEnd)
-	if strings.TrimSpace(ic.CodeSnippet) != "" {
-		prompt.WriteString("```\n")
-		prompt.WriteString(strings.TrimRight(ic.CodeSnippet, "\n"))
-		prompt.WriteString("\n```\n")
+	fmt.Fprintf(&prompt, "Inline review comments (%d item(s)) to address:\n", len(params.Comments))
+
+	for i, c := range params.Comments {
+		if strings.TrimSpace(c.FilePath) == "" {
+			return protocol.ReviewSendInlineCommentsResult{}, invalidf("comments[%d].filePath is required", i)
+		}
+		if strings.TrimSpace(c.Comment) == "" {
+			return protocol.ReviewSendInlineCommentsResult{}, invalidf("comments[%d].comment is required", i)
+		}
+		side := strings.TrimSpace(c.Side)
+		if side == "" {
+			side = "new"
+		}
+		if side != "old" && side != "new" {
+			return protocol.ReviewSendInlineCommentsResult{}, invalidf("comments[%d].side invalid %q (want old | new)", i, side)
+		}
+		lineStart := c.LineStart
+		if lineStart <= 0 {
+			lineStart = 1
+		}
+		lineEnd := c.LineEnd
+		if lineEnd < lineStart {
+			lineEnd = lineStart
+		}
+
+		ic := protocol.InlineDiffComment{
+			ID:          newID("cmt"),
+			ThreadID:    params.ThreadID,
+			WorktreeID:  wtID,
+			FilePath:    c.FilePath,
+			Side:        side,
+			LineStart:   lineStart,
+			LineEnd:     lineEnd,
+			CodeSnippet: c.CodeSnippet,
+			Comment:     c.Comment,
+			CreatedAt:   nowUTC(),
+		}
+		comments = append(comments, ic)
+
+		label := fmt.Sprintf("%s:%d", ic.FilePath, ic.LineStart)
+		if ic.LineEnd > ic.LineStart {
+			label = fmt.Sprintf("%s:%d-%d", ic.FilePath, ic.LineStart, ic.LineEnd)
+		}
+		attachments = append(attachments, protocol.ContextAttachment{
+			Type:      "diff_comment",
+			Label:     label,
+			Path:      ic.FilePath,
+			LineStart: ic.LineStart,
+			LineEnd:   ic.LineEnd,
+			Snippet:   ic.CodeSnippet,
+			Content:   ic.Comment,
+		})
+
+		fmt.Fprintf(&prompt, "\n### [%d] %s (%s side, lines %d-%d)\n", i+1, ic.FilePath, ic.Side, ic.LineStart, ic.LineEnd)
+		if strings.TrimSpace(ic.CodeSnippet) != "" {
+			prompt.WriteString("```\n")
+			prompt.WriteString(strings.TrimRight(ic.CodeSnippet, "\n"))
+			prompt.WriteString("\n```\n")
+		}
+		prompt.WriteString("Review feedback: ")
+		prompt.WriteString(ic.Comment)
+		prompt.WriteByte('\n')
 	}
-	prompt.WriteString("Review feedback: ")
-	prompt.WriteString(ic.Comment)
 
 	res, err := m.SendPrompt(ctx, protocol.ThreadPromptParams{
 		ThreadID:    params.ThreadID,
-		Text:        prompt.String(),
+		Text:        strings.TrimSpace(prompt.String()),
 		Mode:        "execute",
-		Attachments: []protocol.ContextAttachment{att},
+		Attachments: attachments,
 	})
 	if err != nil {
-		return protocol.ReviewSendInlineCommentResult{}, err
+		return protocol.ReviewSendInlineCommentsResult{}, err
 	}
 
-	return protocol.ReviewSendInlineCommentResult{
-		InlineComment: ic,
-		Turn:          res.Turn,
+	return protocol.ReviewSendInlineCommentsResult{
+		InlineComments: comments,
+		Turn:           res.Turn,
 	}, nil
+}
+
+// ============================================================================
+// Named API Profiles (Host-Local 0600, Masked to Clients)
+// ============================================================================
+
+// ListProfiles returns all configured API profiles with API keys masked.
+func (m *Manager) ListProfiles() []protocol.APIProfile {
+	return m.profiles.List()
+}
+
+// UpsertProfile creates or updates a host-local named API profile.
+func (m *Manager) UpsertProfile(params protocol.ProviderUpsertProfileParams) (protocol.APIProfile, error) {
+	return m.profiles.Upsert(params)
+}
+
+// DeleteProfile deletes a host-local named API profile by ID.
+func (m *Manager) DeleteProfile(id string) (bool, error) {
+	return m.profiles.Delete(id)
+}
+
+// TestProfile tests connectivity and latency for a stored or ad-hoc API profile.
+func (m *Manager) TestProfile(ctx context.Context, params protocol.ProviderTestProfileParams) (protocol.ProviderTestProfileResult, error) {
+	return m.profiles.Test(ctx, params)
 }
 
 // Close denies pending permissions, cancels active turns, terminates all live
@@ -1157,6 +1235,38 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 		return nil, fmt.Errorf("create thread runtime dir: %w", err)
 	}
 
+	var apiProfile *storedAPIProfile
+	if prov.Protocol == ProtocolAPI {
+		if th.ProfileID != "" {
+			if p, found := m.profiles.getRaw(th.ProfileID); found {
+				pCopy := p
+				apiProfile = &pCopy
+			}
+		} else if len(prov.Env) == 0 {
+			if p, found := m.profiles.defaultProfileForAPI(); found {
+				pCopy := p
+				apiProfile = &pCopy
+			}
+		}
+	}
+
+	extraEnv := map[string]string{}
+	if wtInfo.ProjectConfig != nil && wtInfo.ProjectConfig.Worktree != nil {
+		for _, k := range wtInfo.ProjectConfig.Worktree.EnvPassthrough {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				if val, ok := os.LookupEnv(k); ok {
+					extraEnv[k] = val
+				}
+			}
+		}
+	}
+	if prov.Protocol == ProtocolCLI {
+		for k, v := range m.profiles.CLIPassthroughEnv(th.Provider, th.ProfileID) {
+			extraEnv[k] = v
+		}
+	}
+
 	spec := runtimeSpec{
 		ThreadID:   th.ID,
 		WorktreeID: th.WorktreeID,
@@ -1164,6 +1274,8 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 		Cwd:        cwd,
 		Model:      th.Model,
 		Policy:     th.Policy,
+		APIProfile: apiProfile,
+		ExtraEnv:   extraEnv,
 		MCPServers: mcpServers,
 		HookURL:    hookURL,
 		HookToken:  hookToken,

@@ -898,6 +898,56 @@ func sharedRelPaths(links []protocol.SharedDirectoryLink) []string {
 }
 
 // sharedExcludePathspecs returns git pathspecs excluding a worktree's shared links.
+func (m *Manager) sharedDirectoriesFor(ctx context.Context, wt protocol.Worktree) []string {
+	seen := make(map[string]struct{})
+	addDir := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		clean, err := cleanRelPath(raw)
+		if err != nil || clean == "." {
+			return
+		}
+		seen[filepath.ToSlash(clean)] = struct{}{}
+	}
+	for _, l := range wt.SharedLinks {
+		addDir(l.RelativePath)
+	}
+	if wt.Path != "" {
+		if pc, err := config.LoadProjectConfig(wt.Path); err == nil && pc != nil && pc.Worktree != nil {
+			for _, d := range pc.Worktree.SharedDirectories {
+				addDir(d)
+			}
+		}
+	}
+	if wt.RepoID != "" {
+		if repo, err := m.store.GetRepository(ctx, wt.RepoID); err == nil && repo.Path != "" && repo.Path != wt.Path {
+			if pc, err := config.LoadProjectConfig(repo.Path); err == nil && pc != nil && pc.Worktree != nil {
+				for _, d := range pc.Worktree.SharedDirectories {
+					addDir(d)
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for d := range seen {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isPathInDirs(dirs []string, rel string) bool {
+	rel = filepath.ToSlash(rel)
+	for _, d := range dirs {
+		if rel == d || strings.HasPrefix(rel, d+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func sharedExcludePathspecs(wt protocol.Worktree) []string {
 	var specs []string
 	for _, l := range wt.SharedLinks {

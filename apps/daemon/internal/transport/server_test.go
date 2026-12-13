@@ -72,28 +72,28 @@ func wsURLFor(ts *httptest.Server) string {
 	return "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
 }
 
-func TestEmbeddedWebUIAndHealthz(t *testing.T) {
+func TestRootStatusAndHealthz(t *testing.T) {
 	ts, _, _, _, _ := newTestServer(t)
 
-	// Embedded Web UI via embed.FS
+	// Root returns lightweight JSON service status (no embedded Web/PWA)
 	resp, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatalf("GET /: %v", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "PrismRover Daemon") {
-		t.Fatalf("expected embedded web UI HTML, got status=%d body=%q", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"service":"proverd"`) {
+		t.Fatalf("expected proverd service JSON, got status=%d body=%q", resp.StatusCode, string(body))
 	}
 
-	// SPA fallback route also serves index.html
+	// Unknown HTTP routes return 404
 	resp2, err := http.Get(ts.URL + "/nodes/local/threads/123")
 	if err != nil {
-		t.Fatalf("GET SPA route: %v", err)
+		t.Fatalf("GET unknown route: %v", err)
 	}
 	defer resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for SPA fallback, got %d", resp2.StatusCode)
+	if resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown route, got %d", resp2.StatusCode)
 	}
 
 	// /healthz returns JSON

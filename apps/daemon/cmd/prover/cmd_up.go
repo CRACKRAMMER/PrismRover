@@ -30,7 +30,6 @@ func newUpCmd() *cobra.Command {
 		tsEphemeral bool
 		configDir   string
 		dataDir     string
-		webDir      string
 		authToken   string
 		noAuth      bool
 		noQR        bool
@@ -73,7 +72,6 @@ func newUpCmd() *cobra.Command {
 				ConfigDir:      configDir,
 				DataDir:        dataDir,
 				ListenAddr:     listenAddr,
-				WebUIDir:       webDir,
 				AuthToken:      authToken,
 				AuthDisabled:   noAuth,
 				EnableTsnet:    enableTsnet,
@@ -136,7 +134,6 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&tsEphemeral, "ts-ephemeral", false, "Register as an ephemeral Tailscale node")
 	cmd.Flags().StringVar(&configDir, "config-dir", "", "Override global config directory")
 	cmd.Flags().StringVar(&dataDir, "data-dir", "", "Override persistent data directory (SQLite DB and daemon.json)")
-	cmd.Flags().StringVar(&webDir, "web-dir", "", "Serve Web UI static assets from disk instead of embedded bundle")
 	cmd.Flags().StringVar(&authToken, "token", "", "Override bearer authentication token")
 	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "Disable bearer token authentication")
 	cmd.Flags().BoolVar(&noQR, "no-qr", false, "Disable terminal QR code rendering")

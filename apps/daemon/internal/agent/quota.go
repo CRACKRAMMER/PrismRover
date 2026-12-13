@@ -90,10 +90,10 @@ func DetectQuotaExhausted(text string) (QuotaFailure, bool) {
 	return qf, true
 }
 
-// SuggestedHandoffProviders returns prioritized Tier-1 fallback providers
-// (Claude Code, Codex, Direct API, ACP) excluding the currently failing provider.
+// SuggestedHandoffProviders returns prioritized v1 fallback providers
+// (claude_code, codex, api) excluding the currently failing provider.
 func SuggestedHandoffProviders(current string) []string {
-	tier1 := []string{"claude", "codex", "api", "acp"}
+	tier1 := []string{"claude_code", "codex", "api"}
 	out := make([]string, 0, len(tier1))
 	for _, p := range tier1 {
 		if p != current {

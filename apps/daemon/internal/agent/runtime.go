@@ -49,6 +49,8 @@ type runtimeSpec struct {
 	Cwd        string
 	Model      string
 	Policy     string
+	APIProfile *storedAPIProfile
+	ExtraEnv   map[string]string
 	MCPServers map[string]protocol.MCPServerConfig
 	HookURL    string
 	HookToken  string

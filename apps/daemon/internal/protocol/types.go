@@ -68,12 +68,13 @@ type StoredEvent struct {
 // ============================================================================
 
 type NodeCapabilities struct {
-	Tsnet         bool `json:"tsnet"`
-	SSH           bool `json:"ssh"`
-	PTY           bool `json:"pty"`
-	GitWorktree   bool `json:"gitWorktree"`
-	ACP           bool `json:"acp"`
-	EmbeddedWebUI bool `json:"embeddedWebUi"`
+	Tsnet       bool `json:"tsnet"`
+	SSH         bool `json:"ssh"`
+	PTY         bool `json:"pty"`
+	GitWorktree bool `json:"gitWorktree"`
+	ACP         bool `json:"acp"`
+	P2P         bool `json:"p2p"`
+	APIProfiles bool `json:"apiProfiles"`
 }
 
 type NodeInfo struct {
@@ -236,6 +237,9 @@ type MCPServerConfig struct {
 type WorktreeProjectConfig struct {
 	SharedDirectories []string `json:"sharedDirectories,omitempty" yaml:"sharedDirectories,omitempty"`
 	SetupCommands     []string `json:"setupCommands,omitempty" yaml:"setupCommands,omitempty"`
+	EnvPassthrough    []string `json:"envPassthrough,omitempty" yaml:"envPassthrough,omitempty"`
+	Ports             []int    `json:"ports,omitempty" yaml:"ports,omitempty"`
+	DefaultAgent      string   `json:"defaultAgent,omitempty" yaml:"defaultAgent,omitempty"`
 	BaseDir           string   `json:"baseDir,omitempty" yaml:"baseDir,omitempty"`
 }
 
@@ -449,8 +453,9 @@ type Thread struct {
 	TargetID     string `json:"targetId"`
 	Title        string `json:"title"`
 	Provider     string `json:"provider"`
+	ProfileID    string `json:"profileId,omitempty"`
 	Model        string `json:"model"`
-	Status       string `json:"status"`   // working | blocked | idle | error
+	Status       string `json:"status"`   // working | blocked | idle | error | quota_exhausted
 	ViewMode     string `json:"viewMode"` // chat | raw_cli
 	Policy       string `json:"policy"`   // supervised | auto_edit | full_access
 	PTYSessionID string `json:"ptySessionId,omitempty"`

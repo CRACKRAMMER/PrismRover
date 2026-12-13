@@ -20,7 +20,7 @@ declare global {
   }
 }
 
-export type PlatformKind = "web" | "pwa" | "tauri";
+export type PlatformKind = "dev" | "tauri";
 
 export interface PlatformBridge {
   readonly kind: PlatformKind;
@@ -41,10 +41,9 @@ export interface PlatformBridge {
 const STORE_PREFIX = "prismrover.secure.";
 
 function detectKind(): PlatformKind {
-  if (typeof window === "undefined") return "web";
+  if (typeof window === "undefined") return "dev";
   if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") return "tauri";
-  if (window.matchMedia?.("(display-mode: standalone)").matches) return "pwa";
-  return "web";
+  return "dev";
 }
 
 const webClipboard = {
@@ -66,12 +65,7 @@ async function webNotify(title: string, body: string): Promise<boolean> {
   let perm = Notification.permission;
   if (perm === "default") perm = await Notification.requestPermission();
   if (perm !== "granted") return false;
-  const reg = await navigator.serviceWorker?.getRegistration?.();
-  if (reg) {
-    await reg.showNotification(title, { body, icon: "/icon.svg", badge: "/icon.svg", tag: "prismrover" });
-  } else {
-    new Notification(title, { body, icon: "/icon.svg", tag: "prismrover" });
-  }
+  new Notification(title, { body, icon: "/icon.svg", tag: "prismrover" });
   return true;
 }
 
@@ -155,13 +149,3 @@ function createWebBridge(kind: PlatformKind): PlatformBridge {
 const kind = detectKind();
 export const platform: PlatformBridge =
   kind === "tauri" && window.__TAURI_INTERNALS__ ? createTauriBridge(window.__TAURI_INTERNALS__.invoke) : createWebBridge(kind);
-
-/** Register the PWA service worker (web/PWA only; Tauri serves assets natively). */
-export function registerServiceWorker(): void {
-  if (platform.kind === "tauri" || !("serviceWorker" in navigator) || !import.meta.env.PROD) return;
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((err) => {
-      console.warn("[pwa] service worker registration failed", err);
-    });
-  });
-}

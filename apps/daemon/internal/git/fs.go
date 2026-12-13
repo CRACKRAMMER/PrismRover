@@ -148,9 +148,9 @@ func resolveWrite(wt protocol.Worktree, rel string) (full string, clean string, 
 	return full, clean, nil
 }
 
-// ListDir lists a worktree directory (dirs first, then files, by name). The .git
+// ListTree lists a worktree directory (dirs first, then files, by name). The .git
 // entry is hidden. Entry paths are worktree-relative with forward slashes.
-func (m *Manager) ListDir(ctx context.Context, worktreeID, relPath string) ([]protocol.FileEntry, error) {
+func (m *Manager) ListTree(ctx context.Context, worktreeID, relPath string) ([]protocol.FileEntry, error) {
 	wt, err := m.GetWorktree(ctx, worktreeID)
 	if err != nil {
 		return nil, err

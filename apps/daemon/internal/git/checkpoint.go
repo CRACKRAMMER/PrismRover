@@ -72,13 +72,32 @@ func (m *Manager) snapshotTree(ctx context.Context, wt protocol.Worktree) (strin
 			return "", "", gitRPCError("checkpoint read-tree --empty", err)
 		}
 	}
-	if _, err := m.runGit(ctx, wt.Path, runOpts{env: env, timeout: 5 * time.Minute}, "add", "-A", "--", "."); err != nil {
-		return "", "", gitRPCError("checkpoint add", err)
+	sharedDirs := m.sharedDirectoriesFor(ctx, wt)
+	// 1. Stage tracked modifications and deletions without crawling untracked dirs.
+	if head != "" {
+		if _, err := m.runGit(ctx, wt.Path, runOpts{env: env, timeout: 5 * time.Minute}, "add", "-u"); err != nil {
+			return "", "", gitRPCError("checkpoint add -u", err)
+		}
 	}
-	// Defensive: drop any shared link entries that slipped in (e.g. legacy links
-	// not yet excluded) so rollbacks never touch shared directories.
-	for _, l := range wt.SharedLinks {
-		_, _ = m.runGit(ctx, wt.Path, runOpts{env: env}, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ":(literal)"+l.RelativePath)
+	// 2. Discover untracked non-ignored files while pruning prover.yaml sharedDirectories
+	// before Git descends into them (safe whether ignored, unignored, symlink, or Windows Junction).
+	lsArgs := []string{"ls-files", "-z", "--others", "--exclude-standard"}
+	for _, d := range sharedDirs {
+		lsArgs = append(lsArgs, "-x", "/"+d, "-x", "/"+d+"/**")
+	}
+	untrackedOut, err := m.runGit(ctx, wt.Path, runOpts{env: env, timeout: 5 * time.Minute}, lsArgs...)
+	if err != nil {
+		return "", "", gitRPCError("checkpoint ls-files", err)
+	}
+	if len(untrackedOut) > 0 {
+		if _, err := m.runGit(ctx, wt.Path, runOpts{env: env, stdin: []byte(untrackedOut), timeout: 5 * time.Minute}, "update-index", "--add", "-z", "--stdin"); err != nil {
+			return "", "", gitRPCError("checkpoint update-index", err)
+		}
+	}
+	// 3. Defensive: drop any shared directory entries that may already exist in HEAD/index
+	// so neither symlinks nor Windows junctions/large dep trees enter checkpoint trees.
+	for _, d := range sharedDirs {
+		_, _ = m.runGit(ctx, wt.Path, runOpts{env: env}, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ":(literal)"+d)
 	}
 	tree, err := m.runGit(ctx, wt.Path, runOpts{env: env}, "write-tree")
 	if err != nil {
@@ -320,6 +339,7 @@ func (m *Manager) RollbackCheckpoint(ctx context.Context, p protocol.CheckpointR
 	if err != nil {
 		return res, gitRPCError("checkpoint diff-tree", err)
 	}
+	sharedDirs := m.sharedDirectoriesFor(ctx, wt)
 	var toDelete, toRestore []string
 	fields := strings.Split(out, "\x00")
 	for i := 0; i+1 < len(fields); i += 2 {
@@ -327,7 +347,7 @@ func (m *Manager) RollbackCheckpoint(ctx context.Context, p protocol.CheckpointR
 		if status == "" || rel == "" {
 			continue
 		}
-		if isSharedLinkPath(wt, rel) {
+		if isPathInDirs(sharedDirs, rel) {
 			continue
 		}
 		switch status[0] {

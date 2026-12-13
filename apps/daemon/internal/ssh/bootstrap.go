@@ -555,9 +555,9 @@ func (m *Manager) fetchChecksum(ctx context.Context, url string) (string, error)
 	return fields[0], nil
 }
 
-// RemoteAction runs status | upgrade | stop | clean against the remote ~/.prover installation.
-func (m *Manager) RemoteAction(ctx context.Context, p protocol.SSHRemoteActionParams) (protocol.SSHRemoteActionResult, error) {
-	res := protocol.SSHRemoteActionResult{TargetID: p.TargetID, Action: p.Action}
+// ManageRemote runs status | upgrade | stop | clean against the remote ~/.prover installation.
+func (m *Manager) ManageRemote(ctx context.Context, p protocol.SSHManageRemoteParams) (protocol.SSHManageRemoteResult, error) {
+	res := protocol.SSHManageRemoteResult{TargetID: p.TargetID, Action: p.Action}
 	switch p.Action {
 	case "status", "upgrade", "stop", "clean":
 	default:

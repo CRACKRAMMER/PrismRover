@@ -380,14 +380,14 @@ func TestDaemonMilestone2WiredRPCsAndRoutes(t *testing.T) {
 		t.Fatalf("expected path traversal rejection on fs.readFile")
 	}
 
-	var dirList protocol.FSListDirResult
-	if err := cli.Call(ctx, protocol.MethodFSListDir, protocol.FSListDirParams{
+	var dirList protocol.FSListTreeResult
+	if err := cli.Call(ctx, protocol.MethodFSListTree, protocol.FSListTreeParams{
 		WorktreeID: wtID,
 	}, &dirList); err != nil {
-		t.Fatalf("fs.listDir: %v", err)
+		t.Fatalf("fs.listTree: %v", err)
 	}
 	if len(dirList.Entries) == 0 {
-		t.Fatalf("expected non-empty fs.listDir entries")
+		t.Fatalf("expected non-empty fs.listTree entries")
 	}
 
 	var gitSt protocol.GitStatusResult
@@ -405,6 +405,18 @@ func TestDaemonMilestone2WiredRPCsAndRoutes(t *testing.T) {
 		Paths:      []string{"hello.go"},
 	}, &gitSt); err != nil {
 		t.Fatalf("git.stage: %v", err)
+	}
+	if err := cli.Call(ctx, protocol.MethodGitUnstage, protocol.GitUnstageParams{
+		WorktreeID: wtID,
+		Paths:      []string{"hello.go"},
+	}, &gitSt); err != nil {
+		t.Fatalf("git.unstage: %v", err)
+	}
+	if err := cli.Call(ctx, protocol.MethodGitStage, protocol.GitStageParams{
+		WorktreeID: wtID,
+		Paths:      []string{"hello.go"},
+	}, &gitSt); err != nil {
+		t.Fatalf("git.stage re-stage: %v", err)
 	}
 
 	var diffRes protocol.GitDiffResult
@@ -498,11 +510,11 @@ func TestDaemonMilestone2WiredRPCsAndRoutes(t *testing.T) {
 		t.Fatalf("unexpected preview response status=%d body=%q", prevResp.StatusCode, string(prevBody))
 	}
 
-	var closedRes protocol.PortCloseResult
-	if err := cli.Call(ctx, protocol.MethodPortClose, protocol.PortCloseParams{
+	var closedRes protocol.PortUnforwardResult
+	if err := cli.Call(ctx, protocol.MethodPortUnforward, protocol.PortUnforwardParams{
 		ID: fwdRes.Forward.ID,
 	}, &closedRes); err != nil || !closedRes.Closed {
-		t.Fatalf("port.close failed: closed=%v err=%v", closedRes.Closed, err)
+		t.Fatalf("port.unforward failed: closed=%v err=%v", closedRes.Closed, err)
 	}
 
 	// Verify /proxy/ssh/ enforces token auth.
@@ -515,12 +527,37 @@ func TestDaemonMilestone2WiredRPCsAndRoutes(t *testing.T) {
 		t.Fatalf("expected 401 for unauthenticated /proxy/ssh/ request, got %d", unauthProxy.StatusCode)
 	}
 
-	// 4. Agent Threads, Permissions, Checkpoints & /internal/agent/hook Route
+	// 4. Named API Profiles (masked over RPC, host-local 0600)
+	passthrough := true
+	var profUpserted protocol.ProviderUpsertProfileResult
+	if err := cli.Call(ctx, protocol.MethodProviderUpsertProfile, protocol.ProviderUpsertProfileParams{
+		Name:           "DeepSeek Coder",
+		Protocol:       "openai_compat",
+		BaseURL:        "https://api.deepseek.com",
+		APIKey:         "sk-super-secret-key-9876",
+		Model:          "deepseek-reasoner",
+		CLIPassthrough: &passthrough,
+	}, &profUpserted); err != nil {
+		t.Fatalf("provider.upsertProfile: %v", err)
+	}
+	if profUpserted.Profile.ID == "" || strings.Contains(profUpserted.Profile.APIKeyMasked, "super-secret") || !profUpserted.Profile.HasAPIKey {
+		t.Fatalf("expected masked api profile, got %+v", profUpserted.Profile)
+	}
+	var profListed protocol.ProviderListProfilesResult
+	if err := cli.Call(ctx, protocol.MethodProviderListProfiles, nil, &profListed); err != nil || len(profListed.Profiles) != 1 {
+		t.Fatalf("provider.listProfiles: %+v err=%v", profListed, err)
+	}
+	var profDeleted protocol.ProviderDeleteProfileResult
+	if err := cli.Call(ctx, protocol.MethodProviderDeleteProfile, protocol.ProviderDeleteProfileParams{ID: profUpserted.Profile.ID}, &profDeleted); err != nil || !profDeleted.Deleted {
+		t.Fatalf("provider.deleteProfile: %+v err=%v", profDeleted, err)
+	}
+
+	// 5. Agent Threads, Permissions, Checkpoints & /internal/agent/hook Route
 	var thCreated protocol.ThreadCreateResult
 	if err := cli.Call(ctx, protocol.MethodThreadCreate, protocol.ThreadCreateParams{
 		WorktreeID: wtID,
 		Title:      "M2 Integration Thread",
-		Provider:   "claude",
+		Provider:   "claude_code",
 		Policy:     "supervised",
 	}, &thCreated); err != nil {
 		t.Fatalf("thread.create: %v", err)

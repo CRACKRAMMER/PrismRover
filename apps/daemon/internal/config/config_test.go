@@ -58,7 +58,7 @@ worktree:
     - npm run codegen
   baseDir: .worktrees
 agent:
-  defaultProvider: claude
+  defaultProvider: claude_code
   defaultPolicy: supervised
 mcpServers:
   github:
@@ -79,7 +79,7 @@ mcpServers:
 	if pc.Worktree.SharedDirectories[0] != "node_modules" || pc.Worktree.SharedDirectories[1] != ".venv" {
 		t.Fatalf("unexpected sharedDirectories: %v", pc.Worktree.SharedDirectories)
 	}
-	if pc.Agent == nil || pc.Agent.DefaultProvider != "claude" || pc.Agent.DefaultPolicy != "supervised" {
+	if pc.Agent == nil || pc.Agent.DefaultProvider != "claude_code" || pc.Agent.DefaultPolicy != "supervised" {
 		t.Fatalf("unexpected agent config: %+v", pc.Agent)
 	}
 	if srv, ok := pc.MCPServers["github"]; !ok || srv.Command != "npx" {

@@ -630,10 +630,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { transport, activeThreadId, activeWorktreeId } = get();
     if (!activeThreadId || !activeWorktreeId) return;
     try {
-      await transport.call("review.sendInlineComment", {
+      await transport.call("review.sendInlineComments", {
         threadId: activeThreadId,
         worktreeId: activeWorktreeId,
-        ...params,
+        comments: [params],
       });
       set({ checkpointDiffView: null });
       get().showToast(get().locale === "zh" ? "行内批注已发送给 Agent" : "Inline comment sent to agent", "success");
@@ -755,7 +755,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     get().showToast(`Worktree ${wtRes.worktree.branch} ✓`, "success");
   },
 
-  createThread: async (worktreeId, provider = "claude") => {
+  createThread: async (worktreeId, provider = "claude_code") => {
     const { transport } = get();
     try {
       const res = await transport.call("thread.create", { worktreeId, provider, policy: "supervised" });
@@ -806,7 +806,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   closePort: async (id) => {
     const { transport } = get();
-    await transport.call("port.close", { id });
+    await transport.call("port.unforward", { id });
     set((s) => {
       const next = s.portForwards.filter((p) => p.id !== id);
       return {

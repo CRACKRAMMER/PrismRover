@@ -953,8 +953,8 @@ func TestFSPathTraversalRejected(t *testing.T) {
 	if got := readFile(t, filepath.Join(outside, "secret.txt")); got != "top secret\n" {
 		t.Fatalf("outside file modified: %q", got)
 	}
-	if _, err := m.ListDir(ctx, wt.ID, "escape"); rpcCode(err) != protocol.ErrCodePermissionDenied {
-		t.Fatalf("ListDir through escaping symlink must be denied, got %v", err)
+	if _, err := m.ListTree(ctx, wt.ID, "escape"); rpcCode(err) != protocol.ErrCodePermissionDenied {
+		t.Fatalf("ListTree through escaping symlink must be denied, got %v", err)
 	}
 
 	// Legit operations.
@@ -984,9 +984,9 @@ func TestFSPathTraversalRejected(t *testing.T) {
 		t.Fatalf("missing file should be NotFound, got %v", err)
 	}
 
-	entries, err := m.ListDir(ctx, wt.ID, "")
+	entries, err := m.ListTree(ctx, wt.ID, "")
 	if err != nil {
-		t.Fatalf("ListDir: %v", err)
+		t.Fatalf("ListTree: %v", err)
 	}
 	if len(entries) == 0 || !entries[0].IsDir {
 		t.Fatalf("directories should sort first: %+v", entries)
@@ -996,11 +996,11 @@ func TestFSPathTraversalRejected(t *testing.T) {
 		names[e.Name] = true
 	}
 	if names[".git"] || !names["src"] || !names["bin.dat"] {
-		t.Fatalf("ListDir names = %v", names)
+		t.Fatalf("ListTree names = %v", names)
 	}
-	sub, err := m.ListDir(ctx, wt.ID, "src")
+	sub, err := m.ListTree(ctx, wt.ID, "src")
 	if err != nil || len(sub) != 2 || sub[0].Path != "src/new" || sub[1].Path != "src/main.go" || sub[1].Size != int64(len("package main\n")) {
-		t.Fatalf("ListDir(src) = %+v, %v", sub, err)
+		t.Fatalf("ListTree(src) = %+v, %v", sub, err)
 	}
 	if !pub.fsChangedContains(wt.ID, "src/new/dir/file.txt") {
 		t.Fatalf("WriteFile should publish fs.changed")
@@ -1133,5 +1133,90 @@ func TestWorktreeBaseDirDiffBaseRefAndPush(t *testing.T) {
 	st, err := m.Status(ctx, wt.ID)
 	if err != nil || st.Upstream != "origin/feat/push-test" || st.Ahead != 0 || st.Behind != 0 {
 		t.Fatalf("status after push = %+v, %v", st, err)
+	}
+}
+
+func TestHiddenCheckpointExcludesProverYAMLSharedDirectories(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	m, _, _ := newTestManager(t)
+
+	repoDir := initRepo(t, map[string]string{
+		"main.go":     "package main\nfunc main() {}\n",
+		"prover.yaml": "worktree:\n  sharedDirectories:\n    - node_modules\n    - .cache\n",
+	})
+	// Create unignored real sharedDirectories directly in the worktree (simulating
+	// main worktree or Windows Junction where git add -A without pathspec would crawl everything).
+	writeFile(t, filepath.Join(repoDir, "node_modules", "pkg", "huge.js"), "console.log('dep')\n")
+	writeFile(t, filepath.Join(repoDir, ".cache", "turbo", "blob.bin"), "cache-data\n")
+
+	repo, err := m.AddRepository(ctx, repoDir, "")
+	if err != nil {
+		t.Fatalf("AddRepository: %v", err)
+	}
+	wt := mainWorktree(t, m, repo.ID)
+
+	// Turn 1 checkpoint
+	writeFile(t, filepath.Join(repoDir, "main.go"), "package main\nfunc main() { println(1) }\n")
+	cp1, err := m.CreateCheckpoint(ctx, "th_shared_excl", wt.ID, 1, "turn 1")
+	if err != nil {
+		t.Fatalf("CreateCheckpoint 1: %v", err)
+	}
+
+	treeFiles := gitCmd(t, repoDir, "ls-tree", "-r", "--name-only", cp1.CommitSHA)
+	if strings.Contains(treeFiles, "node_modules") || strings.Contains(treeFiles, ".cache") {
+		t.Fatalf("checkpoint tree MUST exclude prover.yaml sharedDirectories, got:\n%s", treeFiles)
+	}
+	if !strings.Contains(treeFiles, "main.go") {
+		t.Fatalf("expected main.go in checkpoint tree, got:\n%s", treeFiles)
+	}
+
+	// Turn 2 modifies main.go and creates an extra file + mutates node_modules
+	writeFile(t, filepath.Join(repoDir, "main.go"), "package main\nfunc main() { println(2) }\n")
+	writeFile(t, filepath.Join(repoDir, "extra.txt"), "remove on rollback\n")
+	writeFile(t, filepath.Join(repoDir, "node_modules", "pkg", "added.js"), "keep me\n")
+
+	// Rollback to cp1 must restore main.go, remove extra.txt, and NEVER delete node_modules/.cache!
+	rb, err := m.RollbackCheckpoint(ctx, protocol.CheckpointRollbackParams{
+		ThreadID:     "th_shared_excl",
+		CheckpointID: cp1.ID,
+	})
+	if err != nil || !rb.RolledBack {
+		t.Fatalf("RollbackCheckpoint: %+v err=%v", rb, err)
+	}
+	if got := readFile(t, filepath.Join(repoDir, "main.go")); !strings.Contains(got, "println(1)") {
+		t.Fatalf("expected main.go restored to turn 1, got %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "extra.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected extra.txt removed on rollback, stat err=%v", err)
+	}
+	if got := readFile(t, filepath.Join(repoDir, "node_modules", "pkg", "added.js")); got != "keep me\n" {
+		t.Fatalf("rollback must preserve sharedDirectories untouched, got %q", got)
+	}
+	if got := readFile(t, filepath.Join(repoDir, ".cache", "turbo", "blob.bin")); got != "cache-data\n" {
+		t.Fatalf("rollback must preserve .cache untouched, got %q", got)
+	}
+}
+
+func TestGitUnstageMethod(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	m, _, _ := newTestManager(t)
+
+	repoDir := initRepo(t, map[string]string{"a.txt": "v1\n"})
+	repo, err := m.AddRepository(ctx, repoDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := mainWorktree(t, m, repo.ID)
+
+	writeFile(t, filepath.Join(repoDir, "a.txt"), "v2\n")
+	st1, err := m.Stage(ctx, protocol.GitStageParams{WorktreeID: wt.ID, Paths: []string{"a.txt"}})
+	if err != nil || len(st1.Files) != 1 || !st1.Files[0].Staged {
+		t.Fatalf("Stage failed: %+v err=%v", st1, err)
+	}
+	st2, err := m.Unstage(ctx, protocol.GitUnstageParams{WorktreeID: wt.ID, Paths: []string{"a.txt"}})
+	if err != nil || len(st2.Files) != 1 || st2.Files[0].Staged {
+		t.Fatalf("Unstage failed: %+v err=%v", st2, err)
 	}
 }

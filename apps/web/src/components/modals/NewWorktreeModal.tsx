@@ -5,12 +5,9 @@ import { Modal } from "@/components/ui/Modal";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 const AGENTS: Array<{ id: AgentProvider; label: string }> = [
-  { id: "claude", label: "Claude Code" },
+  { id: "claude_code", label: "Claude Code" },
   { id: "codex", label: "Codex" },
-  { id: "opencode", label: "OpenCode" },
-  { id: "cursor", label: "Cursor Agent" },
-  { id: "gemini", label: "Gemini CLI" },
-  { id: "acp", label: "ACP Agent" },
+  { id: "api", label: "Native API" },
 ];
 
 export function NewWorktreeModal() {
@@ -26,7 +23,7 @@ export function NewWorktreeModal() {
   const [branch, setBranch] = useState("wt/feat-");
   const [baseBranch, setBaseBranch] = useState("main");
   const [targetId, setTargetId] = useState("");
-  const [provider, setProvider] = useState<AgentProvider>("claude");
+  const [provider, setProvider] = useState<AgentProvider>("claude_code");
   const [policy, setPolicy] = useState<PermissionPolicy>("supervised");
   const [runSetup, setRunSetup] = useState(true);
   const [busy, setBusy] = useState(false);

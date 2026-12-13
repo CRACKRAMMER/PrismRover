@@ -124,7 +124,7 @@ export class MockPtySession {
   private banner() {
     if (this.mode === "agent" && this.threadId) {
       const provider = this.host.agentProvider?.(this.threadId) ?? "agent";
-      const title = provider === "claude" ? "✻ Claude Code" : provider === "codex" ? "◆ OpenAI Codex CLI" : `● ${provider}`;
+      const title = provider === "claude_code" ? "✻ Claude Code" : provider === "codex" ? "◆ OpenAI Codex CLI" : `● ${provider}`;
       const cwd = this.info.cwd;
       const w = Math.max(48, cwd.length + 12);
       this.writeln(`${C.violet}╭${"─".repeat(w)}╮${C.reset}`);

@@ -36,14 +36,14 @@ export function Composer({ thread }: { thread: Thread }) {
     let active = true;
     const loadFiles = async () => {
       try {
-        const root = await transport.call("fs.listDir", { worktreeId: thread.worktreeId });
+        const root = await transport.call("fs.listTree", { worktreeId: thread.worktreeId });
         const acc: string[] = [];
         for (const e of root.entries) {
           if (e.isDir) {
-            const sub = await transport.call("fs.listDir", { worktreeId: thread.worktreeId, path: e.path });
+            const sub = await transport.call("fs.listTree", { worktreeId: thread.worktreeId, path: e.path });
             for (const s of sub.entries) {
               if (s.isDir) {
-                const sub2 = await transport.call("fs.listDir", { worktreeId: thread.worktreeId, path: s.path });
+                const sub2 = await transport.call("fs.listTree", { worktreeId: thread.worktreeId, path: s.path });
                 for (const leaf of sub2.entries) if (!leaf.isDir) acc.push(leaf.path);
               } else {
                 acc.push(s.path);

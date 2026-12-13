@@ -6,12 +6,9 @@ import { ProviderBadge } from "@/components/ui/Badges";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 const TARGETS: Array<{ provider: AgentProvider; label: string; defaultModel: string }> = [
-  { provider: "claude", label: "Claude Code", defaultModel: "claude-sonnet-4.5" },
+  { provider: "claude_code", label: "Claude Code", defaultModel: "claude-sonnet-4.5" },
   { provider: "codex", label: "Codex", defaultModel: "gpt-5-codex" },
-  { provider: "opencode", label: "OpenCode", defaultModel: "opencode/qwen3-coder" },
-  { provider: "cursor", label: "Cursor Agent", defaultModel: "cursor-agent" },
-  { provider: "gemini", label: "Gemini CLI", defaultModel: "gemini-2.5-pro" },
-  { provider: "acp", label: "ACP Agent", defaultModel: "acp-agent" },
+  { provider: "api", label: "Native API", defaultModel: "deepseek-reasoner" },
 ];
 
 export function HandoffModal() {

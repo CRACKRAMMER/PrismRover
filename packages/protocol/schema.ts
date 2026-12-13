@@ -107,7 +107,8 @@ export interface NodeCapabilities {
   pty: boolean;
   gitWorktree: boolean;
   acp: boolean;
-  embeddedWebUi: boolean;
+  p2p: boolean;
+  apiProfiles: boolean;
 }
 
 export interface NodeInfo {
@@ -190,6 +191,9 @@ export interface ProverProjectConfig {
   worktree?: {
     sharedDirectories?: string[];
     setupCommands?: string[];
+    envPassthrough?: string[];
+    ports?: number[];
+    defaultAgent?: AgentProvider;
     baseDir?: string;
   };
   agent?: {
@@ -346,16 +350,31 @@ export interface PtySession {
 // 3. Multi-Coding-Agent, Events & Permission Models
 // ============================================================================
 
-export type AgentProvider =
-  | "claude"
-  | "codex"
-  | "api"
-  | "opencode"
-  | "cursor"
-  | "gemini"
-  | "acp";
+export type AgentProvider = "claude_code" | "codex" | "api";
 
-export type ThreadStatus = "working" | "blocked" | "idle" | "error";
+export type ApiProfileProtocol = "openai_compat" | "anthropic" | "gemini";
+
+export interface ApiProfile {
+  id: string;
+  name: string;
+  protocol: ApiProfileProtocol;
+  baseUrl: string;
+  apiKeyMasked: string;
+  hasApiKey: boolean;
+  model: string;
+  maxTokens: number;
+  contextWindow: number;
+  cliPassthrough: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ThreadStatus =
+  | "working"
+  | "blocked"
+  | "idle"
+  | "error"
+  | "quota_exhausted";
 export type ThreadViewMode = "chat" | "raw_cli";
 export type PermissionPolicy = "supervised" | "auto_edit" | "full_access";
 export type PermissionDecision = "allow_once" | "allow_always" | "deny";
@@ -418,6 +437,7 @@ export interface Thread {
   targetId: string;
   title: string;
   provider: AgentProvider;
+  profileId?: string;
   model: string;
   status: ThreadStatus;
   viewMode: ThreadViewMode;
@@ -430,6 +450,34 @@ export interface Thread {
   outputTokens: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CoordDevice {
+  deviceId: string;
+  ownerSub: string;
+  alias: string;
+  role: "host" | "client" | "admin";
+  ed25519Pubkey: string;
+  dtlsFingerprint: string;
+  dtlsExpiresAt?: string;
+  advertisedEndpoints?: string[];
+  lastSeenAt: string;
+  revoked: boolean;
+}
+
+export interface CoordPairingToken {
+  token: string;
+  role: "host" | "client";
+  expiresAt: string;
+}
+
+export interface InlineDiffCommentInput {
+  filePath: string;
+  side: "old" | "new";
+  lineStart: number;
+  lineEnd: number;
+  codeSnippet: string;
+  comment: string;
 }
 
 export interface PlanStep {
@@ -655,7 +703,7 @@ export interface RpcMethodMap {
       logs: string[];
     };
   };
-  "ssh.remoteAction": {
+  "ssh.manageRemote": {
     params: {
       targetId: string;
       action: "status" | "upgrade" | "stop" | "clean";
@@ -684,9 +732,66 @@ export interface RpcMethodMap {
     params: { worktreeId?: string; targetId?: string } | undefined;
     result: { forwards: PortForward[] };
   };
-  "port.close": {
+  "port.unforward": {
     params: { id: string };
     result: { closed: boolean };
+  };
+
+  // --- Coord Control & Management (prover-coord) ---
+  "coord.auth.citadel": {
+    params: {
+      code?: string;
+      codeVerifier?: string;
+      redirectUri?: string;
+      token?: string;
+    };
+    result: {
+      userId: string;
+      email: string;
+      name: string;
+      globalRole: string;
+      allowAdmin: boolean;
+    };
+  };
+  "coord.device.register": {
+    params: {
+      alias: string;
+      role: "host" | "client" | "admin";
+      ed25519Pubkey: string;
+      dtlsFingerprint: string;
+      dtlsExpiresAt?: string;
+      advertisedEndpoints?: string[];
+      pairingToken?: string;
+    };
+    result: { device: CoordDevice };
+  };
+  "coord.device.list": {
+    params: Record<string, never> | undefined;
+    result: { devices: CoordDevice[] };
+  };
+  "coord.device.revoke": {
+    params: { deviceId: string };
+    result: { revoked: boolean };
+  };
+  "coord.token.create": {
+    params: { role?: "host" | "client"; ttlSeconds?: number } | undefined;
+    result: { pairingToken: CoordPairingToken };
+  };
+  "coord.signal.offer": {
+    params: { targetDeviceId: string; sdp: string };
+    result: { accepted: boolean };
+  };
+  "coord.signal.answer": {
+    params: { targetDeviceId: string; sdp: string };
+    result: { accepted: boolean };
+  };
+  "coord.signal.ice": {
+    params: { targetDeviceId: string; candidate: string };
+    result: { accepted: boolean };
+  };
+  "coord.notify.blind": {
+    params: { deviceId: string; eventType: "approval_waiting" | "quota_exhausted" };
+    result: { delivered: boolean };
   };
 
   // --- Repository, Worktree, Git & Filesystem ---
@@ -754,6 +859,14 @@ export interface RpcMethodMap {
     };
     result: GitStatusResult;
   };
+  "git.unstage": {
+    params: {
+      worktreeId: string;
+      paths?: string[];
+      all?: boolean;
+    };
+    result: GitStatusResult;
+  };
   "git.commit": {
     params: {
       worktreeId: string;
@@ -787,7 +900,7 @@ export interface RpcMethodMap {
       output: string;
     };
   };
-  "fs.listDir": {
+  "fs.listTree": {
     params: {
       worktreeId: string;
       path?: string;
@@ -903,12 +1016,53 @@ export interface RpcMethodMap {
     result: { killed: boolean };
   };
 
+  // --- Named API Profiles (Host-Local 0600, Masked to Clients) ---
+  "provider.listProfiles": {
+    params: Record<string, never> | undefined;
+    result: { profiles: ApiProfile[] };
+  };
+  "provider.upsertProfile": {
+    params: {
+      id?: string;
+      name: string;
+      protocol: ApiProfileProtocol;
+      baseUrl: string;
+      apiKey?: string;
+      model: string;
+      maxTokens?: number;
+      contextWindow?: number;
+      cliPassthrough?: boolean;
+    };
+    result: { profile: ApiProfile };
+  };
+  "provider.deleteProfile": {
+    params: { id: string };
+    result: { deleted: boolean };
+  };
+  "provider.testProfile": {
+    params: {
+      id?: string;
+      protocol?: ApiProfileProtocol;
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+    };
+    result: {
+      ok: boolean;
+      rttMs: number;
+      statusCode: number;
+      model?: string;
+      message: string;
+    };
+  };
+
   // --- Multi-Agent Threads, Inline Review & Permissions ---
   "thread.create": {
     params: {
       worktreeId: string;
       title?: string;
       provider: AgentProvider;
+      profileId?: string;
       model?: string;
       policy?: PermissionPolicy;
       viewMode?: ThreadViewMode;
@@ -973,6 +1127,7 @@ export interface RpcMethodMap {
     params: {
       threadId: string;
       toProvider: AgentProvider;
+      toProfileId?: string;
       toModel?: string;
       instructions?: string;
     };
@@ -981,19 +1136,14 @@ export interface RpcMethodMap {
       handoffSummary: string;
     };
   };
-  "review.sendInlineComment": {
+  "review.sendInlineComments": {
     params: {
       threadId: string;
       worktreeId: string;
-      filePath: string;
-      side: "old" | "new";
-      lineStart: number;
-      lineEnd: number;
-      codeSnippet: string;
-      comment: string;
+      comments: InlineDiffCommentInput[];
     };
     result: {
-      inlineComment: InlineDiffComment;
+      inlineComments: InlineDiffComment[];
       turn: number;
     };
   };
@@ -1074,10 +1224,19 @@ export const RpcMethods = {
   SshDeleteTarget: "ssh.deleteTarget",
   SshConnect: "ssh.connect",
   SshBootstrap: "ssh.bootstrap",
-  SshRemoteAction: "ssh.remoteAction",
+  SshManageRemote: "ssh.manageRemote",
   PortForward: "port.forward",
   PortList: "port.list",
-  PortClose: "port.close",
+  PortUnforward: "port.unforward",
+  CoordAuthCitadel: "coord.auth.citadel",
+  CoordDeviceRegister: "coord.device.register",
+  CoordDeviceList: "coord.device.list",
+  CoordDeviceRevoke: "coord.device.revoke",
+  CoordTokenCreate: "coord.token.create",
+  CoordSignalOffer: "coord.signal.offer",
+  CoordSignalAnswer: "coord.signal.answer",
+  CoordSignalIce: "coord.signal.ice",
+  CoordNotifyBlind: "coord.notify.blind",
   RepoList: "repo.list",
   RepoAdd: "repo.add",
   RepoRemove: "repo.remove",
@@ -1087,10 +1246,11 @@ export const RpcMethods = {
   GitStatus: "git.status",
   GitDiff: "git.diff",
   GitStage: "git.stage",
+  GitUnstage: "git.unstage",
   GitCommit: "git.commit",
   GitDraftCommit: "git.draftCommit",
   GitPush: "git.push",
-  FsListDir: "fs.listDir",
+  FsListTree: "fs.listTree",
   FsReadFile: "fs.readFile",
   FsWriteFile: "fs.writeFile",
   CheckpointList: "checkpoint.list",
@@ -1103,6 +1263,10 @@ export const RpcMethods = {
   PtyInput: "pty.input",
   PtyResize: "pty.resize",
   PtyKill: "pty.kill",
+  ProviderListProfiles: "provider.listProfiles",
+  ProviderUpsertProfile: "provider.upsertProfile",
+  ProviderDeleteProfile: "provider.deleteProfile",
+  ProviderTestProfile: "provider.testProfile",
   ThreadCreate: "thread.create",
   ThreadList: "thread.list",
   ThreadGet: "thread.get",
@@ -1112,7 +1276,7 @@ export const RpcMethods = {
   ThreadSetViewMode: "thread.setViewMode",
   ThreadSetPolicy: "thread.setPolicy",
   ThreadHandoff: "thread.handoff",
-  ReviewSendInlineComment: "review.sendInlineComment",
+  ReviewSendInlineComments: "review.sendInlineComments",
   PermissionList: "permission.list",
   PermissionResolve: "permission.resolve",
 } as const satisfies Record<string, RpcMethodName>;

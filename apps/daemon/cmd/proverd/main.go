@@ -33,7 +33,6 @@ func run(args []string) int {
 		tsEphemeral bool
 		configDir   string
 		dataDir     string
-		webDir      string
 		authToken   string
 		noAuth      bool
 		showVersion bool
@@ -46,7 +45,6 @@ func run(args []string) int {
 	fs.BoolVar(&tsEphemeral, "ts-ephemeral", false, "Register as an ephemeral Tailscale node")
 	fs.StringVar(&configDir, "config-dir", "", "Override global config directory")
 	fs.StringVar(&dataDir, "data-dir", "", "Override persistent data directory (SQLite DB and daemon.json)")
-	fs.StringVar(&webDir, "web-dir", "", "Serve Web UI static assets from a filesystem directory instead of the embedded bundle")
 	fs.StringVar(&authToken, "token", "", "Override bearer authentication token")
 	fs.BoolVar(&noAuth, "no-auth", false, "Disable bearer token authentication (not recommended outside trusted loopback)")
 	fs.BoolVar(&showVersion, "version", false, "Print version information and exit")
@@ -91,7 +89,6 @@ func run(args []string) int {
 		ConfigDir:      configDir,
 		DataDir:        dataDir,
 		ListenAddr:     listenAddr,
-		WebUIDir:       webDir,
 		AuthToken:      authToken,
 		AuthDisabled:   noAuth,
 		EnableTsnet:    enableTsnet,

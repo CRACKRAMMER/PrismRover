@@ -908,8 +908,8 @@ func TestConnectBootstrapProxyAndRemoteActions(t *testing.T) {
 		t.Fatalf("re-bootstrap should not upload: %v", br.Logs)
 	}
 
-	// RemoteAction status.
-	ra, err := m.RemoteAction(ctx, protocol.SSHRemoteActionParams{TargetID: "ssh_box", Action: "status"})
+	// ManageRemote status.
+	ra, err := m.ManageRemote(ctx, protocol.SSHManageRemoteParams{TargetID: "ssh_box", Action: "status"})
 	if err != nil || !ra.OK || ra.Running == nil || !*ra.Running || ra.Version != fakeProverdVersion || !strings.Contains(ra.Output, "health: ok") {
 		t.Fatalf("status = %+v err=%v", ra, err)
 	}
@@ -917,18 +917,18 @@ func TestConnectBootstrapProxyAndRemoteActions(t *testing.T) {
 		t.Fatalf("status output must not leak the token: %s", ra.Output)
 	}
 
-	// RemoteAction upgrade (forced re-upload + restart).
-	ra, err = m.RemoteAction(ctx, protocol.SSHRemoteActionParams{TargetID: "ssh_box", Action: "upgrade"})
+	// ManageRemote upgrade (forced re-upload + restart).
+	ra, err = m.ManageRemote(ctx, protocol.SSHManageRemoteParams{TargetID: "ssh_box", Action: "upgrade"})
 	if err != nil || !ra.OK || ra.Running == nil || !*ra.Running || !strings.Contains(ra.Output, "uploaded") {
 		t.Fatalf("upgrade = %+v err=%v", ra, err)
 	}
 
-	// RemoteAction stop.
-	ra, err = m.RemoteAction(ctx, protocol.SSHRemoteActionParams{TargetID: "ssh_box", Action: "stop"})
+	// ManageRemote stop.
+	ra, err = m.ManageRemote(ctx, protocol.SSHManageRemoteParams{TargetID: "ssh_box", Action: "stop"})
 	if err != nil || !ra.OK || ra.Running == nil || *ra.Running || !strings.Contains(ra.Output, "proverd pid") {
 		t.Fatalf("stop = %+v err=%v", ra, err)
 	}
-	ra, err = m.RemoteAction(ctx, protocol.SSHRemoteActionParams{TargetID: "ssh_box", Action: "status"})
+	ra, err = m.ManageRemote(ctx, protocol.SSHManageRemoteParams{TargetID: "ssh_box", Action: "status"})
 	if err != nil || ra.Running == nil || *ra.Running {
 		t.Fatalf("status after stop = %+v err=%v", ra, err)
 	}
@@ -941,15 +941,15 @@ func TestConnectBootstrapProxyAndRemoteActions(t *testing.T) {
 		t.Fatalf("proxy after stop should be 502, got %d", resp.StatusCode)
 	}
 
-	// RemoteAction clean.
-	ra, err = m.RemoteAction(ctx, protocol.SSHRemoteActionParams{TargetID: "ssh_box", Action: "clean"})
+	// ManageRemote clean.
+	ra, err = m.ManageRemote(ctx, protocol.SSHManageRemoteParams{TargetID: "ssh_box", Action: "clean"})
 	if err != nil || !ra.OK {
 		t.Fatalf("clean = %+v err=%v", ra, err)
 	}
 	if _, err := os.Stat(filepath.Join(srv.home, ".prover")); !os.IsNotExist(err) {
 		t.Fatalf("~/.prover should be removed: %v", err)
 	}
-	if _, err := m.RemoteAction(ctx, protocol.SSHRemoteActionParams{TargetID: "ssh_box", Action: "explode"}); err == nil {
+	if _, err := m.ManageRemote(ctx, protocol.SSHManageRemoteParams{TargetID: "ssh_box", Action: "explode"}); err == nil {
 		t.Fatal("expected invalid action error")
 	}
 

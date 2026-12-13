@@ -75,23 +75,15 @@ const basename = (p: string) => p.split("/").pop() ?? p;
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 
 const MODELS: Record<AgentProvider, string> = {
-  claude: "claude-sonnet-4.5",
+  claude_code: "claude-sonnet-4.5",
   codex: "gpt-5-codex",
   api: "deepseek-reasoner",
-  opencode: "opencode/qwen3-coder",
-  cursor: "cursor-agent",
-  gemini: "gemini-2.5-pro",
-  acp: "acp-agent",
 };
 
 const PROVIDER_LABEL: Record<AgentProvider, string> = {
-  claude: "Claude Code",
+  claude_code: "Claude Code",
   codex: "Codex",
-  api: "Direct API",
-  opencode: "OpenCode",
-  cursor: "Cursor Agent",
-  gemini: "Gemini CLI",
-  acp: "ACP Agent",
+  api: "Native API",
 };
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -321,7 +313,7 @@ export class MockRoverTransport implements RoverTransport {
     for (const w of [main, conpty, sshWt]) this.wts.set(w.wt.id, w);
 
     // ---------------- Thread 1: Claude Code · wt/fix-conpty · blocked on go test
-    const t1: Thread = { id: "th-conpty", worktreeId: conpty.wt.id, repoId: "repo-prover", targetId: "mac-studio", title: "修复 Windows ConPTY Resize 崩溃", provider: "claude", model: "claude-sonnet-4.5", status: "blocked", viewMode: "chat", policy: "supervised", turnCount: 1, additions: 0, deletions: 0, inputTokens: 48_210, outputTokens: 6_934, createdAt: ago(42), updatedAt: ago(1) };
+    const t1: Thread = { id: "th-conpty", worktreeId: conpty.wt.id, repoId: "repo-prover", targetId: "mac-studio", title: "修复 Windows ConPTY Resize 崩溃", provider: "claude_code", model: "claude-sonnet-4.5", status: "blocked", viewMode: "chat", policy: "supervised", turnCount: 1, additions: 0, deletions: 0, inputTokens: 48_210, outputTokens: 6_934, createdAt: ago(42), updatedAt: ago(1) };
     this.threads.set(t1.id, t1);
     this.events.set(t1.id, []);
     this.cps.set(t1.id, []);
@@ -782,7 +774,7 @@ export class MockRoverTransport implements RoverTransport {
       tsnetUrl: "https://mac-studio.ts.net",
       startedAt: this.startedAt,
       uptimeSec: Math.round((Date.now() - Date.parse(this.startedAt)) / 1000),
-      capabilities: { tsnet: true, ssh: true, pty: true, gitWorktree: true, acp: true, embeddedWebUi: true },
+      capabilities: { tsnet: true, ssh: true, pty: true, gitWorktree: true, acp: true, p2p: false, apiProfiles: true },
     };
   }
 
@@ -880,7 +872,7 @@ export class MockRoverTransport implements RoverTransport {
       }
       case "ssh.bootstrap":
         return { targetId: p.targetId, remoteOs: "linux", remoteArch: "amd64", remoteBinPath: "~/.prover/bin/0.1.0/proverd", version: "0.1.0", started: true, logs: ["uname -sm → Linux x86_64", "sha256 match · upload skipped", "proverd started (pid 4182)"] };
-      case "ssh.remoteAction":
+      case "ssh.manageRemote":
         return { targetId: p.targetId, action: p.action, ok: true, version: "0.1.0", running: p.action !== "stop", output: p.action === "status" ? "proverd 0.1.0 running · pid 4182 · uptime 3h12m" : `${p.action}: ok` };
       case "port.forward": {
         const fw: PortForward = { id: uid("pf"), targetId: p.targetId ?? "mac-studio", worktreeId: p.worktreeId, remoteHost: p.remoteHost ?? "127.0.0.1", remotePort: p.remotePort, localPort: p.localPort ?? p.remotePort + 10000, proxyUrl: `http://127.0.0.1:${p.localPort ?? p.remotePort + 10000}/`, label: p.label, autoDetected: false, status: "active", createdAt: now() };
@@ -889,7 +881,7 @@ export class MockRoverTransport implements RoverTransport {
       }
       case "port.list":
         return { forwards: this.ports.filter((f) => (!p.worktreeId || f.worktreeId === p.worktreeId) && (!p.targetId || f.targetId === p.targetId)) };
-      case "port.close":
+      case "port.unforward":
         this.ports = this.ports.filter((f) => f.id !== p.id);
         return { closed: true };
       case "repo.list":
@@ -968,7 +960,7 @@ export class MockRoverTransport implements RoverTransport {
         w.wt.ahead = 0;
         return { pushed: true, output: `Enumerating objects: ${ahead * 7 + 5}, done.\nWriting objects: 100% (${ahead * 4 + 3}/${ahead * 4 + 3}), 2.31 KiB | 2.31 MiB/s, done.\nTo github.com:prism-rover/prover.git\n * [new branch]      ${w.wt.branch} -> ${w.wt.branch}\nbranch '${w.wt.branch}' set up to track 'origin/${w.wt.branch}'.` };
       }
-      case "fs.listDir":
+      case "fs.listTree":
         return { entries: this.listDir(this.wt(p.worktreeId), p.path ?? "") };
       case "fs.readFile": {
         const w = this.wt(p.worktreeId);
@@ -1098,7 +1090,7 @@ export class MockRoverTransport implements RoverTransport {
           let sid = this.agentPty.get(t.id);
           if (!sid || !this.ptys.has(sid) || this.ptys.get(sid)!.info.status === "exited") {
             const w = this.wt(t.worktreeId);
-            const s = this.spawnPty({ worktreeId: w.wt.id, targetId: t.targetId, title: `${PROVIDER_LABEL[t.provider]} · Raw CLI`, shell: t.provider === "claude" ? "claude" : t.provider, cwd: w.wt.path }, "agent", t.id);
+            const s = this.spawnPty({ worktreeId: w.wt.id, targetId: t.targetId, title: `${PROVIDER_LABEL[t.provider]} · Raw CLI`, shell: t.provider === "claude_code" ? "claude" : t.provider, cwd: w.wt.path }, "agent", t.id);
             sid = s.info.id;
             this.agentPty.set(t.id, sid);
           }
@@ -1134,8 +1126,8 @@ export class MockRoverTransport implements RoverTransport {
         this.emitEvent(t.id, "handoff", { fromProvider: from, toProvider: to, toModel: t.model, summary });
         return { thread: { ...t }, handoffSummary: summary };
       }
-      case "review.sendInlineComment":
-        return this.inlineComment(p as RpcParams<"review.sendInlineComment">);
+      case "review.sendInlineComments":
+        return this.inlineComments(p as RpcParams<"review.sendInlineComments">);
       case "permission.list": {
         const status = p.status ?? "pending";
         return { permissions: [...this.perms.values()].filter((x) => (!p.threadId || x.threadId === p.threadId) && (status === "all" || x.status === status)) };
@@ -1214,29 +1206,54 @@ export class MockRoverTransport implements RoverTransport {
     return { turn: t.turnCount, accepted: true };
   }
 
-  private inlineComment(q: RpcParams<"review.sendInlineComment">): RpcResult<"review.sendInlineComment"> {
+  private inlineComments(q: RpcParams<"review.sendInlineComments">): RpcResult<"review.sendInlineComments"> {
     const t = this.thread(q.threadId);
     const w = this.wt(q.worktreeId);
     if (t.status === "blocked") throw new RpcCallError(JsonRpcErrorCode.Conflict, "线程正在等待审批 / thread is blocked");
-    const comment: InlineDiffComment = { id: uid("rc"), threadId: t.id, worktreeId: w.wt.id, filePath: q.filePath, side: q.side, lineStart: q.lineStart, lineEnd: q.lineEnd, codeSnippet: q.codeSnippet, comment: q.comment, createdAt: now() };
-    this.comments.push(comment);
+    const first = q.comments[0];
+    if (!first) throw new RpcCallError(JsonRpcErrorCode.InvalidParams, "comments cannot be empty");
+    const created: InlineDiffComment[] = q.comments.map((c) => ({
+      id: uid("rc"),
+      threadId: t.id,
+      worktreeId: w.wt.id,
+      filePath: c.filePath,
+      side: c.side,
+      lineStart: c.lineStart,
+      lineEnd: c.lineEnd,
+      codeSnippet: c.codeSnippet,
+      comment: c.comment,
+      createdAt: now(),
+    }));
+    this.comments.push(...created);
     t.turnCount += 1;
-    const label = `${basename(q.filePath)}:${q.lineStart}${q.lineEnd !== q.lineStart ? "-" + q.lineEnd : ""}`;
-    this.emitEvent(t.id, "user_message", { text: q.comment, mode: "execute", attachments: [{ type: "diff_comment", label, path: q.filePath, lineStart: q.lineStart, lineEnd: q.lineEnd, snippet: q.codeSnippet, content: q.comment }] });
+    const label = `${basename(first.filePath)}:${first.lineStart}${first.lineEnd !== first.lineStart ? "-" + first.lineEnd : ""}`;
+    this.emitEvent(t.id, "user_message", {
+      text: created.map((c) => c.comment).join("\n"),
+      mode: "execute",
+      attachments: created.map((c) => ({
+        type: "diff_comment" as const,
+        label: `${basename(c.filePath)}:${c.lineStart}${c.lineEnd !== c.lineStart ? "-" + c.lineEnd : ""}`,
+        path: c.filePath,
+        lineStart: c.lineStart,
+        lineEnd: c.lineEnd,
+        snippet: c.codeSnippet,
+        content: c.comment,
+      })),
+    });
     void this.runTurn(t.id, async (ctx) => {
       this.setStatus(t.id, "working", "addressing inline review");
       await ctx.wait(450);
-      this.emitEvent(t.id, "reasoning", { summary: `分析 ${label} 的评审意见`, content: `评审片段：\n${q.codeSnippet}\n\n意见：${q.comment}\n\n定位到 ${q.filePath} 第 ${q.lineStart} 行（${q.side === "new" ? "新" : "旧"}版本），评估修复方式并保持现有错误包装风格。`, durationMs: Math.round(rand(1800, 3600)) });
+      this.emitEvent(t.id, "reasoning", { summary: `分析 ${label} 的评审意见`, content: `评审片段：\n${first.codeSnippet}\n\n意见：${first.comment}\n\n定位到 ${first.filePath} 第 ${first.lineStart} 行（${first.side === "new" ? "新" : "旧"}版本），评估修复方式并保持现有错误包装风格。`, durationMs: Math.round(rand(1800, 3600)) });
       await ctx.wait(500);
-      await this.stream(ctx, t.id, `好的，针对 \`${label}\` 的评审「${q.comment}」，我来直接修改并重新生成 Diff。`);
+      await this.stream(ctx, t.id, `好的，针对 \`${label}\` 的评审「${first.comment}」，我来直接修改并重新生成 Diff。`);
       const callId = uid("call");
-      this.emitEvent(t.id, "tool_call", { callId, toolName: t.provider === "codex" ? "apply_patch" : "Edit", source: "acp", summary: `编辑 ${q.filePath} · 处理行内评审`, filePath: q.filePath, line: q.lineStart });
+      this.emitEvent(t.id, "tool_call", { callId, toolName: t.provider === "codex" ? "apply_patch" : "Edit", source: "native", summary: `编辑 ${first.filePath} · 处理行内评审`, filePath: first.filePath, line: first.lineStart });
       await ctx.wait(700);
-      const before = w.files[q.filePath];
-      const what = this.applyReviewEdit(w, q.filePath, q.side === "new" ? q.lineStart : q.lineStart, q.comment);
-      const d = diffFile(q.filePath, before, w.files[q.filePath]);
-      this.fsChanged(w.wt.id, [q.filePath]);
-      this.emitEvent(t.id, "tool_result", { callId, toolName: t.provider === "codex" ? "apply_patch" : "Edit", source: "acp", ok: true, output: `Applied patch to ${q.filePath} (+${d?.additions ?? 0} −${d?.deletions ?? 0})`, durationMs: 64, filePath: q.filePath });
+      const before = w.files[first.filePath];
+      const what = this.applyReviewEdit(w, first.filePath, first.lineStart, first.comment);
+      const d = diffFile(first.filePath, before, w.files[first.filePath]);
+      this.fsChanged(w.wt.id, [first.filePath]);
+      this.emitEvent(t.id, "tool_result", { callId, toolName: t.provider === "codex" ? "apply_patch" : "Edit", source: "native", ok: true, output: `Applied patch to ${first.filePath} (+${d?.additions ?? 0} −${d?.deletions ?? 0})`, durationMs: 64, filePath: first.filePath });
       await ctx.wait(350);
       const cp = this.makeCheckpoint(t.id, t.turnCount, `行内评审修复 · ${label}`);
       this.emitEvent(t.id, "checkpoint", { checkpoint: cp });
@@ -1244,6 +1261,6 @@ export class MockRoverTransport implements RoverTransport {
       await this.stream(ctx, t.id, `已修复：${what}。已创建 **检查点 #${this.cps.get(t.id)!.length}**，Diff 面板已更新；如需撤销可在时间线中「回滚到此检查点」。`);
       this.setStatus(t.id, "idle", "review addressed");
     });
-    return { inlineComment: comment, turn: t.turnCount };
+    return { inlineComments: created, turn: t.turnCount };
   }
 }

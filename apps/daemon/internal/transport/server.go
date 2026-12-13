@@ -26,7 +26,6 @@ import (
 	"github.com/prism-rover/prover/apps/daemon/internal/pty"
 	"github.com/prism-rover/prover/apps/daemon/internal/ssh"
 	"github.com/prism-rover/prover/apps/daemon/internal/store"
-	"github.com/prism-rover/prover/apps/daemon/internal/webui"
 )
 
 // ServerConfig configures the PrismRover HTTP + WebSocket JSON-RPC 2.0 server.
@@ -40,7 +39,6 @@ type ServerConfig struct {
 	Agent     *agent.Manager
 	Version   string
 	Commit    string
-	WebUIDir  string
 	Mode      string // local | tailscale
 	TsnetURL  string
 	StartedAt time.Time
@@ -222,8 +220,21 @@ func NewServer(sc ServerConfig) *Server {
 	if s.agentMgr != nil {
 		s.mux.Handle("/internal/agent/hook", s.agentMgr.HookHandler())
 	}
-	s.mux.Handle("/", webui.Handler(sc.WebUIDir))
+	s.mux.HandleFunc("/", s.handleRoot)
 	return s
+}
+
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service":         "proverd",
+		"protocolVersion": protocol.ProtocolVersion,
+		"ws":              "/ws",
+		"healthz":         "/healthz",
+	})
 }
 
 // SetTsnetURL updates the advertised Tailscale HTTPS URL once tsnet comes online.
@@ -296,12 +307,13 @@ func (s *Server) NodeInfo() protocol.NodeInfo {
 		StartedAt:       s.startedAt.Format(time.RFC3339),
 		UptimeSec:       int64(time.Since(s.startedAt).Seconds()),
 		Capabilities: protocol.NodeCapabilities{
-			Tsnet:         true,
-			SSH:           true,
-			PTY:           true,
-			GitWorktree:   true,
-			ACP:           true,
-			EmbeddedWebUI: true,
+			Tsnet:       true,
+			SSH:         true,
+			PTY:         true,
+			GitWorktree: true,
+			ACP:         true,
+			P2P:         false,
+			APIProfiles: true,
 		},
 	}
 }
@@ -957,12 +969,12 @@ func (s *Server) registerMilestone2Methods() {
 			return s.sshMgr.Bootstrap(ctx, p)
 		})
 
-		s.router.Register(protocol.MethodSSHRemoteAction, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
-			var p protocol.SSHRemoteActionParams
+		s.router.Register(protocol.MethodSSHManageRemote, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.SSHManageRemoteParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			return s.sshMgr.RemoteAction(ctx, p)
+			return s.sshMgr.ManageRemote(ctx, p)
 		})
 
 		s.router.Register(protocol.MethodPortForward, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -985,15 +997,15 @@ func (s *Server) registerMilestone2Methods() {
 			return protocol.PortListResult{Forwards: forwards}, nil
 		})
 
-		s.router.Register(protocol.MethodPortClose, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
-			var p protocol.PortCloseParams
+		s.router.Register(protocol.MethodPortUnforward, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.PortUnforwardParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
 			if p.ID == "" {
 				return nil, protocol.NewRPCError(protocol.ErrCodeInvalidParams, "id is required")
 			}
-			return protocol.PortCloseResult{Closed: s.sshMgr.CloseForward(p.ID)}, nil
+			return protocol.PortUnforwardResult{Closed: s.sshMgr.CloseForward(p.ID)}, nil
 		})
 	}
 
@@ -1103,6 +1115,14 @@ func (s *Server) registerMilestone2Methods() {
 			return s.gitMgr.Stage(ctx, p)
 		})
 
+		s.router.Register(protocol.MethodGitUnstage, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.GitUnstageParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.Unstage(ctx, p)
+		})
+
 		s.router.Register(protocol.MethodGitCommit, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.GitCommitParams
 			if err := DecodeParams(raw, &p); err != nil {
@@ -1127,19 +1147,19 @@ func (s *Server) registerMilestone2Methods() {
 			return s.gitMgr.Push(ctx, p)
 		})
 
-		s.router.Register(protocol.MethodFSListDir, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
-			var p protocol.FSListDirParams
+		s.router.Register(protocol.MethodFSListTree, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.FSListTreeParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			entries, err := s.gitMgr.ListDir(ctx, p.WorktreeID, p.Path)
+			entries, err := s.gitMgr.ListTree(ctx, p.WorktreeID, p.Path)
 			if err != nil {
 				return nil, err
 			}
 			if entries == nil {
 				entries = []protocol.FileEntry{}
 			}
-			return protocol.FSListDirResult{Entries: entries}, nil
+			return protocol.FSListTreeResult{Entries: entries}, nil
 		})
 
 		s.router.Register(protocol.MethodFSReadFile, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -1306,12 +1326,56 @@ func (s *Server) registerMilestone2Methods() {
 			return res, nil
 		})
 
-		s.router.Register(protocol.MethodReviewSendInlineComment, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
-			var p protocol.ReviewSendInlineCommentParams
+		s.router.Register(protocol.MethodProviderListProfiles, func(_ context.Context, _ *ClientConn, _ json.RawMessage) (any, error) {
+			profs := s.agentMgr.ListProfiles()
+			if profs == nil {
+				profs = []protocol.APIProfile{}
+			}
+			return protocol.ProviderListProfilesResult{Profiles: profs}, nil
+		})
+
+		s.router.Register(protocol.MethodProviderUpsertProfile, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ProviderUpsertProfileParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			res, err := s.agentMgr.SendInlineComment(ctx, p)
+			prof, err := s.agentMgr.UpsertProfile(p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.ProviderUpsertProfileResult{Profile: prof}, nil
+		})
+
+		s.router.Register(protocol.MethodProviderDeleteProfile, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ProviderDeleteProfileParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			deleted, err := s.agentMgr.DeleteProfile(p.ID)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.ProviderDeleteProfileResult{Deleted: deleted}, nil
+		})
+
+		s.router.Register(protocol.MethodProviderTestProfile, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ProviderTestProfileParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.TestProfile(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return res, nil
+		})
+
+		s.router.Register(protocol.MethodReviewSendInlineComments, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.ReviewSendInlineCommentsParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.SendInlineComments(ctx, p)
 			if err != nil {
 				return nil, agent.ToRPCError(err)
 			}

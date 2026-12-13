@@ -100,14 +100,10 @@ var tuiBusyPatterns = []string{
 	`(?i)\bworking\s*\(`,
 }
 
-// BuiltinProviders returns the built-in provider table for claude, codex,
-// opencode, cursor, gemini and a generic ACP agent.
+// BuiltinProviders returns the v1 provider table (SPEC.md §1 & §5.4):
+// claude_code, codex, and api. Additional CLI or ACP adapters can be added via
+// Manager.RegisterProvider or Options.Providers without code changes.
 func BuiltinProviders() map[string]ProviderConfig {
-	acpCmd, acpArgs := "claude-code-acp", []string(nil)
-	if raw := strings.TrimSpace(os.Getenv("PRISM_ROVER_ACP_COMMAND")); raw != "" {
-		f := strings.Fields(raw)
-		acpCmd, acpArgs = f[0], f[1:]
-	}
 	tui := func(p ProviderConfig) ProviderConfig {
 		p.Protocol = ProtocolCLI
 		p.ModelFlag = "--model"
@@ -124,7 +120,7 @@ func BuiltinProviders() map[string]ProviderConfig {
 		return p
 	}
 	claude := tui(ProviderConfig{
-		Name: "claude", DisplayName: "Claude Code", Command: "claude",
+		Name: "claude_code", DisplayName: "Claude Code", Command: "claude",
 		MCPInjection: MCPInjectClaude, PermissionHook: HookClaude,
 		PolicyArgs: map[string][]string{
 			PolicyAutoEdit:   {"--permission-mode", "acceptEdits"},
@@ -146,35 +142,13 @@ func BuiltinProviders() map[string]ProviderConfig {
 	})
 	codex.ApproveInput = "y"
 	codex.DenyInput = "n"
-	opencode := tui(ProviderConfig{
-		Name: "opencode", DisplayName: "OpenCode", Command: "opencode",
-		MCPInjection: MCPInjectOpenCode,
-	})
-	cursor := tui(ProviderConfig{
-		Name: "cursor", DisplayName: "Cursor Agent", Command: "cursor-agent",
-		MCPInjection: MCPInjectCursor,
-		PolicyArgs: map[string][]string{
-			PolicyFullAccess: {"--force"},
-		},
-	})
-	gemini := tui(ProviderConfig{
-		Name: "gemini", DisplayName: "Gemini CLI", Command: "gemini",
-		MCPInjection: MCPInjectGemini,
-		PolicyArgs: map[string][]string{
-			PolicyAutoEdit:   {"--approval-mode", "auto_edit"},
-			PolicyFullAccess: {"--yolo"},
-		},
-	})
-	acp := ProviderConfig{
-		Name: "acp", DisplayName: "ACP Agent", Protocol: ProtocolACP,
-		Command: acpCmd, Args: acpArgs,
-	}
 	api := ProviderConfig{
-		Name: "api", DisplayName: "Direct LLM API", Protocol: ProtocolAPI,
+		Name: "api", DisplayName: "Native API Agent", Protocol: ProtocolAPI,
 	}
 	return map[string]ProviderConfig{
-		claude.Name: claude, codex.Name: codex, api.Name: api, acp.Name: acp,
-		opencode.Name: opencode, cursor.Name: cursor, gemini.Name: gemini,
+		claude.Name: claude,
+		codex.Name:  codex,
+		api.Name:    api,
 	}
 }
 

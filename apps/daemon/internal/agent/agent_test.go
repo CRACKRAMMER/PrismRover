@@ -713,7 +713,7 @@ func TestPolicyMatrixAndAllowAlways(t *testing.T) {
 
 	// --- Policy 1: supervised blocks file_write AND shell ---
 	thSup, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{
-		WorktreeID: "wt_1", Provider: "claude", Policy: PolicySupervised,
+		WorktreeID: "wt_1", Provider: "claude_code", Policy: PolicySupervised,
 	})
 	if err != nil {
 		t.Fatalf("CreateThread supervised: %v", err)
@@ -757,7 +757,7 @@ func TestPolicyMatrixAndAllowAlways(t *testing.T) {
 
 	// --- Policy 2: auto_edit auto-allows file_write, blocks shell/file_delete/mcp_tool/git_push ---
 	thAuto, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{
-		WorktreeID: "wt_1", Provider: "claude", Policy: PolicyAutoEdit,
+		WorktreeID: "wt_1", Provider: "claude_code", Policy: PolicyAutoEdit,
 	})
 	if err != nil {
 		t.Fatalf("CreateThread auto_edit: %v", err)
@@ -798,7 +798,7 @@ func TestPolicyMatrixAndAllowAlways(t *testing.T) {
 
 	// --- Policy 3: full_access auto-allows everything ---
 	thFull, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{
-		WorktreeID: "wt_1", Provider: "claude", Policy: PolicyFullAccess,
+		WorktreeID: "wt_1", Provider: "claude_code", Policy: PolicyFullAccess,
 	})
 	if err != nil {
 		t.Fatalf("CreateThread full_access: %v", err)
@@ -818,7 +818,7 @@ func TestHookHandlerClaudePreToolUse(t *testing.T) {
 
 	ctx := context.Background()
 	th, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{
-		WorktreeID: "wt_1", Provider: "claude", Policy: PolicySupervised,
+		WorktreeID: "wt_1", Provider: "claude_code", Policy: PolicySupervised,
 	})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)
@@ -896,7 +896,7 @@ func TestHookHandlerClaudePreToolUse(t *testing.T) {
 
 func TestCLIPTYAdapterAndViewModeSwitch(t *testing.T) {
 	shProvider := ProviderConfig{
-		Name:           "claude",
+		Name:           "claude_code",
 		DisplayName:    "Shell Test CLI",
 		Protocol:       ProtocolCLI,
 		Command:        "/bin/sh",
@@ -915,13 +915,13 @@ func TestCLIPTYAdapterAndViewModeSwitch(t *testing.T) {
 		BusyPatterns:   []string{},
 	}
 
-	mgr, _, _, ptyMgr, _ := newTestHarness(t, map[string]ProviderConfig{"claude": shProvider}, nil)
+	mgr, _, _, ptyMgr, _ := newTestHarness(t, map[string]ProviderConfig{"claude_code": shProvider}, nil)
 	ctx := context.Background()
 
 	th, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{
 		WorktreeID: "wt_1",
 		Title:      "CLI PTY Test",
-		Provider:   "claude",
+		Provider:   "claude_code",
 		Policy:     PolicySupervised,
 	})
 	if err != nil {
@@ -1120,22 +1120,26 @@ func TestHandoffInlineCommentAndCheckpoints(t *testing.T) {
 		t.Fatalf("timed out waiting for checkpoint 1")
 	}
 
-	// Turn 2: SendInlineComment -> creates diff_comment attachment + prompt turn + checkpoint 2!
-	icRes, err := mgr.SendInlineComment(ctx, protocol.ReviewSendInlineCommentParams{
-		ThreadID:    th.ID,
-		WorktreeID:  "wt_1",
-		FilePath:    "internal/agent/policy.go",
-		Side:        "new",
-		LineStart:   42,
-		LineEnd:     45,
-		CodeSnippet: "if !IsGated(policy, ask.ActionKind) {\n    return Verdict{Decision: DecisionAllowOnce}\n}",
-		Comment:     "Add unit test coverage for git_push under auto_edit",
+	// Turn 2: SendInlineComments (batch) -> creates diff_comment attachments + prompt turn + checkpoint 2!
+	icRes, err := mgr.SendInlineComments(ctx, protocol.ReviewSendInlineCommentsParams{
+		ThreadID:   th.ID,
+		WorktreeID: "wt_1",
+		Comments: []protocol.InlineDiffCommentInput{
+			{
+				FilePath:    "internal/agent/policy.go",
+				Side:        "new",
+				LineStart:   42,
+				LineEnd:     45,
+				CodeSnippet: "if !IsGated(policy, ask.ActionKind) {\n    return Verdict{Decision: DecisionAllowOnce}\n}",
+				Comment:     "Add unit test coverage for git_push under auto_edit",
+			},
+		},
 	})
 	if err != nil {
-		t.Fatalf("SendInlineComment: %v", err)
+		t.Fatalf("SendInlineComments: %v", err)
 	}
-	if icRes.Turn != 2 || icRes.InlineComment.FilePath != "internal/agent/policy.go" {
-		t.Fatalf("unexpected SendInlineComment result: %+v", icRes)
+	if icRes.Turn != 2 || len(icRes.InlineComments) != 1 || icRes.InlineComments[0].FilePath != "internal/agent/policy.go" {
+		t.Fatalf("unexpected SendInlineComments result: %+v", icRes)
 	}
 	if err := mgr.WaitForTurn(ctx, th.ID); err != nil {
 		t.Fatalf("WaitForTurn 2: %v", err)

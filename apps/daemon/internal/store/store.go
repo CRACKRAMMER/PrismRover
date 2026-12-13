@@ -241,6 +241,11 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, turn);
 `,
 	},
+	{
+		version: 2,
+		name:    "add_thread_profile_id",
+		sql:     `ALTER TABLE threads ADD COLUMN profile_id TEXT NOT NULL DEFAULT '';`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -639,11 +644,12 @@ func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
 		th.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, model, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, profile_id, model, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = excluded.title,
 			provider = excluded.provider,
+			profile_id = excluded.profile_id,
 			model = excluded.model,
 			status = excluded.status,
 			view_mode = excluded.view_mode,
@@ -655,12 +661,12 @@ func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			updated_at = excluded.updated_at
-	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.Model, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
+	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.ProfileID, th.Model, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
 	return err
 }
 
 func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]protocol.Thread, error) {
-	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, model, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
+	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, profile_id, model, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
 	var clauses []string
 	var args []any
 	if worktreeID != "" {
@@ -685,7 +691,7 @@ func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]p
 	out := make([]protocol.Thread, 0)
 	for rows.Next() {
 		var th protocol.Thread
-		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.Model, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
+		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.ProfileID, &th.Model, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, th)

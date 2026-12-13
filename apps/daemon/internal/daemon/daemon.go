@@ -35,7 +35,6 @@ type Options struct {
 	ConfigDir      string
 	DataDir        string
 	ListenAddr     string
-	WebUIDir       string
 	AuthToken      string
 	AuthDisabled   bool
 	EnableTsnet    bool
@@ -228,6 +227,7 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 
 	agentMgr, err := agent.NewManager(agent.Options{
 		NodeID:      cfg.NodeID,
+		DataDir:     cfg.DataDir,
 		Store:       st,
 		Bus:         bus,
 		PTY:         ptyMgr,
@@ -277,7 +277,6 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		Agent:     agentMgr,
 		Version:   Version,
 		Commit:    Commit,
-		WebUIDir:  opts.WebUIDir,
 		Mode:      "local",
 		StartedAt: startedAt,
 	})

@@ -104,7 +104,7 @@ func TestStorePersistenceAcrossReopen(t *testing.T) {
 		RepoID:     "repo_1",
 		TargetID:   "local",
 		Title:      "Fix Windows ConPTY resize",
-		Provider:   "claude",
+		Provider:   "claude_code",
 		Model:      "claude-sonnet-4-5",
 		Status:     "blocked",
 		ViewMode:   "chat",

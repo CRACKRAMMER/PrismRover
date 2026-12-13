@@ -297,6 +297,9 @@ func (r *cliRuntime) buildLaunch() ([]string, map[string]string, error) {
 	for k, v := range r.cfg.Env {
 		env[k] = v
 	}
+	for k, v := range r.spec.ExtraEnv {
+		env[k] = v
+	}
 	if r.spec.Model != "" && r.cfg.ModelFlag != "" {
 		args = append(args, r.cfg.ModelFlag, r.spec.Model)
 	}

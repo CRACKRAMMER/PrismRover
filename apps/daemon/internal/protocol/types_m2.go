@@ -32,12 +32,12 @@ type SSHBootstrapResult struct {
 	Logs          []string `json:"logs"`
 }
 
-type SSHRemoteActionParams struct {
+type SSHManageRemoteParams struct {
 	TargetID string `json:"targetId"`
 	Action   string `json:"action"` // status | upgrade | stop | clean
 }
 
-type SSHRemoteActionResult struct {
+type SSHManageRemoteResult struct {
 	TargetID string `json:"targetId"`
 	Action   string `json:"action"` // status | upgrade | stop | clean
 	OK       bool   `json:"ok"`
@@ -68,11 +68,11 @@ type PortListResult struct {
 	Forwards []PortForward `json:"forwards"`
 }
 
-type PortCloseParams struct {
+type PortUnforwardParams struct {
 	ID string `json:"id"`
 }
 
-type PortCloseResult struct {
+type PortUnforwardResult struct {
 	Closed bool `json:"closed"`
 }
 
@@ -181,6 +181,12 @@ type GitStageParams struct {
 	Patch      string   `json:"patch,omitempty"`
 }
 
+type GitUnstageParams struct {
+	WorktreeID string   `json:"worktreeId"`
+	Paths      []string `json:"paths,omitempty"`
+	All        bool     `json:"all,omitempty"`
+}
+
 type GitCommitParams struct {
 	WorktreeID string `json:"worktreeId"`
 	Message    string `json:"message"`
@@ -222,12 +228,12 @@ type FileEntry struct {
 	ModTime string `json:"modTime"`
 }
 
-type FSListDirParams struct {
+type FSListTreeParams struct {
 	WorktreeID string `json:"worktreeId"`
 	Path       string `json:"path,omitempty"`
 }
 
-type FSListDirResult struct {
+type FSListTreeResult struct {
 	Entries []FileEntry `json:"entries"`
 }
 
@@ -318,10 +324,74 @@ type PlanStep struct {
 	Status string `json:"status"` // pending | in_progress | done | skipped
 }
 
+// ============================================================================
+// Milestone 2.5a: Named API Profiles (Host-Local 0600, Masked to Clients)
+// ============================================================================
+
+type APIProfile struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Protocol       string `json:"protocol"` // openai_compat | anthropic | gemini
+	BaseURL        string `json:"baseUrl"`
+	APIKeyMasked   string `json:"apiKeyMasked"`
+	HasAPIKey      bool   `json:"hasApiKey"`
+	Model          string `json:"model"`
+	MaxTokens      int    `json:"maxTokens"`
+	ContextWindow  int    `json:"contextWindow"`
+	CLIPassthrough bool   `json:"cliPassthrough"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+type ProviderListProfilesResult struct {
+	Profiles []APIProfile `json:"profiles"`
+}
+
+type ProviderUpsertProfileParams struct {
+	ID             string `json:"id,omitempty"`
+	Name           string `json:"name"`
+	Protocol       string `json:"protocol"` // openai_compat | anthropic | gemini
+	BaseURL        string `json:"baseUrl"`
+	APIKey         string `json:"apiKey,omitempty"`
+	Model          string `json:"model"`
+	MaxTokens      int    `json:"maxTokens,omitempty"`
+	ContextWindow  int    `json:"contextWindow,omitempty"`
+	CLIPassthrough *bool  `json:"cliPassthrough,omitempty"`
+}
+
+type ProviderUpsertProfileResult struct {
+	Profile APIProfile `json:"profile"`
+}
+
+type ProviderDeleteProfileParams struct {
+	ID string `json:"id"`
+}
+
+type ProviderDeleteProfileResult struct {
+	Deleted bool `json:"deleted"`
+}
+
+type ProviderTestProfileParams struct {
+	ID       string `json:"id,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	BaseURL  string `json:"baseUrl,omitempty"`
+	APIKey   string `json:"apiKey,omitempty"`
+	Model    string `json:"model,omitempty"`
+}
+
+type ProviderTestProfileResult struct {
+	OK         bool   `json:"ok"`
+	RTTMs      int64  `json:"rttMs"`
+	StatusCode int    `json:"statusCode"`
+	Model      string `json:"model,omitempty"`
+	Message    string `json:"message"`
+}
+
 type ThreadCreateParams struct {
 	WorktreeID string `json:"worktreeId"`
 	Title      string `json:"title,omitempty"`
 	Provider   string `json:"provider"`
+	ProfileID  string `json:"profileId,omitempty"`
 	Model      string `json:"model,omitempty"`
 	Policy     string `json:"policy,omitempty"`
 	ViewMode   string `json:"viewMode,omitempty"`
@@ -384,6 +454,7 @@ type ThreadSetPolicyResult struct {
 type ThreadHandoffParams struct {
 	ThreadID     string `json:"threadId"`
 	ToProvider   string `json:"toProvider"`
+	ToProfileID  string `json:"toProfileId,omitempty"`
 	ToModel      string `json:"toModel,omitempty"`
 	Instructions string `json:"instructions,omitempty"`
 }
@@ -393,9 +464,7 @@ type ThreadHandoffResult struct {
 	HandoffSummary string `json:"handoffSummary"`
 }
 
-type ReviewSendInlineCommentParams struct {
-	ThreadID    string `json:"threadId"`
-	WorktreeID  string `json:"worktreeId"`
+type InlineDiffCommentInput struct {
 	FilePath    string `json:"filePath"`
 	Side        string `json:"side"` // old | new
 	LineStart   int    `json:"lineStart"`
@@ -404,9 +473,15 @@ type ReviewSendInlineCommentParams struct {
 	Comment     string `json:"comment"`
 }
 
-type ReviewSendInlineCommentResult struct {
-	InlineComment InlineDiffComment `json:"inlineComment"`
-	Turn          int               `json:"turn"`
+type ReviewSendInlineCommentsParams struct {
+	ThreadID   string                   `json:"threadId"`
+	WorktreeID string                   `json:"worktreeId"`
+	Comments   []InlineDiffCommentInput `json:"comments"`
+}
+
+type ReviewSendInlineCommentsResult struct {
+	InlineComments []InlineDiffComment `json:"inlineComments"`
+	Turn           int                 `json:"turn"`
 }
 
 type PermissionResolveParams struct {

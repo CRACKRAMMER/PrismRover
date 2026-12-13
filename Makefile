@@ -1,9 +1,8 @@
-.PHONY: help test test-race build build-daemon build-web build-full build-all clean run-up
+.PHONY: help test test-race build build-daemon build-web build-all clean run-up
 
 BIN_DIR := bin
 DAEMON_DIR := apps/daemon
 WEB_DIR := apps/web
-WEBUI_DIST := $(DAEMON_DIR)/internal/webui/dist
 VERSION ?= 0.1.0-dev
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 LDFLAGS := -s -w -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Version=$(VERSION) -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Commit=$(COMMIT)
@@ -13,8 +12,7 @@ help:
 	@echo "  make test         - Run Go unit & integration tests (CGO_ENABLED=0)"
 	@echo "  make test-race    - Run Go tests with race detector"
 	@echo "  make build        - Build prover and proverd for current OS/arch (CGO_ENABLED=0)"
-	@echo "  make build-web    - Build React/Vite web workbench and sync into embedded webui dist"
-	@echo "  make build-full   - Build web workbench and embed into prover/proverd binaries"
+	@echo "  make build-web    - Build React/Vite UI bundle for Tauri v2"
 	@echo "  make build-all    - Cross-compile prover & proverd for linux/darwin/windows"
 	@echo "  make run-up       - Run prover up locally on 127.0.0.1:7420"
 	@echo "  make clean        - Remove compiled binaries"
@@ -29,10 +27,6 @@ build: build-daemon
 
 build-web:
 	cd $(WEB_DIR) && npm run build
-	rm -rf $(WEBUI_DIST)/*
-	cp -R $(WEB_DIR)/dist/. $(WEBUI_DIST)/
-
-build-full: build-web build-daemon
 
 build-daemon:
 	@mkdir -p $(BIN_DIR)

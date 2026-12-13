@@ -55,7 +55,7 @@ export function FileBrowserEditor() {
 
   const loadDir = async (wtId: string, dir = "") => {
     try {
-      const res = await transport.call("fs.listDir", { worktreeId: wtId, path: dir || undefined });
+      const res = await transport.call("fs.listTree", { worktreeId: wtId, path: dir || undefined });
       setEntriesByDir((prev) => ({ ...prev, [dir]: res.entries }));
       return res.entries;
     } catch {

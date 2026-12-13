@@ -281,7 +281,7 @@ func TestCLIPTYQuotaExhaustedDetection(t *testing.T) {
 
 	// Fake CLI shell that outputs a 429 rate-limit error on prompt
 	cliCfg := ProviderConfig{
-		Name:          "claude",
+		Name:          "claude_code",
 		DisplayName:   "Mock Claude CLI",
 		Protocol:      ProtocolCLI,
 		Command:       "/bin/sh",
@@ -293,14 +293,14 @@ func TestCLIPTYQuotaExhaustedDetection(t *testing.T) {
 	}
 
 	mgr, _, _, _, _ := newTestHarness(t, map[string]ProviderConfig{
-		"claude": cliCfg,
+		"claude_code": cliCfg,
 	}, nil)
 
 	ctx := context.Background()
 	th, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{
 		WorktreeID: "wt_1",
 		Title:      "CLI 429 Test",
-		Provider:   "claude",
+		Provider:   "claude_code",
 	})
 	if err != nil {
 		t.Fatalf("CreateThread: %v", err)

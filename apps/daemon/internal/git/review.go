@@ -460,6 +460,16 @@ func (m *Manager) Stage(ctx context.Context, p protocol.GitStageParams) (protoco
 	return m.statusFor(ctx, wt)
 }
 
+// Unstage removes paths (or all changes) from the Git index.
+func (m *Manager) Unstage(ctx context.Context, p protocol.GitUnstageParams) (protocol.GitStatusResult, error) {
+	return m.Stage(ctx, protocol.GitStageParams{
+		WorktreeID: p.WorktreeID,
+		Paths:      p.Paths,
+		All:        p.All,
+		Unstage:    true,
+	})
+}
+
 func (m *Manager) hasHead(ctx context.Context, dir string) bool {
 	_, err := m.runGit(ctx, dir, runOpts{}, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	return err == nil
