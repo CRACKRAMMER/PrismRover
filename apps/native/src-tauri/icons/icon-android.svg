@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Full-bleed obsidian backdrop for Android adaptive icon background / legacy square -->
+    <linearGradient id="bgGrad" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#16161C"/>
+      <stop offset="50%" stop-color="#0B0B0E"/>
+      <stop offset="100%" stop-color="#070709"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="508" cy="516" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+      <stop offset="50%" stop-color="#A78BFA" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#09090B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="inBeam" x1="116" y1="570" x2="361" y2="494" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAFAFA" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#FAFAFA" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="inCore" x1="132" y1="565" x2="361" y2="494" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="innerDispersion" x1="361" y1="494" x2="631" y2="514" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="48%" stop-color="#38BDF8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.20"/>
+    </linearGradient>
+    <linearGradient id="raySky" x1="593" y1="462" x2="904" y2="402" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.98"/>
+      <stop offset="40%" stop-color="#38BDF8" stop-opacity="0.95"/>
+      <stop offset="82%" stop-color="#38BDF8" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="raySkyCore" x1="593" y1="462" x2="884" y2="406" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0F9FF" stop-opacity="0.96"/>
+      <stop offset="68%" stop-color="#BAE6FD" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rayViolet" x1="612" y1="504" x2="914" y2="508" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DDD6FE" stop-opacity="0.96"/>
+      <stop offset="40%" stop-color="#A78BFA" stop-opacity="0.95"/>
+      <stop offset="82%" stop-color="#A78BFA" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rayVioletCore" x1="612" y1="504" x2="894" y2="507.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F3FF" stop-opacity="0.94"/>
+      <stop offset="68%" stop-color="#DDD6FE" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rayEmerald" x1="631" y1="546" x2="898" y2="614" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.95"/>
+      <stop offset="42%" stop-color="#10B981" stop-opacity="0.94"/>
+      <stop offset="82%" stop-color="#10B981" stop-opacity="0.70"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rayEmeraldCore" x1="631" y1="546" x2="878" y2="609" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ECFDF5" stop-opacity="0.92"/>
+      <stop offset="68%" stop-color="#A7F3D0" stop-opacity="0.70"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="facetLeft" x1="484" y1="224" x2="278" y2="732" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAFAFA" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#E4E4E7" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="facetRight" x1="484" y1="224" x2="722" y2="732" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="52%" stop-color="#A78BFA" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.10"/>
+    </linearGradient>
+    <linearGradient id="facetBottom" x1="484" y1="548" x2="484" y2="740" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181B" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#09090B" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="prismStroke" x1="252" y1="224" x2="732" y2="744" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="42%" stop-color="#E4E4E7"/>
+      <stop offset="72%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <filter id="beamBloom" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="11" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="coreSpark" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="11" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed edge-to-edge obsidian background for Android launcher masks (circle/squircle/teardrop) -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bgGrad)"/>
+
+  <!-- Artwork scaled 0.78 around center (512,512) to fit comfortably inside Android 66% adaptive safe zone -->
+  <g transform="translate(512 512) scale(0.78) translate(-512 -512)">
+    <circle cx="512" cy="516" r="390" fill="url(#ambientGlow)"/>
+    <circle cx="484" cy="524" r="336" stroke="#27272A" stroke-opacity="0.55" stroke-width="2.5" stroke-dasharray="6 14"/>
+    <g filter="url(#beamBloom)">
+      <path d="M116 570 L361 494" stroke="url(#inBeam)" stroke-width="24" stroke-linecap="round"/>
+    </g>
+    <path d="M132 565 L361 494" stroke="url(#inCore)" stroke-width="9" stroke-linecap="round"/>
+    <g filter="url(#beamBloom)">
+      <path d="M593 462 L904 402" stroke="url(#raySky)" stroke-width="24" stroke-linecap="round"/>
+      <path d="M612 504 L914 508" stroke="url(#rayViolet)" stroke-width="24" stroke-linecap="round"/>
+      <path d="M631 546 L898 614" stroke="url(#rayEmerald)" stroke-width="24" stroke-linecap="round"/>
+    </g>
+    <path d="M593 462 L884 406" stroke="url(#raySkyCore)" stroke-width="7" stroke-linecap="round"/>
+    <path d="M612 504 L894 507.5" stroke="url(#rayVioletCore)" stroke-width="7" stroke-linecap="round"/>
+    <path d="M631 546 L878 609" stroke="url(#rayEmeraldCore)" stroke-width="7" stroke-linecap="round"/>
+    <polygon points="484,224 252,732 716,732" fill="#0B0B0F" fill-opacity="0.93"/>
+    <polygon points="361,494 593,462 631,546" fill="url(#innerDispersion)"/>
+    <polygon points="484,224 252,732 484,548" fill="url(#facetLeft)"/>
+    <polygon points="484,224 716,732 484,548" fill="url(#facetRight)"/>
+    <polygon points="252,732 716,732 484,548" fill="url(#facetBottom)"/>
+    <line x1="484" y1="232" x2="484" y2="548" stroke="#FAFAFA" stroke-opacity="0.46" stroke-width="6.5" stroke-linecap="round"/>
+    <line x1="262" y1="726" x2="484" y2="548" stroke="#E4E4E7" stroke-opacity="0.26" stroke-width="5.5" stroke-linecap="round"/>
+    <line x1="706" y1="726" x2="484" y2="548" stroke="#38BDF8" stroke-opacity="0.34" stroke-width="5.5" stroke-linecap="round"/>
+    <polygon points="484,224 252,732 716,732" fill="none" stroke="url(#prismStroke)" stroke-width="22" stroke-linejoin="round"/>
+    <circle cx="361" cy="494" r="10" fill="#FFFFFF" filter="url(#coreSpark)"/>
+    <circle cx="484" cy="548" r="14" fill="#38BDF8" fill-opacity="0.38" filter="url(#coreSpark)"/>
+    <circle cx="484" cy="548" r="8" fill="#FAFAFA"/>
+  </g>
+</svg>

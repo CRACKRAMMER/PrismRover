@@ -374,10 +374,13 @@ function CheckpointDivider({ checkpoint, index }: { checkpoint: Checkpoint; inde
   );
 }
 
+const EMPTY_EVENTS: ThreadEvent[] = [];
+const EMPTY_DELTAS: Record<string, string> = {};
+
 export function EventTimeline({ thread }: { thread: Thread }) {
   const t = useT();
-  const events = useWorkbenchStore((s) => s.threadEvents[thread.id] ?? []);
-  const deltas = useWorkbenchStore((s) => s.streamingDeltas[thread.id] ?? {});
+  const events = useWorkbenchStore((s) => s.threadEvents[thread.id] ?? EMPTY_EVENTS);
+  const deltas = useWorkbenchStore((s) => s.streamingDeltas[thread.id] ?? EMPTY_DELTAS);
   const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
   const setInspectorTab = useWorkbenchStore((s) => s.setInspectorTab);
   const bottomRef = useRef<HTMLDivElement>(null);

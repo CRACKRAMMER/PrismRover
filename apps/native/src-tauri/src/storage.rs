@@ -53,7 +53,7 @@ impl NativeVault {
     }
 
     pub fn default_dir() -> PathBuf {
-        if let Some(proj) = directories::ProjectDirs::from("dev", "prismrover", "PrismRover") {
+        if let Some(proj) = directories::ProjectDirs::from("com", "crackrammer", "PrismRover") {
             return proj.data_local_dir().to_path_buf();
         }
         std::env::temp_dir().join("prism-rover-native")

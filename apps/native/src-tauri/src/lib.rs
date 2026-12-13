@@ -17,6 +17,7 @@ pub fn run() {
     );
     let transport = Arc::new(NativeTransportManager::new());
 
+    #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())

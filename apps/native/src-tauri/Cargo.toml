@@ -41,3 +41,7 @@ directories = "5"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
+
+[features]
+# Enabled automatically by `tauri build`; keeps `tauri dev` pointing at `devUrl`.
+custom-protocol = ["tauri/custom-protocol"]
