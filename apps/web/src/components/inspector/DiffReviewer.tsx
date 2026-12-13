@@ -1,0 +1,528 @@
+import { useMemo, useState } from "react";
+import {
+  Check,
+  Columns2,
+  GitCommit,
+  MessageSquarePlus,
+  Minus,
+  Plus,
+  Rows3,
+  Send,
+  Sparkles,
+  Upload,
+  X,
+} from "lucide-react";
+import type { GitDiffLine, GitFileDiff } from "@prism-rover/protocol";
+import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
+
+interface CommentTarget {
+  filePath: string;
+  side: "old" | "new";
+  line: number;
+  snippet: string;
+  key: string;
+}
+
+interface SplitRow {
+  left?: GitDiffLine;
+  right?: GitDiffLine;
+}
+
+function toSplitRows(lines: GitDiffLine[]): SplitRow[] {
+  const rows: SplitRow[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (l.type === "context") {
+      rows.push({ left: l, right: l });
+      i++;
+    } else if (l.type === "del") {
+      const dels: GitDiffLine[] = [];
+      const adds: GitDiffLine[] = [];
+      while (i < lines.length && lines[i].type === "del") dels.push(lines[i++]);
+      while (i < lines.length && lines[i].type === "add") adds.push(lines[i++]);
+      const max = Math.max(dels.length, adds.length);
+      for (let k = 0; k < max; k++) rows.push({ left: dels[k], right: adds[k] });
+    } else if (l.type === "add") {
+      rows.push({ right: l });
+      i++;
+    } else {
+      i++;
+    }
+  }
+  return rows;
+}
+
+function InlineCommentBox({
+  target,
+  onCancel,
+  onSubmit,
+}: {
+  target: CommentTarget;
+  onCancel: () => void;
+  onSubmit: (comment: string) => Promise<void>;
+}) {
+  const t = useT();
+  const [comment, setComment] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const send = async () => {
+    if (!comment.trim()) return;
+    setSending(true);
+    try {
+      await onSubmit(comment.trim());
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="my-1 rounded border border-[#38BDF8]/50 bg-[#18181B] p-2.5 shadow-lg">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-sky-300">
+          <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
+          <span>{t("inspector.commentTitle")}</span>
+          <span className="font-mono-num truncate text-zinc-400">
+            {target.filePath}:{target.line}
+          </span>
+        </div>
+        <button type="button" onClick={onCancel} className="text-zinc-500 hover:text-zinc-200">
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <pre className="font-mono-num mb-2 overflow-x-auto rounded border border-[#27272A] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300">
+        {target.snippet}
+      </pre>
+      <textarea
+        rows={2}
+        autoFocus
+        value={comment}
+        onChange={(e) => setComment(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            void send();
+          }
+          if (e.key === "Escape") onCancel();
+        }}
+        placeholder={t("inspector.commentPlaceholder")}
+        className="prism-focus w-full resize-none rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-500"
+      />
+      <div className="mt-2 flex items-center justify-end gap-1.5">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+        >
+          {t("modal.cancel")}
+        </button>
+        <button
+          type="button"
+          disabled={!comment.trim() || sending}
+          onClick={() => void send()}
+          className="prism-focus inline-flex items-center gap-1 rounded bg-zinc-100 px-2.5 py-1 text-[11px] font-semibold text-[#09090B] hover:bg-white disabled:opacity-40"
+        >
+          <Send className="h-3 w-3" />
+          <span>{t("inspector.sendToAgent")}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function DiffReviewer() {
+  const t = useT();
+  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
+  const gitDiffMap = useWorkbenchStore((s) => s.gitDiff);
+  const gitStatusMap = useWorkbenchStore((s) => s.gitStatus);
+  const checkpointDiffView = useWorkbenchStore((s) => s.checkpointDiffView);
+  const clearCheckpointDiff = useWorkbenchStore((s) => s.clearCheckpointDiff);
+  const diffViewMode = useWorkbenchStore((s) => s.diffViewMode);
+  const setDiffViewMode = useWorkbenchStore((s) => s.setDiffViewMode);
+  const selectedDiffFile = useWorkbenchStore((s) => s.selectedDiffFile);
+  const setSelectedDiffFile = useWorkbenchStore((s) => s.setSelectedDiffFile);
+  const sendInlineComment = useWorkbenchStore((s) => s.sendInlineComment);
+  const stageFiles = useWorkbenchStore((s) => s.stageFiles);
+  const draftCommitMessage = useWorkbenchStore((s) => s.draftCommitMessage);
+  const commitChanges = useWorkbenchStore((s) => s.commitChanges);
+
+  const [commentTarget, setCommentTarget] = useState<CommentTarget | null>(null);
+  const [commitMsg, setCommitMsg] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  const [committing, setCommitting] = useState(false);
+
+  const liveDiff = activeWorktreeId ? gitDiffMap[activeWorktreeId] : undefined;
+  const status = activeWorktreeId ? gitStatusMap[activeWorktreeId] : undefined;
+  const diff = checkpointDiffView ? checkpointDiffView.diff : liveDiff;
+
+  const stagedSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const f of status?.files ?? []) if (f.staged) s.add(f.path);
+    return s;
+  }, [status]);
+
+  const activeFile: GitFileDiff | undefined =
+    diff?.files.find((f) => f.path === selectedDiffFile) ?? diff?.files[0];
+
+  const handleDraft = async () => {
+    if (!activeWorktreeId) return;
+    setDrafting(true);
+    try {
+      const res = await draftCommitMessage(activeWorktreeId);
+      setCommitMsg(res.body ? `${res.subject}\n\n${res.body}` : res.subject);
+    } finally {
+      setDrafting(false);
+    }
+  };
+
+  const handleCommit = async (pushAfter: boolean) => {
+    if (!activeWorktreeId || !commitMsg.trim()) return;
+    setCommitting(true);
+    try {
+      if (stagedSet.size === 0) {
+        await stageFiles(activeWorktreeId, { all: true });
+      }
+      await commitChanges(activeWorktreeId, commitMsg.trim(), pushAfter);
+      setCommitMsg("");
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const openLineComment = (filePath: string, line: GitDiffLine, key: string) => {
+    if (!activeThreadId || checkpointDiffView) return;
+    const side: "old" | "new" = line.type === "del" ? "old" : "new";
+    const num = (side === "new" ? line.newLine : line.oldLine) ?? 1;
+    setCommentTarget({ filePath, side, line: num, snippet: line.content, key });
+  };
+
+  const submitComment = async (text: string) => {
+    if (!commentTarget) return;
+    await sendInlineComment({
+      filePath: commentTarget.filePath,
+      side: commentTarget.side,
+      lineStart: commentTarget.line,
+      lineEnd: commentTarget.line,
+      codeSnippet: commentTarget.snippet,
+      comment: text,
+    });
+    setCommentTarget(null);
+  };
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden bg-[#09090B]">
+      {/* Checkpoint diff banner if active */}
+      {checkpointDiffView && (
+        <div className="flex items-center justify-between gap-2 border-b border-violet-500/30 bg-violet-500/10 px-3 py-1.5 text-[11px]">
+          <span className="truncate text-violet-200">
+            {t("inspector.viewingCheckpoint")} (T{checkpointDiffView.turn}) · {checkpointDiffView.summary}
+          </span>
+          <button
+            type="button"
+            onClick={clearCheckpointDiff}
+            className="shrink-0 rounded border border-violet-400/40 bg-[#111114] px-2 py-0.5 text-[10.5px] font-medium text-violet-200 hover:bg-[#18181B]"
+          >
+            {t("inspector.backToLiveDiff")}
+          </button>
+        </div>
+      )}
+
+      {/* Diff toolbar */}
+      <div className="flex items-center justify-between gap-2 border-b border-[#27272A] bg-[#111114] px-3 py-1.5">
+        <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+          <span>{t("inspector.changedFiles")}</span>
+          <span className="font-mono-num rounded bg-[#09090B] px-1.5 py-px text-zinc-200">
+            {diff?.files.length ?? 0}
+          </span>
+          {diff && (diff.totalAdditions > 0 || diff.totalDeletions > 0) && (
+            <span className="font-mono-num text-[11px]">
+              <span className="text-[#10B981]">+{diff.totalAdditions}</span>{" "}
+              <span className="text-[#F43F5E]">-{diff.totalDeletions}</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center rounded border border-[#27272A] bg-[#09090B] p-0.5 text-[10.5px]">
+          <button
+            type="button"
+            onClick={() => setDiffViewMode("unified")}
+            className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 font-medium ${
+              diffViewMode === "unified" ? "bg-[#18181B] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+            }`}
+          >
+            <Rows3 className="h-3 w-3" />
+            <span>{t("inspector.unified")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDiffViewMode("split")}
+            className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 font-medium ${
+              diffViewMode === "split" ? "bg-[#18181B] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+            }`}
+          >
+            <Columns2 className="h-3 w-3" />
+            <span>{t("inspector.split")}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Changed files selector */}
+      {diff && diff.files.length > 0 ? (
+        <>
+          <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto border-b border-[#27272A] bg-[#111114]/60 p-1.5">
+            {diff.files.map((f) => {
+              const selected = activeFile?.path === f.path;
+              const staged = stagedSet.has(f.path);
+              const badgeColor =
+                f.status === "added"
+                  ? "text-[#10B981]"
+                  : f.status === "deleted"
+                    ? "text-[#F43F5E]"
+                    : "text-[#F59E0B]";
+              return (
+                <div
+                  key={f.path}
+                  className={`flex items-center justify-between gap-2 rounded px-2 py-1 text-[11.5px] ${
+                    selected ? "bg-[#18181B] text-zinc-100" : "text-zinc-400 hover:bg-[#18181B]/50 hover:text-zinc-200"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDiffFile(f.path);
+                      setCommentTarget(null);
+                    }}
+                    className="font-mono-num flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                  >
+                    <span className={`w-3 shrink-0 font-bold uppercase ${badgeColor}`}>{f.status[0]}</span>
+                    <span className="truncate">{f.path}</span>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="font-mono-num text-[10.5px]">
+                      <span className="text-[#10B981]">+{f.additions}</span>{" "}
+                      <span className="text-[#F43F5E]">-{f.deletions}</span>
+                    </span>
+                    {!checkpointDiffView && activeWorktreeId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void stageFiles(activeWorktreeId, { paths: [f.path], unstage: staged })
+                        }
+                        className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-px text-[10px] font-medium ${
+                          staged
+                            ? "border-[#10B981]/40 bg-[#10B981]/12 text-[#10B981]"
+                            : "border-[#27272A] bg-[#09090B] text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {staged ? <Check className="h-2.5 w-2.5" /> : <Plus className="h-2.5 w-2.5" />}
+                        <span>{staged ? t("inspector.unstage") : t("inspector.stage")}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Click-to-comment hint */}
+          {!checkpointDiffView && (
+            <div className="flex items-center gap-1.5 border-b border-[#27272A]/70 bg-[#09090B] px-3 py-1 text-[10.5px] text-zinc-500">
+              <MessageSquarePlus className="h-3 w-3 text-sky-400" />
+              <span>{t("inspector.clickLineHint")}</span>
+            </div>
+          )}
+
+          {/* Diff Code Body */}
+          {activeFile && (
+            <div className="flex-1 overflow-auto font-mono-num text-[11.5px] leading-[1.5]">
+              {activeFile.hunks.map((hunk, hIdx) => (
+                <div key={hIdx} className="border-b border-[#27272A]/60">
+                  <div className="bg-[#18181B]/70 px-3 py-1 text-[10.5px] text-sky-300/80">{hunk.header}</div>
+
+                  {diffViewMode === "unified" ? (
+                    <div>
+                      {hunk.lines.map((line, lIdx) => {
+                        const key = `u-${hIdx}-${lIdx}`;
+                        const bg =
+                          line.type === "add"
+                            ? "bg-[#10B981]/[0.11] text-emerald-100"
+                            : line.type === "del"
+                              ? "bg-[#F43F5E]/[0.11] text-rose-200"
+                              : "text-zinc-300";
+                        const sign = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+                        return (
+                          <div key={key}>
+                            <button
+                              type="button"
+                              onClick={() => openLineComment(activeFile.path, line, key)}
+                              className={`group flex w-full items-stretch text-left hover:bg-[#38BDF8]/12 ${bg}`}
+                            >
+                              <span className="w-9 shrink-0 select-none border-r border-[#27272A]/60 px-1.5 text-right text-[10.5px] text-zinc-600">
+                                {line.oldLine ?? ""}
+                              </span>
+                              <span className="w-9 shrink-0 select-none border-r border-[#27272A]/60 px-1.5 text-right text-[10.5px] text-zinc-600">
+                                {line.newLine ?? ""}
+                              </span>
+                              <span className="w-5 shrink-0 select-none text-center opacity-70">{sign}</span>
+                              <span className="flex-1 whitespace-pre pr-2">{line.content || " "}</span>
+                              {!checkpointDiffView && (
+                                <span className="hidden shrink-0 items-center px-1.5 text-sky-400 group-hover:inline-flex">
+                                  <MessageSquarePlus className="h-3 w-3" />
+                                </span>
+                              )}
+                            </button>
+                            {commentTarget?.key === key && (
+                              <div className="px-3 py-1">
+                                <InlineCommentBox
+                                  target={commentTarget}
+                                  onCancel={() => setCommentTarget(null)}
+                                  onSubmit={submitComment}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div>
+                      {toSplitRows(hunk.lines).map((row, rIdx) => {
+                        const lKey = `sl-${hIdx}-${rIdx}`;
+                        const rKey = `sr-${hIdx}-${rIdx}`;
+                        return (
+                          <div key={rIdx}>
+                            <div className="grid grid-cols-2 divide-x divide-[#27272A]/70">
+                              <button
+                                type="button"
+                                disabled={!row.left}
+                                onClick={() => row.left && openLineComment(activeFile.path, row.left, lKey)}
+                                className={`flex min-w-0 items-stretch text-left hover:bg-[#38BDF8]/10 disabled:pointer-events-none ${
+                                  row.left?.type === "del"
+                                    ? "bg-[#F43F5E]/[0.11] text-rose-200"
+                                    : "text-zinc-300"
+                                }`}
+                              >
+                                <span className="w-8 shrink-0 select-none border-r border-[#27272A]/60 px-1 text-right text-[10px] text-zinc-600">
+                                  {row.left?.oldLine ?? ""}
+                                </span>
+                                <span className="min-w-0 flex-1 overflow-x-hidden whitespace-pre px-1.5">
+                                  {row.left?.content ?? ""}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={!row.right}
+                                onClick={() => row.right && openLineComment(activeFile.path, row.right, rKey)}
+                                className={`flex min-w-0 items-stretch text-left hover:bg-[#38BDF8]/10 disabled:pointer-events-none ${
+                                  row.right?.type === "add"
+                                    ? "bg-[#10B981]/[0.11] text-emerald-100"
+                                    : "text-zinc-300"
+                                }`}
+                              >
+                                <span className="w-8 shrink-0 select-none border-r border-[#27272A]/60 px-1 text-right text-[10px] text-zinc-600">
+                                  {row.right?.newLine ?? ""}
+                                </span>
+                                <span className="min-w-0 flex-1 overflow-x-hidden whitespace-pre px-1.5">
+                                  {row.right?.content ?? ""}
+                                </span>
+                              </button>
+                            </div>
+                            {(commentTarget?.key === lKey || commentTarget?.key === rKey) && (
+                              <div className="px-3 py-1">
+                                <InlineCommentBox
+                                  target={commentTarget}
+                                  onCancel={() => setCommentTarget(null)}
+                                  onSubmit={submitComment}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="flex flex-1 items-center justify-center p-6 text-center text-[12px] text-zinc-500">
+          {t("inspector.noDiff")}
+        </div>
+      )}
+
+      {/* Bottom Git Stage / AI Draft Commit / Commit & Push Bar */}
+      {!checkpointDiffView && activeWorktreeId && (
+        <div className="border-t border-[#27272A] bg-[#111114] p-2.5">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!diff || diff.files.length === 0}
+                onClick={() => void stageFiles(activeWorktreeId, { all: true })}
+                className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2 py-0.5 text-[10.5px] text-zinc-300 hover:border-[#3F3F46] disabled:opacity-40"
+              >
+                <Plus className="h-3 w-3" />
+                <span>{t("inspector.stageAll")}</span>
+              </button>
+              <button
+                type="button"
+                disabled={stagedSet.size === 0}
+                onClick={() => void stageFiles(activeWorktreeId, { all: true, unstage: true })}
+                className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2 py-0.5 text-[10.5px] text-zinc-400 hover:border-[#3F3F46] hover:text-zinc-200 disabled:opacity-40"
+              >
+                <Minus className="h-3 w-3" />
+                <span>{t("inspector.unstageAll")}</span>
+              </button>
+              <span className="font-mono-num text-[10.5px] text-zinc-500">
+                {stagedSet.size} {t("inspector.stagedCount")}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={drafting || !diff || diff.files.length === 0}
+              onClick={() => void handleDraft()}
+              className="prism-focus inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/12 px-2 py-0.5 text-[10.5px] font-medium text-violet-300 hover:bg-violet-500/20 disabled:opacity-40"
+            >
+              <Sparkles className="h-3 w-3" />
+              <span>{t("inspector.draftCommit")}</span>
+            </button>
+          </div>
+
+          <textarea
+            rows={2}
+            value={commitMsg}
+            onChange={(e) => setCommitMsg(e.target.value)}
+            placeholder={t("inspector.commitPlaceholder")}
+            className="font-mono-num prism-focus w-full resize-none rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[11.5px] text-zinc-100 placeholder:text-zinc-500"
+          />
+
+          <div className="mt-1.5 flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              disabled={!commitMsg.trim() || committing}
+              onClick={() => void handleCommit(false)}
+              className="prism-focus inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-[#3F3F46] disabled:opacity-40"
+            >
+              <GitCommit className="h-3 w-3" />
+              <span>{t("inspector.commit")}</span>
+            </button>
+            <button
+              type="button"
+              disabled={!commitMsg.trim() || committing}
+              onClick={() => void handleCommit(true)}
+              className="prism-focus inline-flex items-center gap-1 rounded bg-zinc-100 px-2.5 py-1 text-[11px] font-semibold text-[#09090B] hover:bg-white disabled:opacity-40"
+            >
+              <Upload className="h-3 w-3" />
+              <span>{t("inspector.commitPush")}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
