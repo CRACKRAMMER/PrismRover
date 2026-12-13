@@ -1,0 +1,610 @@
+use crate::storage::NativeVault;
+use crate::tls_pin::build_pinned_tls_config;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async_tls_with_config, Connector};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectNodeParams {
+    pub node_id: String,
+    pub ws_url: String,
+    pub auth_token: Option<String>,
+    pub pinned_fingerprint: Option<String>,
+    pub link_kind: Option<String>, // lan_direct | tailscale_direct | zerotier_direct | p2p_ipv6 | ssh_gateway
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionSummary {
+    pub node_id: String,
+    pub ws_url: String,
+    pub link_kind: String,
+    pub pinned_fingerprint: Option<String>,
+    pub connected: bool,
+    pub turn_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcEventEnvelope {
+    pub node_id: String,
+    pub method: String,
+    pub params: Value,
+    pub event_id: Option<i64>,
+    pub timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StunProbeResult {
+    pub reachable: bool,
+    pub stun_addr: String,
+    pub mapped_ip: Option<String>,
+    pub mapped_port: Option<u16>,
+    pub rtt_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDiagnosis {
+    pub turn_enabled: bool,
+    pub ipv6_available: bool,
+    pub stun: Option<StunProbeResult>,
+    pub summary: String,
+    pub recommendations: Vec<String>,
+}
+
+struct ActiveConn {
+    summary: ConnectionSummary,
+    tx: mpsc::UnboundedSender<String>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    shutdown: oneshot::Sender<()>,
+}
+
+pub struct NativeTransportManager {
+    conns: Mutex<HashMap<String, ActiveConn>>,
+    req_seq: AtomicU64,
+    http: reqwest::Client,
+}
+
+impl NativeTransportManager {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_default();
+        Self {
+            conns: Mutex::new(HashMap::new()),
+            req_seq: AtomicU64::new(1),
+            http,
+        }
+    }
+
+    /// Connects directly to a proverd node over WS or fingerprint-pinned WSS (zero CA cert needed).
+    pub async fn connect_node(
+        &self,
+        app: AppHandle,
+        params: ConnectNodeParams,
+    ) -> Result<ConnectionSummary, String> {
+        let mut req = params
+            .ws_url
+            .clone()
+            .into_client_request()
+            .map_err(|e| format!("invalid wsUrl: {e}"))?;
+
+        if let Some(tok) = params.auth_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            let hdr = HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
+                .map_err(|e| format!("invalid auth token header: {e}"))?;
+            req.headers_mut().insert("Authorization", hdr);
+        }
+
+        let connector = if let Some(fp) = params
+            .pinned_fingerprint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if params.ws_url.starts_with("wss://") {
+                Some(Connector::Rustls(build_pinned_tls_config(fp)?))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (ws_stream, _) = timeout(
+            Duration::from_secs(10),
+            connect_async_tls_with_config(req, None, false, connector),
+        )
+        .await
+        .map_err(|_| format!("WebSocket connect to {} timed out", params.ws_url))?
+        .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+
+        let (mut ws_sink, mut ws_read) = ws_stream.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (shut_tx, mut shut_rx) = oneshot::channel::<()>();
+
+        let node_id = params.node_id.clone();
+        let pending_reader = Arc::clone(&pending);
+        let app_clone = app.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shut_rx => {
+                        let _ = ws_sink.close().await;
+                        break;
+                    }
+                    Some(outbound) = rx.recv() => {
+                        if ws_sink.send(Message::Text(outbound.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = ws_read.next() => {
+                        match incoming {
+                            Some(Ok(Message::Text(txt))) => {
+                                handle_incoming_frame(&app_clone, &node_id, &pending_reader, txt.as_str()).await;
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                let _ = ws_sink.send(Message::Pong(p)).await;
+                            }
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Fail any in-flight RPC callers cleanly.
+            let mut guard = pending_reader.lock().await;
+            for (_, waiter) in guard.drain() {
+                let _ = waiter.send(Err("connection closed".to_string()));
+            }
+            let _ = app_clone.emit(
+                "prover://node-disconnected",
+                json!({ "nodeId": node_id }),
+            );
+        });
+
+        let summary = ConnectionSummary {
+            node_id: params.node_id.clone(),
+            ws_url: params.ws_url,
+            link_kind: params
+                .link_kind
+                .unwrap_or_else(|| "lan_direct".to_string()),
+            pinned_fingerprint: params.pinned_fingerprint,
+            connected: true,
+            turn_enabled: false,
+        };
+
+        let mut guard = self.conns.lock().await;
+        if let Some(old) = guard.remove(&params.node_id) {
+            let _ = old.shutdown.send(());
+        }
+        guard.insert(
+            params.node_id,
+            ActiveConn {
+                summary: summary.clone(),
+                tx,
+                pending,
+                shutdown: shut_tx,
+            },
+        );
+        Ok(summary)
+    }
+
+    pub async fn disconnect_node(&self, node_id: &str) {
+        let mut guard = self.conns.lock().await;
+        if let Some(old) = guard.remove(node_id) {
+            let _ = old.shutdown.send(());
+        }
+    }
+
+    pub async fn list_connections(&self) -> Vec<ConnectionSummary> {
+        let guard = self.conns.lock().await;
+        guard.values().map(|c| c.summary.clone()).collect()
+    }
+
+    pub async fn rpc_call(
+        &self,
+        node_id: &str,
+        method: &str,
+        params: Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        let (tx, pending) = {
+            let guard = self.conns.lock().await;
+            let conn = guard
+                .get(node_id)
+                .ok_or_else(|| format!("node {node_id} is not connected"))?;
+            (conn.tx.clone(), Arc::clone(&conn.pending))
+        };
+
+        let id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let (res_tx, res_rx) = oneshot::channel();
+        pending.lock().await.insert(id, res_tx);
+
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if tx.send(frame.to_string()).is_err() {
+            pending.lock().await.remove(&id);
+            return Err(format!("node {node_id} transport closed"));
+        }
+
+        let wait = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        match timeout(wait, res_rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("rpc waiter dropped".to_string()),
+            Err(_) => {
+                pending.lock().await.remove(&id);
+                Err(format!("rpc {method} timed out after {}ms", wait.as_millis()))
+            }
+        }
+    }
+
+    /// Executes an HTTP call to prover-coord with optional Citadel Bearer token AND
+    /// optional Ed25519 device signature headers (supporting dual-auth /api/v1/admin/*).
+    pub async fn coord_request(
+        &self,
+        vault: &NativeVault,
+        coord_url: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        bearer_token: Option<String>,
+        device_id: Option<String>,
+    ) -> Result<Value, String> {
+        let base = coord_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err("coordUrl is required".to_string());
+        }
+        let clean_path = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        let full_url = format!("{base}{clean_path}");
+        let raw_body = match body {
+            Some(v) if !v.is_null() => serde_json::to_vec(&v).map_err(|e| e.to_string())?,
+            _ => Vec::new(),
+        };
+
+        let http_method = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+            .map_err(|e| format!("invalid http method: {e}"))?;
+        let mut req = self.http.request(http_method, &full_url);
+        if !raw_body.is_empty() {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(raw_body.clone());
+        }
+        if let Some(tok) = bearer_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+        }
+        if let Some(dev_id) = device_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            // Strip query string for canonical path signing (matches Go r.URL.Path).
+            let sign_path = clean_path.split('?').next().unwrap_or(&clean_path);
+            let (id_hdr, ts_hdr, sig_hdr) =
+                vault.sign_coord_headers(dev_id.trim(), method, sign_path, &raw_body)?;
+            req = req
+                .header("X-Prover-Device-ID", id_hdr)
+                .header("X-Prover-Timestamp", ts_hdr)
+                .header("X-Prover-Signature", sig_hdr);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("coord request failed: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("coord HTTP {}: {}", status.as_u16(), text.trim()));
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({ "ok": true }));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("decode coord json: {e}"))
+    }
+}
+
+async fn handle_incoming_frame(
+    app: &AppHandle,
+    node_id: &str,
+    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    txt: &str,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(txt) else {
+        return;
+    };
+    if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+        if let Some(waiter) = pending.lock().await.remove(&id) {
+            if let Some(err) = val.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("rpc error")
+                    .to_string();
+                let _ = waiter.send(Err(msg));
+            } else {
+                let _ = waiter.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+            }
+        }
+        return;
+    }
+
+    if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
+        let env = RpcEventEnvelope {
+            node_id: node_id.to_string(),
+            method: method.to_string(),
+            params: val.get("params").cloned().unwrap_or(Value::Null),
+            event_id: val.get("eventId").and_then(|v| v.as_i64()),
+            timestamp: val
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        };
+        let _ = app.emit("prover://rpc-event", env);
+    }
+}
+
+/// Performs a direct RFC 5389 UDP STUN Binding Request (zero TURN) against `stun_addr`.
+pub async fn probe_stun_udp(stun_addr: &str) -> StunProbeResult {
+    let cleaned = stun_addr
+        .trim()
+        .trim_start_matches("stun:")
+        .trim_start_matches("stuns:")
+        .to_string();
+    let start = Instant::now();
+
+    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(e) => {
+            return StunProbeResult {
+                reachable: false,
+                stun_addr: cleaned,
+                mapped_ip: None,
+                mapped_port: None,
+                rtt_ms: 0,
+                error: Some(format!("bind udp socket: {e}")),
+            }
+        }
+    };
+
+    if let Err(e) = sock.connect(&cleaned).await {
+        return StunProbeResult {
+            reachable: false,
+            stun_addr: cleaned.clone(),
+            mapped_ip: None,
+            mapped_port: None,
+            rtt_ms: start.elapsed().as_millis() as u64,
+            error: Some(format!("connect stun {cleaned}: {e}")),
+        };
+    }
+
+    // Build 20-byte RFC 5389 STUN Binding Request header.
+    let mut tx_id = [0u8; 12];
+    for b in &mut tx_id {
+        *b = rand::random();
+    }
+    let mut pkt = [0u8; 20];
+    pkt[0] = 0x00;
+    pkt[1] = 0x01; // Binding Request
+    pkt[2] = 0x00;
+    pkt[3] = 0x00; // Length = 0
+    pkt[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes()); // Magic cookie
+    pkt[8..20].copy_from_slice(&tx_id);
+
+    if let Err(e) = sock.send(&pkt).await {
+        return StunProbeResult {
+            reachable: false,
+            stun_addr: cleaned,
+            mapped_ip: None,
+            mapped_port: None,
+            rtt_ms: start.elapsed().as_millis() as u64,
+            error: Some(format!("send stun packet: {e}")),
+        };
+    }
+
+    let mut buf = [0u8; 512];
+    let n = match timeout(Duration::from_secs(3), sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            return StunProbeResult {
+                reachable: false,
+                stun_addr: cleaned,
+                mapped_ip: None,
+                mapped_port: None,
+                rtt_ms: start.elapsed().as_millis() as u64,
+                error: Some(format!("recv stun packet: {e}")),
+            }
+        }
+        Err(_) => {
+            return StunProbeResult {
+                reachable: false,
+                stun_addr: cleaned,
+                mapped_ip: None,
+                mapped_port: None,
+                rtt_ms: start.elapsed().as_millis() as u64,
+                error: Some("UDP STUN timed out (UDP 3478 may be blocked by firewall)".to_string()),
+            }
+        }
+    };
+
+    let rtt = start.elapsed().as_millis() as u64;
+    match parse_stun_binding_response(&buf[..n], &tx_id) {
+        Ok(addr) => StunProbeResult {
+            reachable: true,
+            stun_addr: cleaned,
+            mapped_ip: Some(addr.ip().to_string()),
+            mapped_port: Some(addr.port()),
+            rtt_ms: rtt,
+            error: None,
+        },
+        Err(e) => StunProbeResult {
+            reachable: false,
+            stun_addr: cleaned,
+            mapped_ip: None,
+            mapped_port: None,
+            rtt_ms: rtt,
+            error: Some(e),
+        },
+    }
+}
+
+pub fn parse_stun_binding_response(buf: &[u8], expected_tx: &[u8; 12]) -> Result<SocketAddr, String> {
+    if buf.len() < 20 {
+        return Err("STUN response too short".to_string());
+    }
+    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+    if msg_type != 0x0101 {
+        return Err(format!("unexpected STUN message type 0x{msg_type:04x}"));
+    }
+    if &buf[8..20] != expected_tx {
+        return Err("STUN transaction ID mismatch".to_string());
+    }
+    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let end = (20 + msg_len).min(buf.len());
+    let mut off = 20usize;
+    let mut fallback_mapped: Option<SocketAddr> = None;
+
+    while off + 4 <= end {
+        let attr_type = u16::from_be_bytes([buf[off], buf[off + 1]]);
+        let attr_len = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
+        off += 4;
+        if off + attr_len > end {
+            break;
+        }
+        let val = &buf[off..off + attr_len];
+        // XOR-MAPPED-ADDRESS (0x0020)
+        if attr_type == 0x0020 && val.len() >= 8 {
+            let family = val[1];
+            let xport = u16::from_be_bytes([val[2], val[3]]) ^ 0x2112;
+            if family == 0x01 {
+                let raw = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ 0x2112A442;
+                return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(raw)), xport));
+            } else if family == 0x02 && val.len() >= 20 {
+                let mut mask = [0u8; 16];
+                mask[0..4].copy_from_slice(&0x2112A442u32.to_be_bytes());
+                mask[4..16].copy_from_slice(expected_tx);
+                let mut ip_bytes = [0u8; 16];
+                for i in 0..16 {
+                    ip_bytes[i] = val[4 + i] ^ mask[i];
+                }
+                return Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), xport));
+            }
+        } else if attr_type == 0x0001 && val.len() >= 8 {
+            let family = val[1];
+            let port = u16::from_be_bytes([val[2], val[3]]);
+            if family == 0x01 {
+                fallback_mapped = Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(val[4], val[5], val[6], val[7])),
+                    port,
+                ));
+            }
+        }
+        // Attributes are padded to 4-byte boundaries.
+        off += (attr_len + 3) & !3;
+    }
+
+    fallback_mapped.ok_or_else(|| "STUN response missing mapped address".to_string())
+}
+
+/// Runs Fail-Closed No-TURN diagnostics: checks UDP STUN + local IPv6 availability.
+pub async fn diagnose_network(stun_addr: Option<String>) -> NetworkDiagnosis {
+    let ipv6_available = UdpSocket::bind("[::]:0").await.is_ok();
+    let stun = match stun_addr.filter(|s| !s.trim().is_empty()) {
+        Some(addr) => Some(probe_stun_udp(&addr).await),
+        None => None,
+    };
+
+    let (summary, recommendations) = match &stun {
+        Some(s) if s.reachable => (
+            format!(
+                "Direct UDP STUN reachable ({}:{}, {}ms) · TURN relay disabled (Zero-Relay Fail-Closed)",
+                s.mapped_ip.as_deref().unwrap_or("unknown"),
+                s.mapped_port.unwrap_or(0),
+                s.rtt_ms
+            ),
+            vec![
+                "Direct LAN / Tailscale / ZeroTier routes are prioritized before WebRTC P2P.".to_string(),
+                "If symmetric NAT blocks P2P, switch to cellular 5G IPv6 or enable Tailscale/ZeroTier direct mode.".to_string(),
+            ],
+        ),
+        Some(s) => (
+            format!(
+                "Direct UDP STUN failed ({}) · PrismRover enforces Fail-Closed No-TURN so no business traffic ever traverses relay servers.",
+                s.error.as_deref().unwrap_or("unreachable")
+            ),
+            vec![
+                "Verify UDP 3478 is directly exposed on your prover-coord VPS (never behind Nginx/Cloudflare Tunnel).".to_string(),
+                "Connect directly via LAN, Tailscale (100.x), or ZeroTier IP without needing STUN.".to_string(),
+                "Switch mobile clients from restrictive corporate Wi-Fi to 5G IPv6.".to_string(),
+            ],
+        ),
+        None => (
+            "Direct-only mode active (no STUN/prover-coord configured) · Zero relay servers.".to_string(),
+            vec![
+                "Connect directly to local, LAN, Tailscale, ZeroTier, or SSH host endpoints.".to_string(),
+                "Configure a prover-coord node in Settings to enable cross-Internet IPv6/STUN pure-P2P.".to_string(),
+            ],
+        ),
+    };
+
+    NetworkDiagnosis {
+        turn_enabled: false,
+        ipv6_available,
+        stun,
+        summary,
+        recommendations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rfc5389_xor_mapped_address_ipv4() {
+        let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x0101u16.to_be_bytes()); // Binding Success
+        resp.extend_from_slice(&12u16.to_be_bytes()); // Attr length
+        resp.extend_from_slice(&0x2112A442u32.to_be_bytes());
+        resp.extend_from_slice(&tx);
+        // XOR-MAPPED-ADDRESS for 203.0.113.5:54321
+        resp.extend_from_slice(&0x0020u16.to_be_bytes());
+        resp.extend_from_slice(&8u16.to_be_bytes());
+        resp.push(0x00);
+        resp.push(0x01); // IPv4
+        let xport = 54321u16 ^ 0x2112;
+        resp.extend_from_slice(&xport.to_be_bytes());
+        let xip = u32::from(Ipv4Addr::new(203, 0, 113, 5)) ^ 0x2112A442;
+        resp.extend_from_slice(&xip.to_be_bytes());
+
+        let parsed = parse_stun_binding_response(&resp, &tx).unwrap();
+        assert_eq!(parsed.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
+        assert_eq!(parsed.port(), 54321);
+    }
+}

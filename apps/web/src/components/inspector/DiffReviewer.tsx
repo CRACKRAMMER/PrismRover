@@ -56,10 +56,12 @@ function toSplitRows(lines: GitDiffLine[]): SplitRow[] {
 function InlineCommentBox({
   target,
   onCancel,
+  onQueue,
   onSubmit,
 }: {
   target: CommentTarget;
   onCancel: () => void;
+  onQueue: (comment: string) => void;
   onSubmit: (comment: string) => Promise<void>;
 }) {
   const t = useT();
@@ -77,7 +79,7 @@ function InlineCommentBox({
   };
 
   return (
-    <div className="my-1 rounded border border-[#38BDF8]/50 bg-[#18181B] p-2.5 shadow-lg">
+    <div className="fixed inset-x-0 bottom-0 z-40 rounded-t-xl border-t border-[#38BDF8]/60 bg-[#111114] p-3 shadow-2xl md:static md:my-1 md:rounded md:border md:border-[#38BDF8]/50 md:bg-[#18181B] md:p-2.5 md:shadow-lg">
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-sky-300">
           <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
@@ -108,13 +110,25 @@ function InlineCommentBox({
         placeholder={t("inspector.commentPlaceholder")}
         className="prism-focus w-full resize-none rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-500"
       />
-      <div className="mt-2 flex items-center justify-end gap-1.5">
+      <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
         <button
           type="button"
           onClick={onCancel}
           className="rounded border border-[#27272A] bg-[#111114] px-2.5 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
         >
           {t("modal.cancel")}
+        </button>
+        <button
+          type="button"
+          disabled={!comment.trim() || sending}
+          onClick={() => {
+            if (!comment.trim()) return;
+            onQueue(comment.trim());
+          }}
+          className="prism-focus inline-flex items-center gap-1 rounded border border-[#38BDF8]/40 bg-[#38BDF8]/12 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:bg-[#38BDF8]/20 disabled:opacity-40"
+        >
+          <Plus className="h-3 w-3" />
+          <span>{t("inspector.queueComment")}</span>
         </button>
         <button
           type="button"
@@ -143,6 +157,12 @@ export function DiffReviewer() {
   const selectedDiffFile = useWorkbenchStore((s) => s.selectedDiffFile);
   const setSelectedDiffFile = useWorkbenchStore((s) => s.setSelectedDiffFile);
   const sendInlineComment = useWorkbenchStore((s) => s.sendInlineComment);
+  const queuedComments = useWorkbenchStore((s) => s.queuedComments);
+  const queueInlineComment = useWorkbenchStore((s) => s.queueInlineComment);
+  const clearQueuedComments = useWorkbenchStore((s) => s.clearQueuedComments);
+  const flushQueuedComments = useWorkbenchStore((s) => s.flushQueuedComments);
+  const diffScope = useWorkbenchStore((s) => s.diffScope);
+  const setDiffScope = useWorkbenchStore((s) => s.setDiffScope);
   const stageFiles = useWorkbenchStore((s) => s.stageFiles);
   const draftCommitMessage = useWorkbenchStore((s) => s.draftCommitMessage);
   const commitChanges = useWorkbenchStore((s) => s.commitChanges);
@@ -197,6 +217,19 @@ export function DiffReviewer() {
     setCommentTarget({ filePath, side, line: num, snippet: line.content, key });
   };
 
+  const queueComment = (text: string) => {
+    if (!commentTarget) return;
+    queueInlineComment({
+      filePath: commentTarget.filePath,
+      side: commentTarget.side,
+      lineStart: commentTarget.line,
+      lineEnd: commentTarget.line,
+      codeSnippet: commentTarget.snippet,
+      comment: text,
+    });
+    setCommentTarget(null);
+  };
+
   const submitComment = async (text: string) => {
     if (!commentTarget) return;
     await sendInlineComment({
@@ -228,10 +261,57 @@ export function DiffReviewer() {
         </div>
       )}
 
-      {/* Diff toolbar */}
-      <div className="flex items-center justify-between gap-2 border-b border-[#27272A] bg-[#111114] px-3 py-1.5">
+      {/* Queued batch inline comments bar */}
+      {queuedComments.length > 0 && (
+        <div className="flex items-center justify-between gap-2 border-b border-[#38BDF8]/35 bg-[#38BDF8]/10 px-3 py-1.5 text-[11px]">
+          <span className="font-medium text-sky-200">
+            {queuedComments.length} queued inline comment{queuedComments.length > 1 ? "s" : ""}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={clearQueuedComments}
+              className="rounded border border-[#27272A] bg-[#111114] px-2 py-0.5 text-[10.5px] text-zinc-400 hover:text-zinc-200"
+            >
+              {t("inspector.clearBatch")}
+            </button>
+            <button
+              type="button"
+              onClick={() => void flushQueuedComments()}
+              className="inline-flex items-center gap-1 rounded bg-zinc-100 px-2.5 py-0.5 text-[10.5px] font-semibold text-[#09090B] hover:bg-white"
+            >
+              <Send className="h-3 w-3" />
+              <span>{t("inspector.sendBatch")}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Diff toolbar (Scope selector + Unified/Split) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272A] bg-[#111114] px-3 py-1.5">
         <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-          <span>{t("inspector.changedFiles")}</span>
+          {!checkpointDiffView && (
+            <div className="flex items-center rounded border border-[#27272A] bg-[#09090B] p-0.5 text-[10.5px]">
+              {(
+                [
+                  ["base", t("inspector.scope.base")],
+                  ["unstaged", t("inspector.scope.unstaged")],
+                  ["staged", t("inspector.scope.staged")],
+                ] as const
+              ).map(([scopeId, label]) => (
+                <button
+                  key={scopeId}
+                  type="button"
+                  onClick={() => setDiffScope(scopeId)}
+                  className={`rounded-sm px-1.5 py-0.5 font-medium ${
+                    diffScope === scopeId ? "bg-[#18181B] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <span className="font-mono-num rounded bg-[#09090B] px-1.5 py-px text-zinc-200">
             {diff?.files.length ?? 0}
           </span>
@@ -377,6 +457,7 @@ export function DiffReviewer() {
                                 <InlineCommentBox
                                   target={commentTarget}
                                   onCancel={() => setCommentTarget(null)}
+                                  onQueue={queueComment}
                                   onSubmit={submitComment}
                                 />
                               </div>
@@ -434,6 +515,7 @@ export function DiffReviewer() {
                                 <InlineCommentBox
                                   target={commentTarget}
                                   onCancel={() => setCommentTarget(null)}
+                                  onQueue={queueComment}
                                   onSubmit={submitComment}
                                 />
                               </div>

@@ -1,16 +1,16 @@
 /**
- * Platform bridge: one API for Web PWA and Tauri v2 (desktop + Android) shells.
+ * Platform bridge: unified API for Tauri v2 four-platform native shells
+ * (Windows, macOS, Linux, Android) with safe local-dev fallback during `vite dev`.
  *
- * Tauri is detected through `window.__TAURI_INTERNALS__` (injected by Tauri v2's
- * runtime) and driven with its raw `invoke` IPC, so the web bundle carries zero
- * Tauri JS dependencies. Each native call falls back to the Web implementation
- * when the corresponding plugin/command is not registered by the shell.
+ * Uses Tauri v2's `window.__TAURI_INTERNALS__` raw IPC so `apps/web` stays lean
+ * and compiles cleanly with zero external native JS dependencies.
  */
 
 type TauriInvoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
 interface TauriInternals {
   invoke: TauriInvoke;
+  transformCallback?: (callback: (event: unknown) => void, once?: boolean) => number;
   metadata?: { currentWindow?: { label?: string } };
 }
 
@@ -22,6 +22,63 @@ declare global {
 
 export type PlatformKind = "dev" | "tauri";
 
+export interface DeviceIdentitySummary {
+  ed25519Pubkey: string;
+  dtlsFingerprint: string;
+  dtlsExpiresAt: string;
+  needsRotation: boolean;
+}
+
+export interface StunProbeResult {
+  reachable: boolean;
+  stunAddr: string;
+  mappedIp?: string;
+  mappedPort?: number;
+  rttMs: number;
+  error?: string;
+}
+
+export interface NetworkDiagnosis {
+  turnEnabled: boolean;
+  ipv6Available: boolean;
+  stun?: StunProbeResult;
+  summary: string;
+  recommendations: string[];
+}
+
+export interface ParsedSshHost {
+  alias: string;
+  hostname: string;
+  user?: string;
+  port: number;
+  identityFile?: string;
+  proxyJump?: string;
+}
+
+export interface SshProbeResult {
+  reachable: boolean;
+  address: string;
+  banner?: string;
+  rttMs: number;
+  error?: string;
+}
+
+export interface NativeConnectParams {
+  nodeId: string;
+  wsUrl: string;
+  authToken?: string;
+  pinnedFingerprint?: string;
+  linkKind?: string;
+}
+
+export interface NativeRpcEventEnvelope {
+  nodeId: string;
+  method: string;
+  params: unknown;
+  eventId?: number;
+  timestamp?: string;
+}
+
 export interface PlatformBridge {
   readonly kind: PlatformKind;
   readonly isMobileOS: boolean;
@@ -30,12 +87,35 @@ export interface PlatformBridge {
     readText(): Promise<string>;
   };
   notify(title: string, body: string): Promise<boolean>;
+  updateTrayPendingCount(count: number): Promise<void>;
   secureStore: {
     get(key: string): Promise<string | null>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
   };
   openExternal(url: string): Promise<void>;
+  native: {
+    getDeviceIdentity(): Promise<DeviceIdentitySummary | null>;
+    rotateDtlsCert(): Promise<DeviceIdentitySummary | null>;
+    pinHostFingerprint(hostId: string, fingerprint: string): Promise<string | null>;
+    listPinnedHosts(): Promise<Record<string, string>>;
+    connectNode(params: NativeConnectParams): Promise<void>;
+    disconnectNode(nodeId: string): Promise<void>;
+    rpcCall<T = unknown>(nodeId: string, method: string, params: unknown, timeoutMs?: number): Promise<T>;
+    coordRequest<T = unknown>(opts: {
+      coordUrl: string;
+      method: string;
+      path: string;
+      body?: unknown;
+      bearerToken?: string;
+      deviceId?: string;
+    }): Promise<T>;
+    probeStun(stunAddr: string): Promise<StunProbeResult>;
+    diagnoseNetwork(stunAddr?: string): Promise<NetworkDiagnosis>;
+    sshParseConfig(): Promise<ParsedSshHost[]>;
+    sshProbeHost(hostname: string, port: number): Promise<SshProbeResult>;
+    listenRpcEvents(handler: (ev: NativeRpcEventEnvelope) => void): Promise<() => void>;
+  };
 }
 
 const STORE_PREFIX = "prismrover.secure.";
@@ -69,11 +149,6 @@ async function webNotify(title: string, body: string): Promise<boolean> {
   return true;
 }
 
-/**
- * Web secure storage: localStorage scoped by origin. Pairing tokens are bearer
- * secrets for the user's own daemon; the native shells replace this with the
- * OS keychain via Tauri commands.
- */
 const webSecureStore = {
   async get(key: string) {
     try {
@@ -94,15 +169,107 @@ async function webOpenExternal(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-function createTauriBridge(invoke: TauriInvoke): PlatformBridge {
+function createDevNativeFallback(): PlatformBridge["native"] {
+  const devPinsKey = "prismrover.dev.pinned_hosts";
+  const devIdentity: DeviceIdentitySummary = {
+    ed25519Pubkey: "v6N7qP0mW8xK2yR5jL9tB4cF1hD3sA6eG0uZ8nV5wQ2",
+    dtlsFingerprint:
+      "sha-256 4E:A9:1C:77:8B:03:D1:5F:92:10:6A:B4:E8:3C:55:21:90:FA:7D:12:44:6C:88:3E:A1:2F:9B:07:6E:11:C4:D8",
+    dtlsExpiresAt: new Date(Date.now() + 340 * 86_400_000).toISOString(),
+    needsRotation: false,
+  };
+  return {
+    getDeviceIdentity: async () => devIdentity,
+    rotateDtlsCert: async () => ({
+      ...devIdentity,
+      dtlsFingerprint:
+        "sha-256 9F:12:BB:41:08:7C:E3:6D:19:54:AA:20:F1:89:3B:77:C6:04:E2:5D:33:9A:71:4F:82:1B:60:DE:45:99:2A:0C",
+      dtlsExpiresAt: new Date(Date.now() + 365 * 86_400_000).toISOString(),
+    }),
+    pinHostFingerprint: async (hostId, fingerprint) => {
+      try {
+        const cur = JSON.parse(localStorage.getItem(devPinsKey) || "{}") as Record<string, string>;
+        cur[hostId] = fingerprint;
+        localStorage.setItem(devPinsKey, JSON.stringify(cur));
+      } catch {
+        // ignore storage quota in dev
+      }
+      return fingerprint;
+    },
+    listPinnedHosts: async () => {
+      try {
+        return JSON.parse(localStorage.getItem(devPinsKey) || "{}") as Record<string, string>;
+      } catch {
+        return {};
+      }
+    },
+    connectNode: async () => {},
+    disconnectNode: async () => {},
+    rpcCall: async () => {
+      throw new Error("Native Rust RPC transport requires the Tauri v2 runtime");
+    },
+    coordRequest: async <T,>(opts: {
+      coordUrl: string;
+      method: string;
+      path: string;
+      body?: unknown;
+      bearerToken?: string;
+    }) => {
+      const url = `${opts.coordUrl.replace(/\/+$/, "")}${opts.path.startsWith("/") ? opts.path : `/${opts.path}`}`;
+      const headers: Record<string, string> = {};
+      if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+      if (opts.bearerToken) headers["Authorization"] = `Bearer ${opts.bearerToken}`;
+      const resp = await fetch(url, {
+        method: opts.method,
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      if (!resp.ok) throw new Error(`coord HTTP ${resp.status}: ${await resp.text()}`);
+      return (await resp.json()) as T;
+    },
+    probeStun: async (stunAddr) => ({
+      reachable: true,
+      stunAddr,
+      mappedIp: "203.0.113.42",
+      mappedPort: 51842,
+      rttMs: 24,
+    }),
+    diagnoseNetwork: async (stunAddr) => ({
+      turnEnabled: false,
+      ipv6Available: true,
+      stun: stunAddr
+        ? { reachable: true, stunAddr, mappedIp: "203.0.113.42", mappedPort: 51842, rttMs: 24 }
+        : undefined,
+      summary:
+        "Dev preview mode · Zero-Relay Fail-Closed (No-TURN) active. Launch Tauri v2 native app for live UDP STUN & TLS certificate pinning.",
+      recommendations: [
+        "Same LAN / Tailscale (100.x) / ZeroTier hosts connect directly with SHA-256 TLS certificate pinning.",
+        "Cross-Internet connections use direct IPv6 or STUN-assisted WebRTC DataChannel (TURN relay strictly disabled).",
+      ],
+    }),
+    sshParseConfig: async () => [],
+    sshProbeHost: async (hostname, port) => ({
+      reachable: false,
+      address: `${hostname}:${port || 22}`,
+      rttMs: 0,
+      error: "Direct TCP SSH probe runs inside the Tauri v2 native shell",
+    }),
+    listenRpcEvents: async () => () => {},
+  };
+}
+
+function createTauriBridge(internals: TauriInternals): PlatformBridge {
+  const { invoke } = internals;
   const tryInvoke = async <T,>(cmd: string, args: Record<string, unknown> | undefined, fallback: () => Promise<T>): Promise<T> => {
     try {
       return (await invoke(cmd, args)) as T;
     } catch (err) {
-      console.warn(`[platform] tauri command ${cmd} unavailable, using web fallback`, err);
+      console.warn(`[platform] tauri command ${cmd} unavailable, using fallback`, err);
       return fallback();
     }
   };
+  const devFallback = createDevNativeFallback();
+
   return {
     kind: "tauri",
     isMobileOS: /android|iphone|ipad/i.test(navigator.userAgent),
@@ -115,15 +282,17 @@ function createTauriBridge(invoke: TauriInvoke): PlatformBridge {
     },
     notify: async (title, body) => {
       try {
-        const granted = await invoke("plugin:notification|is_permission_granted");
-        if (!granted) {
-          const res = await invoke("plugin:notification|request_permission");
-          if (res !== "granted") return false;
-        }
-        await invoke("plugin:notification|notify", { options: { title, body } });
+        await invoke("prover_send_approval_notification", { title, body });
         return true;
       } catch {
         return webNotify(title, body);
+      }
+    },
+    updateTrayPendingCount: async (count) => {
+      try {
+        await invoke("prover_update_tray_pending", { count });
+      } catch {
+        // Android or tray-less desktop environments
       }
     },
     secureStore: {
@@ -132,20 +301,78 @@ function createTauriBridge(invoke: TauriInvoke): PlatformBridge {
       delete: (key) => tryInvoke<void>("prover_secure_delete", { key }, () => webSecureStore.delete(key)),
     },
     openExternal: (url) => tryInvoke<void>("plugin:opener|open_url", { url }, () => webOpenExternal(url)),
+    native: {
+      getDeviceIdentity: () =>
+        tryInvoke<DeviceIdentitySummary | null>("prover_device_identity", undefined, () => devFallback.getDeviceIdentity()),
+      rotateDtlsCert: () =>
+        tryInvoke<DeviceIdentitySummary | null>("prover_rotate_dtls_cert", undefined, () => devFallback.rotateDtlsCert()),
+      pinHostFingerprint: (hostId, fingerprint) =>
+        tryInvoke<string | null>("prover_pin_host_fingerprint", { hostId, fingerprint }, () =>
+          devFallback.pinHostFingerprint(hostId, fingerprint),
+        ),
+      listPinnedHosts: () =>
+        tryInvoke<Record<string, string>>("prover_list_pinned_hosts", undefined, () => devFallback.listPinnedHosts()),
+      connectNode: async (params) => {
+        await invoke("prover_connect_node", { params });
+      },
+      disconnectNode: async (nodeId) => {
+        await invoke("prover_disconnect_node", { nodeId });
+      },
+      rpcCall: <T,>(nodeId: string, method: string, params: unknown, timeoutMs?: number) =>
+        invoke("prover_rpc_call", { nodeId, method, params, timeoutMs }) as Promise<T>,
+      coordRequest: <T,>(opts: {
+        coordUrl: string;
+        method: string;
+        path: string;
+        body?: unknown;
+        bearerToken?: string;
+        deviceId?: string;
+      }) =>
+        invoke("prover_coord_request", {
+          coordUrl: opts.coordUrl,
+          method: opts.method,
+          path: opts.path,
+          body: opts.body ?? null,
+          bearerToken: opts.bearerToken ?? null,
+          deviceId: opts.deviceId ?? null,
+        }) as Promise<T>,
+      probeStun: (stunAddr) => invoke("prover_probe_stun", { stunAddr }) as Promise<StunProbeResult>,
+      diagnoseNetwork: (stunAddr) =>
+        invoke("prover_diagnose_network", { stunAddr: stunAddr ?? null }) as Promise<NetworkDiagnosis>,
+      sshParseConfig: () => invoke("prover_ssh_parse_config") as Promise<ParsedSshHost[]>,
+      sshProbeHost: (hostname, port) => invoke("prover_ssh_probe_host", { hostname, port }) as Promise<SshProbeResult>,
+      listenRpcEvents: async (handler) => {
+        if (!internals.transformCallback) return () => {};
+        const cbId = internals.transformCallback((raw: unknown) => {
+          const ev = raw as { payload?: NativeRpcEventEnvelope };
+          if (ev?.payload) handler(ev.payload);
+        });
+        const eventId = (await invoke("plugin:event|listen", {
+          event: "prover://rpc-event",
+          target: { kind: "Any" },
+          handler: cbId,
+        })) as number;
+        return () => {
+          void invoke("plugin:event|unlisten", { event: "prover://rpc-event", eventId });
+        };
+      },
+    },
   };
 }
 
-function createWebBridge(kind: PlatformKind): PlatformBridge {
+function createDevBridge(kind: PlatformKind): PlatformBridge {
   return {
     kind,
     isMobileOS: /android|iphone|ipad/i.test(navigator.userAgent),
     clipboard: webClipboard,
     notify: webNotify,
+    updateTrayPendingCount: async () => {},
     secureStore: webSecureStore,
     openExternal: webOpenExternal,
+    native: createDevNativeFallback(),
   };
 }
 
 const kind = detectKind();
 export const platform: PlatformBridge =
-  kind === "tauri" && window.__TAURI_INTERNALS__ ? createTauriBridge(window.__TAURI_INTERNALS__.invoke) : createWebBridge(kind);
+  kind === "tauri" && window.__TAURI_INTERNALS__ ? createTauriBridge(window.__TAURI_INTERNALS__) : createDevBridge(kind);

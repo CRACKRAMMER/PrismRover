@@ -16,6 +16,8 @@ import { NewWorktreeModal } from "@/components/modals/NewWorktreeModal";
 import { HandoffModal } from "@/components/modals/HandoffModal";
 import { CommandPaletteModal } from "@/components/modals/CommandPaletteModal";
 import { NodeManagerModal } from "@/components/modals/NodeManagerModal";
+import { SettingsManagementModal } from "@/components/modals/SettingsManagementModal";
+import { NetworkDiagnosticsModal } from "@/components/modals/NetworkDiagnosticsModal";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 function useIsMobile() {
@@ -124,6 +126,8 @@ export function App() {
       <HandoffModal />
       <CommandPaletteModal />
       <NodeManagerModal />
+      <SettingsManagementModal />
+      <NetworkDiagnosticsModal />
 
       {/* Crisp Status Toast */}
       {toast && (

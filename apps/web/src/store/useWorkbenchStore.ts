@@ -1,24 +1,31 @@
 import { create } from "zustand";
 import type {
   AgentProvider,
+  ApiProfile,
+  ApiProfileProtocol,
   Checkpoint,
   ContextAttachment,
+  CoordDevice,
+  CoordPairingToken,
   GitDiffResult,
   GitStatusResult,
+  InlineDiffCommentInput,
   PermissionDecision,
   PermissionPolicy,
   PermissionRequest,
   PortForward,
   PtySession,
   Repository,
+  SshTargetConfig,
   Thread,
   ThreadEvent,
   ThreadViewMode,
   Worktree,
 } from "@prism-rover/protocol";
 import { translate, type I18nKey, type Locale } from "@/i18n";
-import { platform } from "@/platform";
+import { platform, type NetworkDiagnosis } from "@/platform";
 import {
+  LiveRoverTransport,
   MockRoverTransport,
   WsRoverTransport,
   capturePairingToken,
@@ -33,6 +40,8 @@ export type LayoutMode = "split" | "focus" | "inspector";
 export type InspectorTab = "diff" | "files" | "pty" | "ports";
 export type MobileTab = "chat" | "diff" | "pty";
 export type DiffViewMode = "unified" | "split";
+export type DiffScope = "unstaged" | "staged" | "base";
+export type SettingsTab = "coord" | "profiles" | "ssh";
 
 export interface ToastMessage {
   id: number;
@@ -70,6 +79,15 @@ interface WorkbenchState {
   portForwards: PortForward[];
   activePortId: string | null;
 
+  // SPEC.md §6: API Profiles, Embedded Coord Admin, SSH Lifecycle, Batch Diff Review, Diagnostics
+  apiProfiles: ApiProfile[];
+  coordUrl: string;
+  coordDevices: CoordDevice[];
+  sshTargets: SshTargetConfig[];
+  queuedComments: InlineDiffCommentInput[];
+  diffScope: DiffScope;
+  lastDiagnosis: NetworkDiagnosis | null;
+
   // UI & Layout
   sidebarCollapsed: boolean;
   layoutMode: LayoutMode;
@@ -88,6 +106,9 @@ interface WorkbenchState {
   newWorktreeOpen: boolean;
   nodeManagerOpen: boolean;
   handoffOpen: boolean;
+  settingsOpen: boolean;
+  settingsTab: SettingsTab;
+  diagnosticsOpen: boolean;
 
   toast: ToastMessage | null;
 
@@ -116,9 +137,44 @@ interface WorkbenchState {
   setMobileTab: (tab: MobileTab) => void;
   setMobileDrawerOpen: (open: boolean) => void;
   setModal: (
-    name: "cmdKOpen" | "addNodeOpen" | "newWorktreeOpen" | "nodeManagerOpen" | "handoffOpen",
+    name:
+      | "cmdKOpen"
+      | "addNodeOpen"
+      | "newWorktreeOpen"
+      | "nodeManagerOpen"
+      | "handoffOpen"
+      | "settingsOpen"
+      | "diagnosticsOpen",
     open: boolean,
   ) => void;
+  openSettings: (tab?: SettingsTab) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  setDiffScope: (scope: DiffScope) => void;
+  queueInlineComment: (comment: InlineDiffCommentInput) => void;
+  removeQueuedComment: (index: number) => void;
+  clearQueuedComments: () => void;
+  flushQueuedComments: () => Promise<void>;
+  refreshApiProfiles: () => Promise<void>;
+  upsertApiProfile: (params: {
+    id?: string;
+    name: string;
+    protocol: ApiProfileProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    model: string;
+    maxTokens?: number;
+    contextWindow?: number;
+    cliPassthrough?: boolean;
+  }) => Promise<void>;
+  deleteApiProfile: (id: string) => Promise<void>;
+  testApiProfile: (id: string) => Promise<{ ok: boolean; rttMs: number; statusCode: number; message: string }>;
+  setCoordUrl: (url: string) => void;
+  refreshCoordDevices: () => Promise<void>;
+  createPairingToken: (role: "host" | "client") => Promise<CoordPairingToken>;
+  revokeCoordDevice: (deviceId: string) => Promise<void>;
+  refreshSshTargets: () => Promise<void>;
+  manageRemoteSsh: (targetId: string, action: "status" | "upgrade" | "stop" | "clean") => Promise<string>;
+  runNetworkDiagnostics: (stunAddr?: string) => Promise<NetworkDiagnosis>;
   showToast: (text: string, kind?: ToastMessage["kind"]) => void;
   clearToast: () => void;
 
@@ -199,7 +255,7 @@ function attachTransportListeners(
     }),
   );
 
-  if (transport instanceof WsRoverTransport) {
+  if (transport instanceof WsRoverTransport || transport instanceof LiveRoverTransport) {
     unsubs.push(
       transport.onResync(() => {
         void get().refreshAll();
@@ -268,26 +324,34 @@ function attachTransportListeners(
 
   unsubs.push(
     transport.on("permission.requested", ({ permission }) => {
-      set((s) => ({
-        permissions: [...s.permissions.filter((p) => p.id !== permission.id), permission],
-      }));
+      set((s) => {
+        const nextPerms = [...s.permissions.filter((p) => p.id !== permission.id), permission];
+        const pendingCount = nextPerms.filter((p) => p.status === "pending").length;
+        void platform.updateTrayPendingCount(pendingCount);
+        return { permissions: nextPerms };
+      });
       void platform.notify("PrismRover · 等待审批", `${permission.title}: ${permission.command ?? permission.filePath ?? ""}`);
     }),
   );
 
   unsubs.push(
     transport.on("permission.resolved", ({ permission }) => {
-      set((s) => ({
-        permissions: s.permissions.map((p) => (p.id === permission.id ? permission : p)),
-        threadEvents: {
-          ...s.threadEvents,
-          [permission.threadId]: (s.threadEvents[permission.threadId] ?? []).map((e) =>
-            e.kind === "permission_requested" && e.payload.permission.id === permission.id
-              ? { ...e, payload: { permission } }
-              : e,
-          ),
-        },
-      }));
+      set((s) => {
+        const nextPerms = s.permissions.map((p) => (p.id === permission.id ? permission : p));
+        const pendingCount = nextPerms.filter((p) => p.status === "pending").length;
+        void platform.updateTrayPendingCount(pendingCount);
+        return {
+          permissions: nextPerms,
+          threadEvents: {
+            ...s.threadEvents,
+            [permission.threadId]: (s.threadEvents[permission.threadId] ?? []).map((e) =>
+              e.kind === "permission_requested" && e.payload.permission.id === permission.id
+                ? { ...e, payload: { permission } }
+                : e,
+            ),
+          },
+        };
+      });
     }),
   );
 
@@ -334,6 +398,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   activePtyId: null,
   portForwards: [],
   activePortId: null,
+  apiProfiles: [],
+  coordUrl: (typeof localStorage !== "undefined" && localStorage.getItem("prismrover.coordUrl")) || "https://coord.example.com",
+  coordDevices: [],
+  sshTargets: [],
+  queuedComments: [],
+  diffScope: "base",
+  lastDiagnosis: null,
 
   sidebarCollapsed: false,
   layoutMode: "split",
@@ -351,6 +422,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   newWorktreeOpen: false,
   nodeManagerOpen: false,
   handoffOpen: false,
+  settingsOpen: false,
+  settingsTab: "coord",
+  diagnosticsOpen: false,
   toast: null,
 
   boot: async () => {
@@ -367,7 +441,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     clearSubs();
     prev.disconnect();
 
-    const transport: RoverTransport = kind === "live" ? new WsRoverTransport() : new MockRoverTransport();
+    const transport: RoverTransport = kind === "live" ? new LiveRoverTransport() : new MockRoverTransport();
     localStorage.setItem("prismrover.transport", kind);
     set({
       transportKind: kind,
@@ -441,6 +515,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         portForwards: portRes.forwards,
         activePortId,
       });
+      void platform.updateTrayPendingCount(permRes.permissions.filter((p) => p.status === "pending").length);
+      void get().refreshApiProfiles();
+      void get().refreshSshTargets();
+      void get().refreshCoordDevices();
 
       if (activeThread) await get().loadThread(activeThread.id);
       if (activeWorktreeId) await get().refreshWorktreeGit(activeWorktreeId);
@@ -450,11 +528,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   refreshWorktreeGit: async (worktreeId) => {
-    const { transport } = get();
+    const { transport, diffScope } = get();
     try {
+      const stagedFilter = diffScope === "staged" ? true : diffScope === "unstaged" ? false : undefined;
       const [status, diff, wtRes, thRes] = await Promise.all([
         transport.call("git.status", { worktreeId }),
-        transport.call("git.diff", { worktreeId }),
+        transport.call("git.diff", { worktreeId, staged: stagedFilter }),
         transport.call("worktree.list", undefined),
         transport.call("thread.list", undefined),
       ]);
@@ -552,6 +631,111 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setMobileTab: (mobileTab) => set({ mobileTab }),
   setMobileDrawerOpen: (mobileDrawerOpen) => set({ mobileDrawerOpen }),
   setModal: (name, open) => set({ [name]: open } as Partial<WorkbenchState>),
+  openSettings: (tab = "coord") => set({ settingsOpen: true, settingsTab: tab }),
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
+  setDiffScope: (diffScope) => {
+    set({ diffScope, checkpointDiffView: null });
+    const wtId = get().activeWorktreeId;
+    if (wtId) void get().refreshWorktreeGit(wtId);
+  },
+
+  queueInlineComment: (comment) =>
+    set((s) => ({
+      queuedComments: [...s.queuedComments, comment],
+    })),
+  removeQueuedComment: (index) =>
+    set((s) => ({
+      queuedComments: s.queuedComments.filter((_, i) => i !== index),
+    })),
+  clearQueuedComments: () => set({ queuedComments: [] }),
+  flushQueuedComments: async () => {
+    const { transport, activeThreadId, activeWorktreeId, queuedComments } = get();
+    if (!activeThreadId || !activeWorktreeId || queuedComments.length === 0) return;
+    try {
+      await transport.call("review.sendInlineComments", {
+        threadId: activeThreadId,
+        worktreeId: activeWorktreeId,
+        comments: queuedComments,
+      });
+      set({ queuedComments: [], checkpointDiffView: null });
+      get().showToast(
+        get().locale === "zh"
+          ? `已批量发送 ${queuedComments.length} 条行内批注给 Agent`
+          : `Sent ${queuedComments.length} inline review comments to agent`,
+        "success",
+      );
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  },
+
+  refreshApiProfiles: async () => {
+    try {
+      const res = await get().transport.call("provider.listProfiles", {});
+      set({ apiProfiles: res.profiles ?? [] });
+    } catch {
+      /* daemon may not have profiles yet */
+    }
+  },
+  upsertApiProfile: async (params) => {
+    const res = await get().transport.call("provider.upsertProfile", params);
+    set((s) => ({
+      apiProfiles: [...s.apiProfiles.filter((p) => p.id !== res.profile.id), res.profile],
+    }));
+    get().showToast(`Profile "${res.profile.name}" saved (0600 host-local)`, "success");
+  },
+  deleteApiProfile: async (id) => {
+    await get().transport.call("provider.deleteProfile", { id });
+    set((s) => ({ apiProfiles: s.apiProfiles.filter((p) => p.id !== id) }));
+    get().showToast("API Profile deleted", "info");
+  },
+  testApiProfile: async (id) => {
+    return get().transport.call("provider.testProfile", { id });
+  },
+
+  setCoordUrl: (coordUrl) => {
+    if (typeof localStorage !== "undefined") localStorage.setItem("prismrover.coordUrl", coordUrl);
+    set({ coordUrl });
+  },
+  refreshCoordDevices: async () => {
+    try {
+      const res = await get().transport.call("coord.device.list", {});
+      set({ coordDevices: res.devices ?? [] });
+    } catch {
+      /* optional in direct-only mode */
+    }
+  },
+  createPairingToken: async (role) => {
+    const res = await get().transport.call("coord.token.create", { role, ttlSeconds: 300 });
+    return res.pairingToken;
+  },
+  revokeCoordDevice: async (deviceId) => {
+    await get().transport.call("coord.device.revoke", { deviceId });
+    set((s) => ({
+      coordDevices: s.coordDevices.map((d) => (d.deviceId === deviceId ? { ...d, revoked: true } : d)),
+    }));
+    get().showToast(`Device ${deviceId} revoked`, "success");
+  },
+
+  refreshSshTargets: async () => {
+    try {
+      const res = await get().transport.call("ssh.listTargets", undefined);
+      set({ sshTargets: res.targets ?? [] });
+    } catch {
+      /* ignore */
+    }
+  },
+  manageRemoteSsh: async (targetId, action) => {
+    const res = await get().transport.call("ssh.manageRemote", { targetId, action });
+    get().showToast(`SSH ${action}: ${res.output || (res.ok ? "ok" : "failed")}`, res.ok ? "success" : "error");
+    await get().refreshSshTargets();
+    return res.output;
+  },
+  runNetworkDiagnostics: async (stunAddr) => {
+    const diag = await platform.native.diagnoseNetwork(stunAddr);
+    set({ lastDiagnosis: diag });
+    return diag;
+  },
 
   showToast: (text, kind = "info") => {
     clearTimeout(toastTimer);
@@ -687,8 +871,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   stageFiles: async (worktreeId, opts) => {
     const { transport } = get();
     try {
-      const status = await transport.call("git.stage", { worktreeId, ...opts });
+      const status = opts.unstage
+        ? await transport.call("git.unstage", { worktreeId, paths: opts.paths, all: opts.all })
+        : await transport.call("git.stage", { worktreeId, paths: opts.paths, all: opts.all });
       set((s) => ({ gitStatus: { ...s.gitStatus, [worktreeId]: status } }));
+      await get().refreshWorktreeGit(worktreeId);
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
     }

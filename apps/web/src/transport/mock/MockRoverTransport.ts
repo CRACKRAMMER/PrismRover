@@ -2,8 +2,12 @@ import {
   JsonRpcErrorCode,
   PROTOCOL_VERSION,
   type AgentProvider,
+  type ApiProfile,
+  type ApiProfileProtocol,
   type Checkpoint,
   type ContextAttachment,
+  type CoordDevice,
+  type CoordPairingToken,
   type GitDiffResult,
   type GitFileDiff,
   type GitFileStatus,
@@ -123,6 +127,8 @@ export class MockRoverTransport implements RoverTransport {
   private agentPty = new Map<string, string>();
   private ports: PortForward[] = [];
   private ssh: SshTargetConfig[] = [];
+  private profiles: ApiProfile[] = [];
+  private coordDevices: CoordDevice[] = [];
   private aborts = new Map<string, AbortController>();
   private streams = new Map<string, string>();
   private allowAlways = new Set<string>();
@@ -192,7 +198,12 @@ export class MockRoverTransport implements RoverTransport {
   }
 
   private tickTelemetry() {
-    const baseRtt: Record<string, number> = { "mac-studio": 12, "ubuntu-4090": 38, "hk-bastion": 64 };
+    const baseRtt: Record<string, number> = {
+      "mac-studio": 12,
+      "workstation-lan": 2,
+      "ubuntu-4090": 34,
+      "hk-bastion": 64,
+    };
     this.nodes = this.nodes.map((n) => {
       const b = baseRtt[n.id] ?? n.rttMs ?? 50;
       return n.status === "online"
@@ -288,12 +299,165 @@ export class MockRoverTransport implements RoverTransport {
 
   private seed() {
     this.nodes = [
-      { id: "mac-studio", name: "Mac Studio", kind: "tailscale", host: "mac-studio.ts.net", status: "online", rttMs: 12, os: "darwin", arch: "arm64", version: "0.1.0", activeAgents: 0, pendingPermissions: 0, cpuPercent: 23, memoryPercent: 41, url: "https://mac-studio.ts.net" },
-      { id: "ubuntu-4090", name: "Ubuntu-4090", kind: "tailscale", host: "ubuntu-4090.ts.net", status: "online", rttMs: 38, os: "linux", arch: "amd64", version: "0.1.0", activeAgents: 0, pendingPermissions: 0, cpuPercent: 61, memoryPercent: 58, url: "https://ubuntu-4090.ts.net" },
-      { id: "hk-bastion", name: "HK-Bastion", kind: "ssh", host: "deploy@hk-bastion", status: "online", rttMs: 64, os: "linux", arch: "amd64", version: "0.1.0", activeAgents: 0, pendingPermissions: 0, cpuPercent: 9, memoryPercent: 22, sshTargetId: "hk-bastion" },
+      {
+        id: "mac-studio",
+        name: "Mac Studio",
+        kind: "tailscale",
+        linkKind: "tailscale_direct",
+        host: "mac-studio.ts.net",
+        status: "online",
+        rttMs: 12,
+        os: "darwin",
+        arch: "arm64",
+        version: "0.2.0",
+        activeAgents: 0,
+        pendingPermissions: 0,
+        cpuPercent: 23,
+        memoryPercent: 41,
+        url: "wss://100.88.12.34:7420",
+        dtlsFingerprint: "sha-256 7A:3E:19:4C:B8:02:F1:8D:44:9E:12:55:A7:C3:80:16:D2:4B:66:09:3F:88:1A:CC:51:70:E4:29:90:15:AA:31",
+        pinned: true,
+      },
+      {
+        id: "workstation-lan",
+        name: "Workstation-LAN",
+        kind: "local",
+        linkKind: "lan_direct",
+        host: "192.168.1.42:7420",
+        status: "online",
+        rttMs: 2,
+        os: "linux",
+        arch: "amd64",
+        version: "0.2.0",
+        activeAgents: 0,
+        pendingPermissions: 0,
+        cpuPercent: 14,
+        memoryPercent: 32,
+        url: "wss://192.168.1.42:7420",
+        dtlsFingerprint: "sha-256 1F:90:AA:52:C8:31:07:6E:44:BB:19:82:D5:0E:77:3A:91:64:2C:F8:05:13:8B:49:60:E7:21:9D:34:5A:C1:08",
+        pinned: true,
+      },
+      {
+        id: "ubuntu-4090",
+        name: "Ubuntu-4090",
+        kind: "tailscale",
+        linkKind: "zerotier_direct",
+        host: "10.147.20.9:7420",
+        status: "online",
+        rttMs: 34,
+        os: "linux",
+        arch: "amd64",
+        version: "0.2.0",
+        activeAgents: 0,
+        pendingPermissions: 0,
+        cpuPercent: 61,
+        memoryPercent: 58,
+        url: "wss://10.147.20.9:7420",
+        dtlsFingerprint: "sha-256 9C:44:21:E0:7F:83:5A:1B:62:D9:04:38:FA:17:6C:50:8E:23:B5:91:40:0D:76:C2:39:84:1E:AB:55:F2:10:67",
+        pinned: true,
+      },
+      {
+        id: "hk-bastion",
+        name: "HK-Bastion",
+        kind: "ssh",
+        linkKind: "ssh_gateway",
+        host: "deploy@hk-bastion",
+        status: "online",
+        rttMs: 64,
+        os: "linux",
+        arch: "amd64",
+        version: "0.2.0",
+        activeAgents: 0,
+        pendingPermissions: 0,
+        cpuPercent: 9,
+        memoryPercent: 22,
+        sshTargetId: "hk-bastion",
+      },
+    ];
+    this.profiles = [
+      {
+        id: "prof-deepseek",
+        name: "DeepSeek Reasoner (Host Local)",
+        protocol: "openai_compat",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKeyMasked: "sk-••••••9f4a",
+        hasApiKey: true,
+        model: "deepseek-reasoner",
+        maxTokens: 8192,
+        contextWindow: 128000,
+        cliPassthrough: false,
+        createdAt: ago(1200),
+        updatedAt: ago(90),
+      },
+      {
+        id: "prof-anthropic-relay",
+        name: "Anthropic Direct (${ANTHROPIC_API_KEY})",
+        protocol: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        apiKeyMasked: "${ANTHROPIC_API_KEY}",
+        hasApiKey: true,
+        model: "claude-sonnet-4-5",
+        maxTokens: 8192,
+        contextWindow: 200000,
+        cliPassthrough: true,
+        createdAt: ago(1000),
+        updatedAt: ago(60),
+      },
+      {
+        id: "prof-local-vllm",
+        name: "Ubuntu-4090 Local vLLM (Qwen3-Coder)",
+        protocol: "openai_compat",
+        baseUrl: "http://127.0.0.1:8000/v1",
+        apiKeyMasked: "",
+        hasApiKey: false,
+        model: "qwen3-coder-32b",
+        maxTokens: 8192,
+        contextWindow: 131072,
+        cliPassthrough: false,
+        createdAt: ago(600),
+        updatedAt: ago(25),
+      },
+    ];
+    this.coordDevices = [
+      {
+        deviceId: "dev_mac_studio",
+        ownerSub: "usr_demo_admin",
+        alias: "Mac Studio",
+        role: "host",
+        ed25519Pubkey: "kP9sR2vT4xW7yZ1bN5mQ8cF3hJ6lD0aE2uG4iO9pS1",
+        dtlsFingerprint: "sha-256 7A:3E:19:4C:B8:02:F1:8D:44:9E:12:55:A7:C3:80:16",
+        dtlsExpiresAt: new Date(Date.now() + 312 * 86_400_000).toISOString(),
+        advertisedEndpoints: ["wss://192.168.1.42:7420/ws", "wss://100.88.12.34:7420/ws"],
+        lastSeenAt: ago(0.5),
+        revoked: false,
+      },
+      {
+        deviceId: "dev_ubuntu_4090",
+        ownerSub: "usr_demo_admin",
+        alias: "Ubuntu-4090",
+        role: "host",
+        ed25519Pubkey: "mN2bV5cX8zL1kJ4hG7fD0sA3pO6iU9yT2rE5wQ8aS1",
+        dtlsFingerprint: "sha-256 9C:44:21:E0:7F:83:5A:1B:62:D9:04:38:FA:17:6C:50",
+        dtlsExpiresAt: new Date(Date.now() + 280 * 86_400_000).toISOString(),
+        advertisedEndpoints: ["wss://10.147.20.9:7420/ws"],
+        lastSeenAt: ago(1.2),
+        revoked: false,
+      },
+      {
+        deviceId: "dev_pixel_android",
+        ownerSub: "usr_demo_admin",
+        alias: "Pixel-9-Pro (Android)",
+        role: "admin",
+        ed25519Pubkey: "v6N7qP0mW8xK2yR5jL9tB4cF1hD3sA6eG0uZ8nV5wQ2",
+        dtlsFingerprint: "sha-256 4E:A9:1C:77:8B:03:D1:5F:92:10:6A:B4:E8:3C:55:21",
+        dtlsExpiresAt: new Date(Date.now() + 340 * 86_400_000).toISOString(),
+        advertisedEndpoints: [],
+        lastSeenAt: ago(0.1),
+        revoked: false,
+      },
     ];
     this.ssh = [
-      { id: "hk-bastion", name: "HK-Bastion", host: "hk-bastion", hostname: "hk-bastion.prism.dev", user: "deploy", port: 22, identityFile: "~/.ssh/id_ed25519", controlMaster: true, autoBootstrap: true, remoteBinPath: "~/.prover/bin/0.1.0/proverd", source: "ssh_config", status: "online", rttMs: 64, remoteOs: "linux", remoteArch: "amd64", remoteVersion: "0.1.0", updatedAt: ago(40) },
+      { id: "hk-bastion", name: "HK-Bastion", host: "hk-bastion", hostname: "hk-bastion.example.com", user: "deploy", port: 22, identityFile: "~/.ssh/id_ed25519", controlMaster: true, autoBootstrap: true, remoteBinPath: "~/.prover/bin/0.2.0/proverd", source: "ssh_config", status: "online", rttMs: 64, remoteOs: "linux", remoteArch: "amd64", remoteVersion: "0.2.0", updatedAt: ago(40) },
     ];
     this.repos = [
       { id: "repo-prover", name: "prover", path: "/Users/dev/code/prover", defaultBranch: "main", remoteUrl: "git@github.com:prism-rover/prover.git", addedAt: ago(60 * 24 * 9) },
@@ -936,6 +1100,78 @@ export class MockRoverTransport implements RoverTransport {
         }
         return this.gitStatus(w);
       }
+      case "git.unstage": {
+        const w = this.wt(p.worktreeId);
+        const targets: string[] = p.all ? [...w.staged] : (p.paths ?? []);
+        for (const t of targets) w.staged.delete(t);
+        return this.gitStatus(w);
+      }
+      case "provider.listProfiles":
+        return { profiles: this.profiles.map((x) => ({ ...x })) };
+      case "provider.upsertProfile": {
+        const q = p as RpcParams<"provider.upsertProfile">;
+        const existing = q.id ? this.profiles.find((x) => x.id === q.id) : undefined;
+        const rawKey = (q.apiKey ?? "").trim();
+        const masked =
+          rawKey.startsWith("${") && rawKey.endsWith("}")
+            ? rawKey
+            : rawKey.length > 6
+              ? `${rawKey.slice(0, 3)}••••••${rawKey.slice(-4)}`
+              : rawKey
+                ? "••••••"
+                : existing?.apiKeyMasked ?? "";
+        const profile: ApiProfile = {
+          id: existing?.id ?? uid("prof"),
+          name: q.name,
+          protocol: q.protocol as ApiProfileProtocol,
+          baseUrl: q.baseUrl,
+          apiKeyMasked: masked,
+          hasApiKey: Boolean(rawKey || existing?.hasApiKey),
+          model: q.model,
+          maxTokens: q.maxTokens ?? existing?.maxTokens ?? 8192,
+          contextWindow: q.contextWindow ?? existing?.contextWindow ?? 128000,
+          cliPassthrough: q.cliPassthrough ?? existing?.cliPassthrough ?? false,
+          createdAt: existing?.createdAt ?? now(),
+          updatedAt: now(),
+        };
+        this.profiles = [...this.profiles.filter((x) => x.id !== profile.id), profile];
+        return { profile };
+      }
+      case "provider.deleteProfile":
+        this.profiles = this.profiles.filter((x) => x.id !== p.id);
+        return { deleted: true };
+      case "provider.testProfile": {
+        const prof = p.id ? this.profiles.find((x) => x.id === p.id) : undefined;
+        const model = p.model || prof?.model || "gpt-5-codex";
+        return {
+          ok: true,
+          rttMs: Math.round(rand(42, 165)),
+          statusCode: 200,
+          model,
+          message: `Connected to ${p.baseUrl || prof?.baseUrl || "endpoint"} · HTTP 200 OK`,
+        };
+      }
+      case "coord.device.list":
+        return { devices: this.coordDevices.map((d) => ({ ...d })) };
+      case "coord.device.revoke": {
+        let found = false;
+        this.coordDevices = this.coordDevices.map((d) => {
+          if (d.deviceId === p.deviceId) {
+            found = true;
+            return { ...d, revoked: true };
+          }
+          return d;
+        });
+        return { revoked: found };
+      }
+      case "coord.token.create": {
+        const tok: CoordPairingToken = {
+          token: `ptk_${sha().slice(0, 24)}`,
+          role: p.role === "client" ? "client" : "host",
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        };
+        return { pairingToken: tok };
+      }
       case "git.commit": {
         const w = this.wt(p.worktreeId);
         const staged = [...w.staged];
@@ -1167,6 +1403,19 @@ export class MockRoverTransport implements RoverTransport {
     void this.runTurn(t.id, async (ctx) => {
       this.setStatus(t.id, "working", "processing prompt");
       await ctx.wait(500);
+      const wantsQuota = /\b429\b|quota|额度耗尽|限流/i.test(q.text);
+      if (wantsQuota) {
+        this.setStatus(t.id, "quota_exhausted", "HTTP 429 rate_limit_error");
+        this.emitEvent(t.id, "error", {
+          code: "quota_exhausted",
+          message: `${PROVIDER_LABEL[t.provider]} returned HTTP 429 (quota exhausted / rate limit). Switch seamlessly to another provider or local API Profile without losing worktree diff or checkpoints.`,
+          recoverable: true,
+          quotaExhausted: true,
+          retryAfter: "15m",
+          suggestedProviders: t.provider === "claude_code" ? ["codex", "api"] : ["claude_code", "api"],
+        });
+        return;
+      }
       const wantsTest = /go test|跑.*测试|运行.*测试|\btest\b|测试/i.test(q.text);
       if (q.mode === "plan") {
         this.emitEvent(t.id, "reasoning", { summary: "拆解任务并评估影响范围", content: `分析 ${w.wt.branch} 上的 ${Object.keys(w.files).length} 个文件，确认改动边界与回归风险，生成只读计划（Plan 模式不会修改文件）。`, durationMs: Math.round(rand(2000, 5000)) });

@@ -11,8 +11,9 @@ export function AddNodeModal() {
 
   const [tab, setTab] = useState<"tailscale" | "ssh">("tailscale");
   const [name, setName] = useState("");
-  const [url, setUrl] = useState("https://devbox.ts.net");
+  const [url, setUrl] = useState("wss://192.168.1.42:7420");
   const [token, setToken] = useState("");
+  const [pinnedFingerprint, setPinnedFingerprint] = useState("");
 
   const [sshHost, setSshHost] = useState("sg-gpu");
   const [sshHostname, setSshHostname] = useState("10.20.4.18");
@@ -45,6 +46,7 @@ export function AddNodeModal() {
               name: name.trim() || url.replace(/^https?:\/\//, "").split("/")[0],
               url: url.trim(),
               token: token.trim() || undefined,
+              pinnedFingerprint: pinnedFingerprint.trim() || undefined,
             }
           : {
               kind: "ssh",
@@ -127,6 +129,18 @@ export function AddNodeModal() {
                 onChange={(e) => setToken(e.target.value)}
                 placeholder="prv_…"
                 className="font-mono-num prism-focus w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[12px] text-zinc-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-zinc-400">
+                TLS SHA-256 Certificate Pin (Optional · Zero-CA Direct LAN/Tailscale/ZeroTier)
+              </label>
+              <input
+                type="text"
+                value={pinnedFingerprint}
+                onChange={(e) => setPinnedFingerprint(e.target.value)}
+                placeholder="sha-256 AA:BB:CC:..."
+                className="font-mono-num prism-focus w-full rounded border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-[11.5px] text-zinc-100"
               />
             </div>
           </>

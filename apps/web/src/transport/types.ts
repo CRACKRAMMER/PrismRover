@@ -18,11 +18,21 @@ export type ConnectionState =
   | { phase: "unauthorized"; message: string }
   | { phase: "closed"; lastError?: string };
 
+export type LinkKind =
+  | "local"
+  | "lan_direct"
+  | "tailscale_direct"
+  | "zerotier_direct"
+  | "p2p_ipv6"
+  | "ssh_gateway";
+
 /** UI-level view of a reachable PrismRover target (proverd node or SSH host). */
 export interface TargetNode {
   id: string;
   name: string;
   kind: TargetKind;
+  /** Effective data-plane route label (Zero-Relay direct or P2P). */
+  linkKind?: LinkKind;
   /** Display domain, e.g. `mac-studio.ts.net` or `deploy@hk-bastion`. */
   host: string;
   status: TargetStatus;
@@ -36,6 +46,10 @@ export interface TargetNode {
   memoryPercent?: number;
   /** For Tailscale / direct nodes: the base URL of its proverd. */
   url?: string;
+  /** Pinned SHA-256 TLS/DTLS certificate fingerprint for zero-CA verification. */
+  dtlsFingerprint?: string;
+  /** True when the certificate fingerprint is locally pinned in native storage. */
+  pinned?: boolean;
   /** Backing SSH target id when kind === "ssh". */
   sshTargetId?: string;
   /** Which proverd connection serves this target (live pool routing). */
@@ -45,9 +59,11 @@ export interface TargetNode {
 export interface AddNodeRequest {
   kind: TargetKind;
   name: string;
-  /** Tailscale / direct proverd URL (https://host.ts.net or http://ip:7420). */
+  /** Tailscale / direct proverd URL (https://host.ts.net or wss://192.168.x.x:7420). */
   url?: string;
   token?: string;
+  /** Optional SHA-256 fingerprint to pin in Tauri native storage. */
+  pinnedFingerprint?: string;
   /** SSH fields */
   host?: string;
   hostname?: string;

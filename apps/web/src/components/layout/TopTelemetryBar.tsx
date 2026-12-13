@@ -9,6 +9,8 @@ import {
   Radio,
   Search,
   Server,
+  Settings,
+  ShieldCheck,
   Square,
 } from "lucide-react";
 import { PrismLogo } from "@/components/ui/PrismLogo";
@@ -36,6 +38,7 @@ export function TopTelemetryBar() {
   const switchTransport = useWorkbenchStore((s) => s.switchTransport);
   const connectionState = useWorkbenchStore((s) => s.connectionState);
   const setModal = useWorkbenchStore((s) => s.setModal);
+  const openSettings = useWorkbenchStore((s) => s.openSettings);
 
   const activeNode = nodes.find((n) => n.id === activeNodeId) ?? nodes[0];
   const activeWt = worktrees.find((w) => w.id === activeWorktreeId);
@@ -49,12 +52,22 @@ export function TopTelemetryBar() {
     setMobileTab("chat");
   };
 
-  const kindLabel = activeNode
-    ? activeNode.kind === "tailscale"
-      ? "Tailscale"
-      : activeNode.kind === "ssh"
-        ? "SSH"
-        : "Local"
+  const routeLabel = activeNode
+    ? activeNode.linkKind === "lan_direct"
+      ? t("route.lan_direct")
+      : activeNode.linkKind === "tailscale_direct"
+        ? t("route.tailscale_direct")
+        : activeNode.linkKind === "zerotier_direct"
+          ? t("route.zerotier_direct")
+          : activeNode.linkKind === "p2p_ipv6"
+            ? t("route.p2p_ipv6")
+            : activeNode.linkKind === "ssh_gateway"
+              ? t("route.ssh_gateway")
+              : activeNode.kind === "tailscale"
+                ? t("route.tailscale_direct")
+                : activeNode.kind === "ssh"
+                  ? t("route.ssh_gateway")
+                  : t("route.local")
     : "";
 
   const layouts: Array<{ id: LayoutMode; icon: typeof Columns3; title: string }> = [
@@ -98,23 +111,28 @@ export function TopTelemetryBar() {
           <span className="text-[13px] font-semibold tracking-tight text-zinc-100">PrismRover</span>
         </div>
 
-        {/* Active Node Telemetry Pill */}
+        {/* Active Node Telemetry Pill (Zero-Relay Link Badge + Diagnostics Trigger) */}
         {activeNode && (
           <button
             type="button"
-            onClick={() => setModal("nodeManagerOpen", true)}
+            onClick={() => setModal("diagnosticsOpen", true)}
+            title={`${t("top.routeDiag")} · ${t("top.noRelay")}${activeNode.dtlsFingerprint ? ` · ${activeNode.dtlsFingerprint.slice(0, 26)}…` : ""}`}
             className="prism-focus hidden items-center gap-1.5 rounded border border-[#27272A] bg-[#09090B] px-2 py-1 text-[11px] text-zinc-300 hover:border-[#3F3F46] hover:text-zinc-100 lg:flex"
           >
             <NodeStatusDot status={activeNode.status} />
-            <span className="font-mono-num max-w-[170px] truncate text-zinc-100">{activeNode.host}</span>
+            <span className="font-mono-num max-w-[155px] truncate text-zinc-100">{activeNode.host}</span>
             <span className="text-zinc-600">·</span>
-            <span className="text-zinc-400">{kindLabel}</span>
+            <span className="text-sky-300">{routeLabel}</span>
             {activeNode.rttMs !== undefined && (
               <>
                 <span className="text-zinc-600">·</span>
                 <span className="font-mono-num text-[#10B981]">{activeNode.rttMs}ms</span>
               </>
             )}
+            <span className="inline-flex items-center gap-0.5 rounded bg-[#10B981]/12 px-1 py-px text-[9.5px] font-medium text-[#10B981]">
+              <ShieldCheck className="h-2.5 w-2.5" />
+              <span className="hidden xl:inline">{t("top.noRelay")}</span>
+            </span>
           </button>
         )}
 
@@ -210,6 +228,18 @@ export function TopTelemetryBar() {
         >
           <Globe className="hidden h-3 w-3 text-zinc-500 sm:inline" />
           <span className="font-mono-num">{locale === "zh" ? "中 / EN" : "EN / 中"}</span>
+        </button>
+
+        {/* Embedded Settings & Coord Admin Drawer button */}
+        <button
+          type="button"
+          onClick={() => openSettings("coord")}
+          title={t("top.settings")}
+          aria-label={t("top.settings")}
+          className="prism-focus flex h-7 items-center gap-1 rounded border border-[#27272A] bg-[#09090B] px-2 text-[11px] text-zinc-300 hover:border-[#3F3F46] hover:text-zinc-100"
+        >
+          <Settings className="h-3.5 w-3.5 text-zinc-400" />
+          <span className="hidden xl:inline">{t("top.settings")}</span>
         </button>
 
         {/* Node Manager button */}

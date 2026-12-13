@@ -13,11 +13,15 @@ function VirtualKeyBar({
 }) {
   const t = useT();
   const [ctrlSticky, setCtrlSticky] = useState(false);
+  const [altSticky, setAltSticky] = useState(false);
 
   const sendChar = (normal: string, ctrlCode?: string) => {
     if (ctrlSticky && ctrlCode) {
       onKey(ctrlCode);
       setCtrlSticky(false);
+    } else if (altSticky) {
+      onKey("\x1b" + normal);
+      setAltSticky(false);
     } else {
       onKey(normal);
       if (ctrlSticky) setCtrlSticky(false);
@@ -28,6 +32,7 @@ function VirtualKeyBar({
     { label: "Esc", action: () => sendChar("\x1b") },
     { label: "Tab", action: () => sendChar("\t") },
     { label: "Ctrl", action: () => setCtrlSticky((v) => !v), active: ctrlSticky },
+    { label: "Alt", action: () => setAltSticky((v) => !v), active: altSticky },
     { label: "↑", action: () => sendChar("\x1b[A") },
     { label: "↓", action: () => sendChar("\x1b[B") },
     { label: "←", action: () => sendChar("\x1b[D") },
@@ -35,6 +40,7 @@ function VirtualKeyBar({
     { label: "Ctrl+C", action: () => onKey("\x03"), tone: "text-[#F43F5E] border-[#F43F5E]/35" },
     { label: "/", action: () => sendChar("/") },
     { label: "|", action: () => sendChar("|") },
+    { label: "~", action: () => sendChar("~") },
   ];
 
   return (

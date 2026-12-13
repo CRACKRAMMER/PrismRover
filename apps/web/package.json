@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "PrismRover Workbench — React 19 + Vite + Tailwind + Zustand + xterm.js (Web PWA / Tauri v2 shell)",
+  "description": "PrismRover Workbench — React 19 + Vite + Tailwind + Zustand + xterm.js (UI layer for Tauri v2 native app)",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

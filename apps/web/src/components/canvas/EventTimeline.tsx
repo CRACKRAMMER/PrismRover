@@ -545,6 +545,46 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               );
 
             case "error":
+              if (ev.payload.quotaExhausted) {
+                const handoffThread = useWorkbenchStore.getState().handoffThread;
+                const targets = ev.payload.suggestedProviders?.length
+                  ? ev.payload.suggestedProviders
+                  : (["codex", "claude_code", "api"] as const).filter((p) => p !== thread.provider);
+                return (
+                  <div
+                    key={ev.id}
+                    className="space-y-2 rounded border border-[#F59E0B]/50 bg-[#F59E0B]/10 px-3.5 py-2.5 text-[12px]"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[#F59E0B]">
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
+                        <span>{t("timeline.quotaTitle")}</span>
+                      </div>
+                      {ev.payload.retryAfter && (
+                        <span className="font-mono-num text-[10.5px] text-amber-200/80">
+                          retry-after: {ev.payload.retryAfter}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[12px] text-zinc-200">{ev.payload.message}</p>
+                    <p className="text-[11px] text-zinc-400">{t("timeline.quotaHint")}</p>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {targets.map((prov) => (
+                        <button
+                          key={prov}
+                          type="button"
+                          onClick={() => void handoffThread(thread.id, prov, undefined, "Continue seamlessly after HTTP 429 quota exhaustion")}
+                          className="inline-flex items-center gap-1.5 rounded border border-[#F59E0B]/40 bg-[#18181B] px-2.5 py-1 text-[11px] font-medium text-zinc-100 hover:border-[#F59E0B]"
+                        >
+                          <ArrowRightLeft className="h-3 w-3 text-[#F59E0B]" />
+                          <span>Handoff →</span>
+                          <ProviderBadge provider={prov} />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              }
               return (
                 <div
                   key={ev.id}
