@@ -26,6 +26,12 @@ Workbench 提供 open、browser、command、notify、call 和轻量 state。stat
 
 editor.change(draft) 标记未保存，change() 清除。仅存储恢复必需的引用，实际复杂草稿由业务引擎持久化。onSave 接受另存目标，抛错时保留草稿。save 走宿主保存流程，onChange 监听文件及同源窗口通知。关闭未保存标签需要确认，discard 可执行带版本校验的放弃操作。保存端必须再次验证文档版本。当前复用宿主窗口和标签，不开放任意原生窗口权限。内置文件类型继续使用原有渲染器，可按后缀逐步迁移，避免一次替换 PDF、图片或表格的缓存和写回逻辑。
 
+## 1.1 编辑器与展示窗口
+
+- `compose(text, file?)` 将文字或附件加入当前会话的草稿。发送仍由用户决定。工作区、会话或编辑器状态变化会使请求失败。
+- `present(title, html, read)` 返回关闭函数。产品提供受信任的独立 HTML，展示页在沙箱内以 MessageChannel 传递请求。主窗口用随机频道转发给 read。消费方必须逐项校验请求，固定文档范围并拒绝所有写入。视图销毁时关闭展示窗口。
+- 产品清单的 `viewAssets` 以模块名为键，值为 HTML 文件名到单文件构建产物的映射。只使用受审查的固定构建产物。打包脚本将静态脚本摘要加入产品 CSP，不向展示页授予任意 IPC。原生端仅接受主窗口的应用命令。
+
 ## 模型工具
 
 专业能力由受信任产品声明，前端无权向执行端添加程序。Go Registry 提供 Register、Lookup、List、Enable、Unregister，Host.Execute 校验参数后执行。工具 id 按命名空间分层，转换为模型名称时点号替换成双下划线。工具描述包含 parameters、permission、service、method、risk、agent、ui、write 和 timeoutSec。大结果通过业务分页或相对资源路径返回。

@@ -1,10 +1,10 @@
 """Build a deterministic SDK from the tracked files, or specialize an extracted SDK."""
 
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, zipfile
+import argparse, base64, hashlib, json, os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PATHS = [
     "apps/web",
     "apps/daemon",
@@ -105,6 +105,7 @@ def product(profile):
     bin_dir = tauri / "binaries"
     bin_dir.mkdir(exist_ok=True)
     inject = []
+    view_scripts = set()
     for module, src in p.pop("modules").items():
         if not re.fullmatch("[a-z][a-z0-9-]*", module):
             raise ValueError(module)
@@ -127,7 +128,18 @@ def product(profile):
                     ] and not dep.startswith("@crackrammer/prism-design-"):
                         raise ValueError("Private or undeclared dependency " + dep)
         shutil.copytree(files, ROOT / "extensions" / module)
+        for asset_name, asset in p.get("viewAssets", {}).get(module, {}).items():
+            if not re.fullmatch(r"[a-z][-a-z0-9]*[.]html", asset_name):
+                raise ValueError("Invalid isolated view name")
+            # srcdoc inherits the native parent's policy. Pin each trusted
+            # inline script so a Tauri nonce cannot silently break the editor.
+            html = (source / asset).read_text(encoding="utf8")
+            for code in re.findall(r"<script\b[^>]*>(.*?)</script\s*>", html, re.S | re.I):
+                digest = hashlib.sha256(code.encode("utf8")).digest()
+                view_scripts.add("'sha256-" + base64.b64encode(digest).decode() + "'")
+            shutil.copyfile(source / asset, ROOT / "extensions" / module / asset_name)
         inject.append(module)
+    p.pop("viewAssets", None)
     modules = ["browser", *inject]
     (web / "src/platform/extensions.ts").write_text(
         "".join(
@@ -195,6 +207,11 @@ def product(profile):
     save(tauri / "desktop.conf.json", bundle)
     save(daemon / "internal/platform/product.json", p)
     conf = json.loads((tauri / "tauri.conf.json").read_text())
+    if view_scripts:
+        security = conf["app"]["security"]
+        security["csp"] = security["csp"].replace(
+            "script-src ", "script-src " + " ".join(sorted(view_scripts)) + " ", 1
+        )
     conf.update(productName=name, identifier=p["identifier"], version=version)
     conf["app"]["windows"][0]["title"] = name
     conf["bundle"].update(

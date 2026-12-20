@@ -1,10 +1,10 @@
 # 平台版本与归档
 
-首版 Platform、Extension API 和最低 API 均为 1.0.0。主机 RPC 沿用 1.0.0，现有工作区和消息只增补可选字段。新客户端不能向未支持的主机发送专业对象。服务独立协商 rpc1 或 MCP 2025-06-18。产品版本不跟随平台版本号。
+当前 Platform 和 Extension API 为 1.1.0，最低 API 为 1.0.0。主机 RPC 沿用 1.0.0，现有工作区和消息只增补可选字段。新客户端不能向未支持的主机发送专业对象。服务独立协商 rpc1 或 MCP 2025-06-18。产品版本不跟随平台版本号。
 
 ```sh
-python3 scripts/platform.py pack /tmp/rover-platform-1.0.0.zip
-(cd /tmp && sha256sum -c rover-platform-1.0.0.sha256)
+python3 scripts/platform.py pack /tmp/rover-platform-1.1.0.zip
+(cd /tmp && sha256sum -c rover-platform-1.1.0.sha256)
 ```
 
 在干净的 Git 检出内执行。pack 使用白名单目录里的已追踪工作树文件，按文件名排序，固定 ZIP 时间、系统与权限。归档包含工作台、公开 TypeScript 类型源码、协议、平台服务源码、原生构建模板、示例、锁文件和带许可证的 PrismDesign 1.1.0 原始包。归档排除工作记录、未追踪文件和本机安装包。原生服务按目标平台从锁定源码构建，随安装包交付，不在通用 SDK 中捆绑当前机器的二进制。

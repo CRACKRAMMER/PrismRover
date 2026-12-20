@@ -484,6 +484,18 @@ export function PromptInput({
       action("grill-me");
     }
   }, [threadId, grill, disabled]);
+  useEffect(() => {
+    function compose(event:Event) {
+      const ed=editor.current;
+      if(event.defaultPrevented || !ed || disabled || !root.current?.getClientRects().length) return;
+      const {text,file}=(event as CustomEvent<{text:string,file?:File}>).detail;
+      event.preventDefault();
+      if(text)ed.chain().focus("end").insertContent({type:"text",text:(ed.isEmpty?"":" ") +text}).run();
+      if(file)refs.current([file]);
+    }
+    window.addEventListener("rover-compose",compose);
+    return ()=>window.removeEventListener("rover-compose",compose);
+  },[disabled]);
   handler.current = (e) => {
     const ed = editor.current;
     if (

@@ -1,6 +1,6 @@
 import type { ComponentType } from "react";
 import type { Workspace } from "@prism-rover/protocol";
-export const apiVersion = "1.0.0";
+export const apiVersion = "1.1.0";
 export type Location =
   | "sidebar"
   | "activity"
@@ -50,6 +50,12 @@ export interface Workbench extends Frame {
   browser(url?: string): void;
   command(id: string): Promise<void>;
   call<T = unknown>(id: string, args?: State, signal?: AbortSignal): Promise<T>;
+  compose(text: string, file?: File): void;
+  present(
+    title: string,
+    html: string,
+    read: (query: State) => Promise<unknown>,
+  ): Promise<Disposable>;
   notify(text: string, error?: boolean): void;
   state: {
     get(key: string): State | undefined;

@@ -100,6 +100,27 @@ export function workbench(owner: string): Workbench {
       check();
       s.openBrowser(url);
     },
+    compose(text, file) {
+      check();
+      if (
+        current.readOnly ||
+        store.getState().activeThreadId !== s.activeThreadId
+      )
+        throw Error("Conversation changed");
+      const event = new CustomEvent("rover-compose", {
+        cancelable: true,
+        detail: { text, file },
+      });
+      if (window.dispatchEvent(event)) throw Error("No active composer");
+    },
+    async present(title, html, read) {
+      check();
+      const { present } = await import("./presentation");
+      return present(title, html, async (query) => {
+        check();
+        return read(query);
+      });
+    },
     notify: (message, error) => s.showToast(message, error ? "error" : "info"),
     command: (id) => runCommand(id),
   };

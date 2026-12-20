@@ -36,6 +36,7 @@ pub fn run() {
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
                 documents::save_download,
                 documents::browse_window,
+                documents::present_document,
                 commands::prover_probe_local_env,
                 commands::prover_local_engine_status,
                 commands::prover_local_engine_start,

@@ -1,5 +1,13 @@
 # BI Harness 集成与平台验收
 
+## 2026-12-21 · Platform 1.1 与 BI Harness 0.4
+
+工作台已接入专业编辑器和只读展示窗口，原有的快速查看仍可使用。通过 Chromium、实际主机与 Rust 服务验证了两层 SQL 视图、聚合查询、画布信息修改、撤销重做、新增组件与属性面板、保存、HTML 导出和独立窗口。独立服务还验证了完整草稿放弃、历史消息读取与离线 WASM 输出。使用临时目录运行本地 Qwen3 4B Instruct，模型实际调用结构、查询、创建和修改工具。三行订单的合计为 16，审批后修改的标题保存并重开成功。
+
+模型验证与固定响应回归分开运行。更多步骤见消费仓库 platform/README.md。未接入付费账号，未迁移原 Studio 的凭据、队列或后台进程。以下为历史版本基线。
+
+## 2026-12-20 · Platform 1.0 与 BI Harness 0.3
+
 验证日期为 2026-12-20。平台源码锁定 [e0aab84](https://github.com/CRACKRAMMER/PrismRover/commit/e0aab84114b6dc093df8a3255961f5cf14fc46a3)，消费方为 [BI Harness cbb72e1](https://github.com/oursecondspace24/bi-harness/tree/cbb72e173343250a1e5f694b662ddd9fa38d5352/platform)。本次交付独立工作台预览版，保留原 Studio 的完整历史与专业编辑功能。未执行破坏性迁移或对外正式发布。
 
 ## 分工

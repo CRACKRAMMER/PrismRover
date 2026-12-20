@@ -112,3 +112,31 @@ mod tests {
         }
     }
 }
+
+/// A display receives no privileged IPC. Only the main window can open one.
+#[tauri::command]
+pub async fn present_document(app: AppHandle, key: String, title: String) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        if key.len() != 36 || !key.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+            return Err("Invalid display key".into());
+        }
+        WebviewWindowBuilder::new(
+            &app,
+            format!("display-{key}"),
+            WebviewUrl::App(format!("index.html?presentation={key}").into()),
+        )
+        .title(title)
+        .inner_size(1200.0, 800.0)
+        .on_navigation(|url| matches!(url.host_str(), Some("tauri.localhost" | "localhost" | "127.0.0.1")))
+        .build()
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, key, title);
+        Err("Desktop only".into())
+    }
+}

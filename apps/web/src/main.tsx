@@ -61,7 +61,10 @@ if (typeof window !== "undefined") {
   });
 }
 
-createRoot(document.getElementById("root")!).render(
+const presentation = new URLSearchParams(location.search).get("presentation");
+if (presentation && /^[a-f0-9-]{36}$/.test(presentation)) {
+  void import("./platform/presentation").then(({mount})=>mount(presentation));
+} else createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <RootErrorBoundary>
       <AppearanceRoot><App /></AppearanceRoot>

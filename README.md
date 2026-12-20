@@ -2,7 +2,7 @@
 
 PrismRover is a local-first development workbench for Windows, macOS and Linux, with a companion Android client. The desktop package includes a Rust automation engine, a persistent Go session service and the CLI. Local work needs no PrismRover account, coordination service or AI provider.
 
-## Platform 1.0.0
+## Platform 1.1.0
 
 The first-party SDK supports independent desktop products. See the [architecture review](docs/platform-architecture.md), [extension API](docs/extension-api.md), [development guide](docs/extension-development.md), [product configuration](docs/product-profile.md), [service lifecycle](docs/service-manager.md), [permissions](docs/permission-model.md), [SDK versioning](docs/platform-versioning.md) and [BI Harness verification](docs/bi-harness-integration.md).
 
