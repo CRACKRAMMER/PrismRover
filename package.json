@@ -13,5 +13,11 @@
     "daemon:test": "cd apps/daemon && go test -v -race ./...",
     "daemon:build": "cd apps/daemon && CGO_ENABLED=0 go build -o ../../bin/prover ./cmd/prover && CGO_ENABLED=0 go build -o ../../bin/proverd ./cmd/proverd",
     "design:check": "node scripts/check-design.mjs"
+  },
+  "overrides": {
+    "pdfjs-dist": "6.2.108"
+  },
+  "dependencies": {
+    "pdfjs-dist": "6.2.108"
   }
 }

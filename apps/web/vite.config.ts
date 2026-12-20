@@ -6,6 +6,31 @@ import { createRequire } from "node:module";
 
 // PDF.js uses fixed relative names for CMaps, fallback fonts and codecs.
 // Resolve beside the viewer so production and native builds keep the exact version.
+// Keep the original 1.1.0 archive intact. Replace its bundled worker as well
+// as the parser, so dev and production cannot load different PDF.js versions.
+function pdfWorker(): Plugin {
+  return {
+    name: "rover-pdf-worker",
+    enforce: "pre",
+    transform(code, id) {
+      if (
+        !id
+          .replaceAll("\\", "/")
+          .endsWith("/@crackrammer/prism-design-pdf-viewer/dist/index.js")
+      )
+        return;
+      const old = 'new URL("./pdf.worker.min.mjs", import.meta.url).href';
+      if (!code.includes(old))
+        this.error(
+          "Check PDF viewer worker integration after updating PrismDesign",
+        );
+      return (
+        'import roverPdfWorker from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";\n' +
+        code.replace(old, "roverPdfWorker")
+      );
+    },
+  };
+}
 function pdfResources(): Plugin {
   return {
     name: "rover-pdf-resources",
@@ -49,7 +74,14 @@ const nativeOutputCache: Plugin = {
 };
 
 export default defineConfig({
-  plugins: [nativeOutputCache, react(), tailwindcss(), pdfResources()],
+  optimizeDeps: { exclude: ["@crackrammer/prism-design-pdf-viewer"] },
+  plugins: [
+    pdfWorker(),
+    nativeOutputCache,
+    react(),
+    tailwindcss(),
+    pdfResources(),
+  ],
   resolve: {
     alias: {
       "@prism-rover/protocol": fileURLToPath(
