@@ -246,6 +246,9 @@ func NewManager(opts Options) (*Manager, error) {
 				th.Status = "error"
 			}
 			th.PTYSessionID = ""
+			if th.ViewMode == "raw_cli" {
+				th.ViewMode = "chat"
+			}
 			if err := opts.Store.UpsertThread(ctx, th); err != nil {
 				return nil, err
 			}
@@ -584,7 +587,7 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 		ts.mu.Unlock()
 		return protocol.ThreadPromptResult{}, ErrTurnInProgress
 	}
-	restore := ts.restored && ts.pendingHandoff == ""
+	restore := (ts.restored || (ts.thread.CodexThreadID != "" && (ts.runtime == nil || !ts.runtime.Alive()))) && ts.pendingHandoff == ""
 	previous := ts.thread
 	ts.mu.Unlock()
 	// Recheck under launchMu: the source may have changed since dispatch.
@@ -652,6 +655,10 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 	turnDone := make(chan struct{})
 
 	ts.mu.Lock()
+	priorBinding := ts.thread.CodexThreadID
+	if server, ok := rt.(*codexServer); ok {
+		ts.thread.CodexThreadID = server.thread
+	}
 	ts.thread.TurnCount++
 	turn := ts.thread.TurnCount
 	ts.thread.UpdatedAt = nowUTC()
@@ -682,6 +689,7 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 		ts.turnCancel = nil
 		ts.turnDone = nil
 		ts.thread.TurnCount--
+		ts.thread.CodexThreadID = priorBinding
 		ts.pendingHandoff = handoff
 		ts.mu.Unlock()
 		turnCancel()
@@ -705,6 +713,9 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 	prompt := params.Text
 	if params.GrillMe {
 		prompt = interviewPrompt(prompt)
+	}
+	if mode == "plan" && !params.GrillMe {
+		prompt = "If you produce a concrete implementation plan, wrap the entire final Markdown plan in <proposed_plan> and </proposed_plan>. Do not wrap questions or ordinary answers.\n\n" + prompt
 	}
 	composed := composePromptText(prompt, mode, params.Attachments, handoff)
 
@@ -788,6 +799,11 @@ func (m *Manager) runTurn(ctx context.Context, ts *threadState, rt Runtime, turn
 
 	if strings.TrimSpace(res.Text) != "" {
 		msgPayload := map[string]any{"text": res.Text}
+		if mode == "plan" && !interview && err == nil && ctx.Err() == nil && !res.Failed {
+			if plan, ok := explicitPlan(res.Text); ok {
+				msgPayload["text"], msgPayload["isPlan"] = plan, true
+			}
+		}
 		if res.ContextTokens > 0 || (res.ContextWindow > 0 && provider != "api") {
 			msgPayload["contextTokens"] = res.ContextTokens
 		}
@@ -1239,6 +1255,7 @@ func (m *Manager) RestartThread(ctx context.Context, threadID string, preserveSu
 
 	ts.mu.Lock()
 	ts.thread.PTYSessionID = ""
+	ts.thread.CodexThreadID = ""
 	ts.thread.Status = "idle"
 	ts.thread.UpdatedAt = nowUTC()
 	if summary != "" {
@@ -1384,6 +1401,7 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	updated.Model = toModel
 	updated.ReasoningEffort = params.ToReasoningEffort
 	updated.PTYSessionID = ""
+	updated.CodexThreadID = ""
 	updated.Status = "idle"
 	updated.UpdatedAt = nowUTC()
 	if err := m.opts.Store.UpsertThread(ctx, updated); err != nil {
@@ -1839,7 +1857,7 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 		rt = newAPIRuntime(host, prov, spec, m.opts.PTY)
 	default:
 		if runtime.GOOS != "windows" && prov.Name == "codex" && prov.BracketedPaste && len(prov.Args) == 0 {
-			rt = &codexServer{host: host, cfg: prov, spec: spec, manager: m.opts.PTY}
+			rt = &codexServer{host: host, cfg: prov, spec: spec, manager: m.opts.PTY, resumeID: th.CodexThreadID}
 		} else {
 			rt = newCLIRuntime(host, prov, spec, m.opts.PTY)
 		}
@@ -1858,6 +1876,11 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 		return winner, nil
 	}
 	ts.runtime = rt
+	if server, ok := rt.(*codexServer); ok && server.resumed {
+		// The official thread already carries its history. Never replay the handoff.
+		ts.pendingHandoff = ""
+		ts.restored = false
+	}
 	if sid := rt.PTYSessionID(); sid != "" {
 		ts.thread.PTYSessionID = sid
 	}
@@ -1995,6 +2018,13 @@ func (h *threadHost) Logf(format string, args ...any) {
 // Expand only on dispatch. History and handoff should contain the user's draft.
 func interviewPrompt(text string) string {
 	return text + "\n\nInterview me about this topic (or the current design if unspecified). Ask one focused question at a time, in my language. Include a recommended option. End each reply with a fenced prover-question block containing valid JSON with a title, prompt, allowCustom set to true, and an options array of objects with id, label and recommended boolean. Wait for my answer before continuing."
+}
+
+func explicitPlan(text string) (string, bool) {
+	body, start := strings.CutPrefix(strings.TrimSpace(text), "<proposed_plan>")
+	body, end := strings.CutSuffix(body, "</proposed_plan>")
+	body = strings.TrimSpace(body)
+	return body, start && end && body != "" && !strings.Contains(body, "prover-question")
 }
 
 func composePromptText(text, mode string, attachments []protocol.ContextAttachment, handoff string) string {

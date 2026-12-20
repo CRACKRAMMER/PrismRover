@@ -9,7 +9,7 @@ export function PortPreviewPanel() {
   const t = useT();
   const portForwards = useWorkbenchStore((s) => s.portForwards);
   const activePortId = useWorkbenchStore((s) => s.activePortId);
-  const setActivePortId = useWorkbenchStore((s) => s.setActivePortId);
+  const openPreview = useWorkbenchStore((s) => s.openPortPreview);
   const activeNodeId = useWorkbenchStore((s) => s.activeNodeId);
   const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
   const nodes = useWorkbenchStore((s) => s.nodes);
@@ -21,7 +21,7 @@ export function PortPreviewPanel() {
   const [localPort, setLocalPort] = useState("");
   const [label, setLabel] = useState("");
 
-  const activePort = portForwards.find((p) => p.id === activePortId) ?? portForwards[0];
+  const activePort = portForwards.find((p) => p.id === activePortId);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -50,8 +50,19 @@ export function PortPreviewPanel() {
             {portForwards.length}
           </span>
         </div>
-        <Action className="wb-automation-trigger" onClick={()=>useWorkbenchStore.getState().openBrowser(activePort?.proxyUrl)}><Globe size={14}/>{useWorkbenchStore.getState().locale==="zh"?"浏览器":"Browser"}</Action>
-        <AutomationButton compact port={activePort?.localPort||activePort?.remotePort}/>
+        <Action
+          className="wb-automation-trigger"
+          onClick={() =>
+            useWorkbenchStore.getState().openBrowser(activePort?.proxyUrl)
+          }
+        >
+          <Globe size={14} />
+          {useWorkbenchStore.getState().locale === "zh" ? "浏览器" : "Browser"}
+        </Action>
+        <AutomationButton
+          compact
+          port={activePort?.localPort || activePort?.remotePort}
+        />
         <Action
           type="button"
           onClick={() => setAdding((v) => !v)}
@@ -63,7 +74,10 @@ export function PortPreviewPanel() {
       </div>
 
       {adding && (
-        <form onSubmit={(e) => void onSubmit(e)} className="grid grid-cols-3 gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5">
+        <form
+          onSubmit={(e) => void onSubmit(e)}
+          className="grid grid-cols-3 gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5"
+        >
           <Field
             type="number"
             min={1}
@@ -101,9 +115,11 @@ export function PortPreviewPanel() {
         </form>
       )}
 
-      <div className="max-h-36 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 p-1.5">
+      <div className="min-h-0 flex-1 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 p-1.5">
         {portForwards.length === 0 ? (
-          <div className="p-3 text-center text-[11.5px] text-[var(--text-muted)]">{t("ports.empty")}</div>
+          <div className="p-3 text-center text-[11.5px] text-[var(--text-muted)]">
+            {t("ports.empty")}
+          </div>
         ) : (
           <div className="space-y-1">
             {portForwards.map((pf) => {
@@ -113,20 +129,28 @@ export function PortPreviewPanel() {
                 <div
                   key={pf.id}
                   className={`flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[11.5px] ${
-                    selected ? "bg-[var(--bg-hover)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60"
+                    selected
+                      ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60"
                   }`}
                 >
                   <Action
                     type="button"
-                    onClick={() => setActivePortId(pf.id)}
+                    onClick={() => openPreview(pf.id)}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-emerald)]" />
                     <span className="font-mono-num shrink-0 text-[var(--accent-sky)]">
                       :{pf.remotePort} → :{pf.localPort}
                     </span>
-                    <span className="truncate text-[var(--text-primary)]">{pf.label ?? pf.proxyUrl}</span>
-                    {node && <span className="font-mono-num hidden truncate text-[10px] text-[var(--text-muted)] sm:inline">{node.name}</span>}
+                    <span className="truncate text-[var(--text-primary)]">
+                      {pf.label ?? pf.proxyUrl}
+                    </span>
+                    {node && (
+                      <span className="font-mono-num hidden truncate text-[10px] text-[var(--text-muted)] sm:inline">
+                        {node.name}
+                      </span>
+                    )}
                   </Action>
                   <div className="flex shrink-0 items-center gap-1">
                     <Action
@@ -152,32 +176,41 @@ export function PortPreviewPanel() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
 
-      {activePort ? (
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1 text-[11px]">
-            <span className="font-mono-num truncate text-[var(--text-secondary)]">{activePort.proxyUrl}</span>
-            <Action
-              type="button"
-              onClick={() => void platform.openExternal(activePort.proxyUrl)}
-              className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-sky)] hover:underline"
-            >
-              <ExternalLink className="h-3 w-3" />
-              <span>{t("ports.openExternal")}</span>
-            </Action>
-          </div>
-          <iframe
-            sandbox="allow-forms allow-scripts" referrerPolicy="no-referrer"
-            title={activePort.label ?? `Port ${activePort.remotePort}`}
-            src={activePort.proxyUrl}
-            className="h-full w-full flex-1 border-0 bg-[var(--bg-canvas)]"
-          />
-        </div>
-      ) : (
-        <div className="flex flex-1 items-center justify-center p-6 text-[12px] text-[var(--text-muted)]">
-          {t("ports.previewNotice")}
-        </div>
-      )}
+export function PortPreview({ id }: { id: string }) {
+  const t = useT();
+  const activePort = useWorkbenchStore((s) =>
+    s.portForwards.find((p) => p.id === id),
+  );
+  return activePort ? (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1 text-[11px]">
+        <span className="font-mono-num truncate text-[var(--text-secondary)]">
+          {activePort.proxyUrl}
+        </span>
+        <Action
+          type="button"
+          onClick={() => void platform.openExternal(activePort.proxyUrl)}
+          className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-sky)] hover:underline"
+        >
+          <ExternalLink className="h-3 w-3" />
+          <span>{t("ports.openExternal")}</span>
+        </Action>
+      </div>
+      <iframe
+        sandbox="allow-forms allow-scripts"
+        referrerPolicy="no-referrer"
+        title={activePort.label ?? `Port ${activePort.remotePort}`}
+        src={activePort.proxyUrl}
+        className="h-full w-full flex-1 border-0 bg-[var(--bg-canvas)]"
+      />
+    </div>
+  ) : (
+    <div className="flex flex-1 items-center justify-center p-6 text-[12px] text-[var(--text-muted)]">
+      {t("ports.empty")}
     </div>
   );
 }

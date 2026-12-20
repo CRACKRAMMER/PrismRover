@@ -314,20 +314,21 @@ type FSChangedNotification struct {
 // ============================================================================
 
 type ContextAttachment struct {
-	RefID          string `json:"refId,omitempty"`
-	Mime           string `json:"mime,omitempty"`
-	SourceID       string `json:"sourceId,omitempty"`
-	SourcePath     string `json:"sourcePath,omitempty"`
-	SourceRevision string `json:"sourceRevision,omitempty"`
-	SourceThread   string `json:"sourceThread,omitempty"`
-	SourceEvent    string `json:"sourceEvent,omitempty"`
-	Type           string `json:"type"` // file | terminal | diff_comment | mcp | project
-	Label          string `json:"label"`
-	Path           string `json:"path,omitempty"`
-	LineStart      int    `json:"lineStart,omitempty"`
-	LineEnd        int    `json:"lineEnd,omitempty"`
-	Snippet        string `json:"snippet,omitempty"`
-	Content        string `json:"content,omitempty"`
+	RefID          string   `json:"refId,omitempty"`
+	Mime           string   `json:"mime,omitempty"`
+	SourceID       string   `json:"sourceId,omitempty"`
+	SourcePath     string   `json:"sourcePath,omitempty"`
+	SourceRevision string   `json:"sourceRevision,omitempty"`
+	SourceThread   string   `json:"sourceThread,omitempty"`
+	SourceEvent    string   `json:"sourceEvent,omitempty"`
+	SourceEvents   []string `json:"sourceEvents,omitempty"`
+	Type           string   `json:"type"` // file | terminal | diff_comment | mcp | project
+	Label          string   `json:"label"`
+	Path           string   `json:"path,omitempty"`
+	LineStart      int      `json:"lineStart,omitempty"`
+	LineEnd        int      `json:"lineEnd,omitempty"`
+	Snippet        string   `json:"snippet,omitempty"`
+	Content        string   `json:"content,omitempty"`
 }
 
 type InlineDiffComment struct {

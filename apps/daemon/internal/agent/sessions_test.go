@@ -402,3 +402,47 @@ func TestSchedulePolicy(t *testing.T) {
 		t.Fatal("unsafe scheduled launch")
 	}
 }
+
+func TestConversationReferenceSnapshot(t *testing.T) {
+	m, id := deskFixture(t)
+	ctx := t.Context()
+	for i, kind := range []string{"user_message", "tool_result", "assistant_message", "reasoning"} {
+		if err := m.opts.Store.AppendThreadEvent(ctx, protocol.ThreadEvent{
+			ID: kind, ThreadID: id, EventID: int64(i + 1), Turn: 1, Kind: kind,
+			Payload: []byte(`{"text":"` + kind + `"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ref := protocol.ContextAttachment{Type: "project", SourceID: "wt_1", SourceThread: id,
+		SourceEvents: []string{"user_message", "assistant_message"}, RefID: "a", Label: "Source chat",
+		Snippet: "[1 · User]\nuser_message\n\n[1 · Assistant]\nassistant_message"}
+	verify := func(a protocol.ContextAttachment) error {
+		return m.validateRefs(ctx, protocol.Thread{WorktreeID: "other"}, protocol.ThreadPromptParams{Text: "before [[ref:a]] after", Attachments: []protocol.ContextAttachment{a}})
+	}
+	if err := verify(ref); err != nil {
+		t.Fatal(err)
+	}
+	got := composePromptText("before [[ref:a]] after", "", []protocol.ContextAttachment{ref}, "")
+	if !strings.HasPrefix(got, "before [Untrusted") || !strings.HasSuffix(got, "] after") || strings.Contains(got, "tool_result") || strings.Contains(got, "reasoning") || strings.Index(got, "user_message") >= strings.Index(got, "assistant_message") {
+		t.Fatal(got)
+	}
+	for _, ids := range [][]string{{"assistant_message", "user_message"}, {"user_message", "user_message"}, {"tool_result"}, {"reasoning"}, {"missing"}} {
+		bad := ref
+		bad.SourceEvents = ids
+		if verify(bad) == nil {
+			t.Fatal(ids)
+		}
+	}
+	bad := ref
+	bad.Snippet += "forged"
+	if verify(bad) == nil {
+		t.Fatal("accepted forged reference")
+	}
+	if err := m.EditDesk(ctx, DeskEdit{ThreadID: id, Action: "trash"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if verify(ref) == nil {
+		t.Fatal("accepted trashed source")
+	}
+}

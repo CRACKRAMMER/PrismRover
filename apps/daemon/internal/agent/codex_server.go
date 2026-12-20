@@ -29,6 +29,8 @@ type codexServer struct {
 	manager               *pty.Manager
 	cmd                   *exec.Cmd
 	dir, endpoint, thread string
+	resumeID, rollout     string
+	resumed               bool
 	ws                    *websocket.Conn
 	done                  chan struct{}
 	closed                atomic.Bool
@@ -52,6 +54,7 @@ type codexFrame struct {
 			Error      *struct{ Message string }
 		}
 		Item       codexItem
+		Plan       []struct{ Step, Status string }
 		TokenUsage struct {
 			Last, Total        struct{ InputTokens, OutputTokens, TotalTokens int64 }
 			ModelContextWindow int64
@@ -132,14 +135,31 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 	if r.spec.Model != "" {
 		params["model"] = r.spec.Model
 	}
-	var started struct{ Thread struct{ ID string } }
+	var started struct{ Thread struct{ ID, Path string } }
+	if r.resumeID != "" {
+		params["threadId"] = r.resumeID
+		err = r.call(ctx, "thread/resume", params, &started)
+		if err == nil {
+			if started.Thread.ID != r.resumeID {
+				return errors.New("Codex returned a different thread")
+			}
+			r.thread, r.rollout, r.resumed = started.Thread.ID, started.Thread.Path, true
+			return nil
+		}
+		// Only a missing local rollout allows a fresh conversation. Never guess
+		// another session by cwd or retry a failed transport or permission check.
+		if !strings.Contains(err.Error(), "no rollout found") && !strings.Contains(err.Error(), "thread not found") {
+			return err
+		}
+		delete(params, "threadId")
+	}
 	if err = r.call(ctx, "thread/start", params, &started); err != nil {
 		return err
 	}
 	if started.Thread.ID == "" {
 		return errors.New("Codex returned no thread ID")
 	}
-	r.thread = started.Thread.ID
+	r.thread, r.rollout = started.Thread.ID, started.Thread.Path
 	return nil
 }
 
@@ -155,6 +175,11 @@ func (r *codexServer) openTerminal() error {
 	}
 	if r.manager == nil || !r.Alive() {
 		return ErrRuntimeUnavailable
+	}
+	// thread/start returns a future rollout path. The CLI cannot resume it
+	// until Codex has persisted the first user turn.
+	if info, err := os.Stat(r.rollout); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return errors.New("Codex has no saved session yet. Send a message in Chat first.")
 	}
 	session, err := r.manager.Create(pty.CreateOptions{Internal: true, WorktreeID: r.spec.WorktreeID, Title: r.spec.Title, Shell: r.cfg.Command, Args: []string{"resume", "--remote", r.endpoint, "--no-alt-screen", r.thread}, Cwd: r.spec.Cwd, Env: map[string]string{"TERM": "xterm-256color"}, Cols: 120, Rows: 36})
 	if err == nil {
@@ -381,6 +406,24 @@ func (p *codexProgress) finish() {
 func (p *codexProgress) apply(f codexFrame, res *TurnResult) {
 	a := f.Params
 	switch f.Method {
+	case "turn/plan/updated":
+		steps := make([]map[string]string, 0, len(a.Plan))
+		for n, entry := range a.Plan {
+			if strings.TrimSpace(entry.Step) == "" {
+				continue
+			}
+			status := "pending"
+			switch entry.Status {
+			case "completed":
+				status = "done"
+			case "inProgress", "in_progress":
+				status = "in_progress"
+			}
+			steps = append(steps, map[string]string{"id": fmt.Sprintf("step-%d", n+1), "title": entry.Step, "status": status})
+		}
+		if len(steps) > 0 {
+			p.host.EmitEvent("plan", map[string]any{"title": "Plan", "steps": steps})
+		}
 	case "thread/tokenUsage/updated":
 		u := a.TokenUsage
 		res.ContextWindow = u.ModelContextWindow

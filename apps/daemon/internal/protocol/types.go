@@ -451,6 +451,7 @@ type PTYExitNotification struct {
 // ============================================================================
 
 type Thread struct {
+	CodexThreadID   string `json:"-"` // Host-only binding to an official Codex thread.
 	ID              string `json:"id"`
 	WorktreeID      string `json:"worktreeId"`
 	RepoID          string `json:"repoId"`

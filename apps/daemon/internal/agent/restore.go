@@ -74,6 +74,7 @@ func (m *Manager) Restore(ctx context.Context, cp protocol.Checkpoint, fork bool
 	th.ID = newID("th")
 	th.Title = fmt.Sprintf("%s · ↩ %d", th.Title, cp.Turn)
 	th.PTYSessionID = ""
+	th.CodexThreadID = ""
 	th.Status = "idle"
 	th.TurnCount = 0
 	th.InputTokens = 0

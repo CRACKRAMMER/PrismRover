@@ -145,6 +145,8 @@ interface WorkbenchState {
   diffViewMode: DiffViewMode;
   selectedDiffFile: string | null;
   openBrowser:(url?:string)=>void;
+  openPlan:(turn:number,title:string)=>void;
+  openPortPreview:(id:string)=>void;
   openLocalFile:(file:File)=>void;
   mobileTab: MobileTab;
   mobileDrawerOpen: boolean;
@@ -1025,6 +1027,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     useDocuments.getState().open({id:JSON.stringify([s.activeNodeId,s.activeWorktreeId,path]),scope:scopeOf(s),kind:"file",path,line});
     set({mobileTab:"chat",inspectorOpen:desktopWorkspace()});
   },
+  openPlan:(turn,title)=>{
+    const s=get(), scope=scopeOf(s), threadId=s.activeThreadId;
+    if(!threadId)return;
+    useDocuments.getState().open({id:JSON.stringify(["plan",scope,threadId,turn]),scope,kind:"plan",path:title,threadId,turn});
+    set({mobileTab:"chat",inspectorOpen:desktopWorkspace()});
+  },
+  openPortPreview:portId=>{
+    const s=get(),scope=scopeOf(s),port=s.portForwards.find(p=>p.id===portId);
+    if(!port)return;
+    useDocuments.getState().open({id:JSON.stringify(["port",scope,portId]),scope,kind:"port",path:port.label || ":"+port.localPort,portId});
+    set({activePortId:portId,mobileTab:"chat",inspectorOpen:desktopWorkspace()});
+  },
   openBrowser:url=>{
     useDocuments.getState().open({id:nextTabId(),scope:scopeOf(get()),kind:"browser",path:"",url});
     set({mobileTab:"chat",inspectorOpen:desktopWorkspace()});
@@ -1241,7 +1255,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title} : t)),
       }));
     } catch (err) {
-      get().showToast(err instanceof Error ? err.message : String(err), "error");
+      const message = err instanceof Error ? err.message : String(err);
+      get().showToast(get().locale === "zh" && message.includes("Codex has no saved session yet")
+        ? "Codex 暂无可恢复的原生会话。请先在聊天中发送一条消息，再打开原生界面。"
+        : message, "error");
     }
   },
 
@@ -1574,19 +1591,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   forwardPort: async (opts) => {
     const { transport } = get();
+    const scope=scopeOf(get());
     const res = await transport.call("port.forward", opts);
+    if(get().transport!==transport || scopeOf(get())!==scope)return;
     get().setInspectorTab("ports");
     set((s) => ({
       portForwards: [...s.portForwards, res.forward],
       activePortId: res.forward.id,
 
     }));
+    get().openPortPreview(res.forward.id);
     get().showToast(`:${res.forward.remotePort} → localhost:${res.forward.localPort}`, "success");
   },
 
   closePort: async (id) => {
     const { transport } = get();
     await transport.call("port.unforward", { id });
+    if(get().transport!==transport)return;
+    const docs=useDocuments.getState();
+    for (const tab of docs.tabs) if(tab.kind==="port" && tab.portId===id && tab.scope===scopeOf(get()))docs.close(tab.id);
     set((s) => {
       const next = s.portForwards.filter((p) => p.id !== id);
       return {

@@ -7,6 +7,8 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  ListChecks,
+  Network,
   Image,
   Maximize2,
   Minimize2,
@@ -23,6 +25,8 @@ import {
 } from "@/store/documents";
 import { Action } from "../ui/Controls";
 import { Modal } from "../ui/Modal";
+import { PlanDocument } from "../inspector/PlanPanel";
+import { PortPreview } from "../inspector/PortPreviewPanel";
 import { Browser } from "./Browser";
 import { FileDocument } from "./FileDocument";
 import { image, delimited, excel, leaf } from "./formats";
@@ -45,6 +49,18 @@ export function FileIcon({ path }: { path: string }) {
       }
     />
   );
+}
+function TabIcon({ tab }: { tab: DocumentTab }) {
+  if (tab.kind === "plan") return <ListChecks size={15} />;
+  if (tab.kind === "port") return <Network size={15} />;
+  return tab.kind === "browser" ? (
+    <Globe size={15} />
+  ) : (
+    <FileIcon path={tab.path} />
+  );
+}
+function tabLabel(tab: DocumentTab) {
+  return tab.kind === "plan" || tab.kind === "port" ? tab.path : leaf(tab.path);
 }
 export function DocumentStage({
   children,
@@ -133,15 +149,11 @@ export function DocumentStage({
         )}
         <div ref={bar} className="document-tabs" data-pd-no-swipe="">
           {list.map((tab) => {
-            const label = leaf(tab.path) || t("新标签页", "New tab");
+            const label = tabLabel(tab) || t("新标签页", "New tab");
             return (
               <div key={tab.id} aria-current={tab === current}>
                 <Action title={tab.path || label} onClick={() => focus(tab.id)}>
-                  {tab.kind === "browser" ? (
-                    <Globe size={15} />
-                  ) : (
-                    <FileIcon path={tab.path} />
-                  )}
+                  <TabIcon tab={tab} />
                   <span>{label}</span>
                   {tab.dirty && <b>●</b>}
                 </Action>
@@ -163,18 +175,10 @@ export function DocumentStage({
               aria-haspopup="dialog"
               onClick={() => select(true)}
             >
-              {current ? (
-                current.kind === "file" ? (
-                  <FileIcon path={current.path} />
-                ) : (
-                  <Globe size={15} />
-                )
-              ) : (
-                <Files size={15} />
-              )}
+              {current ? <TabIcon tab={current} /> : <Files size={15} />}
               <span>
                 {current
-                  ? leaf(current.path) || t("新标签页", "New tab")
+                  ? tabLabel(current) || t("新标签页", "New tab")
                   : t("标签", "Tabs") + " · " + list.length}
               </span>
               {current?.dirty && <b aria-label={t("未保存", "Unsaved")}>●</b>}
@@ -185,7 +189,7 @@ export function DocumentStage({
                 disabled={current.saving}
                 aria-label={
                   t("关闭 ", "Close ") +
-                  (leaf(current.path) || t("新标签页", "New tab"))
+                  (tabLabel(current) || t("新标签页", "New tab"))
                 }
                 onClick={() => requestClose(current)}
               >
@@ -245,11 +249,7 @@ export function DocumentStage({
                     focus(tab.id);
                   }}
                 >
-                  {tab.kind === "file" ? (
-                    <FileIcon path={tab.path} />
-                  ) : (
-                    <Globe size={16} />
-                  )}
+                  <TabIcon tab={tab} />
                   <span>{name}</span>
                   {tab.dirty && <b>{t("未保存", "Unsaved")}</b>}
                 </Action>
@@ -270,13 +270,21 @@ export function DocumentStage({
       </Modal>
       {!current && children}
       {list.map((tab) =>
-        tab.kind === "browser" ? (
+        tab.kind === "browser" || tab.kind === "port" ? (
           <div className="doc-viewport" hidden={tab !== current} key={tab.id}>
-            <Browser tab={tab} />
+            {tab.kind === "port" ? (
+              <PortPreview id={tab.portId!} />
+            ) : (
+              <Browser tab={tab} />
+            )}
           </div>
         ) : tab === current || tab.saving ? (
           <div className="doc-viewport" hidden={tab !== current} key={tab.id}>
-            <FileDocument tab={tab} />
+            {tab.kind === "plan" ? (
+              <PlanDocument threadId={tab.threadId!} turn={tab.turn!} />
+            ) : (
+              <FileDocument tab={tab} />
+            )}
           </div>
         ) : null,
       )}

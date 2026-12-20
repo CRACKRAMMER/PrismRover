@@ -252,6 +252,7 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, turn
       access TEXT NOT NULL CHECK(access IN ('view','control'))
     );`},
 	{version: 4, name: "thread_reasoning_effort", sql: `ALTER TABLE threads ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '';`},
+	{version: 5, name: "codex_thread_binding", sql: `ALTER TABLE threads ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT '';`},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -666,8 +667,8 @@ func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
 		th.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = excluded.title,
 			provider = excluded.provider,
@@ -678,18 +679,19 @@ func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
 			view_mode = excluded.view_mode,
 			policy = excluded.policy,
 			pty_session_id = excluded.pty_session_id,
+			codex_thread_id = excluded.codex_thread_id,
 			turn_count = excluded.turn_count,
 			additions = excluded.additions,
 			deletions = excluded.deletions,
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			updated_at = excluded.updated_at
-	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.ProfileID, th.Model, th.ReasoningEffort, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
+	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.ProfileID, th.Model, th.ReasoningEffort, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.CodexThreadID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
 	return err
 }
 
 func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]protocol.Thread, error) {
-	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
+	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
 	var clauses []string
 	var args []any
 	if worktreeID != "" {
@@ -714,7 +716,7 @@ func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]p
 	out := make([]protocol.Thread, 0)
 	for rows.Next() {
 		var th protocol.Thread
-		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.ProfileID, &th.Model, &th.ReasoningEffort, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
+		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.ProfileID, &th.Model, &th.ReasoningEffort, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.CodexThreadID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, th)
@@ -1009,7 +1011,39 @@ type ReferenceMessage struct {
 }
 
 func (s *Store) ReferenceMessages(ctx context.Context, id string, before int64, event string) ([]ReferenceMessage, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,event_id,turn,kind,json_extract(payload_json,'$.text') FROM thread_events WHERE thread_id=? AND kind IN ('user_message','assistant_message') AND (?=0 OR event_id<?) AND (?='' OR id=?) ORDER BY event_id DESC LIMIT 30`, id, before, before, event, event)
+	if event != "" {
+		return s.SelectedReferenceMessages(ctx, id, []string{event})
+	}
+	return s.queryReferenceMessages(ctx, id, before, "")
+}
+
+// SelectedReferenceMessages returns only persisted conversation text from one
+// thread. Read in one snapshot, even when the user selected across pages.
+func (s *Store) SelectedReferenceMessages(ctx context.Context, id string, ids []string) ([]ReferenceMessage, error) {
+	if len(ids) == 0 || len(ids) > 30 {
+		return nil, errors.New("invalid conversation selection")
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	return s.queryReferenceMessages(ctx, id, 0, string(encoded))
+}
+
+func (s *Store) queryReferenceMessages(ctx context.Context, id string, before int64, ids string) ([]ReferenceMessage, error) {
+	q := `SELECT id,event_id,turn,kind,json_extract(payload_json,'$.text') FROM thread_events
+		WHERE thread_id=? AND kind IN ('user_message','assistant_message')
+		AND json_type(payload_json,'$.text')='text' AND length(trim(json_extract(payload_json,'$.text')))>0`
+	args := []any{id}
+	if before != 0 {
+		q += " AND event_id<?"
+		args = append(args, before)
+	}
+	if ids != "" {
+		q += " AND id IN (SELECT value FROM json_each(?))"
+		args = append(args, ids)
+	}
+	rows, err := s.db.QueryContext(ctx, q+" ORDER BY event_id DESC LIMIT 30", args...)
 	if err != nil {
 		return nil, err
 	}

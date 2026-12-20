@@ -14,6 +14,7 @@ import {
   Terminal,
   Plug,
   MessageCircleQuestion,
+  MessagesSquare,
   Layers,
   FileDiff,
   ShieldCheck,
@@ -133,9 +134,14 @@ export function PromptInput({
   const refs = useRef<(f: File[], pos?: number) => void>(() => {});
   const query = search?.query.toLowerCase() ?? "";
   const repos = store((s) => s.repos),
-    target = store((s) => s.worktrees.find((t) => t.id === worktree));
+    trees = store((s) => s.worktrees);
+  const target = trees.find((t) => t.id === worktree);
   const projects = repos.filter(
-    (r) => r.id !== target?.repoId && r.name.toLowerCase().includes(query),
+    (r) =>
+      target &&
+      r.id !== target.repoId &&
+      r.name.toLowerCase().includes(query) &&
+      trees.some((w) => w.repoId === r.id && w.status === "ready"),
   );
   const work = WORKBENCH_COMMANDS.filter(
     (c) =>
@@ -373,8 +379,8 @@ export function PromptInput({
         : search?.menu === "project"
           ? projects.map((r) => ({
               label: r.name,
-              hint: zh ? "选择来源" : "Choose source",
-              Icon: FileText,
+              hint: zh ? "选择对话" : "Choose conversation",
+              Icon: MessagesSquare,
               run: () => {
                 show(undefined);
                 choose(r.id);
@@ -485,6 +491,7 @@ export function PromptInput({
       if (!e.shiftKey && (e.key === "Enter" || e.key === "Tab")) {
         // A bare heading marker needs an explicit choice before opening a project.
         if (
+          keys.project === "#" &&
           search.menu === "project" &&
           !search.query &&
           e.key === "Enter" &&
@@ -528,7 +535,17 @@ export function PromptInput({
       !word.startsWith(keys.project) &&
       !word.slice(0, slash).includes(keys.agent) &&
       !/[.:\\]$/.test(word.slice(0, slash));
-    const part = inline ? word.slice(slash) : word;
+    const projectAt = word.lastIndexOf(keys.project);
+    const inlineProject =
+      projectAt > 0 &&
+      /[\p{Script=Han}，。；：、（]$/u.test(word.slice(0, projectAt)) &&
+      !word.startsWith(keys.at) &&
+      !word.includes(keys.agent);
+    const part = inline
+      ? word.slice(slash)
+      : inlineProject
+        ? word.slice(projectAt)
+        : word;
     const menu = (["at", "workbench", "project", "agent"] as const).find(
       (k) => part && part[0] === keys[k],
     );
@@ -539,7 +556,15 @@ export function PromptInput({
       ed.isActive("code") ||
       !menu ||
       (menu === "agent" && (q.includes(keys.agent) || q.includes("\\"))) ||
-      (menu === "project" && (/^\d/.test(q) || q.startsWith(keys.project)))
+      (menu === "project" &&
+        (/^\d/.test(q) ||
+          q.includes(keys.project) ||
+          (q &&
+            !repos.some(
+              (r) =>
+                r.id !== target?.repoId &&
+                r.name.toLowerCase().includes(q.toLowerCase()),
+            ))))
     ) {
       range.current = undefined;
       show(undefined);
@@ -749,8 +774,8 @@ export function PromptInput({
               ? "此设备只有查看权限"
               : "Read-only"
             : zh
-              ? "描述任务，输入 @ 引用文件或 # 引用项目…"
-              : "Describe a task, @ file or # project…"
+              ? `描述任务，${keys.at} 引用文件，${keys.project} 引用其他项目的对话…`
+              : `Describe a task, ${keys.at} files or ${keys.project} project chats…`
         }
       />
       <input
@@ -789,7 +814,6 @@ export function PromptInput({
           provider={provider}
           initialRepo={source}
           target={worktree}
-          local={false}
           add={attach}
           close={() => {
             choose(undefined);

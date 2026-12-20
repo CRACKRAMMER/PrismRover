@@ -75,3 +75,39 @@ func TestCodexStartupDeadlineDoesNotSubmit(t *testing.T) {
 		t.Fatal("startup left a socket directory")
 	}
 }
+
+func TestExplicitPlanBoundaries(t *testing.T) {
+	for _, text := range []string{"[Mode: Plan only] Working...", "What should we build?", "<proposed_plan>partial", "<proposed_plan> </proposed_plan>", "<proposed_plan>prover-question</proposed_plan>", "Example: <proposed_plan>demo</proposed_plan>"} {
+		if _, ok := explicitPlan(text); ok {
+			t.Errorf("unexpected plan: %q", text)
+		}
+	}
+	if text, ok := explicitPlan(" <proposed_plan>\n## Steps\n- Verify\n</proposed_plan>\n"); !ok || text != "## Steps\n- Verify" {
+		t.Errorf("missing plan body: %q", text)
+	}
+}
+
+func TestCodexPlanEvents(t *testing.T) {
+	sink := &codexEventSink{}
+	p := codexProgress{host: sink}
+	var res TurnResult
+	var f codexFrame
+	f.Method = "turn/plan/updated"
+	p.apply(f, &res)
+	if len(sink.lines) > 0 {
+		t.Fatal("empty plan was published")
+	}
+	if err := json.Unmarshal([]byte(`{"plan":[{"step":"Read","status":"completed"},{"step":"Write","status":"inProgress"},{"step":"Verify","status":"pending"},{"step":" "}]}`), &f.Params); err != nil {
+		t.Fatal(err)
+	}
+	p.apply(f, &res)
+	if len(sink.lines) != 1 || !strings.HasPrefix(sink.lines[0], "plan ") || res.Text != "" {
+		t.Fatalf("plan isolation: %+v %+v", sink.lines, res)
+	}
+	var event struct {
+		Steps []struct{ Title, Status string }
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(sink.lines[0], "plan ")), &event); err != nil || len(event.Steps) != 3 || event.Steps[0].Status != "done" || event.Steps[1].Status != "in_progress" || event.Steps[2].Status != "pending" || event.Steps[2].Title != "Verify" {
+		t.Fatalf("unexpected steps: %+v %v", event, err)
+	}
+}

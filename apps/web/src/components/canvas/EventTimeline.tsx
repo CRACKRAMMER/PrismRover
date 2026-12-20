@@ -424,7 +424,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
             case "plan":
               return <div key={ev.id} className="wrap-anywhere">
                 <PlanCard ev={ev} />
-                <Action className="mt-1 text-xs text-[var(--accent-sky)]" onClick={()=>useWorkbenchStore.getState().setInspectorTab("plan")}>{t("timeline.plan")} ↗</Action>
+                <Action className="mt-1 text-xs text-[var(--accent-sky)]" onClick={()=>useWorkbenchStore.getState().openPlan(ev.turn, t("timeline.plan")+" "+ev.turn)}>{t("timeline.plan")} ↗</Action>
               </div>;
 
             case "tool_result":
@@ -464,6 +464,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                     )}
                   </div>
                   <Reply text={cleanText} worktreeId={thread.worktreeId}/>
+                  {ev.payload.isPlan && <Action className="wb-secondary" onClick={()=>useWorkbenchStore.getState().openPlan(ev.turn, t("timeline.plan")+" "+ev.turn)}>{t("timeline.plan")} ↗</Action>}
                   <MessageActions text={cleanText} threadId={thread.id}/>
                 </div>
               );

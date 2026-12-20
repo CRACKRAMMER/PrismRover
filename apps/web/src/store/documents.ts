@@ -24,7 +24,10 @@ export type DocumentTab = {
   id: string;
   scope: string;
   path: string;
-  kind: "file" | "browser";
+  kind: "file" | "browser" | "plan" | "port";
+  threadId?: string;
+  turn?: number;
+  portId?: string;
   line?: number;
   url?: string;
   local?: File;

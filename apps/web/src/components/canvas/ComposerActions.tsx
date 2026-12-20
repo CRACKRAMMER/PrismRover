@@ -11,7 +11,7 @@ import {
   Plug,
   Zap,
   Settings2,
-  FolderGit2,
+  MessagesSquare,
   CalendarClock,
 } from "lucide-react";
 import type { AgentCommandItem } from "@prism-rover/protocol";
@@ -120,8 +120,8 @@ export function ComposerActions({
             )}
             {row(
               "project",
-              FolderGit2,
-              zh ? "引用其他项目" : "Reference another project",
+              MessagesSquare,
+              zh ? "引用其他项目的对话" : "Reference project chat",
               "",
               keys.project,
             )}

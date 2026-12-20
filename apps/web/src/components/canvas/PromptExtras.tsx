@@ -183,7 +183,7 @@ export function restoreMessage(value: Message): Message {
     function append(text: string, marks: JSONContent["marks"] = []) {
       let end = 0;
       const pattern =
-        /\[\[ref:([a-z0-9]+)\]\]|[^\s\w]grill-me(?=\s|$)|\$[\w.:-]+(?=\s|$)/gu;
+        /\[\[ref:([a-z0-9]+)\]\]|[^\s\w]grill-me(?=\s|$)|\$[a-zA-Z_][\w.:-]*(?=\s|$)/gu;
       for (const match of text.matchAll(pattern)) {
         const raw = match[0];
         const file = refs.get(match[1]);

@@ -95,7 +95,16 @@ function efforts(
   return option?.reasoningEfforts ?? agent?.reasoningEfforts ?? [];
 }
 
+function sameModel(a: Selection, b: Selection) {
+  return (
+    (a.model || "") === (b.model || "") &&
+    (a.profileId || "") === (b.profileId || "")
+  );
+}
+
 function ModelList({
+  applied,
+  browsing,
   provider,
   value,
   onChange,
@@ -104,6 +113,8 @@ function ModelList({
   preview,
   cancel,
 }: Props & {
+  applied?: Selection | null;
+  browsing?: Selection;
   catalog: ReturnType<typeof useCatalog>;
   preview?: (v: Selection) => void;
   cancel?: () => void;
@@ -133,8 +144,11 @@ function ModelList({
   const matches = [...options, ...recent.map((id): Option => ({ id }))].filter(
     (o) => (o.id + " " + (o.profileName ?? "")).toLowerCase().includes(needle),
   );
-  const selected = (o: Option) =>
-    (value.model ?? "") === o.id && value.profileId === o.profileId;
+  const current = applied === undefined ? value : applied;
+  const matchesModel = (o: Option, selection?: Selection | null) =>
+    !!selection &&
+    sameModel(selection, { model: o.id, profileId: o.profileId });
+  const selected = (o: Option) => matchesModel(o, current);
   const pick = (o: Option, hover = false) => {
     const next: Selection = {
       model: o.id || undefined,
@@ -156,6 +170,7 @@ function ModelList({
       key={JSON.stringify([o.profileId, o.id])}
       className="model-row"
       aria-pressed={selected(o)}
+      data-browsing={matchesModel(o, browsing) || undefined}
       onPointerEnter={(e) => {
         if (preview && e.pointerType === "mouse" && innerWidth >= 820)
           pick(o, true);
@@ -177,7 +192,8 @@ function ModelList({
           .length > 0 && <ChevronRight size={15} />}
     </Action>
   );
-  const custom = !!value.model && (typing || !options.some(selected));
+  const custom =
+    !!value.model && (typing || !options.some((o) => matchesModel(o, value)));
   return (
     <div className="catalog">
       <div className="catalog-filter">
@@ -395,6 +411,7 @@ export function ModelPicker({
   const [menu, setMenu] = useState<{
     page: Page;
     hover?: boolean;
+    preview?: Selection;
     anchor: HTMLElement;
     target?: string;
   } | null>(null);
@@ -404,7 +421,12 @@ export function ModelPicker({
   const target = menu?.target ?? provider;
   const agent = agents.find((a) => a.id === target);
   const catalog = useCatalog(menu?.target ?? "", threadId);
-  const choices = efforts(agent, pending, catalog.options);
+  const candidate = menu?.preview ?? pending;
+  const choices = efforts(agent, candidate, catalog.options);
+  const activeEffort = (level: string) =>
+    target === provider &&
+    sameModel(candidate, value) &&
+    level === (value.reasoningEffort ?? "");
   const blocked = disabled || locked;
   const timer = useRef<number | undefined>(undefined);
   const cancel = () => window.clearTimeout(timer.current);
@@ -429,8 +451,7 @@ export function ModelPicker({
     if (busy || blocked) return;
     if (
       provider === to &&
-      (value.model || "") === (next.model || "") &&
-      value.profileId === next.profileId &&
+      sameModel(value, next) &&
       value.reasoningEffort === next.reasoningEffort
     ) {
       close();
@@ -450,7 +471,7 @@ export function ModelPicker({
     if (!menu) return;
     setMenu(
       menu.page === "effort"
-        ? { ...menu, page: "model", hover: false }
+        ? { ...menu, page: "model", hover: false, preview: undefined }
         : { page: "agent", anchor: menu.anchor },
     );
   };
@@ -525,7 +546,8 @@ export function ModelPicker({
                     type="button"
                     key={a.id}
                     className="model-row"
-                    aria-pressed={a.id === target}
+                    aria-pressed={a.id === provider}
+                    data-browsing={menu.target === a.id || undefined}
                     onPointerEnter={(e) => {
                       if (
                         e.pointerType !== "mouse" ||
@@ -592,6 +614,8 @@ export function ModelPicker({
                   key={target}
                   provider={target}
                   value={pending}
+                  applied={target === provider ? value : null}
+                  browsing={menu.page === "effort" ? candidate : undefined}
                   onChange={(v) => {
                     setPending(v);
                     if (menu.page === "effort") back();
@@ -603,9 +627,12 @@ export function ModelPicker({
                       const page = efforts(agent, v, catalog.options).length
                         ? "effort"
                         : "model";
-                      if (page === "effort") setPending(v);
-                      if (menu.page !== page)
-                        setMenu({ ...menu, page, hover: true });
+                      setMenu({
+                        ...menu,
+                        page,
+                        hover: true,
+                        preview: page === "effort" ? v : undefined,
+                      });
                     })
                   }
                   commit={(v) => {
@@ -614,7 +641,12 @@ export function ModelPicker({
                       return;
                     }
                     setPending(v);
-                    setMenu({ ...menu, page: "effort", hover: false });
+                    setMenu({
+                      ...menu,
+                      page: "effort",
+                      hover: false,
+                      preview: undefined,
+                    });
                   }}
                 />
               </fieldset>
@@ -633,27 +665,25 @@ export function ModelPicker({
                 </header>
                 <p
                   className="truncate px-2 pb-2 text-xs text-[var(--text-muted)]"
-                  title={pending.model}
+                  title={candidate.model}
                 >
-                  {pending.model || (zh ? "默认模型" : "Agent default")}
+                  {candidate.model || (zh ? "默认模型" : "Agent default")}
                 </p>
                 {["", ...choices].map((level) => (
                   <Action
                     key={level}
                     type="button"
                     className="model-row"
-                    aria-pressed={level === (pending.reasoningEffort ?? "")}
+                    aria-pressed={activeEffort(level)}
                     onClick={() =>
                       void commit({
-                        ...pending,
+                        ...candidate,
                         reasoningEffort: level || undefined,
                       })
                     }
                   >
                     {effortLabel(zh, level)}
-                    {level === (pending.reasoningEffort ?? "") && (
-                      <Check size={16} />
-                    )}
+                    {activeEffort(level) && <Check size={16} />}
                   </Action>
                 ))}
                 {target === "api" && (

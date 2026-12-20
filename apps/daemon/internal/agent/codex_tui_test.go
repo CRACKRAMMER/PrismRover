@@ -96,11 +96,57 @@ trust_level="trusted"
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.SetViewMode(ctx, th.ID, "raw_cli"); err == nil || !strings.Contains(err.Error(), "no saved session") {
+		t.Fatalf("must stay in chat before the first persisted turn: %v", err)
+	}
 	ts, _ := m.state(th.ID)
 	ts.mu.Lock()
 	ts.pendingHandoff = "Handoff from codex to codex (gpt-5) on worktree test\nRecent turns:\n- [Turn 1 · User] hello"
 	ts.mu.Unlock()
 	for i := 1; i <= 2; i++ {
+		if i == 2 {
+			original := ts.runtime.(*codexServer).thread
+			options := m.opts
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			m, err = NewManager(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			ts, _ = m.state(th.ID)
+			raw, err := m.SetViewMode(ctx, th.ID, "raw_cli")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := ts.runtime.(*codexServer)
+			if server.thread != original || !server.resumed || ts.restored || ts.pendingHandoff != "" {
+				t.Fatal("expected original native thread without a handoff")
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				view, err := m.opts.PTY.Attach(raw.PTYSessionID, "test", 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				view.Detach()
+				body := string(view.Snapshot)
+				if strings.Contains(body, "Failed to resume") || strings.Contains(body, "no rollout found") {
+					t.Fatal("native resume failed")
+				}
+				if strings.Contains(body, "Actual reply") {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("no resumed history, last output: %.350q", body)
+				}
+				time.Sleep(80 * time.Millisecond)
+			}
+			if _, err := m.SetViewMode(ctx, th.ID, "chat"); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if _, err = m.SendPrompt(ctx, protocol.ThreadPromptParams{ThreadID: th.ID, Text: fmt.Sprintf("Fixture question %d 这是什么项目", i), GrillMe: i == 1}); err != nil {
 			t.Fatal(err)
 		}
@@ -133,5 +179,40 @@ trust_level="trusted"
 	}
 	if turns.Load() < 2 {
 		t.Fatal("missing turn")
+	}
+
+	// Simulate a missing native recording in the isolated test home. Opening
+	// the terminal must never replay an old prompt or attach another thread.
+	prior := ts.runtime.(*codexServer)
+	options := m.opts
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(home, prior.rollout)
+	if err != nil || !filepath.IsLocal(rel) {
+		t.Fatal("expected a temporary Codex rollout")
+	}
+	if err := os.Rename(prior.rollout, filepath.Join(home, "saved-test-rollout")); err != nil {
+		t.Fatal(err)
+	}
+	m, err = NewManager(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	before := turns.Load()
+	if _, err = m.SetViewMode(ctx, th.ID, "raw_cli"); err == nil || !strings.Contains(err.Error(), "no saved session") {
+		t.Fatalf("missing rollout should stay in chat: %v", err)
+	}
+	if turns.Load() != before {
+		t.Fatal("unexpected turn on opening terminal")
+	}
+	ts, _ = m.state(th.ID)
+	if _, err = m.SendPrompt(ctx, protocol.ThreadPromptParams{ThreadID: th.ID, Text: "Fixture question 3"}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCompletion(t, ctx, ts)
+	if ts.thread.CodexThreadID == prior.thread || ts.thread.CodexThreadID == "" || turns.Load() <= before {
+		t.Fatal("missing fresh binding after sending in chat")
 	}
 }

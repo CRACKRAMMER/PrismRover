@@ -45,3 +45,11 @@ it("keeps whitespace outside formatting delimiters", () => {
   ).text;
   expect(text).toBe("  **strong**  ");
 });
+
+it("keeps dollar amounts as text next to Codex skill mentions", () => {
+  const text = "预算 $50 或 $12.50 $plan";
+  const doc = restoreMessage({ text, attachments: [] }).doc!;
+  const parts = doc.content![0].content!;
+  expect(parts.filter((part) => part.type === "roverRef").map((part) => part.attrs?.raw)).toEqual(["$plan"]);
+  expect(serialize(doc, new Map()).text).toBe(text);
+});

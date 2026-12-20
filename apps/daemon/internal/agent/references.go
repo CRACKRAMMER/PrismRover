@@ -29,6 +29,20 @@ type ReferenceRequest struct {
 	Before     int64  `json:"before"`
 }
 
+// Never recursively expand attachments or forward known legacy terminal redraws.
+func referenceText(kind, text string) string {
+	if kind == "assistant_message" {
+		text = dropInputEcho(text)
+		if codexPaste.MatchString(text) || strings.HasPrefix(text, "[Handoff Context]") || strings.HasPrefix(text, "[Mode: Plan only") {
+			return ""
+		}
+	} else if topic, ok := strings.CutPrefix(text, "Enter interactive Grill-Me interview mode about: "); ok {
+		topic, _, _ = strings.Cut(topic, ".\nAsk ONE focused")
+		text = "!grill-me " + topic
+	}
+	return marker.ReplaceAllString(text, "[attachment omitted]")
+}
+
 func (m *Manager) Reference(ctx context.Context, p ReferenceRequest) (any, error) {
 	if p.ThreadID != "" {
 		ts, err := m.state(p.ThreadID)
@@ -49,6 +63,9 @@ func (m *Manager) Reference(ctx context.Context, p ReferenceRequest) (any, error
 			return nil, invalidf("restore source first")
 		}
 		msgs, err := m.opts.Store.ReferenceMessages(ctx, p.ThreadID, p.Before, "")
+		for i := range msgs {
+			msgs[i].Text = referenceText(msgs[i].Kind, msgs[i].Text)
+		}
 		return map[string]any{"messages": msgs}, err
 	}
 	text, err := m.sourceFile(ctx, p.WorktreeID, p.Path)
@@ -102,7 +119,7 @@ func (m *Manager) excerpt(ctx context.Context, a protocol.ContextAttachment) (st
 	var text string
 	var err error
 	if a.SourceThread != "" {
-		if a.SourceEvent == "" {
+		if a.SourceEvent == "" && len(a.SourceEvents) == 0 {
 			return "", invalidf("missing source message")
 		}
 		ts, e := m.state(a.SourceThread)
@@ -114,6 +131,38 @@ func (m *Manager) excerpt(ctx context.Context, a protocol.ContextAttachment) (st
 		ts.mu.Unlock()
 		if !same {
 			return "", invalidf("source mismatch")
+		}
+		if len(a.SourceEvents) != 0 {
+			if a.SourceEvent != "" || a.SourcePath != "" || a.Type != "project" || a.RefID == "" {
+				return "", invalidf("invalid conversation reference")
+			}
+			rows, err := m.opts.Store.SelectedReferenceMessages(ctx, a.SourceThread, a.SourceEvents)
+			if err != nil || len(rows) != len(a.SourceEvents) {
+				return "", invalidf("conversation unavailable")
+			}
+			var out strings.Builder
+			for i, id := range a.SourceEvents {
+				msg := rows[len(rows)-1-i]
+				if msg.ID != id {
+					return "", invalidf("conversation order changed")
+				}
+				msg.Text = referenceText(msg.Kind, msg.Text)
+				if strings.TrimSpace(msg.Text) == "" {
+					return "", invalidf("message unavailable")
+				}
+				role := "Assistant"
+				if msg.Kind == "user_message" {
+					role = "User"
+				}
+				if i > 0 {
+					out.WriteString("\n\n")
+				}
+				fmt.Fprintf(&out, "[%d · %s]\n%s", msg.Turn, role, msg.Text)
+				if out.Len() > 48000 {
+					return "", invalidf("conversation too large")
+				}
+			}
+			return out.String(), nil
 		}
 		events, e := m.opts.Store.ReferenceMessages(ctx, a.SourceThread, 0, a.SourceEvent)
 		if e != nil || len(events) != 1 {
@@ -155,6 +204,9 @@ func (m *Manager) validateRefs(ctx context.Context, th protocol.Thread, p protoc
 		}
 		if a.RefID != "" && (!refID.MatchString(a.RefID) || !strings.Contains(p.Text, "[[ref:"+a.RefID+"]]")) {
 			return invalidf("missing position for attachment")
+		}
+		if len(a.SourceEvents) > 0 && (a.SourceThread == "" || a.Type != "project") {
+			return invalidf("missing source conversation")
 		}
 		switch a.Type {
 		case "grant", "project":

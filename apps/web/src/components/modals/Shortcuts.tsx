@@ -5,7 +5,7 @@ import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
 import { Action, Field } from "../ui/Controls";
 const defaults = {
   at: "@",
-  project: "#",
+  project: "$",
   agent: "/",
   workbench: "!",
   upload: "Ctrl+U",
@@ -16,14 +16,25 @@ const prefs = new LocalDrafts<typeof defaults>("shortcuts", (v) =>
   ),
 );
 const prefix = store.getState().workbenchPrefix;
-export const useKeys = create(
-  () =>
-    prefs.get("keys") ?? {
+function initialKeys() {
+  const saved = prefs.get("keys-v2");
+  if (saved) return saved;
+  const legacy = prefs.get("keys");
+  if (!legacy)
+    return {
       ...defaults,
-      project: prefix === "#" ? "%" : "#",
+      project: prefix === "$" ? "%" : "$",
       workbench: prefix,
-    },
-);
+    };
+  // Reassign only the former default. Keep custom bindings, including a
+  // deliberately reconfigured # saved in the new settings.
+  if (legacy.project !== "#") return legacy;
+  const project = ["$", "%", "&", "~"].find(
+    (key) => !Object.values(legacy).includes(key),
+  )!;
+  return { ...legacy, project };
+}
+export const useKeys = create(initialKeys);
 export function keyCombo(e: KeyboardEvent) {
   return [
     e.ctrlKey || e.metaKey ? "Ctrl" : "",
@@ -44,7 +55,7 @@ export function Shortcuts() {
       /^[^\s\p{L}\p{N}`\\]$/u.test(k),
     );
   function save() {
-    prefs.set("keys", keys);
+    prefs.set("keys-v2", keys);
     useKeys.setState(keys);
     store.getState().setWorkbenchPrefix(keys.workbench);
     store
@@ -59,14 +70,14 @@ export function Shortcuts() {
             (zh
               ? [
                   "工作区文件",
-                  "跨项目引用",
+                  "跨项目对话",
                   "助手指令",
                   "工作台指令",
                   "选择文件",
                 ]
               : [
                   "Workspace files",
-                  "Project reference",
+                  "Project conversation",
                   "Agent commands",
                   "Workbench commands",
                   "Choose files",

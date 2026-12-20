@@ -478,6 +478,7 @@ export interface ContextAttachment {
   sourceRevision?:string;
   sourceThread?:string;
   sourceEvent?:string;
+  sourceEvents?:string[];
 
   type: "file" | "terminal" | "diff_comment" | "mcp" | "project" | "external" | "grant" | "image";
   label: string;
@@ -605,6 +606,7 @@ export interface ThreadEventPayloadMap {
   };
   assistant_message: {
     text: string;
+    isPlan?: boolean;
     model?: string;
     inputTokens?: number;
     outputTokens?: number;

@@ -1,5 +1,5 @@
 import { agentAvailable } from "@/store/agentAvailability";
-import { Reply, streamingText } from "../canvas/ChatParts";
+import { Reply } from "../canvas/ChatParts";
 import { useDocuments } from "@/store/documents";
 import { Action } from "../ui/Controls";
 import { CheckCircle2, ListChecks } from "lucide-react";
@@ -64,49 +64,89 @@ export function PlanCard({ ev }: { ev: ThreadEvent<"plan"> }) {
   );
 }
 
-// ACP publishes full snapshots. Other agents may only return text in Plan mode.
+type Plan = { turn: number; steps?: ThreadEvent<"plan">; body?: string };
+
+// Planning is an input mode, not evidence that a plan was returned. Keep the
+// last step snapshot of each turn alongside any explicitly identified plan.
+export function conversationPlans(events: ThreadEvent[] = []) {
+  const plans = new Map<number, Plan>();
+  for (const ev of events) {
+    const turn = ev.turn;
+    if (ev.kind === "plan" && ev.payload.steps?.some((s) => s.title.trim())) {
+      plans.set(turn, { ...plans.get(turn), turn, steps: ev });
+      continue;
+    }
+    const text =
+      ev.kind === "reasoning" && ev.payload.phase === "plan"
+        ? ev.payload.content
+        : ev.kind === "assistant_message" && ev.payload.isPlan
+          ? ev.payload.text
+          : "";
+    if (text?.trim())
+      plans.set(turn, { ...plans.get(turn), turn, body: text.trim() });
+  }
+  return plans;
+}
+
+function planTitle(plan: Plan, zh: boolean) {
+  const name =
+    plan.body
+      ?.split("\n")[0]
+      .replace(/^#+\s*/, "")
+      .trim() || plan.steps?.payload.steps[0]?.title;
+  return (
+    (zh ? "计划 " : "Plan ") +
+    plan.turn +
+    (name ? " · " + name.slice(0, 72) : "")
+  );
+}
+
+export function PlanDocument({
+  threadId,
+  turn,
+}: {
+  threadId: string;
+  turn: number;
+}) {
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const events = useWorkbenchStore((s) => s.threadEvents[threadId]);
+  const thread = useWorkbenchStore((s) =>
+    s.threads.find((t) => t.id === threadId),
+  );
+  const plan = conversationPlans(events).get(turn);
+  if (!thread || !plan)
+    return (
+      <p className="doc-empty">
+        {zh ? "来源计划已不可用。" : "The original plan is unavailable."}
+      </p>
+    );
+  return (
+    <article className="h-full overflow-auto p-4 space-y-4 wrap-anywhere">
+      <small className="text-[var(--text-muted)]">
+        {thread.title} · {zh ? `第 ${turn} 轮` : `Turn ${turn}`}
+      </small>
+      {plan.steps && <PlanCard ev={plan.steps} />}
+      {plan.body && <Reply text={plan.body} worktreeId={thread.worktreeId} />}
+    </article>
+  );
+}
+
 export function PlanPanel() {
   const canCompose = useWorkbenchStore(
     (s) =>
       s.access === "control" &&
       !!s.activeWorktreeId &&
-      (!!s.activeThreadId || s.agents.some((a) => agentAvailable(a, s.activeWorktreeId))),
+      (!!s.activeThreadId ||
+        s.agents.some((a) => agentAvailable(a, s.activeWorktreeId))),
   );
-  const id = useWorkbenchStore((s) => s.activeThreadId);
-  const worktreeId = useWorkbenchStore((s) => s.activeWorktreeId) ?? "";
   const events = useWorkbenchStore((s) =>
-    id ? s.threadEvents[id] : undefined,
-  );
-  const deltas = useWorkbenchStore((s) =>
-    id ? s.streamingDeltas[id] : undefined,
+    s.activeThreadId ? s.threadEvents[s.activeThreadId] : undefined,
   );
   const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const plan = events?.findLast((e) => e.kind === "plan");
-  const request = events?.findLast(
-    (e) => e.kind === "user_message" && e.payload.mode === "plan",
-  );
-  const snapshot =
-    plan && plan.turn >= (request?.turn ?? -1) ? plan : undefined;
-  const replies =
-    request && !snapshot
-      ? events?.filter(
-          (e) => e.turn === request.turn && e.kind === "assistant_message",
-        )
-      : [];
-  const live =
-    request && !snapshot && events?.at(-1)?.turn === request.turn
-      ? streamingText(
-          Object.entries(deltas ?? {})
-            .filter(([key]) => !key.startsWith("call-"))
-            .map(([, text]) => text)
-            .join(""),
-        )
-      : "";
+  const plans = conversationPlans(events);
+  const open = useWorkbenchStore((s) => s.openPlan);
   return (
-    <section
-      className="h-full overflow-auto p-4 text-sm wrap-anywhere"
-      key={id}
-    >
+    <section className="h-full overflow-auto p-4 text-sm wrap-anywhere">
       <h2 className="mb-4 flex items-center gap-2 font-semibold">
         <ListChecks size={17} />
         {zh ? "执行计划" : "Execution plan"}
@@ -130,35 +170,24 @@ export function PlanPanel() {
           {zh ? "规划下一条消息" : "Plan next message"}
         </Action>
       )}
-      {snapshot?.kind === "plan" ? (
-        <PlanCard ev={snapshot} />
-      ) : request?.kind === "user_message" ? (
-        <>
-          <p className="mb-4 text-[var(--text-muted)]">
-            {request.payload.text}
-          </p>
-          {replies?.map(
-            (e) =>
-              e.kind === "assistant_message" && (
-                <Reply
-                  key={e.id}
-                  text={stripQuestionBlock(e.payload.text)}
-                  worktreeId={worktreeId}
-                />
-              ),
-          )}
-          {live && <Reply text={live} worktreeId={worktreeId} />}
-          {!live && !replies?.length && (
-            <p>{zh ? "尚未收到计划。" : "No plan received yet."}</p>
-          )}
-        </>
-      ) : (
+      {!plans.size && (
         <p className="text-[var(--text-muted)]">
-          {zh
-            ? "当前会话暂无计划。在输入框按 Shift + Tab 切换规划模式。"
-            : "No plan yet. Press Shift + Tab in the composer to toggle Plan mode."}
+          {zh ? "当前会话暂无计划。" : "No plan yet."}
         </p>
       )}
+      {[...plans.values()].reverse().map((plan) => {
+        const label = planTitle(plan, zh);
+        return (
+          <Action
+            key={plan.turn}
+            className="model-row flex gap-2 items-center"
+            onClick={() => open(plan.turn, label)}
+          >
+            <ListChecks size={16} />
+            <span className="truncate">{label}</span>
+          </Action>
+        );
+      })}
     </section>
   );
 }
