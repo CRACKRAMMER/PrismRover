@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"os"
 	"path/filepath"
 	"strings"
@@ -253,6 +254,7 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, turn
     );`},
 	{version: 4, name: "thread_reasoning_effort", sql: `ALTER TABLE threads ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '';`},
 	{version: 5, name: "codex_thread_binding", sql: `ALTER TABLE threads ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT '';`},
+	{version: 6, name: "workspace_kind", sql: `ALTER TABLE repositories ADD COLUMN kind TEXT NOT NULL DEFAULT 'git';`},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -421,24 +423,27 @@ func (s *Store) UpsertRepository(ctx context.Context, repo protocol.Repository) 
 	if repo.AddedAt == "" {
 		repo.AddedAt = nowUTC()
 	}
-	if repo.DefaultBranch == "" {
+	if repo.Kind == "" {
+		repo.Kind = "git"
+	}
+	if repo.Kind == "git" && repo.DefaultBranch == "" {
 		repo.DefaultBranch = "main"
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO repositories (id, name, path, default_branch, remote_url, added_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO repositories (id, name, path, default_branch, remote_url, added_at,kind)
+		VALUES (?, ?, ?, ?, ?, ?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			path = excluded.path,
 			default_branch = excluded.default_branch,
-			remote_url = excluded.remote_url
-	`, repo.ID, repo.Name, repo.Path, repo.DefaultBranch, repo.RemoteURL, repo.AddedAt)
+			remote_url = excluded.remote_url,kind=excluded.kind
+	`, repo.ID, repo.Name, repo.Path, repo.DefaultBranch, repo.RemoteURL, repo.AddedAt, repo.Kind)
 	return err
 }
 
 func (s *Store) ListRepositories(ctx context.Context) ([]protocol.Repository, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, path, default_branch, remote_url, added_at FROM repositories ORDER BY added_at ASC`)
+		`SELECT id, name, path, default_branch, remote_url, added_at,kind FROM repositories ORDER BY added_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +452,7 @@ func (s *Store) ListRepositories(ctx context.Context) ([]protocol.Repository, er
 	out := make([]protocol.Repository, 0)
 	for rows.Next() {
 		var r protocol.Repository
-		if err := rows.Scan(&r.ID, &r.Name, &r.Path, &r.DefaultBranch, &r.RemoteURL, &r.AddedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Path, &r.DefaultBranch, &r.RemoteURL, &r.AddedAt, &r.Kind); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -458,8 +463,8 @@ func (s *Store) ListRepositories(ctx context.Context) ([]protocol.Repository, er
 func (s *Store) GetRepository(ctx context.Context, id string) (protocol.Repository, error) {
 	var r protocol.Repository
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, path, default_branch, remote_url, added_at FROM repositories WHERE id = ?`, id,
-	).Scan(&r.ID, &r.Name, &r.Path, &r.DefaultBranch, &r.RemoteURL, &r.AddedAt)
+		`SELECT id, name, path, default_branch, remote_url, added_at,kind FROM repositories WHERE id = ?`, id,
+	).Scan(&r.ID, &r.Name, &r.Path, &r.DefaultBranch, &r.RemoteURL, &r.AddedAt, &r.Kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -509,7 +514,7 @@ func (s *Store) UpsertWorktree(ctx context.Context, wt protocol.Worktree) error 
 }
 
 func (s *Store) ListWorktrees(ctx context.Context, repoID string) ([]protocol.Worktree, error) {
-	query := `SELECT id, repo_id, name, branch, base_branch, path, target_id, is_main, shared_links_json, status, created_at FROM worktrees`
+	query := `SELECT id, repo_id, name, branch, base_branch, path, target_id, is_main, shared_links_json, status, created_at,(SELECT kind FROM repositories WHERE id=worktrees.repo_id) FROM worktrees`
 	var args []any
 	if repoID != "" {
 		query += ` WHERE repo_id = ?`
@@ -528,10 +533,20 @@ func (s *Store) ListWorktrees(ctx context.Context, repoID string) ([]protocol.Wo
 		var wt protocol.Worktree
 		var isMain int
 		var linksJSON string
-		if err := rows.Scan(&wt.ID, &wt.RepoID, &wt.Name, &wt.Branch, &wt.BaseBranch, &wt.Path, &wt.TargetID, &isMain, &linksJSON, &wt.Status, &wt.CreatedAt); err != nil {
+		if err := rows.Scan(&wt.ID, &wt.RepoID, &wt.Name, &wt.Branch, &wt.BaseBranch, &wt.Path, &wt.TargetID, &isMain, &linksJSON, &wt.Status, &wt.CreatedAt, &wt.Kind); err != nil {
 			return nil, err
 		}
 		wt.IsMain = isMain != 0
+		if wt.Kind == "git" && !wt.IsMain {
+			wt.Kind = "worktree"
+		}
+		wt.Capabilities = []string{"files", "chat", "context"}
+		if platform.Current.Features.Terminal {
+			wt.Capabilities = append(wt.Capabilities, "terminal")
+		}
+		if wt.GitEnabled() {
+			wt.Capabilities = append(wt.Capabilities, "git", "checkpoint", "worktree")
+		}
 		_ = json.Unmarshal([]byte(linksJSON), &wt.SharedLinks)
 		out = append(out, wt)
 	}

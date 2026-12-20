@@ -1,3 +1,5 @@
+import {host,runCommand} from "@/platform/runtime";
+import {features,hasGit} from "@/platform/workspaces";
 import { useMemo } from "react";
 import { CommandPalette } from "@crackrammer/prism-design-react";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
@@ -36,7 +38,7 @@ export function CommandPaletteModal() {
       list.push({
         id: `wt-${wt.id}`,
         group: "Worktree",
-        title: wt.branch,
+        title: wt.branch || wt.name,
         subtitle: wt.path,
         run: () => void selectWorktree(wt.id),
       });
@@ -90,7 +92,8 @@ export function CommandPaletteModal() {
       },
     );
 
-    return list;
+    for(const c of host.catalog())list.push({id:c.id,title:c.title,group:"Extension",subtitle:c.shortcut??c.id,run:()=>void runCommand(c.id)})
+    return list.filter(i=>i.id==="act-pty"?features.terminal:i.id==="act-node"?features.remoteAccess:i.id==="act-wt"?features.worktree&&worktrees.some(hasGit):true);
   }, [
     threads,
     worktrees,

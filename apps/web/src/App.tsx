@@ -1,3 +1,5 @@
+import {Outlet,ExtensionEvents} from "@/platform/Outlet";
+import { allowed,activeGit } from "@/platform/workspaces";
 import { scopeOf, useDocuments } from "./store/documents";
 import { QuitController } from "./components/modals/QuitDialog";
 import { AutomationPanel } from "./components/Automation";
@@ -124,9 +126,11 @@ export function App() {
 
   const isMobile = useIsMobile();
   const hasPorts = useWorkbenchStore(s=>s.portForwards.some(p=>p.status!=="closed" && (!p.worktreeId || p.worktreeId===s.activeWorktreeId)));
-  const [mobileDiffSub, setMobileDiffSub] = useState<
+  const git=useWorkbenchStore(activeGit);
+  const [requestedTool, setMobileDiffSub] = useState<
     "diff" | "files" | "ports"
   >("diff");
+  const mobileDiffSub=allowed(requestedTool,git)?requestedTool:"files";
 
   useEffect(() => {
     if (started.current) return;
@@ -299,7 +303,7 @@ export function App() {
                           ["files", t("inspector.files")],
                           ["ports", t("inspector.ports")],
                         ] as const
-                      ).filter(([id])=>id!=="ports" || hasPorts || mobileDiffSub==="ports").map(([id, label]) => (
+                      ).filter(([id])=>allowed(id,git)).filter(([id])=>id!=="ports" || hasPorts || mobileDiffSub==="ports").map(([id, label]) => (
                         <Action
                           key={id}
                           type="button"
@@ -360,6 +364,7 @@ export function App() {
       <AddNodeModal />
       <NewWorktreeModal key={host} />
       <HandoffModal />
+      <ExtensionEvents/><Outlet at="status"/>
       <CommandPaletteModal />
       <NodeManagerModal />
       <SettingsManagementModal />

@@ -1,3 +1,5 @@
+import {Outlet} from "@/platform/Outlet";
+import { allowed,activeGit } from "@/platform/workspaces";
 import { createPortal } from "react-dom";
 import {
   useEffect,
@@ -174,7 +176,8 @@ export function PromptInput({
     range.current = undefined;
     editor.current?.commands.focus();
   }
-  const work = WORKBENCH_COMMANDS.filter(
+  const git = store(activeGit);
+  const work = WORKBENCH_COMMANDS.filter(c=>allowed(c.id,git)).filter(
     (c) =>
       (threadId ||
         [
@@ -189,7 +192,7 @@ export function PromptInput({
         ].includes(c.id)) &&
       (c.name + " " + c.descZh + " " + c.descEn).toLowerCase().includes(query),
   );
-  const cmds = visible.filter((c) =>
+  const cmds = visible.filter(c=>allowed(c.name,git)).filter((c) =>
     (
       c.name +
       " " +
@@ -889,6 +892,7 @@ export function PromptInput({
               : "…"}
           </small>
         ))}
+      <Outlet at="composer"/>
       <div className="compose-bar">
         <ComposerActions
           disabled={disabled}

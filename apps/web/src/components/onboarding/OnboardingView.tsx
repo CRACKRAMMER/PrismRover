@@ -1,3 +1,4 @@
+import {features} from "@/platform/workspaces";
 import { Action, Field } from "@/components/ui/Controls";
 import { useState } from "react";
 import {
@@ -151,9 +152,9 @@ export function OnboardingView() {
         </h1>
         <p>
           {supportsLocal
-            ? zh
-              ? "打开本地 Git 仓库，或连接主机继续开发。"
-              : "Open a local Git repository or continue on a remote host."
+            ? !features.remoteAccess ? zh?"打开本地文件夹，开始分析。":"Open a local folder to begin." : zh
+              ? "打开本地文件夹，或连接主机继续开发。"
+              : "Open a local folder or continue on a remote host."
             : t("onboarding.mobileSubtitle")}
         </p>
         {supportsLocal ? (
@@ -167,13 +168,13 @@ export function OnboardingView() {
                 <FolderOpen size={19} />
                 {t("onboarding.pickFolder")}
               </Action>
-              <Action
+              {features.remoteAccess && <Action
                 className="wb-secondary"
                 onClick={() => setModal("addNodeOpen", true)}
               >
                 <Server size={18} />
                 {t("onboarding.connectRemote")}
-              </Action>
+              </Action>}
             </div>
             <section className="welcome-repos">
               {/* Manual path form */}

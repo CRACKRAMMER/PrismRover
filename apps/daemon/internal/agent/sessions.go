@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"strings"
 	"sync"
 	"time"
@@ -335,6 +336,9 @@ func (m *Manager) EditDesk(ctx context.Context, p DeskEdit, local bool) error {
 	case "queue", "interrupt", "steer":
 		if len(p.Prompt.Text) > 256000 || len(p.Prompt.Attachments) > 40 {
 			return invalidf("message too large")
+		}
+		if err := platform.Current.Validate(p.Prompt.Context, th.WorktreeID, th.ID, th.Provider); err != nil {
+			return invalidf("%s", err)
 		}
 		if err := validateSize(p.Prompt); err != nil {
 			return err

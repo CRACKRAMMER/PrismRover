@@ -1,3 +1,6 @@
+import {runCommand} from "@/platform/runtime";
+import {Outlet} from "@/platform/Outlet";
+import { allowed,activeGit,hasGit,features } from "@/platform/workspaces";
 import { agentAvailable } from "@/store/agentAvailability";
 import {PromptInput} from "./PromptInput";
 import type {Message} from "./PromptExtras";
@@ -27,6 +30,7 @@ import { ModelPicker, type Selection } from "@/components/ui/ModelPicker";
 import { PrismBeam } from "@/components/ui/PrismLogo";
 
 export function WorkspaceTools() {
+  const git = useWorkbenchStore(activeGit);
   const inspect = useWorkbenchStore((s) => s.toggleInspectorTab);
   const t = useT();
   const zh = useWorkbenchStore((s) => s.locale === "zh");
@@ -38,17 +42,17 @@ export function WorkspaceTools() {
           ["diff", GitCompare, zh ? "查看更改" : "Changes"],
           ["pty", Terminal, zh ? "终端" : "Terminal"],
         ] as const
-      ).map(([key, Icon, label]) => (
+      ).filter(([id])=>allowed(id,git)).map(([key, Icon, label]) => (
         <Action key={key} type="button" onClick={() => inspect(key)}>
           <Icon size={17} />
           {label}
         </Action>
       ))}
-      <Action onClick={() => useWorkbenchStore.getState().openBrowser()}>
+      <Action onClick={() => void runCommand("core.browser.open")}>
         <Globe size={17} />
         {zh ? "浏览器" : "Browser"}
       </Action>
-      <AutomationButton />
+      {features.automation && <AutomationButton />}
     </div>
   );
 }
@@ -194,6 +198,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
         <ResumePanel />
       </header>
       <div className="wb-scroll">
+        <Outlet at="home"/>
         <section className="wb-start">
           <PrismBeam />
           <h1>
@@ -299,7 +304,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           )}
           {tree ? (
             <WorkspaceTools />
-          ) : (
+          ) : features.terminal && (
             <Action
               className="wb-secondary"
               onClick={() => store().toggleInspectorTab("pty")}
@@ -310,11 +315,11 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           )}
           {!viewOnly && (
             <div className="wb-extras">
-              <Action onClick={() => store().openSettings("agents")}>
+              <Action onClick={() => store().openSettings(features.codingAgents?"agents":"profiles")}>
                 <Settings size={15} />
-                {zh ? "管理助手" : "Manage agents"}
+                {features.codingAgents?(zh ? "管理助手" : "Manage agents"):(zh?"配置 API":"Configure API")}
               </Action>
-              {tree && (
+              {tree && allowed("worktree",hasGit(tree)) && (
                 <Action
                   onClick={() => store().setModal("newWorktreeOpen", true)}
                 >

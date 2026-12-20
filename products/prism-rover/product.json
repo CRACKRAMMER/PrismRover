@@ -1,0 +1,16 @@
+{
+  "productId": "prism-rover",
+  "name": "PrismRover",
+  "version": "0.2.0",
+  "defaultWorkspace": "",
+  "features": {
+    "git": true,
+    "worktree": true,
+    "terminal": true,
+    "remoteAccess": true,
+    "codingAgents": true,
+    "automation": true
+  },
+  "extensions": ["core.browser"],
+  "defaultAgent": "claude_code"
+}

@@ -1,3 +1,4 @@
+import {capture} from "@/platform/runtime";
 import { create } from "zustand";
 import { LocalDrafts } from "./persistent";
 import { useWorkbenchStore as store } from "./useWorkbenchStore";
@@ -18,6 +19,10 @@ export async function editDesk(edit: DeskEdit) {
   const s = store.getState();
   if (s.access !== "control") return false;
   try {
+    if(edit.prompt) {
+     const context=capture(s.activeWorktreeId??undefined,edit.prompt.threadId)
+     if(context)edit={...edit,action:edit.action==="steer"?"queue":edit.action,prompt:{...edit.prompt,context}}
+    }
     await s.transport.call("desk.edit", edit);
     if (store.getState().transport !== s.transport) return false;
     await s.refreshDesk();

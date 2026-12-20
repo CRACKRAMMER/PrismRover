@@ -1,3 +1,5 @@
+import {runCommand} from "@/platform/runtime";
+import { allowed,hasGit,features } from "@/platform/workspaces";
 import { ExpandSidebar, ResumePanel } from "./WorkspaceStart";
 import { AutomationButton } from "../Automation";
 import { Action } from "@/components/ui/Controls";
@@ -68,7 +70,7 @@ export function ThreadControlBar({
           {thread.title}
         </h2>
 
-        {worktree && !thread.title.endsWith(" · "+worktree.branch) && (
+        {worktree?.branch && !thread.title.endsWith(" · "+worktree.branch) && (
           <span className="font-mono-num hidden items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-0.5 text-[11px] text-[var(--text-secondary)] sm:inline-flex">
             <GitBranch className="h-3 w-3 text-[var(--text-muted)]" />
             <span className="max-w-[140px] truncate">{worktree.branch}</span>
@@ -78,8 +80,8 @@ export function ThreadControlBar({
 
       {/* Right: Compact Chat/Raw Switch + Collapsible Inspector Drawer Toggles */}
       <div className="flex shrink-0 items-center gap-1">
-        <AutomationButton compact />
-        <Action
+        {features.automation && <AutomationButton compact />}
+        {features.terminal && <Action
           type="button"
           disabled={viewOnly}
           onClick={() =>
@@ -109,13 +111,13 @@ export function ThreadControlBar({
               ? t("thread.view.chat")
               : t("thread.view.raw")}
           </span>
-        </Action>
+        </Action>}
 
         <div className="mx-0.5 hidden h-4 w-px bg-[var(--border-subtle)] md:block" />
 
         {!inspectorOpen && (
           <div className="thread-tools hidden items-center gap-0.5 md:flex">
-            {drawerButtons.map((btn) => {
+            {drawerButtons.filter(b=>allowed(b.id,hasGit(worktree))).map((btn) => {
               const Icon = btn.icon;
 
               return (
@@ -126,7 +128,7 @@ export function ThreadControlBar({
                   aria-label={btn.label}
                   onClick={() =>
                     btn.id === "browser"
-                      ? useWorkbenchStore.getState().openBrowser()
+                      ? void runCommand("core.browser.open")
                       : toggleInspectorTab(btn.id)
                   }
                   className="prism-focus inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"

@@ -1,3 +1,4 @@
+import {features} from "@/platform/workspaces";
 import { useDocuments } from "@/store/documents";
 import { Action } from "@/components/ui/Controls";
 import { GitCompare, MessageSquare, Terminal } from "lucide-react";
@@ -52,7 +53,7 @@ export function MobileBottomTabs() {
       aria-label={zh ? "工作区导航" : "Mobile workspace tabs"}
       className="mobile-tabs grid shrink-0 grid-cols-3 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] pb-[env(safe-area-inset-bottom)] md:hidden"
     >
-      {tabs.map((tab) => {
+      {tabs.filter(tab=>features.terminal||tab.id!=="pty").map((tab) => {
         const Icon = tab.icon;
         const active = mobileTab === tab.id;
         return (

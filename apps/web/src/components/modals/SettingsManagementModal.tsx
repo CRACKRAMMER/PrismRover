@@ -1,3 +1,6 @@
+import {ExtensionAccess} from "@/platform/Access";
+import {features} from "@/platform/workspaces";
+import {Outlet} from "@/platform/Outlet";
 import { ModelSettings } from "./ModelSettings";
 import { Layers3 } from "lucide-react";
 import {Schedules,Sessions,Power} from "./SessionSettings";
@@ -355,7 +358,7 @@ export function SettingsManagementModal() {
             </Action>
             <strong>{t("settings.title")}</strong>
           </div>
-          {tabs.map(({ id, label, icon: Icon }) => (
+          {tabs.filter(({id})=>features.remoteAccess || !["host","coord","ssh"].includes(id)).map(({ id, label, icon: Icon }) => (
             <Action
               key={id}
               title={label}
@@ -404,6 +407,7 @@ export function SettingsManagementModal() {
               {tab==="schedules"&&<Schedules key={activeHost}/>}
               {tab==="shortcuts"&&<Shortcuts/>}
               {tab==="models"&&<ModelSettings key={activeHost}/>}
+              {tab==="extensions"&&<><ExtensionAccess/><Outlet at="settings"/></>}
               {tab==="extensions"&&<Extensions key={activeHost} close={close}/>}
               <Activity mode={tab === "agents" ? "visible" : "hidden"}>
                 <AgentSettings key={activeHost} />

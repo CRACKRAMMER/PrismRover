@@ -21,10 +21,11 @@ export function ModelSettings() {
     agents.find((a) => a.id === current)?.id ??
     agents[0]?.id ??
     "";
+  const api=agents.some(a=>a.id===provider&&a.protocol==="api");
   const { models, save } = useConfiguredModels(host, provider);
   const [profile, setProfile] = useState("");
   const profileId =
-    provider === "api"
+    api
       ? (profiles.find((p) => p.id === profile)?.id ?? profiles[0]?.id)
       : undefined;
   const [draft, edit] = useState("");
@@ -38,7 +39,7 @@ export function ModelSettings() {
     !!id &&
     !duplicate &&
     !/[\s\x00-\x1f\x7f]/.test(id) &&
-    (provider !== "api" || !!profileId);
+    (!api || !!profileId);
   if (!host || !provider)
     return (
       <p className="wb-note">
@@ -73,7 +74,7 @@ export function ModelSettings() {
           ))}
         </Choice>
       </label>
-      {provider === "api" &&
+      {api &&
         (profiles.length ? (
           <label>
             {zh ? "API 配置" : "API profile"}

@@ -622,8 +622,12 @@ func (m *Manager) SearchFiles(ctx context.Context, worktreeID, query string, lim
 	}
 
 	var paths []string
-	if out, gerr := m.runGit(ctx, root, runOpts{timeout: 10 * time.Second}, "ls-files", "-z", "--cached", "--others", "--exclude-standard"); gerr == nil {
-		for _, entry := range strings.Split(out, "\x00") {
+	var tracked string
+	if wt.GitEnabled() {
+		tracked, err = m.runGit(ctx, root, runOpts{timeout: 10 * time.Second}, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	}
+	if wt.GitEnabled() && err == nil {
+		for _, entry := range strings.Split(tracked, "\x00") {
 			if entry == "" || hasGitDirComponent(entry) {
 				continue
 			}

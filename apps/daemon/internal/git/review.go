@@ -25,7 +25,7 @@ const maxUntrackedDiffBytes = 1 << 20 // 1 MiB
 // status (including untracked files) with per-file line statistics.
 // It uses GIT_OPTIONAL_LOCKS=0 so the user's index is never rewritten.
 func (m *Manager) Status(ctx context.Context, worktreeID string) (protocol.GitStatusResult, error) {
-	wt, err := m.GetWorktree(ctx, worktreeID)
+	wt, err := m.gitWorktree(ctx, worktreeID)
 	if err != nil {
 		return protocol.GitStatusResult{}, err
 	}
@@ -222,7 +222,7 @@ func isBinaryContent(data []byte) bool {
 // index, plus untracked files as additions), staged (--cached), against an
 // optional baseRef, and optionally limited to one path.
 func (m *Manager) Diff(ctx context.Context, p protocol.GitDiffParams) (protocol.GitDiffResult, error) {
-	wt, err := m.GetWorktree(ctx, p.WorktreeID)
+	wt, err := m.gitWorktree(ctx, p.WorktreeID)
 	if err != nil {
 		return protocol.GitDiffResult{}, err
 	}
@@ -391,7 +391,7 @@ func synthesizeAddedDiff(root, rel string) protocol.GitFileDiff {
 // Stage stages or unstages changes. Exactly one mode is used, in priority order:
 // patch (hunk/line-level staging via `git apply --cached [--reverse]`), all, or paths.
 func (m *Manager) Stage(ctx context.Context, p protocol.GitStageParams) (protocol.GitStatusResult, error) {
-	wt, err := m.GetWorktree(ctx, p.WorktreeID)
+	wt, err := m.gitWorktree(ctx, p.WorktreeID)
 	if err != nil {
 		return protocol.GitStatusResult{}, err
 	}
@@ -491,7 +491,7 @@ func (m *Manager) hasHead(ctx context.Context, dir string) bool {
 // Commit records the staged changes (or amends HEAD) with the given message.
 func (m *Manager) Commit(ctx context.Context, p protocol.GitCommitParams) (protocol.GitCommitResult, error) {
 	var res protocol.GitCommitResult
-	wt, err := m.GetWorktree(ctx, p.WorktreeID)
+	wt, err := m.gitWorktree(ctx, p.WorktreeID)
 	if err != nil {
 		return res, err
 	}
@@ -542,7 +542,7 @@ func (m *Manager) Commit(ctx context.Context, p protocol.GitCommitParams) (proto
 // Push pushes the worktree branch to a remote (default: upstream remote or origin).
 func (m *Manager) Push(ctx context.Context, p protocol.GitPushParams) (protocol.GitPushResult, error) {
 	var res protocol.GitPushResult
-	wt, err := m.GetWorktree(ctx, p.WorktreeID)
+	wt, err := m.gitWorktree(ctx, p.WorktreeID)
 	if err != nil {
 		return res, err
 	}

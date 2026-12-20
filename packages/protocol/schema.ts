@@ -205,7 +205,19 @@ export interface ProverProjectConfig {
   mcpServers?: Record<string, McpServerConfig>;
 }
 
+export type WorkspaceKind = "git" | "worktree" | "folder" | (string & {});
+export interface Workspace {
+  id: string;
+  name: string;
+  root: string;
+  kind: WorkspaceKind;
+  capabilities: string[];
+  projectId: string;
+  hostId: string;
+  remote: boolean;
+}
 export interface Repository {
+  kind?: WorkspaceKind;
   id: string;
   name: string;
   path: string;
@@ -223,6 +235,8 @@ export interface SharedDirectoryLink {
 }
 
 export interface Worktree {
+  kind?: WorkspaceKind;
+  capabilities?: string[];
   id: string;
   repoId: string;
   name: string;
@@ -503,6 +517,7 @@ export interface InlineDiffComment {
 }
 
 export interface PermissionRequest {
+  single?:boolean;
   id: string;
   threadId: string;
   worktreeId: string;
@@ -609,6 +624,7 @@ export interface ThreadEventPayloadMap {
     forkedFrom?: string;
     isPlan?: boolean;
     model?: string;
+    estimatedCostUSD?:number;
     inputTokens?: number;
     outputTokens?: number;
     contextTokens?: number;
@@ -941,6 +957,7 @@ export interface RpcMethodMap {
   };
   "repo.add": {
     params: {
+      kind?: WorkspaceKind;
       path: string;
       name?: string;
     };
@@ -1270,8 +1287,11 @@ export interface RpcMethodMap {
     };
     result: { events: ThreadEvent[] };
   };
+  "extension.access": {params:{worktreeId:string;threadId:string;tool?:string;action?:"remember"|"revoke"};result:{tool:string;permission:string;risk:string;mode:string}[]};
+  "extension.call": {params:{worktreeId:string;threadId?:string;tool:string;args:Record<string,unknown>};result:unknown};
   "thread.prompt": {
     params: {
+      context?:{workspaceId:string;threadId?:string;values:Record<string,Record<string,unknown>>};
       grillMe?: boolean;
       threadId: string;
       text: string;

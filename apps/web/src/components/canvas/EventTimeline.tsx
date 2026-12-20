@@ -1,3 +1,4 @@
+import {Outlet} from "@/platform/Outlet";
 
 import { restoreMessage } from "./PromptExtras";
 import { platform } from "@/platform";
@@ -435,7 +436,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               </div>;
 
             case "tool_result":
-              return null;
+              return <Outlet at="chat" event={ev} key={ev.id}/>;
 
             case "permission_requested":
               return <PermissionAuditPill key={ev.id} permission={decisions.approvals.get(ev.payload.permission.id) ?? ev.payload.permission} />;
@@ -467,6 +468,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                     {(ev.payload.inputTokens || ev.payload.outputTokens) && (
                       <span className="font-mono-num text-[10.5px]">
                         {ev.payload.inputTokens ?? 0} in / {ev.payload.outputTokens ?? 0} out
+                        {ev.payload.estimatedCostUSD!==undefined&&" · ≈ $"+ev.payload.estimatedCostUSD.toFixed(4)}
                       </span>
                     )}
                   </div>

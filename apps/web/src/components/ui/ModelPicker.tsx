@@ -57,6 +57,7 @@ function effortLabel(zh: boolean, id?: string) {
 function useCatalog(provider: string, threadId?: string) {
   const transport = useWorkbenchStore((s) => s.transport);
   const host = useWorkbenchStore((s) => s.activeNodeId);
+  const api=useWorkbenchStore(s=>s.agents.some(a=>a.id===provider&&a.protocol==="api"));
   const profiles = useWorkbenchStore((s) => s.apiProfiles);
   const { models } = useConfiguredModels(host, provider);
   const [attempt, retry] = useState(0);
@@ -85,7 +86,7 @@ function useCatalog(provider: string, threadId?: string) {
     data?.provider === provider ? [...data.options] : [];
   for (const m of models) {
     const profile = profiles.find((p) => p.id === m.profileId);
-    if (provider === "api" && !profile) continue;
+    if (api && !profile) continue;
     if (!options.some((o) => o.id === m.id && o.profileId === m.profileId))
       options.push({ ...m, profileName: profile?.name });
   }

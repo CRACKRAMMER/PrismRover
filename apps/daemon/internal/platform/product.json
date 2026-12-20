@@ -1,0 +1,13 @@
+{
+  "productId": "prism-rover",
+  "defaultAgent": "claude_code",
+  "features": {
+    "codingAgents": true,
+    "git": true,
+    "worktree": true,
+    "remoteAccess": true,
+    "automation": true,
+    "terminal": true
+  },
+  "defaultWorkspace": ""
+}

@@ -34,14 +34,14 @@ function NewWorktreeForm({ initialRepo }: { initialRepo?: string }) {
   const agents = useWorkbenchStore((s) => s.agents).filter((a) => agentAvailable(a, null));
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const setModal = useWorkbenchStore((s) => s.setModal);
-  const repos = useWorkbenchStore((s) => s.repos);
+  const repos = useWorkbenchStore((s) => s.repos).filter(r=>!r.kind || r.kind==="git");
   const nodes = useWorkbenchStore((s) => s.nodes);
   const activeNodeId = useWorkbenchStore((s) => s.activeNodeId);
   const createWorktreeAndThread = useWorkbenchStore(
     (s) => s.createWorktreeAndThread,
   );
 
-  const [repoId, setRepoId] = useState(initialRepo ?? repos[0]?.id ?? "");
+  const [repoId, setRepoId] = useState(repos.find(r=>r.id===initialRepo)?.id ?? repos[0]?.id ?? "");
   const [branch, setBranch] = useState("");
   const [baseBranch, setBaseBranch] = useState<string>();
 

@@ -1,0 +1,87 @@
+import { it, expect, vi } from "vitest";
+import type { Extension, Frame, Workbench } from "@prism-rover/extension-api";
+import { ExtensionHost } from "@prism-rover/extension-host";
+import example from "../../../../examples/sample-extension";
+const test: Extension = {
+  ...example,
+  manifest: {
+    ...example.manifest,
+    id: "app",
+    activationEvents: ["onCommand:app.open"],
+    commands: [{ id: "app.open", title: "open" }],
+    requires: { demo: "^1.0.0" },
+  },
+  activate(ctx) {
+    ctx.commands.register("app.open", (api) => api.open("file"));
+  },
+};
+it("lazy activation, dependency and cleanup", async () => {
+  const host = new ExtensionHost("desktop"),
+    open = vi.fn();
+  host.register(example);
+  host.register(test);
+  expect(host.diagnostics().every((d) => !d.active)).toBe(true);
+  await host.execute("app.open", { open } as unknown as Workbench);
+  expect(open).toHaveBeenCalledWith("file");
+  expect(host.diagnostics().every((d) => d.active)).toBe(true);
+  host.deactivate("demo");
+  expect(host.diagnostics().every((d) => !d.active)).toBe(true);
+  host.dispose();
+  expect(host.diagnostics()).toEqual([]);
+});
+it("rejects collisions, incompatible versions and partial activation", () => {
+  const host = new ExtensionHost("mobile");
+  host.register(example);
+  expect(() => host.register(example)).toThrow();
+  expect(() =>
+    host.register({
+      ...test,
+      manifest: { ...test.manifest, engines: { rover: "^1.2.0" } },
+    }),
+  ).toThrow();
+  const dispose = vi.fn();
+  host.register({
+    ...test,
+    activate(ctx) {
+      ctx.cleanup(dispose);
+      ctx.views.register({
+        id: "demo.bad",
+        location: "home",
+        component: () => null,
+      });
+    },
+  });
+  host.fire("onCommand:app.open");
+  expect(dispose).toHaveBeenCalledOnce();
+  expect(host.diagnostics()[1].error).toBeTruthy();
+  expect(host.diagnostics()[0].active).toBe(true);
+});
+it("freezes an immutable queued context for its workspace and document", () => {
+  const host = new ExtensionHost("desktop");
+  const data = { revision: "1", path: "first", filters: { city: "北京" } };
+  host.register({
+    ...example,
+    activate(ctx) {
+      ctx.context.register("demo.current", () => data);
+    },
+  });
+  host.fire("onStartup");
+  const f = { workspace: { id: "w" }, threadId: "t" } as Frame;
+  const snap = host.capture(f);
+  data.path = "second";
+  data.filters.city = "杭州";
+  expect(snap).toEqual({
+    workspaceId: "w",
+    threadId: "t",
+    values: {
+      "demo.current": {
+        revision: "1",
+        path: "first",
+        filters: { city: "北京" },
+      },
+    },
+  });
+  expect(host.capture({ ...f, readOnly: true })).toBeUndefined();
+  data.path = "a".repeat(17000);
+  expect(() => host.capture(f)).toThrow();
+});

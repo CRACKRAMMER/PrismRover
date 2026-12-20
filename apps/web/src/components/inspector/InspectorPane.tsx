@@ -1,3 +1,4 @@
+import { allowed,activeGit } from "@/platform/workspaces";
 import { Action } from "@/components/ui/Controls";
 import { Files, GitCompare, Network, Terminal } from "lucide-react";
 import { DocumentStage } from "../documents/DocumentStage";
@@ -18,7 +19,9 @@ function ToolTabs() {
   const doc = useDocuments((s) =>
     s.tabs.some((tab) => tab.scope === scope && tab.id === s.active),
   );
-  const tab = useWorkbenchStore((s) => s.inspectorTab);
+  const selected = useWorkbenchStore((s) => s.inspectorTab);
+  const git = useWorkbenchStore(activeGit);
+  const tab = allowed(selected,git)?selected:"files";
   const select = useWorkbenchStore((s) => s.setInspectorTab);
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const changes = useWorkbenchStore((s) =>
@@ -72,7 +75,7 @@ function ToolTabs() {
       role="group"
       aria-label={zh ? "工具" : "Tools"}
     >
-      {tools.map(([id, label, Icon, count]) => (
+      {tools.filter(([id])=>allowed(id,git)).map(([id, label, Icon, count]) => (
         <Action
           key={id}
           title={
@@ -102,7 +105,9 @@ function ToolTabs() {
 }
 
 export function InspectorPane() {
-  const tab = useWorkbenchStore((s) => s.inspectorTab);
+  const selected = useWorkbenchStore((s) => s.inspectorTab);
+  const git = useWorkbenchStore(activeGit);
+  const tab = allowed(selected,git)?selected:"files";
   const scope = useWorkbenchStore(scopeOf);
   const open = useWorkbenchStore((s) => s.inspectorOpen);
   const hasDocs = useDocuments((s) => s.tabs.some((t) => t.scope === scope));

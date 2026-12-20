@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"io"
 	"net/http"
@@ -129,6 +130,9 @@ func (r *apiRuntime) resolveConfig() (baseURL, apiKey, proto, model string, maxT
 		return baseURL, apiKey, proto, model, maxTokens
 	}
 
+	if !platform.Current.Features.CodingAgents {
+		return "", "", "", "", 0
+	}
 	lookup := func(keys ...string) string {
 		for _, k := range keys {
 			if v := strings.TrimSpace(r.cfg.Env[k]); v != "" {
@@ -309,10 +313,14 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 
 			var inputMap map[string]any
 			_ = json.Unmarshal(tc.Arguments, &inputMap)
-			privateTool := tc.Name == "browser_use" || tc.Name == "computer_use"
+			privateTool := strings.Contains(tc.Name, "__") || tc.Name == "browser_use" || tc.Name == "computer_use"
 			preview := string(tc.Arguments)
 			if privateTool {
-				inputMap = map[string]any{"op": inputMap["op"]}
+				if strings.Contains(tc.Name, "__") {
+					inputMap = map[string]any{}
+				} else {
+					inputMap = map[string]any{"op": inputMap["op"]}
+				}
 				preview = stringArg(inputMap, "op")
 			}
 			tcPayload := map[string]any{
@@ -338,6 +346,12 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 			display := outcome.Output
 			if privateTool {
 				display = "Private automation result"
+				if strings.Contains(tc.Name, "__") {
+					display = "Private tool result"
+					if !outcome.OK {
+						display = "Tool request failed"
+					}
+				}
 			}
 			resPayload := map[string]any{
 				"callId":     callID,
@@ -420,7 +434,7 @@ func (r *apiRuntime) stepOpenAI(ctx context.Context, baseURL, apiKey, model stri
 	}
 
 	msgs := make([]map[string]any, 0, len(conv)+1)
-	msgs = append(msgs, map[string]any{"role": "system", "content": apiSystemPrompt})
+	msgs = append(msgs, map[string]any{"role": "system", "content": r.tools.instructions()})
 	for _, entry := range conv {
 		switch entry.Role {
 		case "user":
@@ -458,7 +472,7 @@ func (r *apiRuntime) stepOpenAI(ctx context.Context, baseURL, apiKey, model stri
 		"model":      model,
 		"max_tokens": maxTokens,
 		"messages":   msgs,
-		"tools":      openAIToolDefs(),
+		"tools":      openAIToolDefs(r.tools.specs()),
 		"stream":     true,
 	}
 	if r.spec.ReasoningEffort != "" {
@@ -720,9 +734,9 @@ func (r *apiRuntime) stepAnthropic(ctx context.Context, baseURL, apiKey, model s
 	reqBody := map[string]any{
 		"model":      model,
 		"max_tokens": maxTokens,
-		"system":     apiSystemPrompt,
+		"system":     r.tools.instructions(),
 		"messages":   msgs,
-		"tools":      anthropicToolDefs(),
+		"tools":      anthropicToolDefs(r.tools.specs()),
 		"stream":     true,
 	}
 	rawBody, err := json.Marshal(reqBody)
@@ -976,10 +990,10 @@ func (r *apiRuntime) stepGemini(ctx context.Context, baseURL, apiKey, model stri
 
 	reqBody := map[string]any{
 		"systemInstruction": map[string]any{
-			"parts": []map[string]any{{"text": apiSystemPrompt}},
+			"parts": []map[string]any{{"text": r.tools.instructions()}},
 		},
 		"contents": contents,
-		"tools":    geminiToolDefs(),
+		"tools":    geminiToolDefs(r.tools.specs()),
 		"generationConfig": map[string]any{
 			"maxOutputTokens": maxTokens,
 		},

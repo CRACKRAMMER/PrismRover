@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"sync"
 
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
@@ -48,7 +49,9 @@ func NewRouter() *Router {
 func (r *Router) Register(method string, fn HandlerFunc) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.handlers[method] = fn
+	if platform.Current.Allows(method) {
+		r.handlers[method] = fn
+	}
 }
 
 // Dispatch parses a raw JSON-RPC 2.0 payload and invokes the registered handler.

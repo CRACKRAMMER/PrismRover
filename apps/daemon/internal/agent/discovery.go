@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"maps"
 	"os"
 	"os/exec"
@@ -247,6 +248,9 @@ func (m *Manager) discover(ctx context.Context, owner, versions bool) []AgentInf
 	builtin := BuiltinProviders()
 	result := make([]AgentInfo, 0, len(providers))
 	for id, c := range providers {
+		if _, ok := platform.Current.Profile(id); !ok && !platform.Current.Features.CodingAgents {
+			continue
+		}
 		p, isCustom := custom[id]
 		info := AgentInfo{ID: id, Label: c.DisplayName, Protocol: c.Protocol, Custom: isCustom,
 			ReasoningEfforts: providerEfforts(c),
@@ -255,9 +259,11 @@ func (m *Manager) discover(ctx context.Context, owner, versions bool) []AgentInf
 			SupportsMCP:      c.Protocol == ProtocolACP || c.MCPInjection != ""}
 		if c.Protocol == ProtocolAPI {
 			_, info.Available = m.profiles.defaultProfileForAPI()
-			for _, k := range []string{"PRISM_ROVER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"} {
-				if os.Getenv(k) != "" || c.Env[k] != "" {
-					info.Available = true
+			if platform.Current.Features.CodingAgents {
+				for _, k := range []string{"PRISM_ROVER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"} {
+					if os.Getenv(k) != "" || c.Env[k] != "" {
+						info.Available = true
+					}
 				}
 			}
 		} else {

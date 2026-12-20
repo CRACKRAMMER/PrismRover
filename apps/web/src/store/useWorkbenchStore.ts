@@ -1,3 +1,5 @@
+import {capture} from "@/platform/runtime";
+import { hasGit,product } from "@/platform/workspaces";
 import {terminalTabs,forgetTerminal} from "./terminalTabs";
 import type {Desk} from "@prism-rover/protocol";
 import {busyProject,projectItems,projectList,markProject,type ProjectState} from "./projects";
@@ -693,7 +695,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return;
       }
       const { transport } = get();
-      const repoRes = await transport.call("repo.add", { path: clean });
+      const repoRes = await transport.call("repo.add", { path: clean, kind: product.defaultWorkspace || undefined });
       if(transport !== get().transport)return;
       markProject(get().activeNodeId,repoRes.repository.id);
       await get().refreshAll();
@@ -805,8 +807,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         transport.call("worktree.list", undefined),
         transport.call("thread.list", undefined),
         transport.call("permission.list", { status: "all" }),
-        transport.call("pty.list", undefined),
-        transport.call("port.list", undefined),
+        product.features.terminal ? transport.call("pty.list", undefined) : {sessions:[]},
+        product.features.remoteAccess ? transport.call("port.list", undefined) : {forwards:[]},
       ]);
       if (!current()) return;
       // A desk.changed event can overtake this response. Retry only this
@@ -875,6 +877,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   refreshWorktreeGit: async (worktreeId) => {
+    if(!hasGit(get().worktrees.find(w=>w.id===worktreeId))) return;
     const { transport, diffScope } = get();
     try {
       const stagedFilter = diffScope === "staged" ? true : diffScope === "unstaged" ? false : undefined;
@@ -1137,6 +1140,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   refreshSshTargets: async () => {
+    if(!product.features.remoteAccess)return;
     try {
       const res = await get().transport.call("ssh.listTargets", undefined);
       set({ sshTargets: res.targets ?? [] });
@@ -1170,7 +1174,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { transport, activeThreadId } = get();
     if (!activeThreadId || !text.trim()) return false;
     try {
-      const { accepted } = await transport.call("thread.prompt", { threadId: activeThreadId, text: text.trim(), mode, attachments, grillMe }, agentStartOptions);
+      const { accepted } = await transport.call("thread.prompt", { threadId: activeThreadId, text: text.trim(), mode, attachments, grillMe, context:capture(get().activeWorktreeId??undefined,activeThreadId) }, agentStartOptions);
       return accepted;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
@@ -1548,12 +1552,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
     try {
+      const frozen=first?capture(worktreeId):undefined;
       const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, policy: first?.policy ?? "auto", title:first && promptTitle(first) });
       if (get().transport !== transport) return;
       remember(get().activeNodeId,get().worktrees.find(w=>w.id===worktreeId)?.repoId,provider,model,profileId,reasoningEffort);
       if(first){
         try {
-          const {accepted}=await transport.call("thread.prompt",{threadId:res.thread.id,text:first.text,mode:first.mode,attachments:first.attachments,grillMe:first.grillMe}, agentStartOptions);
+          const {accepted}=await transport.call("thread.prompt",{threadId:res.thread.id,text:first.text,mode:first.mode,attachments:first.attachments,grillMe:first.grillMe,context:frozen && {...frozen,threadId:res.thread.id}}, agentStartOptions);
           if(!accepted) throw new Error(get().locale==="zh"?"未发送，请重试":"Message not sent. Try again.");
         } catch(err) {
           if(get().transport!==transport)return;

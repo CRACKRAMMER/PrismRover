@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,12 +42,13 @@ type EventPublisher interface {
 // Manager orchestrates repositories, worktrees, review operations, hidden
 // checkpoints and worktree filesystem access.
 type Manager struct {
-	operations atomic.Int64
-	store      *store.Store
-	cfg        *config.Config
-	bus        EventPublisher
-	gitBin     string
-	logf       func(format string, args ...any)
+	registration sync.Mutex
+	operations   atomic.Int64
+	store        *store.Store
+	cfg          *config.Config
+	bus          EventPublisher
+	gitBin       string
+	logf         func(format string, args ...any)
 
 	setupTimeout time.Duration
 
@@ -154,6 +156,14 @@ func nowUTC() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 // prover.yaml, persists the repository, creates the main worktree entry, and
 // imports any pre-existing linked worktrees.
 func (m *Manager) AddRepository(ctx context.Context, path, name string) (protocol.Repository, error) {
+	return m.OpenWorkspace(ctx, path, name, "")
+}
+
+// OpenWorkspace preserves the selected directory boundary. Never discover a
+// parent repository or execute its hooks when the user selects a data folder.
+func (m *Manager) OpenWorkspace(ctx context.Context, path, name, kind string) (protocol.Repository, error) {
+	m.registration.Lock()
+	defer m.registration.Unlock()
 	if strings.TrimSpace(path) == "" {
 		return protocol.Repository{}, errInvalidParams("path is required")
 	}
@@ -163,6 +173,30 @@ func (m *Manager) AddRepository(ctx context.Context, path, name string) (protoco
 	}
 	if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
 		return protocol.Repository{}, errNotFound("directory does not exist: %s", abs)
+	}
+	abs, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return protocol.Repository{}, err
+	}
+	if !platform.Current.Features.Git {
+		kind = platform.Current.DefaultWorkspace
+		if kind == "" {
+			kind = "folder"
+		}
+	}
+	_, dotErr := os.Lstat(filepath.Join(abs, ".git"))
+	if kind == "" {
+		if os.IsNotExist(dotErr) || !m.GitAvailable(ctx) {
+			kind = "folder"
+		} else {
+			kind = "git"
+		}
+	}
+	if kind != "git" {
+		return m.openFolder(ctx, abs, name, kind)
+	}
+	if dotErr != nil {
+		return protocol.Repository{}, errInvalidParams("select the repository root")
 	}
 	topOut, err := m.runGit(ctx, abs, runOpts{}, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -199,6 +233,10 @@ func (m *Manager) AddRepository(ctx context.Context, path, name string) (protoco
 			break
 		}
 	}
+	if repo.Kind != "" && repo.Kind != "git" {
+		return protocol.Repository{}, errConflict("directory already open as a folder")
+	}
+	repo.Kind = "git"
 	repo.Path = top
 	if name = strings.TrimSpace(name); name != "" {
 		repo.Name = name
@@ -232,6 +270,9 @@ func (m *Manager) GetRepository(ctx context.Context, repoID string) (protocol.Re
 	if err != nil {
 		return repo, err
 	}
+	if repo.Kind != "git" {
+		return repo, nil
+	}
 	if pc, err := config.LoadProjectConfig(repo.Path); err == nil {
 		repo.Config = pc
 	}
@@ -245,6 +286,9 @@ func (m *Manager) ListRepositories(ctx context.Context) ([]protocol.Repository, 
 		return nil, err
 	}
 	for i := range repos {
+		if repos[i].Kind != "git" {
+			continue
+		}
 		if pc, err := config.LoadProjectConfig(repos[i].Path); err == nil {
 			repos[i].Config = pc
 		}
@@ -463,6 +507,9 @@ func (m *Manager) CreateWorktree(ctx context.Context, p protocol.WorktreeCreateP
 	repo, err := m.GetRepository(ctx, p.RepoID)
 	if err != nil {
 		return res, err
+	}
+	if repo.Kind != "git" {
+		return res, errPermission("workspace has no Git capability")
 	}
 	if _, err := m.runGit(ctx, repo.Path, runOpts{}, "check-ref-format", "--branch", branch); err != nil {
 		return res, errInvalidParams("invalid branch name %q", branch)
@@ -799,6 +846,9 @@ func (m *Manager) ListWorktrees(ctx context.Context, repoID string) ([]protocol.
 func (m *Manager) refreshStats(ctx context.Context, wt *protocol.Worktree, repo protocol.Repository) {
 	if fi, err := os.Stat(wt.Path); err != nil || !fi.IsDir() {
 		wt.Status = "error"
+		return
+	}
+	if !wt.GitEnabled() {
 		return
 	}
 	if b := m.currentBranch(ctx, wt.Path); b != "" {

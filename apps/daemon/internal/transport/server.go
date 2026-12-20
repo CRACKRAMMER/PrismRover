@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"net"
 	"net/http"
 	"os"
@@ -247,11 +248,33 @@ func NewServer(sc ServerConfig) *Server {
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/api/info", s.handleAPIInfo)
 	s.mux.HandleFunc("/ws", s.handleWS)
-	if s.sshMgr != nil {
+	if s.sshMgr != nil && platform.Current.Features.RemoteAccess {
 		s.mux.Handle(ssh.ProxyPathPrefix, s.sshMgr.ProxyHandler())
 		s.mux.Handle(ssh.PreviewPathPrefix, s.sshMgr.PreviewHandler())
 	}
-	if s.agentMgr != nil {
+	if s.agentMgr != nil && len(platform.Current.Tools) > 0 {
+		s.RegisterMethod("extension.access", func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			if !c.Local() || !c.canControl() || c.PairedID() != "" {
+				return nil, protocol.NewRPCError(protocol.ErrCodePermissionDenied, "local owner required")
+			}
+			var p agent.AccessChange
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.agentMgr.ExtensionAccess(ctx, p)
+		})
+		s.RegisterMethod("extension.call", func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			if !c.Local() || !c.canControl() || c.PairedID() != "" {
+				return nil, protocol.NewRPCError(protocol.ErrCodeInvalidParams, "local owner required")
+			}
+			var p agent.ExtensionCall
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.agentMgr.ExtensionCall(ctx, p)
+		})
+	}
+	if s.agentMgr != nil && platform.Current.Features.CodingAgents {
 		s.mux.Handle("/internal/agent/hook", s.agentMgr.HookHandler())
 	}
 	s.mux.HandleFunc("/", s.handleRoot)
@@ -1150,7 +1173,7 @@ func (s *Server) registerMilestone2Methods() {
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			repo, err := s.gitMgr.AddRepository(ctx, p.Path, p.Name)
+			repo, err := s.gitMgr.OpenWorkspace(ctx, p.Path, p.Name, p.Kind)
 			if err != nil {
 				return nil, err
 			}
@@ -1553,7 +1576,7 @@ func (s *Server) registerMilestone2Methods() {
 		})
 		s.router.Register(protocol.MethodAgentListProviders, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
 			local := c.Local()
-			return map[string]any{"providers": s.agentMgr.Discover(ctx, local), "canManage": local}, nil
+			return map[string]any{"providers": s.agentMgr.Discover(ctx, local), "canManage": local && platform.Current.Features.CodingAgents}, nil
 		})
 		// Only the owner connection can register executables. Paired clients receive summaries only.
 		s.router.Register(protocol.MethodAgentSaveProvider, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {

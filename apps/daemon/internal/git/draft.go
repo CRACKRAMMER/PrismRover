@@ -18,7 +18,7 @@ const maxSubjectLen = 72
 // (`type(scope): summary`) plus a structured body.
 func (m *Manager) DraftCommit(ctx context.Context, p protocol.GitDraftCommitParams) (protocol.GitDraftCommitResult, error) {
 	var res protocol.GitDraftCommitResult
-	wt, err := m.GetWorktree(ctx, p.WorktreeID)
+	wt, err := m.gitWorktree(ctx, p.WorktreeID)
 	if err != nil {
 		return res, err
 	}

@@ -84,6 +84,8 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
+      "@prism-rover/extension-api": fileURLToPath(new URL("../../packages/extension-api/index.ts", import.meta.url)),
+      "@prism-rover/extension-host": fileURLToPath(new URL("../../packages/extension-host/index.ts", import.meta.url)),
       "@prism-rover/protocol": fileURLToPath(
         new URL("../../packages/protocol/schema.ts", import.meta.url),
       ),

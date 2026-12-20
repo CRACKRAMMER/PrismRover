@@ -116,8 +116,7 @@ func sandboxToolSpecs() []apiToolSpec {
 	}
 }
 
-func openAIToolDefs() []map[string]any {
-	specs := sandboxToolSpecs()
+func openAIToolDefs(specs []apiToolSpec) []map[string]any {
 	out := make([]map[string]any, 0, len(specs))
 	for _, s := range specs {
 		out = append(out, map[string]any{
@@ -132,8 +131,7 @@ func openAIToolDefs() []map[string]any {
 	return out
 }
 
-func anthropicToolDefs() []map[string]any {
-	specs := sandboxToolSpecs()
+func anthropicToolDefs(specs []apiToolSpec) []map[string]any {
 	out := make([]map[string]any, 0, len(specs))
 	for _, s := range specs {
 		out = append(out, map[string]any{
@@ -145,8 +143,7 @@ func anthropicToolDefs() []map[string]any {
 	return out
 }
 
-func geminiToolDefs() []map[string]any {
-	specs := sandboxToolSpecs()
+func geminiToolDefs(specs []apiToolSpec) []map[string]any {
 	decls := make([]map[string]any, 0, len(specs))
 	for _, s := range specs {
 		decls = append(decls, map[string]any{
@@ -247,6 +244,9 @@ func (st *sandboxTools) Execute(ctx context.Context, call apiToolCall) apiToolOu
 	}
 
 	var out apiToolOutcome
+	if !st.available(call.Name) {
+		return apiToolOutcome{Output: "tool not available for this profile"}
+	}
 	switch call.Name {
 	case "browser_use", "computer_use":
 		out = runAutomationTool(ctx, st.host, call.Name, args)
@@ -261,7 +261,7 @@ func (st *sandboxTools) Execute(ctx context.Context, call apiToolCall) apiToolOu
 	case toolRunShell:
 		out = st.execRunShell(ctx, args)
 	default:
-		out = apiToolOutcome{OK: false, Output: fmt.Sprintf("unknown tool %q (allowed: read_file, edit_file, list_dir, grep_search, run_shell)", call.Name)}
+		out = st.extension(ctx, call.Name, args)
 	}
 	out.Duration = time.Since(start)
 	return out

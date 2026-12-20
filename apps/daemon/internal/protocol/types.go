@@ -257,6 +257,7 @@ type ProverProjectConfig struct {
 }
 
 type Repository struct {
+	Kind          string               `json:"kind,omitempty"`
 	ID            string               `json:"id"`
 	Name          string               `json:"name"`
 	Path          string               `json:"path"`
@@ -267,6 +268,7 @@ type Repository struct {
 }
 
 type RepoAddParams struct {
+	Kind string `json:"kind,omitempty"`
 	Path string `json:"path"`
 	Name string `json:"name,omitempty"`
 }
@@ -295,21 +297,23 @@ type SharedDirectoryLink struct {
 }
 
 type Worktree struct {
-	ID          string                `json:"id"`
-	RepoID      string                `json:"repoId"`
-	Name        string                `json:"name"`
-	Branch      string                `json:"branch"`
-	BaseBranch  string                `json:"baseBranch"`
-	Path        string                `json:"path"`
-	TargetID    string                `json:"targetId"`
-	IsMain      bool                  `json:"isMain"`
-	SharedLinks []SharedDirectoryLink `json:"sharedLinks,omitempty"`
-	Status      string                `json:"status"` // ready | creating | removing | error
-	Ahead       int                   `json:"ahead"`
-	Behind      int                   `json:"behind"`
-	Additions   int                   `json:"additions"`
-	Deletions   int                   `json:"deletions"`
-	CreatedAt   string                `json:"createdAt"`
+	Capabilities []string              `json:"capabilities,omitempty"`
+	Kind         string                `json:"kind,omitempty"`
+	ID           string                `json:"id"`
+	RepoID       string                `json:"repoId"`
+	Name         string                `json:"name"`
+	Branch       string                `json:"branch"`
+	BaseBranch   string                `json:"baseBranch"`
+	Path         string                `json:"path"`
+	TargetID     string                `json:"targetId"`
+	IsMain       bool                  `json:"isMain"`
+	SharedLinks  []SharedDirectoryLink `json:"sharedLinks,omitempty"`
+	Status       string                `json:"status"` // ready | creating | removing | error
+	Ahead        int                   `json:"ahead"`
+	Behind       int                   `json:"behind"`
+	Additions    int                   `json:"additions"`
+	Deletions    int                   `json:"deletions"`
+	CreatedAt    string                `json:"createdAt"`
 }
 
 type WorktreeListParams struct {
@@ -485,6 +489,7 @@ type ThreadEvent struct {
 }
 
 type PermissionRequest struct {
+	Single      bool   `json:"single,omitempty"`
 	ID          string `json:"id"`
 	ThreadID    string `json:"threadId"`
 	WorktreeID  string `json:"worktreeId"`
@@ -531,3 +536,6 @@ type PermissionListParams struct {
 type PermissionListResult struct {
 	Permissions []PermissionRequest `json:"permissions"`
 }
+
+// GitEnabled treats pre-platform records as Git roots.
+func (w Worktree) GitEnabled() bool { return w.Kind == "" || w.Kind == "git" || w.Kind == "worktree" }

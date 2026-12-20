@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"net"
 	"net/http"
 	"net/url"
@@ -176,6 +177,13 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		cfg.Coord.EnableTLS = true
 	}
 
+	if !platform.Current.Features.RemoteAccess {
+		cfg.ListenAddr = "127.0.0.1:0"
+		cfg.Coord.BindMode = "local"
+		cfg.Coord.DirectOnly = true
+		cfg.Tailscale.Enabled = false
+		cfg.Coord.URL = ""
+	}
 	if opts.DesktopManaged {
 		cfg.ListenAddr = "127.0.0.1:0"
 		cfg.Coord.BindMode = "local"
@@ -397,9 +405,9 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		Mode:      "local",
 		StartedAt: startedAt,
 	})
-	srv.SetP2PInfo(true, p2pIdentity.Fingerprint(), advertisedEps)
+	srv.SetP2PInfo(platform.Current.Features.RemoteAccess, p2pIdentity.Fingerprint(), advertisedEps)
 	app.server = srv
-	if opts.DesktopManaged && !opts.AuthDisabled {
+	if platform.Current.Features.Automation && opts.DesktopManaged && !opts.AuthDisabled {
 		app.core.Register(srv)
 	}
 	app.p2pIdentity = p2pIdentity
@@ -778,10 +786,13 @@ func (r *gitWorktreeResolver) ResolveWorktree(ctx context.Context, worktreeID st
 		info.RepoPath = repo.Path
 		info.ProjectConfig = repo.Config
 	}
-	if info.ProjectConfig == nil && wt.Path != "" {
+	if wt.GitEnabled() && info.ProjectConfig == nil && wt.Path != "" {
 		if pc, err := config.LoadProjectConfig(wt.Path); err == nil && pc != nil {
 			info.ProjectConfig = pc
 		}
+	}
+	if !wt.GitEnabled() {
+		return info, nil
 	}
 	if st, err := r.gitMgr.Status(ctx, worktreeID); err == nil {
 		var adds, dels int

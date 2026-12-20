@@ -11,6 +11,7 @@ export type Edits =
       data: import("@crackrammer/prism-design-spreadsheet").SpreadsheetDraft;
     };
 export type Draft = {
+  extension?: Record<string,unknown>;
   edits?: Edits;
   content: string;
   original: string;

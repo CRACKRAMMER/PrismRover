@@ -17,6 +17,8 @@
     "useDefineForClassFields": true,
     "types": ["vite/client"],
     "paths": {
+      "@prism-rover/extension-api": ["../../packages/extension-api/index.ts"],
+      "@prism-rover/extension-host": ["../../packages/extension-host/index.ts"],
       "@prism-rover/protocol": ["../../packages/protocol/schema.ts"],
       "@/*": ["./src/*"]
     }

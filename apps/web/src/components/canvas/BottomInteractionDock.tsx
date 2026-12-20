@@ -82,7 +82,7 @@ function ApprovalSheet({
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!current || busy || denying || !handlesShortcut(e)) return;
     const key = e.key.toLowerCase();
-    if (!["y", "a", "n"].includes(key)) return;
+    if ((current.single&&key==="a")||!["y", "a", "n"].includes(key)) return;
     e.preventDefault();
     if (key === "n") setDenying(true);
     else void act(key === "y" ? "allow_once" : "allow_always");
@@ -242,11 +242,12 @@ function ApprovalSheet({
               </Action>
               <Action
                 type="button"
-                disabled={busy}
+                hidden={current.single}
+                disabled={busy||current.single}
                 onClick={() => void act("allow_always")}
                 className="prism-focus inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
-                <span>{t("timeline.allowAlways")}</span>
+                <span>{current.toolName?.includes(".")?(zh?"本会话允许":"Allow in this chat"):t("timeline.allowAlways")}</span>
                 <kbd className="font-mono-num hidden rounded border border-[var(--border-subtle)] px-1 text-[10px] text-[var(--text-muted)] sm:inline">
                   A
                 </kbd>

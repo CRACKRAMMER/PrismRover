@@ -133,6 +133,9 @@ func (m *Manager) CreateCheckpoint(ctx context.Context, threadID, worktreeID str
 		return cp, errInvalidParams("turn must be >= 0")
 	}
 	wt, err := m.GetWorktree(ctx, worktreeID)
+	if err == nil && !wt.GitEnabled() {
+		return cp, nil
+	}
 	if err != nil {
 		return cp, err
 	}
@@ -268,7 +271,7 @@ func (m *Manager) DiffCheckpoint(ctx context.Context, checkpointID string) (prot
 	if err != nil {
 		return res, err
 	}
-	wt, err := m.GetWorktree(ctx, cp.WorktreeID)
+	wt, err := m.gitWorktree(ctx, cp.WorktreeID)
 	if err != nil {
 		return res, err
 	}
@@ -325,7 +328,7 @@ func (m *Manager) PreviewRollback(ctx context.Context, id string) (RollbackPrevi
 	if err != nil {
 		return RollbackPreview{}, err
 	}
-	wt, err := m.GetWorktree(ctx, cp.WorktreeID)
+	wt, err := m.gitWorktree(ctx, cp.WorktreeID)
 	if err != nil {
 		return RollbackPreview{}, err
 	}
@@ -352,7 +355,7 @@ func (m *Manager) RollbackCheckpoint(ctx context.Context, p protocol.CheckpointR
 	if p.ThreadID != "" && p.ThreadID != cp.ThreadID {
 		return res, errInvalidParams("checkpoint %s does not belong to thread %s", cp.ID, p.ThreadID)
 	}
-	wt, err := m.GetWorktree(ctx, cp.WorktreeID)
+	wt, err := m.gitWorktree(ctx, cp.WorktreeID)
 	if err != nil {
 		return res, err
 	}

@@ -1,5 +1,7 @@
 package protocol
 
+import "github.com/prism-rover/prover/apps/daemon/internal/platform"
+
 // ============================================================================
 // Milestone 2: SSH & Port Forwarding RPC Params / Results
 // ============================================================================
@@ -442,6 +444,7 @@ type ThreadGetResult struct {
 }
 
 type ThreadPromptParams struct {
+	Context     *platform.Snapshot  `json:"context,omitempty"`
 	ScheduleID  string              `json:"-"`
 	ScheduleAt  int64               `json:"-"`
 	Claim       string              `json:"-"`

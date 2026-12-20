@@ -1,3 +1,5 @@
+import {Outlet} from "@/platform/Outlet";
+import { features,hasGit } from "@/platform/workspaces";
 import {SessionRow} from "../modals/SessionSettings";
 import { createPortal } from "react-dom";
 import { useAnchoredMenu } from "../ui/useAnchoredMenu";
@@ -134,7 +136,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         </div>
       </div>
 
-      <div className="wb-host">
+      {features.remoteAccess && <div className="wb-host">
         <div
           className="relative min-w-0 flex-1"
           ref={hostMenu}
@@ -231,7 +233,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
             </div>
           )}
         </div>
-      </div>
+      </div>}
       {!viewOnly && !repos.length && (
         <div className="side-primary">
           <Action
@@ -253,11 +255,12 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           </Action>
         </div>
       )}
+      <Outlet at="activity"/><Outlet at="sidebar"/>
       <div className="side-projects">
         {locale === "zh" ? "项目" : "Projects"}
         {!viewOnly && repos.length > 0 && (
           <>
-            <Action
+            {features.worktree && worktrees.some(hasGit) && <Action
               title={t("sidebar.newWorktree")}
               onClick={() => {
                 setModal("newWorktreeOpen", true);
@@ -265,7 +268,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
               }}
             >
               <GitBranch size={16} />
-            </Action>
+            </Action>}
             {supportsLocal && (
               <Action
                 title={t("sidebar.openRepo")}
@@ -438,7 +441,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           </Action>
 
           {/* Desktop Remote Control Quick Toggle */}
-          {supportsLocal && (
+          {features.remoteAccess && supportsLocal && (
             <Action
               type="button"
               disabled={viewOnly || remoteControlBusy}
@@ -562,7 +565,7 @@ function ProjectMenu({
                     {zh ? "复制工作区路径" : "Copy workspace path"}
                   </Action>
                 )}
-                {!viewOnly && target && (
+                {!viewOnly && target && features.worktree && hasGit(target) && (
                   <Action
                     className="model-row"
                     onClick={() => {

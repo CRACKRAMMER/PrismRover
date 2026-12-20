@@ -138,14 +138,16 @@ func isAskGated(policy string, ask PermissionAsk) bool {
 
 // PermissionAsk describes an action an agent wants to perform.
 type PermissionAsk struct {
-	ActionKind  string
-	Title       string
-	Description string
-	Command     string
-	FilePath    string
-	DiffPreview string
-	ToolName    string
-	Source      string
+	Force, Single bool
+	grantScope    string
+	ActionKind    string
+	Title         string
+	Description   string
+	Command       string
+	FilePath      string
+	DiffPreview   string
+	ToolName      string
+	Source        string
 }
 
 func (a *PermissionAsk) normalize() {
@@ -193,6 +195,9 @@ var subcommandRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
 // RuleKey derives the allow_always rule key ("same kind" scope) for an ask:
 // actionKind + tool name, or actionKind + command prefix (binary + subcommand).
 func RuleKey(a PermissionAsk) string {
+	if a.grantScope != "" {
+		return a.grantScope
+	}
 	kind := normalizeActionKind(a.ActionKind)
 	if a.ToolName != "" {
 		return kind + "|tool:" + strings.ToLower(a.ToolName)
@@ -223,10 +228,11 @@ func classifyCommand(cmd string) string {
 }
 
 type pendingPermission struct {
-	perm    protocol.PermissionRequest
-	ts      *threadState
-	ruleKey string
-	ch      chan resolution
+	force, single bool
+	perm          protocol.PermissionRequest
+	ts            *threadState
+	ruleKey       string
+	ch            chan resolution
 }
 
 type resolution struct {
@@ -259,14 +265,14 @@ func (m *Manager) authorize(ctx context.Context, ts *threadState, ask Permission
 	th := ts.thread
 	ts.mu.Unlock()
 
-	if !isAskGated(policy, ask) {
+	if !ask.Force && !isAskGated(policy, ask) {
 		return Verdict{Decision: DecisionAllowOnce, Reason: "auto-approved by " + policy + " policy", Automatic: true}, nil
 	}
-	if cached {
+	if cached && !ask.Single {
 		return Verdict{Decision: DecisionAllowAlways, Reason: "matched allow_always rule " + key, Automatic: true}, nil
 	}
 
-	perm := protocol.PermissionRequest{
+	perm := protocol.PermissionRequest{Single: ask.Single,
 		ID:          newID("perm"),
 		ThreadID:    th.ID,
 		WorktreeID:  th.WorktreeID,
@@ -282,7 +288,7 @@ func (m *Manager) authorize(ctx context.Context, ts *threadState, ask Permission
 		Status:      "pending",
 		CreatedAt:   nowUTC(),
 	}
-	pp := &pendingPermission{perm: perm, ts: ts, ruleKey: key, ch: make(chan resolution, 1)}
+	pp := &pendingPermission{force: ask.Force, single: ask.Single, perm: perm, ts: ts, ruleKey: key, ch: make(chan resolution, 1)}
 
 	m.mu.Lock()
 	if m.closed {
@@ -399,6 +405,9 @@ func (m *Manager) resolve(permissionID, decision, reason string) (protocol.Permi
 
 // finish completes a permission already removed from the live pending table.
 func (m *Manager) finish(pp *pendingPermission, decision, reason string) protocol.PermissionRequest {
+	if pp.single && decision == DecisionAllowAlways {
+		decision = DecisionAllowOnce
+	}
 	perm := pp.perm
 	perm.Status = "resolved"
 	perm.Decision = decision
@@ -484,7 +493,7 @@ func (m *Manager) autoResolveForPolicy(ts *threadState, policy string) {
 	var ids []string
 	for id, pp := range m.pending {
 		ask := PermissionAsk{ActionKind: pp.perm.ActionKind, Command: pp.perm.Command}
-		if pp.ts == ts && !isAskGated(policy, ask) {
+		if pp.ts == ts && !pp.force && !isAskGated(policy, ask) {
 			ids = append(ids, id)
 		}
 	}

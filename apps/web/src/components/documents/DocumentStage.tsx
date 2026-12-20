@@ -1,3 +1,5 @@
+import {discardExtension} from "@/platform/runtime";
+import {ExtensionDocument} from "@/platform/Outlet";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -283,7 +285,7 @@ export function DocumentStage({
             {tab.kind === "plan" ? (
               <PlanDocument threadId={tab.threadId!} turn={tab.turn!} />
             ) : (
-              <FileDocument tab={tab} />
+              <ExtensionDocument tab={tab}><FileDocument tab={tab} /></ExtensionDocument>
             )}
           </div>
         ) : null,
@@ -301,7 +303,12 @@ export function DocumentStage({
               {t("取消", "Cancel")}
             </Action>
             <Action
-              onClick={() => {
+              onClick={async () => {
+                const draft=fileDrafts.get(closing.id)?.extension
+                if(draft){
+                  try{await discardExtension(closing.path,draft)}
+                  catch(e){useStore.getState().showToast(String(e),"error");return}
+                }
                 fileDrafts.delete(closing.id);
                 close(closing.id);
                 confirm(undefined);
