@@ -2,8 +2,8 @@ package pty
 
 import "sync"
 
-// DefaultRingBufferBytes is the default 2 MiB ring buffer per PTY session.
-const DefaultRingBufferBytes = 2 * 1024 * 1024
+// DefaultRingBufferBytes is the default 8 MiB ring buffer per PTY session.
+const DefaultRingBufferBytes = 8 * 1024 * 1024
 
 // RingBuffer is a thread-safe fixed-capacity circular byte buffer that tracks
 // a monotonic byte sequence offset so reconnecting clients can replay history
@@ -23,7 +23,7 @@ func NewRingBuffer(capacity int) *RingBuffer {
 		capacity = DefaultRingBufferBytes
 	}
 	return &RingBuffer{
-		buf: make([]byte, capacity),
+		buf: make([]byte, min(capacity, 4096)),
 		cap: capacity,
 	}
 }
@@ -41,6 +41,12 @@ func (r *RingBuffer) Write(p []byte) uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Grow lazily until the first wrap, while the data is contiguous.
+	if needed := min(r.cap, r.size+len(p)); needed > len(r.buf) {
+		next := make([]byte, min(r.cap, max(needed, len(r.buf)*2)))
+		copy(next, r.buf)
+		r.buf = next
+	}
 	r.totalWritten += uint64(len(p))
 
 	// If incoming slice is larger than the entire buffer, keep only the tail.
@@ -82,6 +88,12 @@ func (r *RingBuffer) Snapshot() (data []byte, seq uint64, dropped uint64) {
 // If sinceSeq is older than the retained window (or 0), it returns the full retained snapshot
 // along with the number of bytes dropped relative to sinceSeq.
 func (r *RingBuffer) ReadSince(sinceSeq uint64) (data []byte, seq uint64, dropped uint64) {
+	return r.readSince(sinceSeq, r.cap)
+}
+
+// readSince returns at most limit bytes and the sequence at the end of those
+// bytes. A live subscriber can catch up without allocating the entire ring.
+func (r *RingBuffer) readSince(sinceSeq uint64, limit int) (data []byte, seq uint64, dropped uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -91,14 +103,15 @@ func (r *RingBuffer) ReadSince(sinceSeq uint64) (data []byte, seq uint64, droppe
 	}
 
 	windowStart := r.totalWritten - uint64(r.size)
-	if sinceSeq <= windowStart {
-		full, _, _ := r.snapshotLocked()
-		return full, seq, windowStart - sinceSeq
+	if sinceSeq < windowStart {
+		dropped = windowStart - sinceSeq
+		sinceSeq = windowStart
 	}
 
-	deltaLen := int(seq - sinceSeq)
+	available := int(seq - sinceSeq)
+	deltaLen := min(available, limit)
 	out := make([]byte, deltaLen)
-	startIdx := (r.writePos - deltaLen + r.cap) % r.cap
+	startIdx := (r.writePos - available + r.cap) % r.cap
 	if startIdx+deltaLen <= r.cap {
 		copy(out, r.buf[startIdx:startIdx+deltaLen])
 	} else {
@@ -106,7 +119,7 @@ func (r *RingBuffer) ReadSince(sinceSeq uint64) (data []byte, seq uint64, droppe
 		copy(out, r.buf[startIdx:])
 		copy(out[first:], r.buf[:deltaLen-first])
 	}
-	return out, seq, 0
+	return out, sinceSeq + uint64(deltaLen), dropped
 }
 
 // Len returns the number of currently retained bytes.

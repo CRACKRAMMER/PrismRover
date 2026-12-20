@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/prism-rover/prover/apps/daemon/internal/agy"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
@@ -42,6 +43,7 @@ type CoordConfig struct {
 
 // Config is the global PrismRover configuration persisted at ~/.config/prism-rover/config.yaml.
 type Config struct {
+	Agy            agy.Config      `yaml:"agy"`
 	NodeID         string          `yaml:"nodeId"`
 	NodeName       string          `yaml:"nodeName"`
 	ListenAddr     string          `yaml:"listenAddr"`
@@ -104,6 +106,7 @@ func Default() (*Config, error) {
 		return nil, err
 	}
 	return &Config{
+		Agy:            agy.Defaults(),
 		NodeID:         "node_" + nodeID,
 		NodeName:       hostname,
 		ListenAddr:     fmt.Sprintf("%s:%d", DefaultListenHost, DefaultListenPort),

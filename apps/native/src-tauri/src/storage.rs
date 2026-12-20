@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +30,6 @@ struct CertMetadata {
 /// fingerprints, and auth secrets in 0600 OS-scoped app data storage (never browser IndexedDB).
 pub struct NativeVault {
     dir: PathBuf,
-    lock: Mutex<()>,
 }
 
 impl NativeVault {
@@ -40,23 +38,38 @@ impl NativeVault {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("protect vault dir: {e}"))?;
         }
-        let vault = Self {
-            dir,
-            lock: Mutex::new(()),
-        };
-        // Ensure Ed25519 + ECDSA P-256 identity exists immediately on startup.
-        let _ = vault.load_or_create_signing_key()?;
-        let _ = vault.ensure_dtls_cert()?;
-        Ok(vault)
+        // Load keys on first use. A damaged identity must neither disable local
+        // development nor be silently replaced with an unpaired identity.
+        Ok(Self { dir })
     }
 
-    pub fn default_dir() -> PathBuf {
-        if let Some(proj) = directories::ProjectDirs::from("com", "crackrammer", "PrismRover") {
-            return proj.data_local_dir().to_path_buf();
-        }
-        std::env::temp_dir().join("prism-rover-native")
+    // Each operating-system handle holds the lock until dropped. This covers
+    // concurrent launches as well as calls within a single application.
+    fn lock(&self) -> Result<fs::File, String> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(".vault.lock"))
+            .map_err(|e| format!("open vault lock: {e}"))?;
+        // std::fs::File::lock returns Unsupported on Android. Keep the
+        // same exclusive, descriptor-scoped lock there via the native syscall.
+        #[cfg(target_os = "android")]
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(|e| format!("lock vault: {e}"))?;
+        #[cfg(not(target_os = "android"))]
+        lock.lock().map_err(|e| format!("lock vault: {e}"))?;
+        Ok(lock)
+    }
+
+    #[cfg(desktop)]
+    pub fn default_dir() -> Option<PathBuf> {
+        directories::ProjectDirs::from("com", "crackrammer", "PrismRover")
+            .map(|proj| proj.data_local_dir().to_path_buf())
     }
 
     fn ed25519_path(&self) -> PathBuf {
@@ -79,27 +92,25 @@ impl NativeVault {
     }
 
     fn write_secure_file(path: &Path, content: &[u8]) -> Result<(), String> {
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-        Ok(())
+        crate::atomic_file::replace(path, content)
+            .map_err(|e| format!("save {}: {e}", path.display()))
     }
 
     pub fn load_or_create_signing_key(&self) -> Result<SigningKey, String> {
-        let _g = self.lock.lock().unwrap();
-        if let Ok(raw) = fs::read_to_string(self.ed25519_path()) {
-            if let Ok(bytes) = URL_SAFE_NO_PAD.decode(raw.trim()) {
-                if bytes.len() == 32 {
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&bytes);
-                    return Ok(SigningKey::from_bytes(&arr));
-                }
+        let _g = self.lock()?;
+        match fs::read_to_string(self.ed25519_path()) {
+            Ok(raw) => {
+                let bytes: [u8; 32] = URL_SAFE_NO_PAD
+                    .decode(raw.trim())
+                    .ok()
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or(
+                        "Invalid device identity. Restore the original device key from backup.",
+                    )?;
+                return Ok(SigningKey::from_bytes(&bytes));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("read device identity: {e}")),
         }
         let key = SigningKey::generate(&mut OsRng);
         let encoded = URL_SAFE_NO_PAD.encode(key.to_bytes());
@@ -107,25 +118,39 @@ impl NativeVault {
         Ok(key)
     }
 
-    fn ensure_dtls_cert(&self) -> Result<CertMetadata, String> {
-        let _g = self.lock.lock().unwrap();
-        if let Ok(raw) = fs::read_to_string(self.dtls_meta_path()) {
-            if let Ok(meta) = serde_json::from_str::<CertMetadata>(&raw) {
-                if self.dtls_cert_path().exists()
-                    && self.dtls_key_path().exists()
-                    && Utc::now() < meta.expires_at
+    fn ensure_dtls_cert_locked(&self) -> Result<CertMetadata, String> {
+        let incomplete =
+            "Incomplete device certificate. Restore the backup or rotate the certificate.";
+        match fs::read_to_string(self.dtls_meta_path()) {
+            Ok(raw) => {
+                let meta: CertMetadata = serde_json::from_str(&raw).map_err(|_| incomplete)?;
+                if normalize_fingerprint(&meta.dtls_fingerprint).is_empty()
+                    || !self.dtls_cert_path().is_file()
+                    || !self.dtls_key_path().is_file()
                 {
+                    return Err(incomplete.into());
+                }
+                if Utc::now() < meta.expires_at {
                     return Ok(meta);
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.dtls_key_path().exists() || self.dtls_cert_path().exists() {
+                    return Err(incomplete.into());
+                }
+            }
+            Err(e) => return Err(format!("read device certificate: {e}")),
         }
         self.rotate_cert_locked()
     }
 
     pub fn rotate_dtls_cert(&self) -> Result<DeviceIdentitySummary, String> {
+        // Check the stable identity first so a failed recovery never also
+        // changes the fingerprint registered by existing paired devices.
+        self.load_or_create_signing_key()?;
         {
-            let _g = self.lock.lock().unwrap();
-            let _ = self.rotate_cert_locked()?;
+            let _g = self.lock()?;
+            self.rotate_cert_locked()?;
         }
         self.identity_summary()
     }
@@ -160,7 +185,8 @@ impl NativeVault {
 
     pub fn identity_summary(&self) -> Result<DeviceIdentitySummary, String> {
         let key = self.load_or_create_signing_key()?;
-        let meta = self.ensure_dtls_cert()?;
+        let _g = self.lock()?;
+        let meta = self.ensure_dtls_cert_locked()?;
         let pub_b64 = URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes());
         let needs_rotation = Utc::now() + Duration::days(30) > meta.expires_at;
         Ok(DeviceIdentitySummary {
@@ -196,20 +222,20 @@ impl NativeVault {
     }
 
     pub fn secret_get(&self, key: &str) -> Result<Option<String>, String> {
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock()?;
         let map = self.read_map(&self.secrets_path())?;
         Ok(map.get(key).cloned())
     }
 
     pub fn secret_set(&self, key: &str, value: &str) -> Result<(), String> {
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock()?;
         let mut map = self.read_map(&self.secrets_path())?;
         map.insert(key.to_string(), value.to_string());
         self.write_map(&self.secrets_path(), &map)
     }
 
     pub fn secret_delete(&self, key: &str) -> Result<(), String> {
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock()?;
         let mut map = self.read_map(&self.secrets_path())?;
         map.remove(key);
         self.write_map(&self.secrets_path(), &map)
@@ -218,9 +244,9 @@ impl NativeVault {
     pub fn pin_host(&self, host_id: &str, fingerprint: &str) -> Result<String, String> {
         let norm = normalize_fingerprint(fingerprint);
         if norm.is_empty() {
-            return Err("fingerprint cannot be empty".to_string());
+            return Err("invalid SHA-256 certificate fingerprint".to_string());
         }
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock()?;
         let mut map = self.read_map(&self.pins_path())?;
         map.insert(host_id.to_string(), norm.clone());
         self.write_map(&self.pins_path(), &map)?;
@@ -228,13 +254,15 @@ impl NativeVault {
     }
 
     pub fn list_pinned_hosts(&self) -> Result<HashMap<String, String>, String> {
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock()?;
         self.read_map(&self.pins_path())
     }
 
     fn read_map(&self, path: &Path) -> Result<HashMap<String, String>, String> {
         match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display())),
+            Ok(raw) => {
+                serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
             Err(e) => Err(format!("read {}: {e}", path.display())),
         }
@@ -252,11 +280,78 @@ mod tests {
     use ed25519_dalek::{Signature, Verifier};
 
     #[test]
+    fn malformed_device_identity_is_preserved_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device_ed25519.key");
+        fs::write(&path, b"truncated").unwrap();
+        let vault = NativeVault::open(dir.path().to_owned()).unwrap();
+        assert!(vault.identity_summary().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"truncated");
+        vault.secret_set("test", "local").unwrap();
+        assert_eq!(vault.secret_get("test").unwrap().as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn incomplete_certificate_metadata_requires_explicit_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = NativeVault::open(dir.path().to_owned()).unwrap();
+        let before = vault.identity_summary().unwrap();
+        let original = fs::read(vault.dtls_cert_path()).unwrap();
+        fs::write(vault.dtls_meta_path(), b"truncated").unwrap();
+        assert!(vault.identity_summary().is_err());
+        assert_eq!(fs::read(vault.dtls_cert_path()).unwrap(), original);
+        let next = vault.rotate_dtls_cert().unwrap();
+        assert_ne!(before.dtls_fingerprint, next.dtls_fingerprint);
+        assert_eq!(before.ed25519_pubkey, next.ed25519_pubkey);
+    }
+
+    #[test]
+    fn simultaneous_launches_share_identity_and_keep_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(6);
+        let ids = std::thread::scope(|scope| {
+            let mut handles = vec![];
+            for i in 0..6 {
+                let path = dir.path().to_owned();
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    let vault = NativeVault::open(path).unwrap();
+                    barrier.wait();
+                    let identity = vault.identity_summary().unwrap();
+                    vault.secret_set(&i.to_string(), "ok").unwrap();
+                    (identity.ed25519_pubkey, identity.dtls_fingerprint)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(ids.iter().all(|id| id == &ids[0]));
+        let vault = NativeVault::open(dir.path().to_owned()).unwrap();
+        for i in 0..6 {
+            assert_eq!(
+                vault.secret_get(&i.to_string()).unwrap().as_deref(),
+                Some("ok")
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(vault.secrets_path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
     fn vault_persists_ed25519_rotates_ecdsa_and_signs_requests() {
-        let dir = std::env::temp_dir().join(format!(
-            "prism-vault-test-{}",
-            rand::random::<u64>()
-        ));
+        let dir = std::env::temp_dir().join(format!("prism-vault-test-{}", rand::random::<u64>()));
         let v1 = NativeVault::open(dir.clone()).unwrap();
         let id1 = v1.identity_summary().unwrap();
         assert!(id1.dtls_fingerprint.starts_with("sha-256 "));
@@ -284,7 +379,10 @@ mod tests {
 
         let pinned = v2.pin_host("mac-studio", &id3.dtls_fingerprint).unwrap();
         assert_eq!(pinned, id3.dtls_fingerprint);
-        assert_eq!(v2.list_pinned_hosts().unwrap().get("mac-studio"), Some(&pinned));
+        assert_eq!(
+            v2.list_pinned_hosts().unwrap().get("mac-studio"),
+            Some(&pinned)
+        );
 
         // Verify Ed25519 coord signature matches canonical format.
         let body = br#"{"event_type":"approval_waiting"}"#;
@@ -300,8 +398,45 @@ mod tests {
             ts,
             hex::encode(Sha256::digest(body))
         );
-        assert!(key.verifying_key().verify(canonical.as_bytes(), &sig).is_ok());
+        assert!(key
+            .verifying_key()
+            .verify(canonical.as_bytes(), &sig)
+            .is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+impl NativeVault {
+    pub fn rtc_certificate(
+        &self,
+    ) -> Result<webrtc::peer_connection::certificate::RTCCertificate, String> {
+        use webrtc::peer_connection::certificate::RTCCertificate;
+        let _g = self.lock()?;
+        let meta = self.ensure_dtls_cert_locked()?;
+        let expiry = base64::engine::general_purpose::STANDARD
+            .encode(meta.expires_at.timestamp().to_le_bytes());
+        let key = fs::read_to_string(self.dtls_key_path())
+            .map_err(|e| e.to_string())?
+            .replace("PRIVATE KEY", "PRIVATE_KEY");
+        let cert = fs::read_to_string(self.dtls_cert_path()).map_err(|e| e.to_string())?;
+        RTCCertificate::from_pem(&format!(
+            "-----BEGIN EXPIRES-----\n{expiry}\n-----END EXPIRES-----\n\n{key}\n{cert}"
+        ))
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn rtc_uses_registered_certificate() {
+    let path = std::env::temp_dir().join(format!("prism-rtc-{}", rand::random::<u64>()));
+    let vault = NativeVault::open(path.clone()).unwrap();
+    let fp = vault.rtc_certificate().unwrap().get_fingerprints()[0]
+        .value
+        .clone();
+    assert!(crate::tls_pin::verify_fingerprint(
+        &vault.identity_summary().unwrap().dtls_fingerprint,
+        &fp
+    ));
+    fs::remove_dir_all(path).unwrap();
 }

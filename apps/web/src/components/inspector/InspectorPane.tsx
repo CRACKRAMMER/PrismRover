@@ -1,118 +1,83 @@
-import { useRef } from "react";
-import { FileCode2, GitCompare, Globe, Terminal, X } from "lucide-react";
+import { Action } from "@/components/ui/Controls";
+import { Files, GitCompare, ListChecks, Network, Terminal } from "lucide-react";
+import { DocumentStage } from "../documents/DocumentStage";
+import { scopeOf, useDocuments } from "@/store/documents";
 import { DiffReviewer } from "./DiffReviewer";
 import { FileBrowserEditor } from "./FileBrowserEditor";
 import { PtyPanel } from "./PtyPanel";
 import { PortPreviewPanel } from "./PortPreviewPanel";
-import { useT, useWorkbenchStore, type InspectorTab } from "@/store/useWorkbenchStore";
+import { PlanPanel } from "./PlanPanel";
+import {
+  useT,
+  useWorkbenchStore,
+  type InspectorTab,
+} from "@/store/useWorkbenchStore";
+
+function ToolTabs() {
+  const t = useT();
+  const scope = useWorkbenchStore(scopeOf);
+  const doc = useDocuments((s) =>
+    s.tabs.some((tab) => tab.scope === scope && tab.id === s.active),
+  );
+  const tab = useWorkbenchStore((s) => s.inspectorTab);
+  const select = useWorkbenchStore((s) => s.setInspectorTab);
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const changes = useWorkbenchStore((s) =>
+    s.activeWorktreeId ? s.gitDiff[s.activeWorktreeId]?.files.length : 0,
+  );
+  const running = useWorkbenchStore(
+    (s) =>
+      s.ptySessions.filter((p) => p.status === "running" && !p.internalMirror)
+        .length,
+  );
+  const ports = useWorkbenchStore((s) => s.portForwards.length);
+  const tools: [InspectorTab, string, typeof Files, number?][] = [
+    ["files", t("inspector.files"), Files],
+    ["diff", t("inspector.diff"), GitCompare, changes],
+    ["pty", t("inspector.pty"), Terminal, running],
+    ["plan", zh ? "计划" : "Plan", ListChecks],
+    ["ports", t("inspector.ports"), Network, ports],
+  ];
+  return (
+    <div
+      className="panel-tools"
+      role="group"
+      aria-label={zh ? "工具" : "Tools"}
+    >
+      {tools.map(([id, label, Icon, count]) => (
+        <Action
+          key={id}
+          title={label}
+          aria-label={label}
+          aria-pressed={!doc && tab === id}
+          onClick={() => select(id)}
+        >
+          <Icon size={16} />
+          <span>{label}</span>
+          {!!count && <small>{count}</small>}
+        </Action>
+      ))}
+    </div>
+  );
+}
 
 export function InspectorPane() {
-  const t = useT();
-  const inspectorOpen = useWorkbenchStore((s) => s.inspectorOpen);
-  const setInspectorOpen = useWorkbenchStore((s) => s.setInspectorOpen);
-  const inspectorWidth = useWorkbenchStore((s) => s.inspectorWidth);
-  const setInspectorWidth = useWorkbenchStore((s) => s.setInspectorWidth);
-  const inspectorTab = useWorkbenchStore((s) => s.inspectorTab);
-  const setInspectorTab = useWorkbenchStore((s) => s.setInspectorTab);
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
-  const gitDiffMap = useWorkbenchStore((s) => s.gitDiff);
-  const ptySessions = useWorkbenchStore((s) => s.ptySessions);
-  const portForwards = useWorkbenchStore((s) => s.portForwards);
-
-  const dragging = useRef(false);
-
-  if (!inspectorOpen) return null;
-
-  const diffCount = activeWorktreeId ? (gitDiffMap[activeWorktreeId]?.files.length ?? 0) : 0;
-  const runningPtys = ptySessions.filter((p) => p.status === "running").length;
-
-  const tabs: Array<{ id: InspectorTab; label: string; icon: typeof GitCompare; badge?: number }> = [
-    { id: "diff", label: t("inspector.diff"), icon: GitCompare, badge: diffCount },
-    { id: "files", label: t("inspector.files"), icon: FileCode2 },
-    { id: "pty", label: t("inspector.pty"), icon: Terminal, badge: runningPtys },
-    { id: "ports", label: t("inspector.ports"), icon: Globe, badge: portForwards.length },
-  ];
-
-  const onResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    dragging.current = true;
-    const startX = e.clientX;
-    const startW = inspectorWidth;
-
-    const onMove = (ev: PointerEvent) => {
-      if (!dragging.current) return;
-      setInspectorWidth(startW + (startX - ev.clientX));
-    };
-    const onUp = () => {
-      dragging.current = false;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  };
-
+  const tab = useWorkbenchStore((s) => s.inspectorTab);
+  const scope = useWorkbenchStore(scopeOf);
+  const open = useWorkbenchStore((s) => s.inspectorOpen);
+  const hasDocs = useDocuments((s) => s.tabs.some((t) => t.scope === scope));
+  if (!open && !hasDocs) return null;
   return (
-    <section
-      style={{ width: `${inspectorWidth}px` }}
-      aria-label="Inspector drawer"
-      className="relative hidden h-full shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-canvas)] md:flex"
-    >
-      {/* Drag Resize Handle */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize inspector"
-        onPointerDown={onResizePointerDown}
-        className="absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize hover:bg-[var(--accent-sky)]/30"
-      />
-
-      {/* Inspector Tab Header */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2">
-        <div className="flex items-center gap-0.5">
-          {tabs.map((tab) => {
-            const Icon = tab.icon;
-            const active = inspectorTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setInspectorTab(tab.id)}
-                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                  active
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span>{tab.label}</span>
-                {tab.badge !== undefined && tab.badge > 0 && (
-                  <span className="font-mono-num rounded bg-[var(--bg-elevated)] px-1 py-px text-[10px] text-[var(--text-muted)]">
-                    {tab.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+    <DocumentStage tools={<ToolTabs />}>
+      {open && (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {tab === "diff" && <DiffReviewer key={scope} />}
+          {tab === "files" && <FileBrowserEditor key={scope} />}
+          {tab === "pty" && <PtyPanel />}
+          {tab === "ports" && <PortPreviewPanel />}
+          {tab === "plan" && <PlanPanel />}
         </div>
-
-        <button
-          type="button"
-          onClick={() => setInspectorOpen(false)}
-          aria-label={t("modal.close")}
-          className="prism-focus flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      {/* Tab Content */}
-      <div className="min-h-0 flex-1 overflow-hidden">
-        {inspectorTab === "diff" && <DiffReviewer />}
-        {inspectorTab === "files" && <FileBrowserEditor />}
-        {inspectorTab === "pty" && <PtyPanel />}
-        {inspectorTab === "ports" && <PortPreviewPanel />}
-      </div>
-    </section>
+      )}
+    </DocumentStage>
   );
 }

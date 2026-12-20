@@ -1,0 +1,110 @@
+.auto-panel,
+.engine-card {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.engine-card {
+  padding: 12px;
+}
+.auto-panel {
+  position: fixed;
+  z-index: 80;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  width: min(400px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  box-shadow: 0 14px 54px #10152929;
+}
+.auto-panel.minimized {
+  width: auto;
+}
+.auto-panel header,
+.auto-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.auto-panel header {
+  padding: 10px;
+  justify-content: space-between;
+}
+.auto-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 14px;
+  border-top: 1px solid var(--border-subtle);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.auto-panel :is(button, input:not([type="checkbox"]), select),
+.wb-automation-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 8px;
+  padding: 6px 9px;
+  min-height: 32px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+}
+.auto-panel :is(button, input:not([type="checkbox"]), select) {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+.auto-panel header button:first-child {
+  border: 0;
+  background: transparent;
+  font-weight: 600;
+}
+.auto-panel button:hover,
+.wb-automation-trigger:hover {
+  background: var(--bg-hover);
+}
+.auto-panel button:disabled {
+  opacity: 0.48;
+}
+.auto-panel :is(p, details),
+.engine-card p {
+  color: var(--text-secondary);
+}
+.auto-panel :is(button[aria-pressed="true"], .primary) {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+}
+.auto-panel :is(.stop, [role="alert"]),
+.engine-card [role="alert"] {
+  color: var(--accent-rose);
+}
+.auto-panel :is(pre, .approval) {
+  white-space: pre-wrap;
+  max-height: 145px;
+  overflow: auto;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  padding: 9px;
+  border-radius: 8px;
+}
+.auto-panel .approval {
+  border-color: var(--accent-sky);
+  max-height: 220px;
+}
+.auto-panel img {
+  width: 100%;
+  border-radius: 8px;
+}
+.auto-row button {
+  flex: 1;
+}
+.auto-panel label input {
+  margin-top: 4px;
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -109,7 +110,13 @@ func TestEndToEndPureP2PControlAndPTYAndCoordSurvival(t *testing.T) {
 	srv.SetP2PInfo(true, hostID.Fingerprint(), []string{"wss://127.0.0.1:7420/ws"})
 
 	// Create a live PTY session on host to test dc_pty_<sessionId> binary channel.
+	// Use a deterministic shell independent of interactive login scripts.
+	shell := "/bin/sh"
+	if runtime.GOOS == "windows" {
+		shell = "cmd.exe"
+	}
 	sess, err := ptyMgr.Create(pty.CreateOptions{
+		Shell: shell,
 		ID:    "pty_p2p_1",
 		Title: "p2p-shell",
 		Cols:  80,

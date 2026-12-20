@@ -1,10 +1,5 @@
-import type {
-  PushEventName,
-  RpcMethodName,
-  RpcParams,
-  RpcResult,
-} from "@prism-rover/protocol";
-import { platform } from "@/platform";
+import type { PushEventName, RpcMethodName, RpcParams, RpcResult } from "@prism-rover/protocol";
+import { platform, type NativeRpcEventEnvelope } from "@/platform";
 import {
   Emitter,
   RpcCallError,
@@ -34,7 +29,114 @@ export class LiveRoverTransport implements RoverTransport {
   private readonly ev = new Emitter();
   private readonly useNative: boolean;
   private nativeNodes = new Map<string, TargetNode>();
+  private cursors = new Map<string, number>();
+  private handshakes = new Map<string, NativeRpcEventEnvelope[]>();
+  private handles = new Map<string, string>();
+  private routes = new Map<string, AddNodeRequest>();
+  private listening?: Promise<void>;
   private unlistenNative?: () => void;
+  localId?: string;
+
+  canSync(id: string) {
+    const route = this.routes.get(id);
+    return this.nativeNodes.get(id)?.status === "online" &&
+      (id === this.localId || (route?.expectedHost === id && !!route.pinnedFingerprint));
+  }
+
+  private listen() {
+    return (this.listening ??= this.registerListeners().catch((err) => {
+      this.listening = undefined;
+      throw err;
+    }));
+  }
+
+  private deliver(event: NativeRpcEventEnvelope) {
+    const nodeId = this.handles.get(event.nodeId);
+    if (!nodeId) {
+      this.handshakes.get(event.nodeId)?.push(event);
+      return;
+    }
+    if (event.eventId) {
+      if (event.eventId <= (this.cursors.get(nodeId) ?? 0)) return;
+      this.cursors.set(nodeId, event.eventId);
+    }
+    this.ev.emit(event.method, event.params, { nodeId, eventId: event.eventId, timestamp: event.timestamp });
+  }
+
+  private async registerListeners() {
+    const off = await platform.native.listenRpcEvents((event) => this.deliver(event));
+    const offDisconnect = await platform.native
+      .listenDisconnect?.((handle) => {
+        this.handshakes.delete(handle);
+        const id = this.handles.get(handle);
+        if (!id) return;
+        this.handles.delete(handle);
+        const node = this.nativeNodes.get(id);
+        if (node) node.status = "offline";
+        this.emitNodes();
+        if (!this.handles.size) this.setState({ phase: "closed" });
+        void platform.native.disconnectNode(handle);
+        const route = this.routes.get(id);
+        if (route) void this.retry(id, route);
+      })
+      .catch((err) => {
+        off();
+        throw err;
+      });
+    this.unlistenNative = () => {
+      off();
+      offDisconnect?.();
+    };
+  }
+
+  restore(route: AddNodeRequest) {
+    const id = route.expectedHost;
+    if (!id || !route.url || !route.pinnedFingerprint || this.routes.has(id)) return;
+    this.routes.set(id, route);
+    this.nativeNodes.set(id, {
+      id,
+      kind: route.kind,
+      name: route.name || id,
+      host: route.url,
+      status: "offline",
+      activeAgents: 0,
+      pendingPermissions: 0,
+    });
+    this.emitNodes();
+    void this.retry(id, route);
+  }
+
+  private async retry(id: string, route: AddNodeRequest) {
+    for (let delay = 500; this.routes.get(id) === route; delay = Math.min(30000, delay * 2)) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      // A managed engine gets a fresh loopback port and token on every
+      // launch. Rediscover both together, never replay a previous mutation.
+      if (id === this.localId && route.kind === "local" && !platform.isMobileOS) {
+        try {
+          const daemon = await platform.native.localEngineStatus();
+          if (this.routes.get(id) !== route) return;
+          if (daemon.running && daemon.localUrl && inferLinkKind(daemon.localUrl)==="local") {
+            await this.addNode({ ...route, url:daemon.localUrl,token:daemon.authToken,expectedHost:id },route);
+            return;
+          }
+        } catch { /* The old engine may still hold the data directory. */ }
+        continue;
+      }
+      for (const url of new Set([...(route.endpoints ?? []), route.url, ...(route.rtc ? ["rtc"] : [])])) {
+        if (this.routes.get(id) !== route) return;
+        try {
+          await this.addNode({ ...route, url, expectedHost: id }, route);
+          return;
+        } catch {
+          /* Only re-establish the link. Never replay pending mutations. */
+        }
+      }
+    }
+  }
+
+  private handleFor(id: string) {
+    return [...this.handles].find(([, nodeId]) => nodeId === id)?.[0];
+  }
   private state: ConnectionState = { phase: "idle" };
 
   constructor() {
@@ -59,72 +161,15 @@ export class LiveRoverTransport implements RoverTransport {
       return this.fallbackWs.connect(opts);
     }
     this.setState({ phase: "connecting", attempt: 1 });
-    if (!this.unlistenNative) {
-      this.unlistenNative = await platform.native.listenRpcEvents((envelope) => {
-        this.ev.emit(envelope.method, envelope.params, {
-          nodeId: envelope.nodeId,
-          eventId: envelope.eventId,
-          timestamp: envelope.timestamp,
-        });
-      });
-    }
-
-    const savedUrl = opts?.url || (await platform.secureStore.get("live_primary_url")) || "http://127.0.0.1:7420";
-    const savedToken =
-      opts?.token !== undefined
-        ? opts.token || undefined
-        : (await platform.secureStore.get("live_primary_token")) || undefined;
-    const pins = await platform.native.listPinnedHosts();
-    const pinnedFp = pins["primary"];
-
     try {
-      const wsUrl = toWsUrl(savedUrl);
-      const linkKind = inferLinkKind(savedUrl);
-      await platform.native.connectNode({
-        nodeId: "primary",
-        wsUrl,
-        authToken: savedToken,
-        pinnedFingerprint: pinnedFp,
-        linkKind,
-      });
-      const info = await platform.native.rpcCall<{
-        id: string;
-        name: string;
-        hostname: string;
-        os: string;
-        arch: string;
-        version: string;
-        dtlsFingerprint?: string;
-      }>("primary", "node.info", {});
-      if (info.dtlsFingerprint && !pinnedFp) {
-        await platform.native.pinHostFingerprint("primary", info.dtlsFingerprint);
-      }
-    this.nativeNodes.set("primary", {
-      id: info.id || "primary",
-      name: linkKind === "local" ? "本机" : info.name || "Host",
-      kind: linkKind === "tailscale_direct" ? "tailscale" : "local",
-      linkKind,
-      host: info.hostname || savedUrl,
-      status: "online",
-      rttMs: linkKind === "local" ? 1 : 4,
-      os: info.os,
-      arch: info.arch,
-      version: info.version,
-      activeAgents: 0,
-      pendingPermissions: 0,
-      url: savedUrl,
-      dtlsFingerprint: info.dtlsFingerprint ?? pinnedFp,
-      pinned: Boolean(info.dtlsFingerprint ?? pinnedFp),
-    });
-    this.emitNodes();
-    this.setState({ phase: "open", latencyMs: linkKind === "local" ? 1 : 4 });
-    } catch (err) {
-      // Fall back to WsRoverTransport if local loopback HTTP/WS is active.
-      this.setState({
-        phase: "closed",
-        lastError: err instanceof Error ? err.message : String(err),
-      });
-      throw err;
+      const url = opts?.url || (await platform.secureStore.get("live_primary_url"));
+      if (!url) throw new Error("Host URL required");
+      const token = opts?.url ? opts.token : ((await platform.secureStore.get("live_primary_token")) ?? undefined);
+      await this.addNode({ url, token, kind: "local", name: "" });
+    } catch (error) {
+      if (!this.handles.size) this.setState({ phase: "closed", lastError: String(error) });
+      else this.setState({ phase: "open" });
+      throw error;
     }
   }
 
@@ -135,10 +180,15 @@ export class LiveRoverTransport implements RoverTransport {
     }
     this.unlistenNative?.();
     this.unlistenNative = undefined;
-    for (const id of this.nativeNodes.keys()) {
+    this.listening = undefined;
+    for (const id of this.handles.keys()) {
       void platform.native.disconnectNode(id);
     }
+    this.handles.clear();
+    this.handshakes.clear();
+    this.routes.clear();
     this.nativeNodes.clear();
+    this.localId = undefined;
     this.setState({ phase: "closed" });
     this.ev.clear();
   }
@@ -152,13 +202,11 @@ export class LiveRoverTransport implements RoverTransport {
     return this.ev.on("__state", handler as never);
   }
 
-  async call<M extends RpcMethodName>(
-    method: M,
-    params: RpcParams<M>,
-    opts?: CallOptions,
-  ): Promise<RpcResult<M>> {
+  async call<M extends RpcMethodName>(method: M, params: RpcParams<M>, opts?: CallOptions): Promise<RpcResult<M>> {
     if (!this.useNative) return this.fallbackWs.call(method, params, opts);
-    const nodeId = opts?.nodeId ?? this.nativeNodes.keys().next().value ?? "primary";
+    const id = opts?.nodeId ?? (this.nativeNodes.size === 1 ? this.nativeNodes.keys().next().value : undefined);
+    const nodeId = id && this.handleFor(id);
+    if (!nodeId) throw new RpcCallError(-32004, "Select a connected host");
     try {
       return await platform.native.rpcCall<RpcResult<M>>(nodeId, method, params ?? {}, opts?.timeoutMs);
     } catch (err) {
@@ -199,70 +247,138 @@ export class LiveRoverTransport implements RoverTransport {
     return this.ev.on("__nodes", handler as never);
   }
 
-  async addNode(req: AddNodeRequest): Promise<AddNodeResult> {
+  async addNode(req: AddNodeRequest, retry?: AddNodeRequest): Promise<AddNodeResult> {
     if (!this.useNative) return this.fallbackWs.addNode(req);
     if (req.kind === "ssh") {
-      return this.fallbackWs.addNode(req);
+      throw new Error("SSH requires an explicit desktop gateway");
     }
-    const url = req.url?.trim() || "http://127.0.0.1:7420";
-    const nodeId = `node-${Date.now().toString(36)}`;
-    const linkKind = inferLinkKind(url);
-    if (req.pinnedFingerprint) {
-      await platform.native.pinHostFingerprint(nodeId, req.pinnedFingerprint);
+    const url = req.url?.trim();
+    if (!url) throw new Error("Host URL required");
+    await this.listen();
+    const handle = crypto.randomUUID();
+    const rtc = url === "rtc" ? req.rtc : undefined;
+    const linkKind = rtc ? "webrtc" : inferLinkKind(url);
+    const start = performance.now();
+    const pinnedFingerprint = req.pinnedFingerprint ?? (await platform.native.listPinnedHosts())[url];
+    const queued: NativeRpcEventEnvelope[] = [];
+    this.handshakes.set(handle, queued);
+    try {
+      await platform.native.connectNode({
+        nodeId: handle,
+        wsUrl: rtc ? "rtc" : toWsUrl(url),
+        rtc,
+        authToken: rtc ? undefined : req.token,
+        pinnedFingerprint,
+        linkKind,
+      });
+      const info = await platform.native.rpcCall<RpcResult<"node.info">>(handle, "node.info", {});
+      if (!info.id) throw new Error("Host identity missing");
+      if (req.expectedHost && req.expectedHost !== info.id) throw new Error("Unexpected host identity");
+      if (retry && this.routes.get(info.id) !== retry) throw new Error("Connection removed");
+      if (info.id === this.localId && linkKind !== "local") throw new Error("Local host already connected");
+      let recovery:{host:string;count:number;gap:boolean}|undefined;
+      if (req.expectedHost || linkKind === "local") {
+        let cursor = this.cursors.get(info.id) ?? 0;
+        const previous=cursor;
+        const hello = await platform.native.rpcCall<RpcResult<"sync.hello">>(handle, "sync.hello", {
+          clientName: "PrismRover",
+          clientVersion: "0.2.0",
+          lastEventId: cursor,
+        });
+        const replay = [...hello.missedEvents];
+        if (hello.truncated) {
+          cursor = replay.at(-1)?.eventId ?? cursor;
+          while (cursor < hello.latestEventId && replay.length<5000) {
+            const page = await platform.native.rpcCall<RpcResult<"sync.replay">>(handle, "sync.replay", {
+              lastEventId: cursor,
+              limit: 500,
+            });
+            const end = page.events.at(-1)?.eventId ?? cursor;
+            if (end <= cursor) break;
+            replay.push(...page.events);
+            cursor = end;
+            if (!page.hasMore) break;
+          }
+        }
+        if (retry && this.routes.get(info.id) !== retry) throw new Error("Connection removed");
+        if(previous>0||retry){
+          const gap=previous>hello.latestEventId||(previous>0&&((replay.at(-1)?.eventId??previous)<hello.latestEventId||
+            replay.some((ev,i)=>ev.eventId!==(replay[i-1]?.eventId??previous)+1)));
+          recovery={host:info.id,count:replay.length,gap};
+          // RefreshAll will load an authoritative snapshot on a gap.
+          if(gap)replay.length=0;
+        }
+        for (const event of replay)
+          if (event.eventId > (this.cursors.get(info.id) ?? 0)) {
+            this.ev.emit(event.method, event.payload, {
+              nodeId: info.id,
+              eventId: event.eventId,
+              timestamp: event.createdAt,
+            });
+          }
+        this.cursors.set(info.id, Math.max(hello.latestEventId, replay.at(-1)?.eventId??0));
+      }
+      const prior = this.handleFor(info.id);
+      const fp = pinnedFingerprint ?? info.dtlsFingerprint;
+      if (fp && !rtc && linkKind !== "local") await platform.native.pinHostFingerprint(url, fp);
+      const node: TargetNode = {
+        id: info.id,
+        name: req.name || info.name || info.hostname,
+        kind: req.kind,
+        linkKind,
+        host: info.hostname || url,
+        status: "online",
+        rttMs: Math.round(performance.now() - start),
+        os: info.os,
+        arch: info.arch,
+        version: info.version,
+        activeAgents: 0,
+        pendingPermissions: 0,
+        url,
+        dtlsFingerprint: fp,
+        pinned: !!pinnedFingerprint,
+      };
+      if (!this.handshakes.has(handle) || (retry && this.routes.get(info.id) !== retry))
+        throw new Error("Connection closed during synchronization");
+      if (prior) {
+        this.handles.delete(prior);
+        void platform.native.disconnectNode(prior);
+      }
+      this.routes.set(info.id, { ...req, url, pinnedFingerprint: fp });
+      this.handles.set(handle, info.id);
+      this.nativeNodes.set(info.id, node);
+      if (linkKind === "local") this.localId = node.id;
+      this.emitNodes();
+      for (const event of queued) this.deliver(event);
+      this.setState({ phase: "open", latencyMs: node.rttMs,recovery });
+      if (linkKind === "local" && req.kind === "local" && !platform.isMobileOS) {
+        void platform.native.stageEngineUpgrade?.(node.id).catch(() => {
+          // A staging failure must never disconnect the active host.
+          console.warn("Could not stage the desktop engine upgrade");
+        });
+      }
+      return { node, logs: [node.name + " · " + linkKind] };
+    } catch (error) {
+      await platform.native.disconnectNode(handle);
+      throw error;
+    } finally {
+      this.handshakes.delete(handle);
     }
-    await platform.native.connectNode({
-      nodeId,
-      wsUrl: toWsUrl(url),
-      authToken: req.token,
-      pinnedFingerprint: req.pinnedFingerprint,
-      linkKind,
-    });
-    const info = await platform.native.rpcCall<{
-      id: string;
-      name: string;
-      hostname: string;
-      os: string;
-      arch: string;
-      version: string;
-      dtlsFingerprint?: string;
-    }>(nodeId, "node.info", {});
-    const fp = req.pinnedFingerprint ?? info.dtlsFingerprint;
-    if (fp) {
-      await platform.native.pinHostFingerprint(nodeId, fp);
-    }
-    const node: TargetNode = {
-      id: nodeId,
-      name: req.name || info.name || nodeId,
-      kind: req.kind,
-      linkKind,
-      host: info.hostname || url,
-      status: "online",
-      rttMs: 8,
-      os: info.os,
-      arch: info.arch,
-      version: info.version,
-      activeAgents: 0,
-      pendingPermissions: 0,
-      url,
-      dtlsFingerprint: fp,
-      pinned: Boolean(fp),
-    };
-    this.nativeNodes.set(nodeId, node);
-    this.emitNodes();
-    return {
-      node,
-      logs: [
-        `Connected natively via ${linkKind} (Zero-Relay Direct)`,
-        fp ? `Pinned TLS SHA-256 fingerprint: ${fp.slice(0, 32)}…` : "Connected on plaintext local transport",
-      ],
-    };
   }
 
   async removeNode(nodeId: string): Promise<void> {
     if (!this.useNative) return this.fallbackWs.removeNode(nodeId);
-    await platform.native.disconnectNode(nodeId);
+    const handle = this.handleFor(nodeId);
+    if (handle) {
+      this.handles.delete(handle);
+      await platform.native.disconnectNode(handle);
+    }
+    this.cursors.delete(nodeId);
+    this.routes.delete(nodeId);
+    if (nodeId === this.localId) this.localId = undefined;
     this.nativeNodes.delete(nodeId);
     this.emitNodes();
+    if (!this.handles.size) this.setState({ phase: "closed" });
   }
 
   private setState(next: ConnectionState) {
@@ -279,13 +395,13 @@ export function inferLinkKind(rawUrl: string): LinkKind {
   try {
     const u = new URL(rawUrl.startsWith("http") || rawUrl.startsWith("ws") ? rawUrl : `http://${rawUrl}`);
     const h = u.hostname.toLowerCase();
-    if (h === "127.0.0.1" || h === "localhost" || h === "::1") return "local";
+    if (h === "127.0.0.1" || h === "localhost" || h === "[::1]") return "local";
     if (h.endsWith(".ts.net") || /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(h)) return "tailscale_direct";
     if (h.startsWith("10.147.") || h.startsWith("172.25.")) return "zerotier_direct";
     if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return "lan_direct";
     if (h.includes(":")) return "p2p_ipv6";
     return "lan_direct";
   } catch {
-    return "local";
+    throw new Error("Invalid host URL");
   }
 }

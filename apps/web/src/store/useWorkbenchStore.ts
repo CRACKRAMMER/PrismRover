@@ -1,6 +1,13 @@
+import type {Desk} from "@prism-rover/protocol";
+import {busyProject,projectItems,projectList,markProject,type ProjectState} from "./projects";
+import {scopeOf,useDocuments,nextTabId} from "./documents";
+import {LocalDrafts, remember} from "./persistent";
+import { threadDrafts } from "./threadDrafts";
+import { restoreDevices, forgetDevice } from "@/transport/pairing";
 import { create } from "zustand";
 import type {
   AgentCommandItem,
+  AgentInfo,
   AgentProvider,
   ApiProfile,
   ApiProfileProtocol,
@@ -36,6 +43,7 @@ import {
   type ThemePreference,
 } from "@/theme/useTheme";
 import {
+  bindHost,
   LiveRoverTransport,
   WsRoverTransport,
   capturePairingToken,
@@ -46,11 +54,12 @@ import {
 } from "@/transport";
 
 export type LayoutMode = "split" | "focus" | "inspector";
-export type InspectorTab = "diff" | "files" | "pty" | "ports";
+const desktopWorkspace = () => window.matchMedia("(min-width: 768px)").matches;
+export type InspectorTab = "plan" | "diff" | "files" | "pty" | "ports";
 export type MobileTab = "chat" | "diff" | "pty";
 export type DiffViewMode = "unified" | "split";
 export type DiffScope = "unstaged" | "staged" | "base";
-export type SettingsTab = "general" | "profiles" | "coord" | "ssh";
+export type SettingsTab = "sessions"|"schedules"|"shortcuts"| "extensions" | "host" | "agents" | "appearance" | "general" | "profiles" | "coord" | "ssh";
 
 export interface ToastMessage {
   id: number;
@@ -63,7 +72,7 @@ const PREFIX_STORAGE_KEY = "prismrover.workbenchPrefix";
 function readStoredPrefix(): string {
   if (typeof localStorage === "undefined") return "!";
   const raw = localStorage.getItem(PREFIX_STORAGE_KEY)?.trim();
-  if (raw && raw.length === 1 && !["/", "@", " "].includes(raw)) return raw;
+  if (raw && raw.length === 1) return raw;
   return "!";
 }
 
@@ -81,12 +90,19 @@ interface WorkbenchState {
   // Appearance, i18n & Workbench Prefix
   locale: Locale;
   themePreference: ThemePreference;
-  workbenchPrefix: string;
+  workbenchPrefix:string;
+  desk?:Desk;
+  hiddenThreads:Thread[];
+  refreshDesk:()=>Promise<void>;
 
   // Domain Data
   nodes: TargetNode[];
+  access: "view" | "control";
   activeNodeId: string | null;
   repos: Repository[];
+  archivedProjects:Repository[];
+  removedProjects:Repository[];
+  changeProject:(id:string,state?:ProjectState)=>Promise<void>;
   worktrees: Worktree[];
   threads: Thread[];
   activeWorktreeId: string | null;
@@ -107,6 +123,11 @@ interface WorkbenchState {
   activePortId: string | null;
 
   // Settings / Coord / Profiles / SSH / Diff
+  agents: AgentInfo[];
+  canManageAgents: boolean;
+  agentError: string | null;
+  scanningAgents: boolean;
+  refreshAgents: () => Promise<void>;
   apiProfiles: ApiProfile[];
   coordUrl: string;
   coordDevices: CoordDevice[];
@@ -117,14 +138,14 @@ interface WorkbenchState {
 
   // UI & Layout (Codex-Minimal: Inspector collapsed by default)
   sidebarCollapsed: boolean;
+  planRequest:string|null;
   inspectorOpen: boolean;
   layoutMode: LayoutMode;
-  inspectorWidth: number;
   inspectorTab: InspectorTab;
   diffViewMode: DiffViewMode;
   selectedDiffFile: string | null;
-  selectedFilePath: string | null;
-  selectedFileLine: number | null;
+  openBrowser:(url?:string)=>void;
+  openLocalFile:(file:File)=>void;
   mobileTab: MobileTab;
   mobileDrawerOpen: boolean;
 
@@ -143,7 +164,7 @@ interface WorkbenchState {
   // Lifecycle, Local-First & Remote Control Actions
   boot: () => Promise<void>;
   probeLocalEnv: () => Promise<LocalEnvReport>;
-  ensureLocalConnection: () => Promise<boolean>;
+  ensureLocalConnection: (env?: LocalEnvReport) => Promise<boolean>;
   openLocalRepository: (repoPath: string, preferredProvider?: AgentProvider) => Promise<void>;
   toggleRemoteControl: (enable: boolean) => Promise<void>;
   setOnboardingDismissed: (v: boolean) => void;
@@ -160,12 +181,11 @@ interface WorkbenchState {
   // Selection & UI Actions
   selectNode: (nodeId: string) => void;
   selectThread: (threadId: string) => Promise<void>;
-  selectWorktree: (worktreeId: string) => Promise<void>;
+  selectWorktree: (worktreeId: string, overview?:boolean) => Promise<void>;
   setSidebarCollapsed: (v: boolean) => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspectorTab: (tab: InspectorTab) => void;
   setLayoutMode: (mode: LayoutMode) => void;
-  setInspectorWidth: (w: number) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   setDiffViewMode: (m: DiffViewMode) => void;
   setSelectedDiffFile: (path: string | null) => void;
@@ -205,7 +225,7 @@ interface WorkbenchState {
     cliPassthrough?: boolean;
   }) => Promise<void>;
   deleteApiProfile: (id: string) => Promise<void>;
-  testApiProfile: (id: string) => Promise<{ ok: boolean; rttMs: number; statusCode: number; message: string }>;
+  testApiProfile: (id: string) => Promise<{ ok: boolean; rttMs: number; statusCode: number; modelListed?:boolean; message: string }>;
   setCoordUrl: (url: string) => void;
   refreshCoordDevices: () => Promise<void>;
   createPairingToken: (role: "host" | "client") => Promise<CoordPairingToken>;
@@ -217,8 +237,9 @@ interface WorkbenchState {
   clearToast: () => void;
 
   // Domain RPC Actions (Prompt, Commands, File Index, Questions, Policies)
-  sendPrompt: (text: string, mode: "plan" | "execute", attachments?: ContextAttachment[]) => Promise<void>;
-  startGrillMe: (topic?: string) => Promise<void>;
+  sendPrompt: (text: string, mode: "plan" | "execute", attachments?: ContextAttachment[], grillMe?:boolean) => Promise<boolean>;
+  editRequest?: {threadId:string; event:ThreadEvent<"user_message">};
+  grillDraft: {threadId:string} | null;
   answerQuestion: (questionId: string, answers: Record<string, string[]>, cancelled?: boolean) => Promise<void>;
   refreshAgentCommands: () => Promise<void>;
   searchWorktreeFiles: (query: string) => Promise<Array<{ path: string; size?: number }>>;
@@ -228,7 +249,7 @@ interface WorkbenchState {
   setThreadPolicy: (threadId: string, policy: PermissionPolicy) => Promise<void>;
   restartThreadRuntime: (threadId: string) => Promise<void>;
   dismissPolicyRestart: () => void;
-  handoffThread: (threadId: string, toProvider: AgentProvider, toModel?: string, instructions?: string) => Promise<void>;
+  handoffThread: (threadId: string, toProvider: AgentProvider, toModel?: string, instructions?: string, toProfileId?: string, toReasoningEffort?: string) => Promise<boolean>;
   sendInlineComment: (params: {
     filePath: string;
     side: "old" | "new";
@@ -237,14 +258,16 @@ interface WorkbenchState {
     codeSnippet: string;
     comment: string;
   }) => Promise<void>;
-  viewCheckpointDiff: (checkpoint: Checkpoint) => Promise<void>;
+  viewCheckpointDiff: (checkpoint: Checkpoint, path?: string) => Promise<void>;
   clearCheckpointDiff: () => void;
-  rollbackCheckpoint: (threadId: string, checkpointId: string) => Promise<void>;
+  rollbackCheckpoint: (threadId: string, checkpointId: string, expectedRevision:string) => Promise<void>;
 
   // Git Actions
   stageFiles: (worktreeId: string, opts: { paths?: string[]; all?: boolean; unstage?: boolean }) => Promise<void>;
   draftCommitMessage: (worktreeId: string) => Promise<{ subject: string; body: string }>;
-  commitChanges: (worktreeId: string, message: string, pushAfter?: boolean) => Promise<void>;
+  commitChanges: (worktreeId: string, message: string, reviewed: GitStatusResult, pushAfter?: boolean) => Promise<boolean>;
+  retryPush: (worktreeId:string) => Promise<void>;
+  pendingPush: Record<string,{commitSha:string;branch:string}>;
 
   // Nodes / Worktrees / Threads / PTY / Ports
   addNode: (req: AddNodeRequest) => Promise<string[]>;
@@ -254,11 +277,14 @@ interface WorkbenchState {
     branch: string;
     baseBranch: string;
     targetId: string;
-    provider: AgentProvider;
+    provider?: AgentProvider;
+    model?: string;
+    profileId?: string;
+    reasoningEffort?: string;
     policy: PermissionPolicy;
     runSetupCommands: boolean;
   }) => Promise<void>;
-  createThread: (worktreeId: string, provider?: AgentProvider) => Promise<void>;
+  createThread: (worktreeId: string, provider?: AgentProvider, model?: string, profileId?: string, first?: {text:string; doc?:import("@tiptap/core").JSONContent; attachments?:ContextAttachment[]; grillMe?:boolean; mode:"plan"|"execute"; policy?:PermissionPolicy}, reasoningEffort?: string) => Promise<boolean | void>;
   createPty: (opts?: { worktreeId?: string; targetId?: string; title?: string }) => Promise<PtySession>;
   killPty: (sessionId: string) => Promise<void>;
   forwardPort: (opts: { targetId: string; worktreeId?: string; remotePort: number; localPort?: number; label?: string }) => Promise<void>;
@@ -280,22 +306,48 @@ function attachTransportListeners(
   set: (partial: Partial<WorkbenchState> | ((s: WorkbenchState) => Partial<WorkbenchState>)) => void,
 ) {
   clearSubs();
+  unsubs.push(transport.on("desk.changed",(_,meta)=>{if(meta.nodeId===get().activeNodeId)void get().refreshDesk()}));
+  unsubs.push(transport.on("agent.commandsChanged", ({threadId}, meta) => {
+    if (meta.nodeId === get().activeNodeId && threadId === get().activeThreadId) void get().refreshAgentCommands();
+  }));
+  unsubs.push(transport.on("agent.providersChanged", (_, meta) => {
+    if (meta.nodeId === get().activeNodeId) void get().refreshAgents();
+  }));
+  unsubs.push(transport.on("device.accessChanged", ({access}, meta) => {
+    if (meta.nodeId === get().activeNodeId) {
+      accessEpoch++;
+      set({access: access === "control" ? "control" : "view"});
+    }
+  }));
 
   unsubs.push(
     transport.onState((connectionState) => {
       set({ connectionState });
       if (connectionState.phase === "open") {
-        void get().refreshAll();
+        const r=connectionState.recovery;
+        if(r&&r.host===get().activeNodeId){
+          const zh=get().locale==="zh";
+          get().showToast(r.gap?(zh?"历史事件不完整，正在重新同步工作区":"Event history incomplete. Reloading workspace."):(zh?"已恢复连接，补回 "+r.count+" 条事件":"Reconnected · "+r.count+" events replayed"),r.gap?"error":"success");
+        }
+        // Native connect resolves after the handshake. During boot its caller awaits the first snapshot.
+        if (!get().booting || platform.kind !== "tauri") void get().refreshAll();
       }
     }),
   );
 
   unsubs.push(
     transport.onNodes((nodes) => {
-      set((s) => ({
-        nodes,
-        activeNodeId: s.activeNodeId && nodes.some((n) => n.id === s.activeNodeId) ? s.activeNodeId : (nodes[0]?.id ?? null),
-      }));
+      set({ nodes });
+      const active = get().activeNodeId;
+      if (active && nodes.some(n=>n.id===active && n.status!=="online")) {
+        accessEpoch++;
+        set({access:"view"});
+      }
+      if (!active || !nodes.some(n => n.id === active)) {
+        const next = nodes.find(n => n.status === "online");
+        if (next) get().selectNode(next.id);
+        else if (active && !nodes.length) set({ ...emptyHost(), activeNodeId: null, transport: initialTransport });
+      }
     }),
   );
 
@@ -308,8 +360,10 @@ function attachTransportListeners(
   }
 
   unsubs.push(
-    transport.on("thread.event", ({ event }) => {
+    transport.on("thread.event", ({ event }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
       const tid = event.threadId;
+      if(event.kind==="status_changed" && ["working","blocked"].includes(event.payload.current) && !get().threads.some(t=>t.id===tid)) void get().refreshAll();
       if (event.kind === "assistant_delta") {
         const { messageId, delta, done } = event.payload;
         set((s) => {
@@ -327,7 +381,8 @@ function attachTransportListeners(
       set((s) => {
         const prev = s.threadEvents[tid] ?? [];
         const exists = prev.some((e) => e.id === event.id);
-        const nextEvents = exists ? prev : [...prev, event];
+        if (exists) return s;
+        const nextEvents = [...prev, event];
         let nextThreads = s.threads;
         let nextCheckpoints = s.checkpoints;
 
@@ -347,7 +402,7 @@ function attachTransportListeners(
         } else if (event.kind === "handoff") {
           nextThreads = s.threads.map((t) =>
             t.id === tid
-              ? { ...t, provider: event.payload.toProvider, model: event.payload.toModel ?? t.model, updatedAt: event.timestamp }
+              ? { ...t, provider: event.payload.toProvider, model: event.payload.toModel ?? "", profileId:event.payload.toProfileId, reasoningEffort:event.payload.toReasoningEffort, status:"idle", viewMode:"chat", ptySessionId: undefined, updatedAt: event.timestamp }
               : t,
           );
         } else if (event.kind === "checkpoint") {
@@ -367,11 +422,10 @@ function attachTransportListeners(
   );
 
   unsubs.push(
-    transport.on("permission.requested", ({ permission }) => {
+    transport.on("permission.requested", ({ permission }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
       set((s) => {
         const nextPerms = [...s.permissions.filter((p) => p.id !== permission.id), permission];
-        const pendingCount = nextPerms.filter((p) => p.status === "pending").length;
-        void platform.updateTrayPendingCount(pendingCount);
         return { permissions: nextPerms };
       });
       void platform.notify("PrismRover · 等待审批", `${permission.title}: ${permission.command ?? permission.filePath ?? ""}`);
@@ -379,11 +433,10 @@ function attachTransportListeners(
   );
 
   unsubs.push(
-    transport.on("permission.resolved", ({ permission }) => {
+    transport.on("permission.resolved", ({ permission }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
       set((s) => {
         const nextPerms = s.permissions.map((p) => (p.id === permission.id ? permission : p));
-        const pendingCount = nextPerms.filter((p) => p.status === "pending").length;
-        void platform.updateTrayPendingCount(pendingCount);
         return {
           permissions: nextPerms,
           threadEvents: {
@@ -400,7 +453,8 @@ function attachTransportListeners(
   );
 
   unsubs.push(
-    transport.on("question.requested", ({ question }) => {
+    transport.on("question.requested", ({ question }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
       set((s) => ({
         questions: [...s.questions.filter((q) => q.id !== question.id), question],
       }));
@@ -408,7 +462,8 @@ function attachTransportListeners(
   );
 
   unsubs.push(
-    transport.on("question.resolved", ({ question }) => {
+    transport.on("question.resolved", ({ question }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
       set((s) => ({
         questions: s.questions.map((q) => (q.id === question.id ? question : q)),
       }));
@@ -416,13 +471,15 @@ function attachTransportListeners(
   );
 
   unsubs.push(
-    transport.on("fs.changed", ({ worktreeId }) => {
+    transport.on("fs.changed", ({ worktreeId }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
       void get().refreshWorktreeGit(worktreeId);
     }),
   );
 
   unsubs.push(
-    transport.on("pty.exit", ({ sessionId, exitCode, exitedAt }) => {
+    transport.on("pty.exit", ({ sessionId, exitCode, exitedAt }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
       set((s) => ({
         ptySessions: s.ptySessions.map((p) => (p.id === sessionId ? { ...p, status: "exited", exitCode, exitedAt } : p)),
       }));
@@ -430,11 +487,48 @@ function attachTransportListeners(
   );
 }
 
-const initialTransport = new LiveRoverTransport();
+let scanId = 0;
+// Permission pushes and host changes invalidate pending role lookups.
+let accessEpoch = 0;
+let workbenchSnapshot = 0;
+let appliedSnapshot = 0;
+// Let the host finish its bounded Codex/ACP handshake and return an explicit
+// rejection before the client gives up. These requests are never replayed.
+const agentStartOptions = { timeoutMs: 75_000 };
+const emptyCatalog = {
+  agents: [], canManageAgents: false, agentError: null, scanningAgents: false,
+};
+
+export const initialTransport = new LiveRoverTransport();
+const lastSelection = new LocalDrafts<{activeWorktreeId: string; activeThreadId: string | null}>(
+  "selection", v=>typeof v.activeWorktreeId==="string" && (v.activeThreadId===null || typeof v.activeThreadId==="string"),
+);
+function sessionList(all:Thread[],desk?:Desk){
+ const threads:Thread[]=[],hiddenThreads:Thread[]=[];
+ for(const th of all){
+  const info=desk?.sessions[th.id];
+  const target=info?.state==="archived"||info?.state==="trash"?hiddenThreads:threads;
+  target.push(info?.title?{...th,title:info.title}:th);
+ }
+ return {threads,hiddenThreads};
+}
+function emptyHost(): Partial<WorkbenchState> {
+  return {
+    ...emptyCatalog,
+    repos: [], archivedProjects:[], removedProjects:[], worktrees: [], threads: [], activeThreadId: null, activeWorktreeId: null,
+    threadEvents: {}, streamingDeltas: {}, checkpoints: {}, permissions: [], questions: [],
+    desk:undefined,hiddenThreads:[],grillDraft:null,editRequest:undefined, agentCommands: [], gitStatus: {}, gitDiff: {}, checkpointDiffView: null,
+    ptySessions: [], activePtyId: null, portForwards: [], activePortId: null,
+    apiProfiles: [], sshTargets: [], queuedComments: [], selectedDiffFile: null,
+    policyRestartBanner: null,
+    newWorktreeOpen: false, handoffOpen: false,
+  };
+}
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   transport: initialTransport,
   connectionState: initialTransport.getState(),
+  ...emptyCatalog,
   booting: true,
   localEnv: null,
   probingEnv: false,
@@ -444,11 +538,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   locale: (typeof localStorage !== "undefined" && (localStorage.getItem("prismrover.locale") as Locale)) || "zh",
   themePreference: readStoredThemePreference(),
-  workbenchPrefix: readStoredPrefix(),
+  workbenchPrefix: readStoredPrefix(),hiddenThreads:[],
 
   nodes: [],
+  access: "control",
   activeNodeId: null,
-  repos: [],
+  repos: [], archivedProjects:[], removedProjects:[],
   worktrees: [],
   threads: [],
   activeWorktreeId: null,
@@ -460,6 +555,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   questions: [],
   agentCommands: [],
   policyRestartBanner: null,
+  pendingPush: {},
   gitStatus: {},
   gitDiff: {},
   checkpointDiffView: null,
@@ -476,14 +572,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   lastDiagnosis: null,
 
   sidebarCollapsed: false,
+  planRequest:null,
   inspectorOpen: false,
   layoutMode: "split",
-  inspectorWidth: 460,
   inspectorTab: "diff",
   diffViewMode: "unified",
   selectedDiffFile: null,
-  selectedFilePath: null,
-  selectedFileLine: null,
+
   mobileTab: "chat",
   mobileDrawerOpen: false,
 
@@ -499,30 +594,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   boot: async () => {
     applyThemePreference(get().themePreference);
-    attachTransportListeners(get().transport, get, set);
-    const paired = await capturePairingToken();
-    const env = await get().probeLocalEnv();
-
-    // Auto-connect if:
-    // 1. User passed a pairing URL, OR
-    // 2. A local/remote proverd is ALREADY running, OR
-    // 3. A previously configured remote host URL exists in secure storage.
-    const savedRemoteUrl = await platform.secureStore.get("live_primary_url");
-    if (paired || env.daemon.running || (savedRemoteUrl && !savedRemoteUrl.includes("127.0.0.1"))) {
-      try {
-        await get().transport.connect(
-          env.daemon.running && env.daemon.localUrl
+    attachTransportListeners(initialTransport, get, set);
+    try {
+      const paired = await capturePairingToken();
+      const env = await get().probeLocalEnv();
+      const desktop = platform.kind === "tauri" && !platform.isMobileOS && env.supportsLocal;
+      if (desktop && (env.daemon.running || (env.hasLocalState && !paired))) {
+        // Reopen the registered workspace through the host, never via repo.add on scan results.
+        if (!await get().ensureLocalConnection(env)) throw new Error("Local host unavailable");
+      } else {
+        const saved = await platform.secureStore.get("live_primary_url");
+        if (paired || env.daemon.running || (saved && (platform.kind !== "tauri" || !saved.includes("127.0.0.1")))) {
+          await initialTransport.connect(env.daemon.running && env.daemon.localUrl
             ? { url: env.daemon.localUrl, token: env.daemon.authToken }
-            : undefined,
-        );
-        if (get().transport.getState().phase === "open") {
-          await get().refreshAll();
+            : undefined);
         }
-      } catch {
-        // Stay cleanly on Onboarding without noisy modal errors on first run.
+      }
+      if (get().transport.getState().phase === "open") await get().refreshAll();
+    } catch {
+      get().showToast(get().locale === "zh"
+        ? "无法恢复连接，请检查设备存储和主机状态后重试。"
+        : "Could not restore the connection. Check device storage and host availability.", "error");
+    } finally {
+      set({ booting: false });
+      if (platform.kind === "tauri") {
+        void restoreDevices(initialTransport).catch(error=>get().showToast(String(error),"error"));
       }
     }
-    set({ booting: false });
   },
 
   probeLocalEnv: async () => {
@@ -531,7 +629,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const env = await platform.native.probeLocalEnv();
       set({
         localEnv: env,
-        remoteControlEnabled: env.daemon.remoteEnabled,
+        remoteControlEnabled: initialTransport.localId ? get().remoteControlEnabled : env.daemon.remoteEnabled,
         probingEnv: false,
       });
       return env;
@@ -552,16 +650,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  ensureLocalConnection: async () => {
-    if (get().transport.getState().phase === "open") return true;
-    const env = await get().probeLocalEnv();
+  ensureLocalConnection: async (report) => {
+    const selectLocal = () => {
+      const local = get().nodes.find(n => n.status === "online" && (n.linkKind === "local" || n.id === initialTransport.localId));
+      if (!local) return false;
+      get().selectNode(local.id);
+      return true;
+    };
+    if (selectLocal()) return true;
+    const env = report ?? await get().probeLocalEnv();
     if (env.daemon.running && env.daemon.localUrl) {
       await get().transport.connect({ url: env.daemon.localUrl, token: env.daemon.authToken });
-      return get().transport.getState().phase === "open";
+      return selectLocal();
     }
     if (!env.supportsLocal) return false;
     // Start strictly loopback-only private local engine (zero exposed ports when remote control is OFF).
-    const status = await platform.native.localEngineStart(get().remoteControlEnabled, get().coordUrl || undefined);
+    const status = await platform.native.localEngineStart(false);
     set((s) => ({
       localEnv: s.localEnv ? { ...s.localEnv, daemon: status } : s.localEnv,
       remoteControlEnabled: status.remoteEnabled,
@@ -569,7 +673,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (status.localUrl) {
       await get().transport.connect({ url: status.localUrl, token: status.authToken });
     }
-    return get().transport.getState().phase === "open";
+    return selectLocal();
   },
 
   openLocalRepository: async (repoPath, preferredProvider) => {
@@ -586,27 +690,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         );
         return;
       }
-      const { transport, localEnv } = get();
+      const { transport } = get();
       const repoRes = await transport.call("repo.add", { path: clean });
+      if(transport !== get().transport)return;
+      markProject(get().activeNodeId,repoRes.repository.id);
       await get().refreshAll();
-      const mainWt =
-        get().worktrees.find((w) => w.repoId === repoRes.repository.id && w.isMain) ??
-        get().worktrees.find((w) => w.repoId === repoRes.repository.id);
-      if (mainWt) {
-        const existingTh = get().threads.find((t) => t.worktreeId === mainWt.id);
-        if (existingTh) {
-          await get().selectThread(existingTh.id);
-        } else {
-          const provider: AgentProvider =
-            preferredProvider ??
-            (localEnv?.codex.installed
-              ? "codex"
-              : localEnv?.claude.installed
-                ? "claude_code"
-                : "api");
-          await get().createThread(mainWt.id, provider);
-        }
-      }
+      if (transport !== get().transport) return;
+      const trees = get().worktrees.filter((w) => w.repoId === repoRes.repository.id);
+      const main = trees.find(w => w.isMain) ?? trees[0];
+      if (!main) throw new Error("Repository has no available worktree");
+      await get().selectWorktree(main.id);
+      if (preferredProvider && !get().activeThreadId && get().transport === transport)
+        await get().createThread(main.id, preferredProvider);
       set({ onboardingDismissed: true });
       get().showToast(`${repoRes.repository.name} ✓`, "success");
     } catch (err) {
@@ -617,45 +712,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   toggleRemoteControl: async (enable) => {
     set({ remoteControlBusy: true });
     try {
-      if (enable) {
-        const status = await platform.native.localEngineStart(true, get().coordUrl || undefined);
-        set((s) => ({
-          remoteControlEnabled: true,
-          localEnv: s.localEnv ? { ...s.localEnv, daemon: status } : s.localEnv,
-        }));
-        if (status.localUrl) {
-          get().transport.disconnect();
-          attachTransportListeners(get().transport, get, set);
-          await get().transport.connect({ url: status.localUrl, token: status.authToken });
-          await get().refreshAll();
-        }
-        get().showToast(
-          get().locale === "zh" ? "远程控制已开启（LAN / Tailscale / P2P 可直连）" : "Remote Control enabled",
-          "success",
-        );
-      } else {
-        await platform.native.localEngineStop();
-        set({ remoteControlEnabled: false });
-        // If user has open repos, seamlessly switch back to strictly loopback-only local engine.
-        if (get().repos.length > 0) {
-          const status = await platform.native.localEngineStart(false);
-          set((s) => ({ localEnv: s.localEnv ? { ...s.localEnv, daemon: status } : s.localEnv }));
-          if (status.localUrl) {
-            get().transport.disconnect();
-            attachTransportListeners(get().transport, get, set);
-            await get().transport.connect({ url: status.localUrl, token: status.authToken });
-          }
-        } else {
-          get().transport.disconnect();
-          await get().probeLocalEnv();
-        }
-        get().showToast(
-          get().locale === "zh" ? "远程控制已关闭（仅本机模式，零对外端口）" : "Remote Control disabled (local only)",
-          "info",
-        );
-      }
+      if (!initialTransport.localId && !await get().ensureLocalConnection()) throw new Error("Local engine unavailable");
+      const nodeId = initialTransport.localId;
+      if (!nodeId) throw new Error("Local engine unavailable");
+      const status = await initialTransport.call("engine.setRemote", { enabled: enable }, { nodeId });
+      set({ remoteControlEnabled: status.remote });
     } catch (err) {
-      get().showToast(err instanceof Error ? err.message : String(err), "error");
+      get().showToast(String(err), "error");
     } finally {
       set({ remoteControlBusy: false });
     }
@@ -663,11 +726,79 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setOnboardingDismissed: (onboardingDismissed) => set({ onboardingDismissed }),
 
+  refreshAgents: async () => {
+    const { transport, activeNodeId } = get();
+    if (!activeNodeId || transport.getState().phase !== "open") return;
+    const scan = ++scanId;
+    set({scanningAgents:true, agentError:null});
+    try {
+      const result = await transport.call("agent.listProviders", undefined);
+      if (scan !== scanId || get().transport !== transport) return;
+      set({agents:result.providers, canManageAgents:result.canManage, scanningAgents:false});
+    } catch (err) {
+      if (scan !== scanId || get().transport !== transport) return;
+      set({scanningAgents:false, agentError:String(err)});
+    }
+  },
+
+  changeProject: async(id,state)=>{
+    const s=get();
+    if(!s.activeNodeId || s.access==="view")return;
+    const trees=s.worktrees.filter(w=>w.repoId===id);
+    const scopes=new Set(trees.map(w=>scopeOf({activeNodeId:s.activeNodeId,activeWorktreeId:w.id})));
+    if(state && (busyProject(id,s) || s.threads.some(t=>trees.some(w=>w.id===t.worktreeId)&&(s.desk?.sessions[t.id]?.queue.length||s.questions.some(q=>q.threadId===t.id&&q.status==="pending"))) || useDocuments.getState().tabs.some(t=>scopes.has(t.scope) && (t.saving||t.dirty)))){
+      s.showToast(s.locale==="zh"?"项目仍有活动任务、终端、端口或未保存文件，请先处理。":"Finish work, close terminals and ports, and save changes first.","error");
+      return;
+    }
+    markProject(s.activeNodeId,id,state);
+    await s.refreshAll();
+    if(get().transport!==s.transport)return;
+    if(!state){
+      const target=get().worktrees.find(w=>w.repoId===id);
+      if(target)await get().selectWorktree(target.id);
+      else if(!get().repos.some(r=>r.id===id))s.showToast(s.locale==="zh"?"主机不可用，请稍后重试":"Host unavailable. Try again.","error");
+    } else if(get().repos.some(r=>r.id===id)){
+      markProject(s.activeNodeId,id);
+      s.showToast(s.locale==="zh"?"项目仍在使用或主机不可用，已保留。":"Project still active or offline. Kept in list.","error");
+    }
+  },
+
+  refreshDesk:async()=>{
+ const {transport,activeNodeId}=get();
+ try{
+ const res=await transport.call("thread.list",undefined);
+ const s=get();
+ if(s.transport!==transport || !res.desk || res.desk.version<(s.desk?.version??0))return;
+ const {threads,hiddenThreads}=sessionList(res.threads,res.desk);
+ const allIDs=new Set(res.threads.map(t=>t.id));
+ const events={...s.threadEvents};
+ for(const th of [...s.hiddenThreads,...s.threads])if(!allIDs.has(th.id)){
+ delete events[th.id];threadDrafts.delete(JSON.stringify([activeNodeId,th.id]));
+ }
+ if(threads.some(t=>!s.worktrees.some(w=>w.id===t.worktreeId)&&s.repos.some(r=>r.id===t.repoId)))return void s.refreshAll();
+ const active=s.activeThreadId&&threads.some(t=>t.id===s.activeThreadId)?s.activeThreadId:null;
+ set({desk:res.desk,hiddenThreads,threads:threads.filter(t=>s.worktrees.some(w=>w.id===t.worktreeId)),activeThreadId:active,threadEvents:events})
+ }catch(err){if(transport===get().transport)get().showToast(String(err),"error")}
+ },
   refreshAll: async () => {
     const { transport } = get();
-    if (transport.getState().phase !== "open") return;
+    if (!get().activeNodeId || transport.getState().phase !== "open") return;
+    const request = ++workbenchSnapshot;
+    // thread.prompt and its status event can start two refreshes. A pending
+    // refresh must not hide a completed one from createThread/selectThread.
+    // Discard an older response only once a newer snapshot was actually applied.
+    const current = () => request >= appliedSnapshot && get().transport === transport;
     try {
-      const [repoRes, wtRes, thRes, permRes, ptyRes, portRes] = await Promise.all([
+      if (!get().scanningAgents) void get().refreshAgents();
+      const snapshot = ++accessEpoch;
+      void transport.call("device.access", undefined).then(({access}) => {
+        if (snapshot === accessEpoch && get().transport === transport)
+          set({access: access === "control" ? "control" : "view"});
+      }).catch(() => {});
+      const local = initialTransport.localId;
+      if (local) void initialTransport.call("engine.status", undefined, {nodeId:local})
+        .then(status => set({remoteControlEnabled:status.remote})).catch(() => {});
+      const [repoRes, wtRes, sessions, permRes, ptyRes, portRes] = await Promise.all([
         transport.call("repo.list", undefined),
         transport.call("worktree.list", undefined),
         transport.call("thread.list", undefined),
@@ -675,13 +806,35 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         transport.call("pty.list", undefined),
         transport.call("port.list", undefined),
       ]);
+      if (!current()) return;
+      // A desk.changed event can overtake this response. Retry only this
+      // resource once. Never replay the entire request on a stale host.
+      const stale = (desk?: Desk) => (get().desk?.version ?? 0) > (desk?.version ?? 0);
+      const thRes = stale(sessions.desk)
+        ? await transport.call("thread.list", undefined)
+        : sessions;
+      if (!current()) return;
+      if (stale(thRes.desk)) {
+        get().showToast(get().locale === "zh"
+          ? "主机会话列表版本过旧，已保留当前列表。请重新连接主机。"
+          : "Outdated session list. Kept the current list. Reconnect to the host.", "error");
+        return;
+      }
       const nodes = transport.listNodes();
-      const threads = thRes.threads;
-      const worktrees = wtRes.worktrees;
-      const prevThread = get().activeThreadId;
-      const activeThread = threads.find((t) => t.id === prevThread) ?? threads[0] ?? null;
-      const activeWorktreeId = activeThread?.worktreeId ?? get().activeWorktreeId ?? worktrees[0]?.id ?? null;
-      const activeNodeId = activeThread?.targetId ?? get().activeNodeId ?? nodes[0]?.id ?? null;
+      const { activeNodeId, activeThreadId, activeWorktreeId: previous } = get();
+      const visible=sessionList(thRes.threads,thRes.desk);
+      const {repos,archivedProjects,removedProjects,worktrees,threads}=projectList(activeNodeId,repoRes.repositories,{
+        worktrees:wtRes.worktrees,threads:visible.threads,ptySessions:ptyRes.sessions,portForwards:portRes.forwards,
+      });
+      const saved = activeNodeId && !previous ? lastSelection.get(activeNodeId) : undefined;
+      const selected = worktrees.find(w => w.id === (previous ?? saved?.activeWorktreeId));
+      const wanted = activeThreadId ?? saved?.activeThreadId;
+      const activeThread = threads.find(t => t.id === wanted && (!selected || t.worktreeId === selected.id))
+        ?? (selected ? null : threads[0]);
+      const activeWorktreeId = selected?.id ?? activeThread?.worktreeId ?? worktrees[0]?.id ?? null;
+      if (activeNodeId && activeWorktreeId) {
+        lastSelection.set(activeNodeId,{activeWorktreeId,activeThreadId:activeThread?.id ?? null});
+      }
       const activePtyId =
         get().activePtyId && ptyRes.sessions.some((p) => p.id === get().activePtyId)
           ? get().activePtyId
@@ -691,10 +844,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           ? get().activePortId
           : (portRes.forwards[0]?.id ?? null);
 
+      appliedSnapshot = request;
       set({
         nodes,
         activeNodeId,
-        repos: repoRes.repositories,
+        desk:thRes.desk,hiddenThreads:visible.hiddenThreads,repos,archivedProjects,removedProjects,
+        ...(!selected && previous ? {checkpointDiffView:null,selectedDiffFile:null,inspectorOpen:false} : {}),
         worktrees,
         threads,
         activeThreadId: activeThread?.id ?? null,
@@ -705,18 +860,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         portForwards: portRes.forwards,
         activePortId,
       });
-      void platform.updateTrayPendingCount(permRes.permissions.filter((p) => p.status === "pending").length);
-      void get().refreshApiProfiles();
-      void get().refreshSshTargets();
-      void get().refreshCoordDevices();
+      if (activeNodeId === local || !platform.isMobileOS && !local) {
+        void get().refreshApiProfiles();
+        void get().refreshSshTargets();
+        void get().refreshCoordDevices();
+      }
 
       if (activeThread) {
         await get().loadThread(activeThread.id);
         void get().refreshAgentCommands();
       }
-      if (activeWorktreeId) await get().refreshWorktreeGit(activeWorktreeId);
+      if (current() && activeWorktreeId && activeWorktreeId === get().activeWorktreeId)
+        await get().refreshWorktreeGit(activeWorktreeId);
     } catch (err) {
-      get().showToast(err instanceof Error ? err.message : String(err), "error");
+      if (current()) get().showToast(err instanceof Error ? err.message : String(err), "error");
     }
   },
 
@@ -731,14 +888,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         transport.call("thread.list", undefined),
       ]);
       set((s) => {
+        if(s.transport!==transport || !s.worktrees.some(w=>w.id===worktreeId))return s;
+        if (s.diffScope !== diffScope) return s;
         const curSel = s.selectedDiffFile;
         const stillExists = curSel && diff.files.some((f) => f.path === curSel);
         return {
           gitStatus: { ...s.gitStatus, [worktreeId]: status },
           gitDiff: { ...s.gitDiff, [worktreeId]: diff },
-          worktrees: wtRes.worktrees,
-          threads: thRes.threads,
-          selectedDiffFile: stillExists ? curSel : (diff.files[0]?.path ?? null),
+          ...((s.desk?.version ?? 0) > (thRes.desk?.version ?? 0) ? {} :
+            projectItems(s.repos, wtRes.worktrees, sessionList(thRes.threads, thRes.desk).threads)),
+          selectedDiffFile: s.activeWorktreeId !== worktreeId || stillExists ? curSel : (diff.files[0]?.path ?? null),
         };
       });
     } catch {
@@ -748,12 +907,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   loadThread: async (threadId) => {
     const { transport } = get();
+    const before=get();
     const res = await transport.call("thread.get", { threadId });
+    const events = [...res.events];
+    let count = events.length;
+    while (count === 1000) {
+      const afterEventId = events.at(-1)?.eventId;
+      if (!afterEventId) break;
+      const page = await transport.call("thread.events",{threadId,afterEventId,limit:1000});
+      if ((page.events.at(-1)?.eventId??0)<=afterEventId) break;
+      events.push(...page.events);
+      count=page.events.length;
+    }
+    if(transport!==get().transport||!get().threads.some(t=>t.id===threadId))return;
+    const ids = new Set(events.map(e=>e.id));
     set((s) => ({
-      threads: s.threads.map((t) => (t.id === threadId ? res.thread : t)),
-      threadEvents: { ...s.threadEvents, [threadId]: res.events },
+      threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title,...(s.threadEvents[threadId]!==before.threadEvents[threadId]?{status:t.status}:{})} : t)),
+      threadEvents: { ...s.threadEvents, [threadId]: [...events,...(s.threadEvents[threadId]??[]).filter(e=>!ids.has(e.id))] },
       checkpoints: { ...s.checkpoints, [threadId]: res.checkpoints },
-      questions: [
+      questions:s.questions!==before.questions?s.questions:[
         ...s.questions.filter((q) => q.threadId !== threadId),
         ...(res.pendingQuestions ?? []),
       ],
@@ -777,48 +949,49 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setWorkbenchPrefix: (prefix) => {
     const clean = prefix.trim().slice(0, 1);
-    if (!clean || clean === "/" || clean === "@") return;
+    if (!clean)return;
     if (typeof localStorage !== "undefined") localStorage.setItem(PREFIX_STORAGE_KEY, clean);
     set({ workbenchPrefix: clean });
   },
 
   selectNode: (nodeId) => {
-    const { threads, worktrees } = get();
-    set({ activeNodeId: nodeId });
-    const matchThread = threads.find((t) => t.targetId === nodeId);
-    if (matchThread) {
-      void get().selectThread(matchThread.id);
-      return;
-    }
-    const matchWt = worktrees.find((w) => w.targetId === nodeId);
-    if (matchWt) void get().selectWorktree(matchWt.id);
+    const current = get();
+    if (current.activeNodeId === nodeId || !current.nodes.some(n => n.id === nodeId)) return;
+    const transport: RoverTransport = bindHost(initialTransport, nodeId, () => get().transport === transport);
+    accessEpoch++;
+    set({ ...emptyHost(), access:nodeId === initialTransport.localId ? "control" : "view", activeNodeId: nodeId, transport });
+    void get().refreshAll();
   },
 
   selectThread: async (threadId) => {
     const t = get().threads.find((x) => x.id === threadId);
     if (!t) return;
+    if (!desktopWorkspace()) useDocuments.getState().focus();
+    const host=get().activeNodeId;
+    if(host) lastSelection.set(host,{activeThreadId:threadId,activeWorktreeId:t.worktreeId});
     set({
       activeThreadId: threadId,
       activeWorktreeId: t.worktreeId,
-      activeNodeId: t.targetId,
       checkpointDiffView: null,
-      mobileDrawerOpen: false,
+      mobileDrawerOpen: false, mobileTab:"chat",
       onboardingDismissed: true,
     });
     await Promise.all([get().loadThread(threadId), get().refreshWorktreeGit(t.worktreeId)]);
     void get().refreshAgentCommands();
   },
 
-  selectWorktree: async (worktreeId) => {
+  selectWorktree: async (worktreeId, overview) => {
     const w = get().worktrees.find((x) => x.id === worktreeId);
     if (!w) return;
-    const t = get().threads.find((x) => x.worktreeId === worktreeId);
+    if (!desktopWorkspace()) useDocuments.getState().focus();
+    const t = overview ? undefined : get().threads.find((x) => x.worktreeId === worktreeId);
+    const host=get().activeNodeId;
+    if(host) lastSelection.set(host,{activeThreadId:t?.id ?? null,activeWorktreeId:worktreeId});
     set({
       activeWorktreeId: worktreeId,
-      activeNodeId: w.targetId,
       activeThreadId: t?.id ?? null,
       checkpointDiffView: null,
-      mobileDrawerOpen: false,
+      mobileDrawerOpen: false, mobileTab:"chat",
       onboardingDismissed: true,
     });
     await get().refreshWorktreeGit(worktreeId);
@@ -830,26 +1003,36 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
-  toggleInspectorTab: (tab) =>
-    set((s) => {
-      if (s.inspectorOpen && s.inspectorTab === tab) {
-        return { inspectorOpen: false };
-      }
-      return { inspectorOpen: true, inspectorTab: tab };
-    }),
+  toggleInspectorTab: (tab) => {
+    const s = get();
+    const docs = useDocuments.getState();
+    if (s.inspectorOpen && s.inspectorTab === tab &&
+        !docs.tabs.some(t => t.id === docs.active && t.scope === scopeOf(s))) {
+      set({ inspectorOpen:false });
+    } else get().setInspectorTab(tab);
+  },
   setLayoutMode: (layoutMode) =>
     set({ layoutMode, inspectorOpen: layoutMode !== "focus" }),
-  setInspectorWidth: (inspectorWidth) => set({ inspectorWidth: Math.min(780, Math.max(320, inspectorWidth)) }),
-  setInspectorTab: (inspectorTab) => set({ inspectorTab, inspectorOpen: true }),
+  setInspectorTab: (inspectorTab) => {
+    if (desktopWorkspace()) useDocuments.getState().focus();
+    set({ inspectorTab, inspectorOpen: true });
+  },
   setDiffViewMode: (diffViewMode) => set({ diffViewMode }),
   setSelectedDiffFile: (selectedDiffFile) => set({ selectedDiffFile }),
-  openFileInEditor: (path, line) =>
-    set({
-      selectedFilePath: path,
-      selectedFileLine: line ?? null,
-      inspectorTab: "files",
-      inspectorOpen: true,
-    }),
+  openFileInEditor:(path,line)=>{
+    const s=get();
+    if(!s.activeWorktreeId)return;
+    useDocuments.getState().open({id:JSON.stringify([s.activeNodeId,s.activeWorktreeId,path]),scope:scopeOf(s),kind:"file",path,line});
+    set({mobileTab:"chat",inspectorOpen:desktopWorkspace()});
+  },
+  openBrowser:url=>{
+    useDocuments.getState().open({id:nextTabId(),scope:scopeOf(get()),kind:"browser",path:"",url});
+    set({mobileTab:"chat",inspectorOpen:desktopWorkspace()});
+  },
+  openLocalFile:file=>{
+    useDocuments.getState().open({id:nextTabId(),scope:scopeOf(get()),kind:"file",path:file.name,local:file});
+    set({mobileTab:"chat",inspectorOpen:desktopWorkspace()});
+  },
   setActivePtyId: (activePtyId) => set({ activePtyId }),
   setActivePortId: (activePortId) => set({ activePortId }),
   setMobileTab: (mobileTab) => set({ mobileTab }),
@@ -907,11 +1090,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((s) => ({
       apiProfiles: [...s.apiProfiles.filter((p) => p.id !== res.profile.id), res.profile],
     }));
+    void get().refreshAgents();
     get().showToast(`Profile "${res.profile.name}" saved (0600)`, "success");
   },
   deleteApiProfile: async (id) => {
     await get().transport.call("provider.deleteProfile", { id });
     set((s) => ({ apiProfiles: s.apiProfiles.filter((p) => p.id !== id) }));
+    void get().refreshAgents();
     get().showToast("API Profile deleted", "info");
   },
   testApiProfile: async (id) => {
@@ -972,43 +1157,32 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   clearToast: () => set({ toast: null }),
 
-  sendPrompt: async (text, mode, attachments) => {
+  sendPrompt: async (text, mode, attachments, grillMe) => {
     const { transport, activeThreadId } = get();
-    if (!activeThreadId || !text.trim()) return;
+    if (!activeThreadId || !text.trim()) return false;
     try {
-      await transport.call("thread.prompt", { threadId: activeThreadId, text: text.trim(), mode, attachments });
+      const { accepted } = await transport.call("thread.prompt", { threadId: activeThreadId, text: text.trim(), mode, attachments, grillMe }, agentStartOptions);
+      return accepted;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
+      return false;
     }
   },
 
-  startGrillMe: async (topic) => {
-    const { activeThreadId, locale } = get();
-    if (!activeThreadId) return;
-    const focus = topic?.trim()
-      ? topic.trim()
-      : locale === "zh"
-        ? "当前任务需求与设计方案"
-        : "the current task and architecture decisions";
-    const instruction = [
-      `Enter interactive Grill-Me interview mode about: ${focus}.`,
-      "Ask ONE focused, high-leverage design question at a time until every ambiguity is resolved. Include your recommended option.",
-      "Format EVERY question as a fenced ```prover-question JSON block at the end of your reply so PrismRover renders it in the bottom choice sheet:",
-      "```prover-question",
-      '{"title":"Grill-Me","stepIndex":1,"totalSteps":4,"prompt":"Your concise question?","context":"Optional brief trade-off context","multiSelect":false,"allowCustom":true,"options":[{"id":"a","label":"Recommended option","recommended":true},{"id":"b","label":"Alternative option"}]}',
-      "```",
-    ].join("\n");
-    await get().sendPrompt(instruction, "plan");
-  },
+  grillDraft:null,
 
   answerQuestion: async (questionId, answers, cancelled = false) => {
     const { transport } = get();
     try {
-      const res = await transport.call("question.answer", { questionId, answers, cancelled });
+      const res = await transport.call("question.answer", { questionId, answers, cancelled }, agentStartOptions);
+      if(transport!==get().transport)return;
       set((s) => ({
         questions: s.questions.map((q) => (q.id === questionId ? res.question : q)),
       }));
     } catch (err) {
+      if(transport!==get().transport)return;
+      const pending=get().questions.find(q=>q.id===questionId);
+      if(pending && pending.threadId===get().activeThreadId)await get().loadThread(pending.threadId);
       get().showToast(err instanceof Error ? err.message : String(err), "error");
     }
   },
@@ -1017,11 +1191,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { transport, threads, activeThreadId, activeWorktreeId } = get();
     if (transport.getState().phase !== "open") return;
     const thread = threads.find((t) => t.id === activeThreadId);
-    const provider = thread?.provider ?? "codex";
+    if (!thread) return;
+    const provider = thread.provider;
     const worktreeId = thread?.worktreeId ?? activeWorktreeId ?? undefined;
     try {
-      const res = await transport.call("agent.listCommands", { worktreeId, provider });
-      set({ agentCommands: res.commands ?? [] });
+      const res = await transport.call("agent.listCommands", { threadId:thread.id, worktreeId, provider });
+      if (get().transport === transport && get().activeThreadId === activeThreadId && get().threads.find(t=>t.id===activeThreadId)?.provider===provider) set({ agentCommands: res.commands ?? [] });
     } catch {
       /* daemon may not support listCommands yet */
     }
@@ -1046,6 +1221,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { transport, activeThreadId } = get();
     if (!activeThreadId) return;
     await transport.call("thread.cancel", { threadId: activeThreadId });
+    if(get().transport===transport)await get().loadThread(activeThreadId);
   },
 
   resolvePermission: async (permissionId, decision, reason) => {
@@ -1060,9 +1236,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setThreadViewMode: async (threadId, viewMode) => {
     const { transport } = get();
     try {
-      const res = await transport.call("thread.setViewMode", { threadId, viewMode });
+      const res = await transport.call("thread.setViewMode", { threadId, viewMode }, agentStartOptions);
       set((s) => ({
-        threads: s.threads.map((t) => (t.id === threadId ? res.thread : t)),
+        threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title} : t)),
       }));
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
@@ -1074,7 +1250,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       const res = await transport.call("thread.setPolicy", { threadId, policy });
       set((s) => ({
-        threads: s.threads.map((t) => (t.id === threadId ? res.thread : t)),
+        threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title} : t)),
         policyRestartBanner: res.restartRecommended
           ? { threadId, reason: res.restartReason || "Restart CLI session to apply new sandbox flags." }
           : s.policyRestartBanner?.threadId === threadId
@@ -1089,9 +1265,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   restartThreadRuntime: async (threadId) => {
     const { transport } = get();
     try {
-      const res = await transport.call("thread.restart", { threadId, preserveSummary: true });
+      const res = await transport.call("thread.restart", { threadId, preserveSummary: true }, agentStartOptions);
       set((s) => ({
-        threads: s.threads.map((t) => (t.id === threadId ? res.thread : t)),
+        threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title} : t)),
         policyRestartBanner: null,
       }));
       get().showToast(
@@ -1105,18 +1281,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   dismissPolicyRestart: () => set({ policyRestartBanner: null }),
 
-  handoffThread: async (threadId, toProvider, toModel, instructions) => {
+  handoffThread: async (threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort) => {
     const { transport } = get();
     try {
-      const res = await transport.call("thread.handoff", { threadId, toProvider, toModel, instructions });
+      const res = await transport.call("thread.handoff", { threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort }, agentStartOptions);
+      if(get().transport!==transport)return false;
+      remember(get().activeNodeId,get().worktrees.find(w=>w.id===res.thread.worktreeId)?.repoId,toProvider,toModel,toProfileId,toReasoningEffort);
       set((s) => ({
-        threads: s.threads.map((t) => (t.id === threadId ? res.thread : t)),
+        threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title} : t)),
         handoffOpen: false,
       }));
       void get().refreshAgentCommands();
-      get().showToast(`Handoff → ${toProvider}${res.thread.model ? ` (${res.thread.model})` : ""}`, "success");
+      get().showToast(`${get().locale==="zh"?"已切换至":"Switched to"} ${res.thread.model||toProvider}`, "success");
+      return true;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
+      return false;
     }
   },
 
@@ -1136,15 +1316,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  viewCheckpointDiff: async (checkpoint) => {
+  viewCheckpointDiff: async (checkpoint,path) => {
     const { transport } = get();
     try {
       const diff = await transport.call("checkpoint.diff", { checkpointId: checkpoint.id });
+      if(transport!==get().transport||checkpoint.threadId!==get().activeThreadId||checkpoint.worktreeId!==get().activeWorktreeId)return;
+      get().setInspectorTab("diff");
       set({
         checkpointDiffView: { checkpointId: checkpoint.id, turn: checkpoint.turn, summary: checkpoint.summary, diff },
-        inspectorTab: "diff",
-        inspectorOpen: true,
-        selectedDiffFile: diff.files[0]?.path ?? null,
+
+        selectedDiffFile: diff.files.find(f=>f.path===path)?.path ?? diff.files[0]?.path ?? null,
         mobileTab: "diff",
       });
     } catch (err) {
@@ -1158,12 +1339,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ checkpointDiffView: null, selectedDiffFile: live?.files[0]?.path ?? null });
   },
 
-  rollbackCheckpoint: async (threadId, checkpointId) => {
+  rollbackCheckpoint: async (threadId, checkpointId,expectedRevision) => {
     const { transport } = get();
     try {
-      const res = await transport.call("checkpoint.rollback", { threadId, checkpointId, truncateConversation: true });
+      const res = await transport.call("checkpoint.rollback", { threadId, checkpointId,expectedRevision, truncateConversation: true });
       set({ checkpointDiffView: null });
-      await get().loadThread(threadId);
+      if (res.restoredThread) {
+        set(s=>({threads:[res.restoredThread!, ...s.threads.filter(t=>t.id!==res.restoredThread!.id)]}));
+        await get().selectThread(res.restoredThread.id);
+      } else await get().loadThread(threadId);
+      if (transport!==get().transport) return;
       await get().refreshWorktreeGit(res.checkpoint.worktreeId);
       const permRes = await transport.call("permission.list", { status: "all" });
       set({ permissions: permRes.permissions });
@@ -1197,26 +1382,74 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     return transport.call("git.draftCommit", { worktreeId, provider });
   },
 
-  commitChanges: async (worktreeId, message, pushAfter = false) => {
-    const { transport } = get();
+  commitChanges: async (worktreeId, message, reviewed, pushAfter = false) => {
+    const { transport, activeNodeId } = get();
+    if (!reviewed.indexTree || reviewed.worktreeId!==worktreeId || !reviewed.files.some(f=>f.staged)) return false;
+    const key=JSON.stringify([activeNodeId,worktreeId]);
+    const operationId=crypto.randomUUID();
     try {
-      const c = await transport.call("git.commit", { worktreeId, message });
+      const expected = {branch:reviewed.branch,headSha:reviewed.headSha,indexTree:reviewed.indexTree};
+      const c = await transport.call("git.commit", {worktreeId,message,expected,operationId},{timeoutMs:330000})
+        .catch(async error=>{
+          const op=await transport.call("git.operation",{operationId}).catch(()=>undefined);
+          if(op?.state==="done" && op.result?.commitSha) return {commitSha:op.result.commitSha};
+          throw error;
+        });
+      get().showToast(c.commitSha.slice(0,7)+" · Commit ✓","success");
       if (pushAfter) {
-        const p = await transport.call("git.push", { worktreeId, setUpstream: true });
-        get().showToast(p.pushed ? `${c.commitSha.slice(0, 7)} · Commit & Push ✓` : p.output, "success");
-      } else {
-        get().showToast(`${c.commitSha.slice(0, 7)} · Commit ✓`, "success");
+        set(s=>({pendingPush:{...s.pendingPush,[key]:{commitSha:c.commitSha,branch:reviewed.branch}}}));
+        if (get().transport===transport) await get().retryPush(worktreeId);
       }
-      await get().refreshWorktreeGit(worktreeId);
+      if (get().transport===transport) void get().refreshWorktreeGit(worktreeId);
+      return true;
     } catch (err) {
-      get().showToast(err instanceof Error ? err.message : String(err), "error");
+      if (transport===get().transport) {
+        get().showToast(err instanceof Error ? err.message : String(err),"error");
+        void get().refreshWorktreeGit(worktreeId);
+      }
+      return false;
+    }
+  },
+
+  retryPush: async worktreeId=>{
+    const {transport,activeNodeId,pendingPush}=get();
+    const key=JSON.stringify([activeNodeId,worktreeId]);
+    const pending=pendingPush[key];
+    if(!pending) return;
+    try {
+      const result=await transport.call("git.push",{worktreeId,...pending,operationId:crypto.randomUUID()},{timeoutMs:330000});
+      if(!result.pushed) throw new Error(result.output);
+      set(s=>{
+        const next={...s.pendingPush};
+        if(next[key]===pending) delete next[key];
+        return {pendingPush:next};
+      });
+      get().showToast(pending.commitSha.slice(0,7)+" · Push ✓","success");
+      void get().refreshWorktreeGit(worktreeId);
+    } catch(err) {
+      if(transport===get().transport) get().showToast("Commit ✓ · Push "+String(err),"error");
     }
   },
 
   addNode: async (req) => {
+    if(req.kind==="ssh" && platform.kind==="tauri"){
+      if(platform.isMobileOS || !await get().ensureLocalConnection()) throw new Error("Configure SSH on the desktop host");
+      const {transport}=get();
+      const {target}=await transport.call("ssh.upsertTarget",{
+        name:req.name,host:req.host||req.name,hostname:req.hostname||req.host||req.name,
+        user:req.user||"root",port:req.port||22,identityFile:req.identityFile,proxyJump:req.proxyJump,
+        controlMaster:true,autoBootstrap:req.autoBootstrap
+      });
+      const connection=await transport.call("ssh.connect",{targetId:target.id,autoBootstrap:req.autoBootstrap},{timeoutMs:120000});
+      if(!connection.connected) throw new Error("SSH connection failed");
+      await get().createPty({targetId:target.id,title:target.name});
+      void get().refreshSshTargets();
+      return [target.name+" · SSH ✓"];
+    }
     const { transport } = get();
     const res = await transport.addNode(req);
-    set({ nodes: transport.listNodes(), activeNodeId: res.node.id, onboardingDismissed: true });
+    set({ nodes: transport.listNodes(), onboardingDismissed: true });
+    get().selectNode(res.node.id);
     await get().refreshAll();
     get().showToast(`${res.node.name} (${res.node.host}) ✓`, "success");
     return res.logs;
@@ -1225,6 +1458,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   removeNode: async (nodeId) => {
     const { transport } = get();
     try {
+      if (platform.kind === "tauri") {
+        await forgetDevice(nodeId);
+      }
       await transport.removeNode(nodeId);
       set({ nodes: transport.listNodes() });
     } catch (err) {
@@ -1232,36 +1468,77 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  createWorktreeAndThread: async ({ repoId, branch, baseBranch, targetId, provider, policy, runSetupCommands }) => {
-    const { transport } = get();
-    const wtRes = await transport.call("worktree.create", {
+  createWorktreeAndThread: async ({ repoId, branch, baseBranch, targetId, provider, model, profileId, reasoningEffort, policy, runSetupCommands }) => {
+    const { transport, access } = get();
+    if (access === "view") return;
+    const { worktree } = await transport.call("worktree.create", {
       repoId,
       branch,
       baseBranch,
       targetId,
-      runSetupCommands,
+      runSetupCommands: runSetupCommands === true,
     });
-    const thRes = await transport.call("thread.create", {
-      worktreeId: wtRes.worktree.id,
-      provider,
-      policy,
-      title: `${branch}`,
-    });
-    await get().refreshAll();
-    await get().selectThread(thRes.thread.id);
-    set({ newWorktreeOpen: false });
-    get().showToast(`Worktree ${wtRes.worktree.branch} ✓`, "success");
+    if (get().transport !== transport) return;
+    // The worktree already exists. Never ask the user to create it again just
+    // because the optional thread failed or permissions changed mid-request.
+    let threadId: string | undefined;
+    let problem: string | undefined;
+    if (provider && get().access === "control") {
+      try {
+        const { thread } = await transport.call("thread.create", {
+          worktreeId: worktree.id, provider, model, profileId, reasoningEffort, policy, title: branch,
+        });
+        if (get().transport !== transport) return;
+        threadId = thread.id;
+        remember(get().activeNodeId, repoId, provider, model, profileId, reasoningEffort);
+      } catch (error) {
+        if (get().transport !== transport) return;
+        problem = error instanceof Error ? error.message : String(error);
+      }
+    }
+    try {
+      await get().refreshAll();
+      if (get().transport !== transport) return;
+      if (threadId) await get().selectThread(threadId);
+      else await get().selectWorktree(worktree.id, true);
+    } catch (error) {
+      problem ??= error instanceof Error ? error.message : String(error);
+    }
+    if (get().transport !== transport) return;
+    set({newWorktreeOpen: false});
+    const created = get().locale === "zh" ? "已创建工作树" : "Worktree created";
+    get().showToast(
+      problem ? `${created} ${branch} · ${problem}` : `${created} ${branch}`,
+      problem ? "error" : "success",
+    );
   },
 
-  createThread: async (worktreeId, provider) => {
-    const { transport, localEnv } = get();
-    const chosen: AgentProvider =
-      provider ??
-      (localEnv?.codex.installed ? "codex" : localEnv?.claude.installed ? "claude_code" : "api");
+  createThread: async (worktreeId, provider, model, profileId, first, reasoningEffort) => {
+    const { transport, access } = get();
+    if (access === "view") return;
+    if (!provider) {
+      await get().selectWorktree(worktreeId, true);
+      void get().refreshAgents();
+      return;
+    }
     try {
-      const res = await transport.call("thread.create", { worktreeId, provider: chosen, policy: "auto" });
+      const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, policy: first?.policy ?? "auto", title:first?.text.trim().split("\n")[0].slice(0,55) });
+      if (get().transport !== transport) return;
+      remember(get().activeNodeId,get().worktrees.find(w=>w.id===worktreeId)?.repoId,provider,model,profileId,reasoningEffort);
+      if(first){
+        try {
+          const {accepted}=await transport.call("thread.prompt",{threadId:res.thread.id,text:first.text,mode:first.mode,attachments:first.attachments,grillMe:first.grillMe}, agentStartOptions);
+          if(!accepted) throw new Error(get().locale==="zh"?"未发送，请重试":"Message not sent. Try again.");
+        } catch(err) {
+          if(get().transport!==transport)return;
+          threadDrafts.set(JSON.stringify([get().activeNodeId,res.thread.id]),{...first,attachments:first.attachments??[]});
+          get().showToast(err instanceof Error ? err.message : String(err),"error");
+        }
+      }
+      if(get().transport!==transport)return;
       await get().refreshAll();
-      await get().selectThread(res.thread.id);
+      if (get().transport === transport && (!first || (get().activeWorktreeId === worktreeId && !get().activeThreadId))) await get().selectThread(res.thread.id);
+      return true;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -1274,11 +1551,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       targetId: opts?.targetId ?? activeNodeId ?? undefined,
       title: opts?.title,
     });
+    get().setInspectorTab("pty");
     set((s) => ({
       ptySessions: [...s.ptySessions, res.session],
       activePtyId: res.session.id,
-      inspectorTab: "pty",
-      inspectorOpen: true,
+
     }));
     return res.session;
   },
@@ -1298,11 +1575,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   forwardPort: async (opts) => {
     const { transport } = get();
     const res = await transport.call("port.forward", opts);
+    get().setInspectorTab("ports");
     set((s) => ({
       portForwards: [...s.portForwards, res.forward],
       activePortId: res.forward.id,
-      inspectorTab: "ports",
-      inspectorOpen: true,
+
     }));
     get().showToast(`:${res.forward.remotePort} → localhost:${res.forward.localPort}`, "success");
   },

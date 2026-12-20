@@ -149,3 +149,113 @@ func TestManagerCreateCustomSSHPTYBridge(t *testing.T) {
 		t.Fatalf("expected OnExit callback fired")
 	}
 }
+
+func TestIdleSubscriberCatchesUpAfterExit(t *testing.T) {
+	mgr := NewManager(256*1024, "", Callbacks{})
+	defer mgr.CloseAll()
+	dev := newFakeCustomPTY()
+	sess, err := mgr.CreateCustom(CreateOptions{Title: "retention"}, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := sess.Metadata().ID
+	att, err := mgr.Attach(id, "slow", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer att.Detach()
+
+	// No client reads until the terminal has exited. A live-only channel
+	// used to lose the tail after 128 chunks, despite ample ring capacity.
+	line := strings.Repeat("中", 80) + "\r\n"
+	const lines = 600
+	for i := 0; i < lines; i++ {
+		if _, err := dev.outW.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := dev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sess.Done():
+	case <-time.After(time.Second * 3):
+		t.Fatal("client stalled PTY exit")
+	}
+	var got strings.Builder
+	for chunk := range att.Stream {
+		got.Write(chunk.Data)
+		if chunk.Seq != uint64(got.Len()) || len(chunk.Data) > 32*1024 {
+			t.Fatalf("output discontinuity: offset=%d length=%d", chunk.Seq, got.Len())
+		}
+	}
+	if got.String() != strings.Repeat(line, lines) {
+		t.Fatalf("received %d/%d bytes", got.Len(), len(line)*lines)
+	}
+}
+
+func TestReattachingDoesNotDropReplacement(t *testing.T) {
+	mgr := NewManager(4096, "", Callbacks{})
+	defer mgr.CloseAll()
+	dev := newFakeCustomPTY()
+	sess, err := mgr.CreateCustom(CreateOptions{}, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := sess.Metadata().ID
+	first, err := mgr.Attach(id, "client", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := mgr.Attach(id, "client", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Detach()
+	first.Detach()
+	if _, err := dev.outW.Write([]byte("replacement")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case chunk := <-second.Stream:
+		if string(chunk.Data) != "replacement" {
+			t.Fatalf("lost replacement: %q", chunk.Data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacement not receiving output")
+	}
+}
+
+func TestManualInputProtectsInternalSessionUntilExit(t *testing.T) {
+	mgr := NewManager(4096, "", Callbacks{})
+	defer mgr.CloseAll()
+	dev := newFakeCustomPTY()
+	sess, err := mgr.CreateCustom(CreateOptions{Internal: true}, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := sess.Metadata().ID
+	if _, err := mgr.Write(id, []byte("agent")); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.HasUserTerminal() || !sess.Metadata().InternalMirror {
+		t.Fatal("internal adapter must not prevent idle shutdown")
+	}
+	if _, err := mgr.WriteUser(id, []byte("raw CLI")); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.HasUserTerminal() || sess.Metadata().InternalMirror {
+		t.Fatal("direct user input should keep terminal alive even after detaching")
+	}
+	if err := dev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sess.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("terminal never exited")
+	}
+	if mgr.HasUserTerminal() {
+		t.Fatal("exited internal terminal blocked idle shutdown")
+	}
+}

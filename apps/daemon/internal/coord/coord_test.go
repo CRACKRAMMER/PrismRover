@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -196,7 +197,14 @@ func TestCoordEndToEndSignalingBlindPushDualAdminAndUnixSocket(t *testing.T) {
 		},
 	}
 
-	sockPath := filepath.Join(t.TempDir(), "coord.sock")
+	// t.TempDir includes the entire test name, exceeding the Unix socket
+	// path limit with the default macOS temp directory or a custom GOTMPDIR.
+	sockDir, err := os.MkdirTemp("", "coord-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "coord.sock")
 	var reloaded atomic.Bool
 	srv := NewServer(Config{
 		ListenAddr:     "127.0.0.1:0",

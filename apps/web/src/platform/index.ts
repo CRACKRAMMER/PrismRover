@@ -64,6 +64,7 @@ export interface SshProbeResult {
 }
 
 export interface NativeConnectParams {
+  rtc?: {coordUrl:string; hostId:string; clientId:string; stun:string[]};
   nodeId: string;
   wsUrl: string;
   authToken?: string;
@@ -100,10 +101,12 @@ export interface LocalDaemonStatus {
 export interface LocalEnvReport {
   platform: string;
   supportsLocal: boolean;
+  hasLocalState?: boolean;
   homeDir?: string;
   git: ToolProbe;
   codex: ToolProbe;
   claude: ToolProbe;
+  additionalAgents?: string[];
   daemon: LocalDaemonStatus;
   detectedRepos: LocalRepoCandidate[];
   recommendationCodes: string[];
@@ -125,7 +128,7 @@ export interface PlatformBridge {
     readText(): Promise<string>;
   };
   notify(title: string, body: string): Promise<boolean>;
-  updateTrayPendingCount(count: number): Promise<void>;
+  updateTray(status: {count:number;running:number;zh:boolean;online:boolean}): Promise<void>;
   secureStore: {
     get(key: string): Promise<string | null>;
     set(key: string, value: string): Promise<void>;
@@ -133,10 +136,12 @@ export interface PlatformBridge {
   };
   openExternal(url: string): Promise<void>;
   native: {
+    saveDownload?(name:string,content:string):Promise<boolean>;
+    browseWindow?(url:string):Promise<void>;
     probeLocalEnv(): Promise<LocalEnvReport>;
+    stageEngineUpgrade?(nodeId:string):Promise<void>;
     localEngineStatus(): Promise<LocalDaemonStatus>;
     localEngineStart(remoteEnabled: boolean, coordUrl?: string): Promise<LocalDaemonStatus>;
-    localEngineStop(): Promise<void>;
     pickLocalFolder(): Promise<string | null>;
     getDeviceIdentity(): Promise<DeviceIdentitySummary | null>;
     rotateDtlsCert(): Promise<DeviceIdentitySummary | null>;
@@ -157,6 +162,10 @@ export interface PlatformBridge {
     diagnoseNetwork(stunAddr?: string): Promise<NetworkDiagnosis>;
     sshParseConfig(): Promise<ParsedSshHost[]>;
     sshProbeHost(hostname: string, port: number): Promise<SshProbeResult>;
+    listenTray?(handler: (action:string)=>void): Promise<() => void>;
+    listenQuit?(handler: () => void): Promise<() => void>;
+    exit?(): Promise<void>;
+    listenDisconnect?(handler: (nodeId: string) => void): Promise<() => void>;
     listenRpcEvents(handler: (ev: NativeRpcEventEnvelope) => void): Promise<() => void>;
   };
 }
@@ -236,7 +245,6 @@ function createDevNativeFallback(): PlatformBridge["native"] {
     localEngineStart: async () => {
       throw new Error("Local engine control requires the Tauri v2 desktop runtime");
     },
-    localEngineStop: async () => {},
     pickLocalFolder: async () => null,
     getDeviceIdentity: async () => devIdentity,
     rotateDtlsCert: async () => ({
@@ -347,22 +355,25 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
         return webNotify(title, body);
       }
     },
-    updateTrayPendingCount: async (count) => {
+    updateTray: async (status) => {
       try {
-        await invoke("prover_update_tray_pending", { count });
+        await invoke("prover_update_tray_pending", status);
       } catch {
         // Android or tray-less desktop environments
       }
     },
     secureStore: {
-      get: (key) => tryInvoke<string | null>("prover_secure_get", { key }, () => webSecureStore.get(key)),
-      set: (key, value) => tryInvoke<void>("prover_secure_set", { key, value }, () => webSecureStore.set(key, value)),
-      delete: (key) => tryInvoke<void>("prover_secure_delete", { key }, () => webSecureStore.delete(key)),
+      get: (key) => invoke("prover_secure_get", { key }) as Promise<string | null>,
+      set: async (key,value) => {await invoke("prover_secure_set",{key,value});},
+      delete: async (key) => {await invoke("prover_secure_delete",{key});},
     },
     openExternal: (url) => tryInvoke<void>("plugin:opener|open_url", { url }, () => webOpenExternal(url)),
     native: {
+      saveDownload:(name,content)=>invoke("save_download",{name,content}) as Promise<boolean>,
+      browseWindow:(url)=>invoke("browse_window",{url}) as Promise<void>,
       probeLocalEnv: () =>
         tryInvoke<LocalEnvReport>("prover_probe_local_env", undefined, () => devFallback.probeLocalEnv()),
+      stageEngineUpgrade: (nodeId) => invoke("prover_stage_engine_upgrade",{nodeId}) as Promise<void>,
       localEngineStatus: () =>
         tryInvoke<LocalDaemonStatus>("prover_local_engine_status", undefined, () => devFallback.localEngineStatus()),
       localEngineStart: (remoteEnabled, coordUrl) =>
@@ -370,9 +381,6 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
           remoteEnabled,
           coordUrl: coordUrl ?? null,
         }) as Promise<LocalDaemonStatus>,
-      localEngineStop: async () => {
-        await invoke("prover_local_engine_stop");
-      },
       pickLocalFolder: () =>
         tryInvoke<string | null>("prover_pick_local_folder", undefined, () => devFallback.pickLocalFolder()),
       getDeviceIdentity: () =>
@@ -414,6 +422,31 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
         invoke("prover_diagnose_network", { stunAddr: stunAddr ?? null }) as Promise<NetworkDiagnosis>,
       sshParseConfig: () => invoke("prover_ssh_parse_config") as Promise<ParsedSshHost[]>,
       sshProbeHost: (hostname, port) => invoke("prover_ssh_probe_host", { hostname, port }) as Promise<SshProbeResult>,
+      exit: async () => { await invoke("prover_exit"); },
+      listenTray: async (handler) => {
+        if (!internals.transformCallback) return () => {};
+        const event = "prover://tray-action";
+        const cb = internals.transformCallback((event)=>handler((event as {payload:string}).payload));
+        const eventId = await invoke("plugin:event|listen", { event, target: { kind: "Any" }, handler: cb });
+        return () => { void invoke("plugin:event|unlisten", { event, eventId }); };
+      },
+      listenQuit: async (handler) => {
+        if (!internals.transformCallback) return () => {};
+        const event = "prover://request-quit";
+        const cb = internals.transformCallback(handler);
+        const eventId = await invoke("plugin:event|listen", { event, target: { kind: "Any" }, handler: cb });
+        return () => { void invoke("plugin:event|unlisten", { event, eventId }); };
+      },
+      listenDisconnect: async (handler) => {
+        if (!internals.transformCallback) return () => {};
+        const event = "prover://node-disconnected";
+        const cb = internals.transformCallback((raw) => {
+          const id = (raw as {payload?: {nodeId?: string}}).payload?.nodeId;
+          if (id) handler(id);
+        });
+        const eventId = await invoke("plugin:event|listen", { event, target: { kind: "Any" }, handler: cb });
+        return () => { void invoke("plugin:event|unlisten", { event, eventId }); };
+      },
       listenRpcEvents: async (handler) => {
         if (!internals.transformCallback) return () => {};
         const cbId = internals.transformCallback((raw: unknown) => {
@@ -439,7 +472,7 @@ function createDevBridge(kind: PlatformKind): PlatformBridge {
     isMobileOS: /android|iphone|ipad/i.test(navigator.userAgent),
     clipboard: webClipboard,
     notify: webNotify,
-    updateTrayPendingCount: async () => {},
+    updateTray: async () => {},
     secureStore: webSecureStore,
     openExternal: webOpenExternal,
     native: createDevNativeFallback(),

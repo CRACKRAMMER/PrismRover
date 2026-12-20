@@ -319,6 +319,20 @@ func TestWorktreeLifecycleSharedDirsSetupAndSafeRemove(t *testing.T) {
 		t.Fatalf("removing main worktree should be denied, got %v", err)
 	}
 
+	// A refused removal must leave the watcher and shared links functional.
+	if err := m.WatchWorktree(ctx, wt.ID); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(wt.Path, "local.txt"), "unfinished")
+	if _, err := m.RemoveWorktree(ctx, protocol.WorktreeRemoveParams{WorktreeID: wt.ID}); err == nil {
+		t.Fatal("removed a dirty worktree without force")
+	}
+	if watched := m.WatchedWorktrees(); len(watched) != 1 || watched[0] != wt.ID {
+		t.Fatal("failed removal stopped watching", watched)
+	}
+	if !IsSharedLink(linkPath) {
+		t.Fatal("failed removal dropped the shared link")
+	}
 	removed, err := m.RemoveWorktree(ctx, protocol.WorktreeRemoveParams{WorktreeID: wt.ID, Force: true, DeleteBranch: true})
 	if err != nil || !removed {
 		t.Fatalf("RemoveWorktree: removed=%v err=%v", removed, err)
@@ -839,13 +853,24 @@ func TestCheckpointDiffAndRollbackPreservesSharedLinks(t *testing.T) {
 		t.Fatalf("cp1 diff = %+v, %v", d1, err)
 	}
 
+	preview, err := m.PreviewRollback(ctx, cp1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Post-checkpoint change that the rollback must also discard.
 	writeFile(t, filepath.Join(wt.Path, "late.txt"), "late\n")
 
 	if _, err := m.RollbackCheckpoint(ctx, protocol.CheckpointRollbackParams{ThreadID: "other", CheckpointID: cp1.ID}); rpcCode(err) != protocol.ErrCodeInvalidParams {
 		t.Fatalf("rollback with wrong thread must fail, got %v", err)
 	}
-	rb, err := m.RollbackCheckpoint(ctx, protocol.CheckpointRollbackParams{ThreadID: "thread_rb", CheckpointID: cp1.ID})
+	if _, err = m.RollbackCheckpoint(ctx, protocol.CheckpointRollbackParams{ThreadID: "thread_rb", CheckpointID: cp1.ID, ExpectedRevision: preview.Revision}); rpcCode(err) != protocol.ErrCodeConflict {
+		t.Fatalf("stale preview: %v", err)
+	}
+	preview, err = m.PreviewRollback(ctx, cp1.ID)
+	if err != nil || preview.Changed == 0 {
+		t.Fatal(preview, err)
+	}
+	rb, err := m.RollbackCheckpoint(ctx, protocol.CheckpointRollbackParams{ThreadID: "thread_rb", CheckpointID: cp1.ID, ExpectedRevision: preview.Revision})
 	if err != nil {
 		t.Fatalf("RollbackCheckpoint: %v", err)
 	}
@@ -1218,5 +1243,112 @@ func TestGitUnstageMethod(t *testing.T) {
 	st2, err := m.Unstage(ctx, protocol.GitUnstageParams{WorktreeID: wt.ID, Paths: []string{"a.txt"}})
 	if err != nil || len(st2.Files) != 1 || st2.Files[0].Staged {
 		t.Fatalf("Unstage failed: %+v err=%v", st2, err)
+	}
+}
+
+func TestCommitReviewConflictAndReplay(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	m, _, _ := newTestManager(t)
+	dir := initRepo(t, map[string]string{"a": "before", "b": "before"})
+	repo, err := m.AddRepository(ctx, dir, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := mainWorktree(t, m, repo.ID)
+	writeFile(t, filepath.Join(dir, "a"), "confirmed")
+	gitCmd(t, dir, "add", "a")
+	st, err := m.Status(ctx, wt.ID)
+	if err != nil || st.IndexTree == "" {
+		t.Fatal(st, err)
+	}
+	p := protocol.GitCommitParams{WorktreeID: wt.ID, Message: "review", Expected: &protocol.GitExpectation{Branch: st.Branch, HeadSHA: st.HeadSHA, IndexTree: st.IndexTree}}
+	writeFile(t, filepath.Join(dir, "b"), "other")
+	gitCmd(t, dir, "add", "b")
+	if _, err = m.Commit(ctx, p); err == nil {
+		t.Fatal("accepted stale review")
+	}
+	gitCmd(t, dir, "reset", "HEAD", "--", "b")
+	runs := 0
+	for range 2 {
+		if _, err = m.RunOperation(ctx, "request-1", p, func(ctx context.Context) (any, error) {
+			runs++
+			return m.Commit(ctx, p)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runs != 1 || strings.TrimSpace(gitCmd(t, dir, "show", "HEAD:b")) != "before" {
+		t.Fatal("duplicate or overbroad commit")
+	}
+}
+
+func TestEditorConflictKeepsNewerContent(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	m, _, _ := newTestManager(t)
+	dir := initRepo(t, map[string]string{"file": "base"})
+	repo, err := m.AddRepository(ctx, dir, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := mainWorktree(t, m, repo.ID)
+	read, err := m.ReadFile(ctx, wt.ID, "file")
+	if err != nil || read.Revision == "" {
+		t.Fatal(read, err)
+	}
+	if _, err = m.WriteRevision(ctx, wt.ID, "file", "updated", "", read.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.WriteRevision(ctx, wt.ID, "file", "stale", "", read.Revision); err == nil {
+		t.Fatal("stale save")
+	}
+	current, err := m.ReadFile(ctx, wt.ID, "file")
+	if err != nil || current.Content != "updated" {
+		t.Fatal(current, err)
+	}
+}
+
+func TestCreateFileExclusiveCopy(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	m, _, _ := newTestManager(t)
+	dir := initRepo(t, map[string]string{"原件.md": "hello"})
+	repo, err := m.AddRepository(ctx, dir, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := mainWorktree(t, m, repo.ID)
+	p := protocol.FSWriteFileParams{WorktreeID: wt.ID, Path: "原件.md", Content: "copy"}
+	if _, err = m.CreateFile(ctx, p); err == nil {
+		t.Fatal("overwrote source")
+	}
+	if runtime.GOOS != "windows" {
+		p.Path = "alias"
+		if err = os.Symlink(filepath.Join(dir, "原件.md"), filepath.Join(dir, p.Path)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = m.CreateFile(ctx, p); err == nil {
+			t.Fatal("followed final symlink")
+		}
+	}
+	p.Path = "nested/副本.png"
+	p.Encoding = "base64"
+	p.Content = base64.StdEncoding.EncodeToString([]byte{137, 80, 78, 71, 0, 255})
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { _, err := m.CreateFile(ctx, p); results <- err }()
+	}
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) {
+		t.Fatal("expected exactly one copy", a, b)
+	}
+	file, err := m.ReadFile(ctx, wt.ID, p.Path)
+	if err != nil || file.Content != p.Content {
+		t.Fatal(err, file)
+	}
+	source, _ := m.ReadFile(ctx, wt.ID, "原件.md")
+	if source.Content != "hello" {
+		t.Fatal("source changed")
 	}
 }

@@ -14,9 +14,11 @@
     "windows": [
       {
         "label": "main",
+        "dragDropEnabled": false,
         "title": "PrismRover",
         "width": 1440,
         "height": 900,
+        "maximized": true,
         "minWidth": 360,
         "minHeight": 600,
         "resizable": true,
@@ -24,7 +26,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost asset:; script-src 'self' 'unsafe-inline' tauri: http://tauri.localhost https://tauri.localhost; style-src 'self' 'unsafe-inline' tauri: http://tauri.localhost https://tauri.localhost; img-src 'self' data: blob: tauri: http://tauri.localhost https://tauri.localhost asset:; font-src 'self' data: tauri: http://tauri.localhost https://tauri.localhost asset:; connect-src 'self' ws: wss: http: https: ipc: http://ipc.localhost https://ipc.localhost tauri: http://tauri.localhost https://tauri.localhost; frame-src http://127.0.0.1:* http://localhost:* https:;"
+      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost asset:; script-src 'self' 'unsafe-inline' tauri: http://tauri.localhost https://tauri.localhost; style-src 'self' 'unsafe-inline' tauri: http://tauri.localhost https://tauri.localhost; img-src 'self' data: blob: tauri: http://tauri.localhost https://tauri.localhost asset:; font-src 'self' data: tauri: http://tauri.localhost https://tauri.localhost asset:; connect-src 'self' ws: wss: http: https: ipc: http://ipc.localhost https://ipc.localhost tauri: http://tauri.localhost https://tauri.localhost; media-src 'self' blob:; worker-src 'self' tauri: http://tauri.localhost https://tauri.localhost blob:; frame-src http://127.0.0.1:* http://localhost:* https:;"
     }
   },
   "bundle": {

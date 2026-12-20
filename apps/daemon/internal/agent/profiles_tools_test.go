@@ -402,6 +402,15 @@ func TestNativeAPIAnthropicAndGeminiToolCalling(t *testing.T) {
 	if gotGem.Thread.InputTokens != 45 || gotGem.Thread.OutputTokens != 16 {
 		t.Fatalf("unexpected Gemini token counts: in=%d out=%d", gotGem.Thread.InputTokens, gotGem.Thread.OutputTokens)
 	}
+	var contextFound bool
+	for _, ev := range gotGem.Events {
+		if ev.Kind == "assistant_message" && strings.Contains(string(ev.Payload), `"contextTokens":34`) {
+			contextFound = true
+		}
+	}
+	if !contextFound {
+		t.Fatal("context should count only the last call, 25 input + 9 output")
+	}
 	if snap := StripANSI(string(mgr.MirrorSnapshot(thGem.ID))); !strings.Contains(snap, "Gemini read note.md OK") {
 		t.Fatalf("unexpected Gemini mirror: %q", snap)
 	}

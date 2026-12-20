@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -40,6 +42,7 @@ type ExitEvent struct {
 
 // CreateOptions configures a new PTY session.
 type CreateOptions struct {
+	Internal   bool
 	ID         string
 	WorktreeID string
 	TargetID   string
@@ -59,8 +62,41 @@ type Callbacks struct {
 }
 
 type subscriber struct {
-	id string
-	ch chan OutputChunk
+	wake chan struct{}
+	stop chan struct{}
+	once sync.Once
+}
+
+func (s *subscriber) cancel() {
+	s.once.Do(func() { close(s.stop) })
+}
+
+// Keep one cursor per client. A busy consumer only misses bytes if it falls
+// behind the entire retention window, and queued wakeups can safely coalesce.
+func (s *subscriber) forward(id string, ring *RingBuffer, seq uint64, out chan<- OutputChunk) {
+	defer close(out)
+	for {
+		select {
+		case <-s.stop:
+			return
+		case _, live := <-s.wake:
+			for {
+				data, end, _ := ring.readSince(seq, 32*1024)
+				if len(data) == 0 {
+					break
+				}
+				select {
+				case <-s.stop:
+					return
+				case out <- OutputChunk{SessionID: id, Data: data, Seq: end}:
+					seq = end
+				}
+			}
+			if !live {
+				return
+			}
+		}
+	}
 }
 
 // CustomPTY is an external PTY transport (such as an SSH RemotePTY) that can
@@ -79,6 +115,8 @@ type ptyDevice interface {
 // Session wraps a single cross-platform PTY process with a 2 MiB ring buffer
 // and multi-client fan-out subscriptions.
 type Session struct {
+	internal     bool
+	userInput    bool
 	mu           sync.RWMutex
 	meta         protocol.PTYSession
 	ptyDev       ptyDevice
@@ -105,6 +143,7 @@ func (s *Session) Metadata() protocol.PTYSession {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	m := s.meta
+	m.InternalMirror = s.internal && !s.userInput
 	m.AttachedClients = len(s.subscribers)
 	m.BufferBytes = s.ring.Len()
 	return m
@@ -146,6 +185,19 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 		} else {
 			shell = defaultShell()
 		}
+	}
+
+	// ConPTY resolves bare commands relative to cmd.Dir. Look up a named
+	// shell on the host before giving the PTY its workspace directory.
+	if runtime.GOOS == "windows" && filepath.Base(shell) == shell {
+		path, err := exec.LookPath(shell)
+		if err != nil {
+			return nil, fmt.Errorf("resolve pty command %q: %w", shell, err)
+		}
+		if !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("expected absolute pty command path for %q", shell)
+		}
+		shell = path
 	}
 
 	cols := opts.Cols
@@ -232,6 +284,7 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	sess := &Session{
+		internal: opts.Internal,
 		meta: protocol.PTYSession{
 			ID:         id,
 			WorktreeID: opts.WorktreeID,
@@ -304,6 +357,7 @@ func (m *Manager) CreateCustom(opts CreateOptions, dev CustomPTY) (*Session, err
 	_, cancel := context.WithCancel(context.Background())
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	sess := &Session{
+		internal: opts.Internal,
 		meta: protocol.PTYSession{
 			ID:         id,
 			WorktreeID: opts.WorktreeID,
@@ -346,14 +400,7 @@ func (m *Manager) pump(sess *Session) {
 		for {
 			n, err := sess.ptyDev.Read(buf)
 			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				seq := sess.ring.Write(chunk)
-				m.broadcast(sess, OutputChunk{
-					SessionID: sess.meta.ID,
-					Data:      chunk,
-					Seq:       seq,
-				})
+				sess.appendOutput(buf[:n])
 			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) {
@@ -405,14 +452,12 @@ func (m *Manager) pump(sess *Session) {
 	sess.meta.ExitCode = &exitCode
 	sess.meta.ExitedAt = exitedAt
 	for k, sub := range sess.subscribers {
-		close(sub.ch)
+		close(sub.wake)
 		delete(sess.subscribers, k)
 	}
 	metaSnap := sess.meta
 	metaSnap.BufferBytes = sess.ring.Len()
 	sess.mu.Unlock()
-
-	close(sess.done)
 
 	if m.callbacks.OnExit != nil {
 		m.callbacks.OnExit(metaSnap, ExitEvent{
@@ -421,17 +466,17 @@ func (m *Manager) pump(sess *Session) {
 			ExitedAt:  exitedAt,
 		})
 	}
+	close(sess.done)
 }
 
-func (m *Manager) broadcast(sess *Session, chunk OutputChunk) {
+func (sess *Session) appendOutput(data []byte) {
 	sess.mu.RLock()
 	defer sess.mu.RUnlock()
+	sess.ring.Write(data)
 	for _, sub := range sess.subscribers {
 		select {
-		case sub.ch <- chunk:
+		case sub.wake <- struct{}{}:
 		default:
-			// Slow consumer: drop live chunk without blocking the PTY reader.
-			// Client can resync via pty.attach with its last received seq.
 		}
 	}
 }
@@ -516,19 +561,20 @@ func (m *Manager) Attach(sessionID, clientID string, sinceSeq uint64) (*AttachRe
 	}
 
 	if old, exists := sess.subscribers[clientID]; exists {
-		close(old.ch)
-		delete(sess.subscribers, clientID)
+		old.cancel()
 	}
-	ch := make(chan OutputChunk, 128)
-	sess.subscribers[clientID] = &subscriber{id: clientID, ch: ch}
+	ch := make(chan OutputChunk, 8)
+	sub := &subscriber{wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	sess.subscribers[clientID] = sub
+	go sub.forward(sessionID, sess.ring, seq, ch)
 	meta.AttachedClients = len(sess.subscribers)
 
 	detach := func() {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
-		if sub, ok := sess.subscribers[clientID]; ok && sub.ch == ch {
+		sub.cancel()
+		if sess.subscribers[clientID] == sub {
 			delete(sess.subscribers, clientID)
-			close(sub.ch)
 		}
 	}
 
@@ -544,14 +590,28 @@ func (m *Manager) Attach(sessionID, clientID string, sinceSeq uint64) (*AttachRe
 
 // Write sends input bytes to a running PTY session.
 func (m *Manager) Write(sessionID string, data []byte) (int, error) {
+	return m.write(sessionID, data, false)
+}
+
+// WriteUser distinguishes a command entered from a client from an adapter's
+// own traffic. After direct input, returning to chat is not proof that a
+// command has finished. Keep that PTY alive until its process actually exits.
+func (m *Manager) WriteUser(sessionID string, data []byte) (int, error) {
+	return m.write(sessionID, data, true)
+}
+
+func (m *Manager) write(sessionID string, data []byte, user bool) (int, error) {
 	sess, err := m.Get(sessionID)
 	if err != nil {
 		return 0, err
 	}
-	sess.mu.RLock()
+	sess.mu.Lock()
 	closed := sess.closed
 	dev := sess.ptyDev
-	sess.mu.RUnlock()
+	if user && !closed && len(data) != 0 {
+		sess.userInput = true
+	}
+	sess.mu.Unlock()
 	if closed {
 		return 0, ErrSessionExited
 	}
@@ -671,4 +731,18 @@ func newSessionID() string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	return "pty_" + hex.EncodeToString(b)
+}
+
+func (m *Manager) HasUserTerminal() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, s := range m.sessions {
+		s.mu.RLock()
+		active := (!s.internal || s.userInput) && s.meta.Status == "running"
+		s.mu.RUnlock()
+		if active {
+			return true
+		}
+	}
+	return false
 }

@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -293,6 +294,50 @@ func (m *Manager) DiffCheckpoint(ctx context.Context, checkpointID string) (prot
 	return res, nil
 }
 
+type RollbackPreview struct {
+	Revision string `json:"revision"`
+	Changed  int    `json:"changed"`
+	Staged   int    `json:"staged"`
+}
+
+func (m *Manager) rollbackRevision(ctx context.Context, wt protocol.Worktree, cp protocol.Checkpoint, tree, head string) (RollbackPreview, error) {
+	var result RollbackPreview
+	index, err := m.runGit(ctx, wt.Path, runOpts{}, "write-tree")
+	if err != nil {
+		return result, gitRPCError("cannot restore with unresolved index", err)
+	}
+	staged, err := m.runGit(ctx, wt.Path, runOpts{}, "diff", "--cached", "--name-only", "-z")
+	if err != nil {
+		return result, err
+	}
+	files, err := m.runGit(ctx, wt.Path, runOpts{}, "diff-tree", "-r", "--name-only", "-z", tree, cp.CommitSHA+"^{tree}")
+	if err != nil {
+		return result, err
+	}
+	result.Revision = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{cp.CommitSHA, tree, head, index, m.currentBranch(ctx, wt.Path)}, "\x00"))))
+	result.Changed = strings.Count(files, "\x00")
+	result.Staged = strings.Count(staged, "\x00")
+	return result, nil
+}
+
+func (m *Manager) PreviewRollback(ctx context.Context, id string) (RollbackPreview, error) {
+	cp, err := m.GetCheckpoint(ctx, id)
+	if err != nil {
+		return RollbackPreview{}, err
+	}
+	wt, err := m.GetWorktree(ctx, cp.WorktreeID)
+	if err != nil {
+		return RollbackPreview{}, err
+	}
+	unlock := m.lockWorktree(wt.ID)
+	defer unlock()
+	tree, head, err := m.snapshotTree(ctx, wt)
+	if err != nil {
+		return RollbackPreview{}, err
+	}
+	return m.rollbackRevision(ctx, wt, cp, tree, head)
+}
+
 // RollbackCheckpoint restores the worktree's files to exactly the checkpoint's
 // tree: modified/deleted files are restored, files created after the checkpoint
 // are removed (ignored files and shared directory links are preserved), and
@@ -324,6 +369,15 @@ func (m *Manager) RollbackCheckpoint(ctx context.Context, p protocol.CheckpointR
 	if err != nil {
 		return res, err
 	}
+	if p.ExpectedRevision != "" {
+		preview, err := m.rollbackRevision(ctx, wt, cp, curTree, head)
+		if err != nil {
+			return res, err
+		}
+		if p.ExpectedRevision != preview.Revision {
+			return res, protocol.NewRPCError(protocol.ErrCodeConflict, "worktree or index changed, review restoration again")
+		}
+	}
 	backupSHA, err := m.commitTree(ctx, wt.Path, curTree, head, fmt.Sprintf("prover pre-rollback backup: thread %s -> turn %d", cp.ThreadID, cp.Turn))
 	if err != nil {
 		return res, err
@@ -333,6 +387,9 @@ func (m *Manager) RollbackCheckpoint(ctx context.Context, p protocol.CheckpointR
 		return res, gitRPCError("backup update-ref", err)
 	}
 
+	if err := m.store.SetMeta(ctx, "restore."+wt.ID, "restoring "+cp.ID+" "+backupRef); err != nil {
+		return res, err
+	}
 	// 2. Compute differences: checkpoint tree -> current tree.
 	cpTree := cp.CommitSHA + "^{tree}"
 	out, err := m.runGit(ctx, wt.Path, runOpts{}, "diff-tree", "-r", "--no-renames", "--name-status", "-z", cpTree, curTree)
@@ -399,6 +456,10 @@ func (m *Manager) RollbackCheckpoint(ctx context.Context, p protocol.CheckpointR
 		sort.Strings(changed)
 		m.publishFSChanged(wt.ID, changed)
 	}
+	if err := m.store.SetMeta(ctx, "restore."+wt.ID, "files restored "+cp.ID+" "+backupRef); err != nil {
+		return res, fmt.Errorf("restore completed but journal failed, backup %s: %w", backupRef, err)
+	}
+	res.BackupRef = backupRef
 	res.RolledBack = true
 	res.Checkpoint = cp
 	res.RestoredTurn = cp.Turn

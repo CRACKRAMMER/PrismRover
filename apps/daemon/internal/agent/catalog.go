@@ -78,6 +78,28 @@ func discoverCommandsWithHome(homeDir, worktreePath, provider string, proverMCP 
 			scanMarkdownCommandsDir(filepath.Join(homeDir, ".codex", "prompts"), add)
 			scanCodexMCPConfig(filepath.Join(homeDir, ".codex", "config.toml"), add)
 		}
+	case "opencode", "pi", "agy":
+		dirs := map[string]string{"opencode": ".opencode", "pi": ".pi", "agy": ".agents"}
+		for _, root := range []string{homeDir, worktreePath} {
+			if root == "" {
+				continue
+			}
+			dir := filepath.Join(root, dirs[provider])
+			if root == homeDir && provider == "opencode" {
+				dir = filepath.Join(root, ".config", "opencode")
+			}
+			if root == homeDir && provider == "pi" {
+				dir = filepath.Join(dir, "agent")
+			}
+			scanSkillsDir(filepath.Join(root, ".agents", "skills"), add)
+			scanSkillsDir(filepath.Join(dir, "skills"), add)
+			if provider == "opencode" {
+				scanMarkdownCommandsDir(filepath.Join(dir, "commands"), add)
+			}
+			if provider == "pi" {
+				scanMarkdownCommandsDir(filepath.Join(dir, "prompts"), add)
+			}
+		}
 	default: // api / other
 		if worktreePath != "" {
 			scanSkillsDir(filepath.Join(worktreePath, ".agents", "skills"), add)
@@ -94,9 +116,9 @@ func discoverCommandsWithHome(homeDir, worktreePath, provider string, proverMCP 
 		s := proverMCP[name]
 		desc := "MCP server"
 		if s.URL != "" {
-			desc = "MCP HTTP · " + s.URL
+			desc = "MCP HTTP"
 		} else if s.Command != "" {
-			desc = "MCP stdio · " + s.Command
+			desc = "MCP stdio"
 		}
 		add(protocol.AgentCommandItem{
 			Name:        "/mcp:" + name,
@@ -146,7 +168,7 @@ func builtinSlashCommands(provider string) []protocol.AgentCommandItem {
 			{Name: "/mcp", Category: "builtin", Description: "List configured Codex MCP servers"},
 			{Name: "/new", Category: "builtin", Description: "Start a new Codex conversation"},
 		}
-	default:
+	case "api":
 		return []protocol.AgentCommandItem{
 			{Name: "/review", Category: "builtin", Description: "Review current worktree changes"},
 			{Name: "/plan", Category: "builtin", Description: "Draft an implementation plan before editing files"},
@@ -154,6 +176,7 @@ func builtinSlashCommands(provider string) []protocol.AgentCommandItem {
 			{Name: "/clear", Category: "builtin", Description: "Reset active conversation turns"},
 		}
 	}
+	return nil
 }
 
 func scanSkillsDir(root string, add func(protocol.AgentCommandItem)) {
@@ -306,9 +329,9 @@ func scanClaudeMCPConfig(path string, add func(protocol.AgentCommandItem)) {
 		srv := doc.MCPServers[n]
 		desc := "Claude MCP server"
 		if srv.URL != "" {
-			desc = "MCP · " + srv.URL
+			desc = "MCP HTTP"
 		} else if srv.Command != "" {
-			desc = "MCP · " + srv.Command
+			desc = "MCP stdio"
 		}
 		add(protocol.AgentCommandItem{
 			Name:        "/mcp:" + n,

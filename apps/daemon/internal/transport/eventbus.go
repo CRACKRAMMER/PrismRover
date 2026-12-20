@@ -13,9 +13,10 @@ import (
 // EventBus persists durable domain events to SQLite (assigning monotonic eventIds)
 // and fans out notifications to all connected WebSocket clients.
 type EventBus struct {
-	mu    sync.RWMutex
-	store *store.Store
-	subs  map[string]chan protocol.Notification
+	durable sync.Mutex
+	mu      sync.RWMutex
+	store   *store.Store
+	subs    map[string]chan protocol.Notification
 }
 
 // NewEventBus creates an EventBus backed by the SQLite store.
@@ -51,6 +52,8 @@ func (b *EventBus) Subscribe(clientID string, bufSize int) (<-chan protocol.Noti
 
 // PublishDurable persists an event into SQLite with a monotonic eventId and broadcasts it.
 func (b *EventBus) PublishDurable(ctx context.Context, stream, method string, payload any) (protocol.StoredEvent, error) {
+	b.durable.Lock()
+	defer b.durable.Unlock()
 	stored, err := b.store.AppendEvent(ctx, stream, method, payload)
 	if err != nil {
 		return protocol.StoredEvent{}, err
@@ -79,13 +82,17 @@ func (b *EventBus) PublishEphemeral(method string, payload any) {
 }
 
 func (b *EventBus) fanout(notif protocol.Notification) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	for _, ch := range b.subs {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, ch := range b.subs {
 		select {
 		case ch <- notif:
 		default:
-			// Non-blocking fan-out: slow clients can catch up using lastEventId.
+			// Force resync instead of silently skipping a durable decision.
+			if notif.EventID > 0 {
+				delete(b.subs, id)
+				close(ch)
+			}
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"io"
 	"net/http"
 	"os"
@@ -23,11 +24,12 @@ const (
 )
 
 const apiSystemPrompt = `You are PrismRover's built-in coding agent operating inside an isolated Git worktree.
-Use the 5 sandboxed tools (read_file, edit_file, list_dir, grep_search, run_shell) to inspect code, make precise edits, and verify changes.
+Use the sandboxed tools (read_file, edit_file, list_dir, grep_search, run_shell) to inspect code, make precise edits, and verify changes.
 Never attempt to access paths outside the worktree. If a permission request is denied by the user, respect the feedback and adjust your plan.`
 
 // apiConvEntry is a protocol-neutral conversation message stored across turns.
 type apiConvEntry struct {
+	Images     []protocol.ContextAttachment
 	Role       string
 	Text       string
 	ToolCalls  []apiToolCall
@@ -201,7 +203,7 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 	mirror := r.mirror
 	tools := r.tools
 	conv := append([]apiConvEntry(nil), r.history...)
-	conv = append(conv, apiConvEntry{Role: "user", Text: in.Text})
+	conv = append(conv, apiConvEntry{Role: "user", Text: in.Text, Images: in.Images})
 	r.mu.Unlock()
 
 	defer func() {
@@ -215,7 +217,10 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 		mirror.Write(fmt.Sprintf("\n\x1b[36m> [Turn %d · %s/%s]\x1b[0m %s\n", in.Turn, proto, model, truncate(in.Text, 240)))
 	}
 
-	var totalIn, totalOut int64
+	var totalIn, totalOut, lastContext, capacity int64
+	if p := r.spec.APIProfile; p != nil && p.Model == model {
+		capacity = int64(p.ContextWindow)
+	}
 	var finalText strings.Builder
 	stopReason := "end_turn"
 
@@ -233,6 +238,10 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 			sr, err = r.stepOpenAI(reqCtx, baseURL, apiKey, model, maxTokens, conv, mirror)
 		}
 
+		lastContext = 0
+		if sr.InputTokens > 0 {
+			lastContext = sr.InputTokens + sr.OutputTokens
+		}
 		totalIn += sr.InputTokens
 		totalOut += sr.OutputTokens
 
@@ -300,6 +309,12 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 
 			var inputMap map[string]any
 			_ = json.Unmarshal(tc.Arguments, &inputMap)
+			privateTool := tc.Name == "browser_use" || tc.Name == "computer_use"
+			preview := string(tc.Arguments)
+			if privateTool {
+				inputMap = map[string]any{"op": inputMap["op"]}
+				preview = stringArg(inputMap, "op")
+			}
 			tcPayload := map[string]any{
 				"callId":   callID,
 				"toolName": tc.Name,
@@ -315,17 +330,21 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 			}
 			r.host.EmitEvent("tool_call", tcPayload)
 			if mirror != nil {
-				mirror.Write(fmt.Sprintf("\n\x1b[33m[tool_call:%s]\x1b[0m %s\n", tc.Name, truncate(string(tc.Arguments), 320)))
+				mirror.Write(fmt.Sprintf("\n\x1b[33m[tool_call:%s]\x1b[0m %s\n", tc.Name, truncate(preview, 320)))
 			}
 
 			outcome := tools.Execute(reqCtx, tc)
 
+			display := outcome.Output
+			if privateTool {
+				display = "Private automation result"
+			}
 			resPayload := map[string]any{
 				"callId":     callID,
 				"toolName":   tc.Name,
 				"source":     "native",
 				"ok":         outcome.OK,
-				"output":     truncate(outcome.Output, 8192),
+				"output":     truncate(display, 8192),
 				"durationMs": outcome.Duration.Milliseconds(),
 			}
 			if outcome.FilePath != "" {
@@ -337,7 +356,7 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 				if !outcome.OK {
 					status = "error"
 				}
-				mirror.Write(fmt.Sprintf("\x1b[2m[tool_result:%s (%s, %dms)]\x1b[0m %s\n", tc.Name, status, outcome.Duration.Milliseconds(), truncate(outcome.Output, 320)))
+				mirror.Write(fmt.Sprintf("\x1b[2m[tool_result:%s (%s, %dms)]\x1b[0m %s\n", tc.Name, status, outcome.Duration.Milliseconds(), truncate(display, 320)))
 			}
 
 			conv = append(conv, apiConvEntry{
@@ -361,7 +380,8 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 		mirror.Write("\n")
 	}
 	return TurnResult{
-		StopReason:   stopReason,
+		StopReason:    stopReason,
+		ContextTokens: lastContext, ContextWindow: capacity,
 		Text:         finalText.String(),
 		InputTokens:  totalIn,
 		OutputTokens: totalOut,
@@ -404,7 +424,7 @@ func (r *apiRuntime) stepOpenAI(ctx context.Context, baseURL, apiKey, model stri
 	for _, entry := range conv {
 		switch entry.Role {
 		case "user":
-			msgs = append(msgs, map[string]any{"role": "user", "content": entry.Text})
+			msgs = append(msgs, map[string]any{"role": "user", "content": imageParts(entry, "openai")})
 		case "assistant":
 			m := map[string]any{"role": "assistant"}
 			if entry.Text != "" {
@@ -440,6 +460,9 @@ func (r *apiRuntime) stepOpenAI(ctx context.Context, baseURL, apiKey, model stri
 		"messages":   msgs,
 		"tools":      openAIToolDefs(),
 		"stream":     true,
+	}
+	if r.spec.ReasoningEffort != "" {
+		reqBody["reasoning_effort"] = r.spec.ReasoningEffort
 	}
 	rawBody, err := json.Marshal(reqBody)
 	if err != nil {
@@ -656,7 +679,7 @@ func (r *apiRuntime) stepAnthropic(ctx context.Context, baseURL, apiKey, model s
 		e := conv[i]
 		switch e.Role {
 		case "user":
-			msgs = append(msgs, map[string]any{"role": "user", "content": e.Text})
+			msgs = append(msgs, map[string]any{"role": "user", "content": imageParts(e, "anthropic")})
 		case "assistant":
 			var blocks []map[string]any
 			if e.Text != "" {
@@ -914,7 +937,7 @@ func (r *apiRuntime) stepGemini(ctx context.Context, baseURL, apiKey, model stri
 		case "user":
 			contents = append(contents, map[string]any{
 				"role":  "user",
-				"parts": []map[string]any{{"text": e.Text}},
+				"parts": imageParts(e, "gemini"),
 			})
 		case "assistant":
 			var parts []map[string]any

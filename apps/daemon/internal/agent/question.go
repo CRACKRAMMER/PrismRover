@@ -17,6 +17,9 @@ var (
 )
 
 type pendingQuestion struct {
+	mode string
+	turn int
+	done chan struct{}
 	req  protocol.QuestionRequest
 	ts   *threadState
 	wait chan questionResolution // nil for turn-based non-blocking !grill-me questions
@@ -60,6 +63,7 @@ func (m *Manager) publishTurnQuestion(ts *threadState, req protocol.QuestionRequ
 func (m *Manager) registerQuestion(ts *threadState, req protocol.QuestionRequest, blocking bool) *pendingQuestion {
 	ts.mu.Lock()
 	th := ts.thread
+	mode, done := ts.currentMode, ts.turnDone
 	ts.mu.Unlock()
 
 	if req.ID == "" {
@@ -87,7 +91,7 @@ func (m *Manager) registerQuestion(ts *threadState, req protocol.QuestionRequest
 	req.Status = "pending"
 	req.CreatedAt = nowUTC()
 
-	pq := &pendingQuestion{req: req, ts: ts}
+	pq := &pendingQuestion{req: req, ts: ts, turn: th.TurnCount, mode: mode, done: done}
 	if blocking {
 		pq.wait = make(chan questionResolution, 1)
 	}
@@ -134,6 +138,35 @@ func (m *Manager) AnswerQuestion(ctx context.Context, params protocol.QuestionAn
 		}
 		return protocol.QuestionRequest{}, fmt.Errorf("%w: %s", ErrQuestionNotFound, params.QuestionID)
 	}
+	m.mu.Unlock()
+	if pq.wait == nil && !params.Cancelled && pq.done != nil {
+		select {
+		case <-pq.done:
+		case <-ctx.Done():
+			return protocol.QuestionRequest{}, ctx.Err()
+		}
+	}
+	pq.ts.answerMu.Lock()
+	defer pq.ts.answerMu.Unlock()
+	m.mu.Lock()
+	if m.questions[params.QuestionID] != pq {
+		m.mu.Unlock()
+		return protocol.QuestionRequest{}, ErrQuestionResolved
+	}
+	if pq.wait == nil && !params.Cancelled {
+		m.mu.Unlock()
+		reply := formatQuestionAnswers(pq.req, params.Answers)
+		if reply == "" {
+			return protocol.QuestionRequest{}, invalidf("answer is empty")
+		}
+		if pq.ts.currentTurn() != pq.turn {
+			return protocol.QuestionRequest{}, invalidf("question belongs to an earlier turn")
+		}
+		if _, err := m.SendPrompt(ctx, protocol.ThreadPromptParams{ThreadID: pq.req.ThreadID, Text: reply, Mode: pq.mode, Answer: true}); err != nil {
+			return protocol.QuestionRequest{}, err
+		}
+		m.mu.Lock()
+	}
 	delete(m.questions, params.QuestionID)
 	m.finishedQuestions[params.QuestionID] = struct{}{}
 	m.mu.Unlock()
@@ -150,26 +183,13 @@ func (m *Manager) AnswerQuestion(ctx context.Context, params protocol.QuestionAn
 	pctx, pcancel := m.storeCtx()
 	_, _ = m.opts.Bus.PublishDurable(pctx, "thread:"+req.ThreadID, protocol.EventQuestionResolved, protocol.QuestionNotification{Question: req})
 	pcancel()
-	m.emit(pq.ts, pq.ts.currentTurn(), "question_resolved", map[string]any{"question": req})
+	m.emit(pq.ts, pq.turn, "question_resolved", map[string]any{"question": req})
 
 	if pq.wait != nil {
 		pq.wait <- questionResolution{req: req, cancelled: params.Cancelled}
 		return req, nil
 	}
 
-	// Non-blocking !grill-me turn: automatically send formatted answer as next prompt unless cancelled.
-	if !params.Cancelled {
-		reply := formatQuestionAnswers(req, params.Answers)
-		if reply != "" {
-			if _, err := m.SendPrompt(ctx, protocol.ThreadPromptParams{
-				ThreadID: req.ThreadID,
-				Text:     reply,
-				Mode:     "execute",
-			}); err != nil {
-				m.logf("agent: dispatch follow-up grill-me turn for %s: %v", req.ThreadID, err)
-			}
-		}
-	}
 	return req, nil
 }
 
@@ -195,7 +215,7 @@ func (m *Manager) resolveQuestionLocked(id string, answers map[string][]string, 
 	pctx, pcancel := m.storeCtx()
 	_, _ = m.opts.Bus.PublishDurable(pctx, "thread:"+req.ThreadID, protocol.EventQuestionResolved, protocol.QuestionNotification{Question: req})
 	pcancel()
-	m.emit(pq.ts, pq.ts.currentTurn(), "question_resolved", map[string]any{"question": req})
+	m.emit(pq.ts, pq.turn, "question_resolved", map[string]any{"question": req})
 	if pq.wait != nil {
 		pq.wait <- questionResolution{req: req, cancelled: cancelled}
 	}

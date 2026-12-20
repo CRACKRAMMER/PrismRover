@@ -35,13 +35,12 @@ pub fn normalize_fingerprint(fp: &str) -> String {
     } else {
         trimmed
     };
-    let clean: String = stripped
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if clean.len() != 64 {
-        return format!("sha-256 {}", stripped.to_ascii_uppercase());
+    if stripped.contains(':') && stripped.split(':').any(|part| part.len() != 2) {
+        return String::new();
+    }
+    let clean = stripped.replace(':', "").to_ascii_uppercase();
+    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
     }
     let mut out = String::with_capacity("sha-256 ".len() + 64 + 31);
     out.push_str("sha-256 ");
@@ -147,7 +146,7 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
 pub fn build_pinned_tls_config(expected_fp: &str) -> Result<Arc<rustls::ClientConfig>, String> {
     let normalized = normalize_fingerprint(expected_fp);
     if normalized.is_empty() {
-        return Err("pinned certificate fingerprint cannot be empty".to_string());
+        return Err("invalid SHA-256 certificate fingerprint".to_string());
     }
     let verifier = Arc::new(PinnedFingerprintVerifier::new(&normalized));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -165,13 +164,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_fingerprint_is_rejected_before_pinning() {
+        for fp in ["sha-256 AB:CD", "invalid", "sha256:", &"ff:".repeat(32)] {
+            assert!(normalize_fingerprint(fp).is_empty());
+            assert!(build_pinned_tls_config(fp).is_err());
+        }
+    }
+
+    #[test]
     fn fingerprint_format_and_pin_verification() {
         let sample_der = b"prism-rover-sample-certificate-der";
         let fp = format_cert_fingerprint(sample_der);
         assert!(fp.starts_with("sha-256 "));
         assert_eq!(fp.len(), "sha-256 ".len() + 64 + 31);
 
-        let bare = fp.trim_start_matches("sha-256 ").to_ascii_lowercase().replace(':', "");
+        let bare = fp
+            .trim_start_matches("sha-256 ")
+            .to_ascii_lowercase()
+            .replace(':', "");
         assert!(verify_fingerprint(&fp, &bare));
         assert!(!verify_fingerprint(&fp, "sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00"));
 

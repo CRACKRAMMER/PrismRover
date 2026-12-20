@@ -1,3 +1,4 @@
+import { Action } from "@/components/ui/Controls";
 import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { NodeStatusDot } from "@/components/ui/Badges";
@@ -39,7 +40,7 @@ export function NodeManagerModal() {
             >
               {active && <span aria-hidden="true" className="prism-indicator absolute inset-y-0 left-0 w-[2.5px]" />}
               <div className="flex items-start justify-between gap-2 pl-1">
-                <button
+                <Action
                   type="button"
                   onClick={() => {
                     selectNode(n.id);
@@ -67,27 +68,27 @@ export function NodeManagerModal() {
                     {n.cpuPercent !== undefined && <span>CPU {n.cpuPercent}%</span>}
                     {n.memoryPercent !== undefined && <span>MEM {n.memoryPercent}%</span>}
                   </div>
-                </button>
+                </Action>
 
                 <div className="flex shrink-0 items-center gap-1">
                   {n.kind === "ssh" && n.sshTargetId && (
-                    <button
+                    <Action
                       type="button"
                       onClick={() => void runBootstrap(n.sshTargetId!)}
                       className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
                       <RefreshCw className="h-3 w-3" />
                       <span>{t("modal.nodes.bootstrap")}</span>
-                    </button>
+                    </Action>
                   )}
-                  <button
+                  <Action
                     type="button"
                     title={t("modal.nodes.remove")}
                     onClick={() => void removeNode(n.id)}
                     className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--accent-rose)]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  </Action>
                 </div>
               </div>
             </div>
@@ -95,7 +96,7 @@ export function NodeManagerModal() {
         })}
 
         <div className="flex justify-between pt-2">
-          <button
+          <Action
             type="button"
             onClick={() => {
               setModal("nodeManagerOpen", false);
@@ -105,14 +106,14 @@ export function NodeManagerModal() {
           >
             <Plus className="h-3.5 w-3.5" />
             <span>{t("sidebar.addNode")}</span>
-          </button>
-          <button
+          </Action>
+          <Action
             type="button"
             onClick={() => setModal("nodeManagerOpen", false)}
             className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
             {t("modal.close")}
-          </button>
+          </Action>
         </div>
       </div>
     </Modal>

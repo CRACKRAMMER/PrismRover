@@ -7,7 +7,7 @@
 
 export const PROTOCOL_VERSION = "1.0.0" as const;
 export const DEFAULT_DAEMON_PORT = 7420 as const;
-export const DEFAULT_PTY_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_PTY_BUFFER_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 // ============================================================================
 // 1. JSON-RPC 2.0 Transport Envelope & Error Codes
@@ -262,6 +262,7 @@ export interface GitFileStatus {
 }
 
 export interface GitStatusResult {
+  indexTree?: string;
   worktreeId: string;
   branch: string;
   headSha: string;
@@ -331,6 +332,7 @@ export interface Checkpoint {
 }
 
 export interface PtySession {
+  internalMirror?: boolean;
   id: string;
   worktreeId?: string;
   targetId: string;
@@ -352,7 +354,34 @@ export interface PtySession {
 // 3. Multi-Coding-Agent, Events & Permission Models
 // ============================================================================
 
-export type AgentProvider = "claude_code" | "codex" | "api";
+// Provider IDs are host-scoped and may include owner-defined agents.
+export type AgentProvider = string;
+export interface CustomProvider {
+  id: AgentProvider;
+  label: string;
+  protocol: "cli" | "acp" | "pi-rpc";
+  command: string;
+  args: string[];
+  modelFlag?: string;
+  models?: string[];
+}
+export interface AgentInfo {
+  blockedReason?: "configuration" | "allowlist" | "worktree";
+  allowedWorktrees?: string[];
+  id: AgentProvider;
+  label: string;
+  protocol: CustomProvider["protocol"] | "api";
+  version?: string;
+  available: boolean;
+  custom: boolean;
+  supportsModel: boolean;
+  reasoningEfforts?: string[];
+  supportsPolicy: boolean;
+  readOnly?: boolean;
+  supportsMcp: boolean;
+  path?: string;
+  config?: CustomProvider;
+}
 
 export type ApiProfileProtocol = "openai_compat" | "anthropic" | "gemini";
 
@@ -438,8 +467,19 @@ export interface QuestionRequest {
   answeredAt?: string;
 }
 
+export type Schedule={id:string;threadId:string;name:string;text:string;mode:"session"|"reuse"|"tree";every:"once"|"daily"|"weekly";next:number;enabled:boolean;running?:boolean;catchUp:boolean;history?:Array<{at:number;result:string;threadId?:string}>};
+export type SessionInfo={title?:string; state?:"archived"|"archiving"|"removing"|"trash";removed?:number;queue:Array<{id:string;text:string;sending:boolean}>;paused:boolean};
+export type Desk={version:number;sessions:Record<string,SessionInfo>;jobs:Schedule[];retention:number;power:string;awake:boolean;powerFailed:boolean};
+export type DeskEdit={action:string;threadId?:string;confirm?:boolean;id?:string;text?:string;job?:Schedule;days?:number;prompt?:RpcMethodMap["thread.prompt"]["params"]};
 export interface ContextAttachment {
-  type: "file" | "terminal" | "diff_comment" | "mcp";
+  refId?:string;mime?:string;
+  sourceId?:string;
+  sourcePath?:string;
+  sourceRevision?:string;
+  sourceThread?:string;
+  sourceEvent?:string;
+
+  type: "file" | "terminal" | "diff_comment" | "mcp" | "project" | "external" | "grant" | "image";
   label: string;
   path?: string;
   lineStart?: number;
@@ -490,6 +530,7 @@ export interface Thread {
   provider: AgentProvider;
   profileId?: string;
   model: string;
+  reasoningEffort?: string;
   status: ThreadStatus;
   viewMode: ThreadViewMode;
   policy: PermissionPolicy;
@@ -558,6 +599,7 @@ export type ThreadEventKind =
 export interface ThreadEventPayloadMap {
   user_message: {
     text: string;
+    grillMe?: boolean;
     mode?: "plan" | "execute";
     attachments?: ContextAttachment[];
   };
@@ -566,6 +608,8 @@ export interface ThreadEventPayloadMap {
     model?: string;
     inputTokens?: number;
     outputTokens?: number;
+    contextTokens?: number;
+    contextWindow?: number;
   };
   assistant_delta: {
     messageId: string;
@@ -573,6 +617,7 @@ export interface ThreadEventPayloadMap {
     done?: boolean;
   };
   reasoning: {
+    phase?: "reasoning" | "agentMessage" | "plan";
     summary: string;
     content: string;
     durationMs: number;
@@ -624,6 +669,8 @@ export interface ThreadEventPayloadMap {
     fromProvider: AgentProvider;
     toProvider: AgentProvider;
     toModel?: string;
+    toReasoningEffort?: string;
+    toProfileId?: string;
     summary: string;
   };
   error: {
@@ -674,7 +721,26 @@ export interface StoredEvent {
 // 4. RPC Method Definitions (Request Params -> Result)
 // ============================================================================
 
+export interface AutomationSnapshot {
+  login?:"signed_in"|"unconfirmed"|"unknown";
+  browser?: boolean;
+  computer?: boolean;
+  image?: string;
+  logs?: string[];
+  items?: { id:string; label:string; fill?:boolean }[];
+  text?: string;
+  title?:string;
+  sensitive?:boolean;
+  paused?:boolean;
+  passed?:boolean;
+  pending?:{id:number; action:{op:string;target?:string;text?:string}};
+  audit?:{time:number;op:string;ok:boolean;kind:string}[];
+}
 export interface RpcMethodMap {
+  "automation.run": {
+    params:{op:string;kind?:"browser"|"computer";target?:string;text?:string;threadId?:string;url?:string;id?:number};
+    result: AutomationSnapshot;
+  };
   // --- Sync & Reconnect Catch-Up ---
   "sync.hello": {
     params: {
@@ -702,6 +768,17 @@ export interface RpcMethodMap {
   };
 
   // --- Node & Network ---
+  "engine.coordinate": { params: { url: string; token?: string; bearer?: string }; result: { coordUrl:string; deviceId:string; stunEndpoints?:string[] } };
+  "engine.setRemote": { params: { enabled: boolean }; result: { remote: boolean } };
+  "appearance.get": { params: undefined; result: AppearanceSnapshot };
+  "appearance.configure": { params: { devices: string[] }; result: AppearanceSnapshot };
+  "appearance.save": { params: { revision: string; value: unknown }; result: AppearanceSnapshot };
+  "device.invite": { params: undefined; result: { code: string; image: string } };
+  "device.access": { params: undefined; result: { access: "control" | "view" } };
+  "device.list": { params: undefined; result: { devices: { id: string; name: string; access: "pending" | "view" | "control" }[]; endpoints: string[] } };
+  "device.setAccess": { params: { id: string; access: "control" | "view" | "revoke" }; result: { updated: boolean } };
+  "engine.status": { params: undefined; result: { core?:{build:number; standby:number; waiting:number; active:string; paused:boolean; error:string}; build?:string; managed: boolean; instance: string; busy: boolean; scheduled?:boolean; remote: boolean } };
+  "engine.quit": { params: { instance: string; force: boolean }; result: { accepted: boolean } };
   "node.info": {
     params: Record<string, never> | undefined;
     result: NodeInfo;
@@ -926,8 +1003,14 @@ export interface RpcMethodMap {
     };
     result: GitStatusResult;
   };
+  "git.operation": {
+    params: {operationId:string};
+    result: {state:"running"|"done"|"failed";result?:{commitSha?:string;pushed?:boolean};error?:string};
+  };
   "git.commit": {
     params: {
+      operationId?: string;
+      expected?: {branch:string;headSha:string;indexTree:string};
       worktreeId: string;
       message: string;
       amend?: boolean;
@@ -949,6 +1032,8 @@ export interface RpcMethodMap {
   };
   "git.push": {
     params: {
+      operationId?: string;
+      commitSha?: string;
       worktreeId: string;
       remote?: string;
       branch?: string;
@@ -986,20 +1071,27 @@ export interface RpcMethodMap {
     result: {
       path: string;
       content: string;
+      revision?: string;
       encoding: "utf-8" | "base64";
       size: number;
     };
+  };
+  "fs.createFile": {
+    params: Omit<RpcMethodMap["fs.writeFile"]["params"],"expectedRevision">;
+    result: RpcMethodMap["fs.writeFile"]["result"];
   };
   "fs.writeFile": {
     params: {
       worktreeId: string;
       path: string;
       content: string;
+      expectedRevision?:string;
       encoding?: "utf-8" | "base64";
     };
     result: {
       path: string;
       bytesWritten: number;
+      revision?: string;
     };
   };
   "checkpoint.list": {
@@ -1010,8 +1102,13 @@ export interface RpcMethodMap {
     params: { checkpointId: string };
     result: GitDiffResult;
   };
+  "checkpoint.preview": {
+    params:{checkpointId:string};
+    result:{revision:string;changed:number;staged:number};
+  };
   "checkpoint.rollback": {
     params: {
+      expectedRevision?: string;
       threadId: string;
       checkpointId: string;
       truncateConversation?: boolean;
@@ -1020,6 +1117,8 @@ export interface RpcMethodMap {
       rolledBack: boolean;
       checkpoint: Checkpoint;
       restoredTurn: number;
+      backupRef?: string;
+      restoredThread?: Thread;
     };
   };
 
@@ -1042,6 +1141,7 @@ export interface RpcMethodMap {
     params: { worktreeId?: string } | undefined;
     result: { sessions: PtySession[] };
   };
+  "pty.takeControl": { params: { sessionId: string }; result: { controlling: boolean } };
   "pty.attach": {
     params: {
       sessionId: string;
@@ -1049,7 +1149,8 @@ export interface RpcMethodMap {
     };
     result: {
       session: PtySession;
-      /** Base64-encoded ring-buffer replay snapshot (up to 2 MiB). */
+      controlling?: boolean;
+      /** Base64-encoded ring-buffer replay snapshot (up to 8 MiB). */
       snapshotBase64: string;
       seq: number;
       droppedBytes: number;
@@ -1120,6 +1221,7 @@ export interface RpcMethodMap {
       ok: boolean;
       rttMs: number;
       statusCode: number;
+      modelListed?:boolean;
       model?: string;
       message: string;
     };
@@ -1133,14 +1235,17 @@ export interface RpcMethodMap {
       provider: AgentProvider;
       profileId?: string;
       model?: string;
+      reasoningEffort?: string;
       policy?: PermissionPolicy;
       viewMode?: ThreadViewMode;
     };
     result: { thread: Thread };
   };
+  "reference.preview":{params:{worktreeId:string;path?:string;threadId?:string;before?:number};result:{messages?:{id:string;eventId:number;kind:string;turn:number;text:string}[];content?:string;revision?:string}};
+  "desk.edit": {params:DeskEdit;result:{ok:boolean}};
   "thread.list": {
     params: { worktreeId?: string; repoId?: string } | undefined;
-    result: { threads: Thread[] };
+    result: { threads: Thread[];desk?:Desk };
   };
   "thread.get": {
     params: { threadId: string };
@@ -1162,6 +1267,7 @@ export interface RpcMethodMap {
   };
   "thread.prompt": {
     params: {
+      grillMe?: boolean;
       threadId: string;
       text: string;
       mode?: "plan" | "execute";
@@ -1206,8 +1312,19 @@ export interface RpcMethodMap {
       thread: Thread;
     };
   };
+  "agent.listModels": {
+    params: { provider: AgentProvider; threadId?: string };
+    result: { models: { id: string; profileId?: string; profileName?: string; reasoningEfforts?: string[] }[] };
+  };
+  "agent.listProviders": {
+    params: undefined;
+    result: { providers: AgentInfo[]; canManage: boolean };
+  };
+  "agent.saveProvider": { params: CustomProvider; result: { saved: boolean } };
+  "agent.deleteProvider": { params: { id: string }; result: { deleted: boolean } };
   "agent.listCommands": {
     params: {
+      threadId?: string;
       worktreeId?: string;
       provider: AgentProvider;
     };
@@ -1231,6 +1348,7 @@ export interface RpcMethodMap {
       toProvider: AgentProvider;
       toProfileId?: string;
       toModel?: string;
+      toReasoningEffort?: string;
       instructions?: string;
     };
     result: {
@@ -1275,6 +1393,11 @@ export type RpcResult<M extends RpcMethodName> = RpcMethodMap[M]["result"];
 // ============================================================================
 
 export interface PushEventMap {
+  "desk.changed":{version?:number};
+  "agent.commandsChanged": { threadId: string };
+  "agent.providersChanged": { changed: boolean };
+  "device.accessChanged": { access: "view" | "control" };
+  "pty.controlChanged": { sessionId: string; controlling: boolean };
   "pty.output": {
     sessionId: string;
     dataBase64: string;
@@ -1361,6 +1484,7 @@ export const RpcMethods = {
   FsListTree: "fs.listTree",
   FsSearchFiles: "fs.searchFiles",
   FsReadFile: "fs.readFile",
+  FsCreateFile:"fs.createFile",
   FsWriteFile: "fs.writeFile",
   CheckpointList: "checkpoint.list",
   CheckpointDiff: "checkpoint.diff",
@@ -1386,6 +1510,10 @@ export const RpcMethods = {
   ThreadSetPolicy: "thread.setPolicy",
   ThreadRestart: "thread.restart",
   ThreadHandoff: "thread.handoff",
+  AgentListModels: "agent.listModels",
+  AgentListProviders: "agent.listProviders",
+  AgentSaveProvider: "agent.saveProvider",
+  AgentDeleteProvider: "agent.deleteProvider",
   AgentListCommands: "agent.listCommands",
   QuestionAnswer: "question.answer",
   ReviewSendInlineComments: "review.sendInlineComments",
@@ -1428,4 +1556,12 @@ export function isJsonRpcNotification(
     typeof record.method === "string" &&
     !("id" in record)
   );
+}
+
+
+export interface AppearanceSnapshot {
+  revision: string;
+  value: unknown;
+  devices?: Record<string, boolean>;
+  writable: boolean;
 }

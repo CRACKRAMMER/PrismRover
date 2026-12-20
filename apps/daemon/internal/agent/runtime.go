@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"strings"
+	"sync"
 
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 )
@@ -24,13 +26,17 @@ type Runtime interface {
 
 // PromptInput is a fully composed turn delivered to a Runtime.
 type PromptInput struct {
-	Turn int
-	Text string
-	Mode string
+	Images []protocol.ContextAttachment
+	Turn   int
+	Text   string
+	Mode   string
 }
 
 // TurnResult summarises a completed turn.
 type TurnResult struct {
+	// Latest context snapshot, separate from cumulative billing across tool calls.
+	ContextTokens  int64
+	ContextWindow  int64
 	StopReason     string
 	Text           string
 	InputTokens    int64
@@ -43,18 +49,20 @@ type TurnResult struct {
 
 // runtimeSpec carries per-thread launch parameters.
 type runtimeSpec struct {
-	ThreadID   string
-	WorktreeID string
-	Title      string
-	Cwd        string
-	Model      string
-	Policy     string
-	APIProfile *storedAPIProfile
-	ExtraEnv   map[string]string
-	MCPServers map[string]protocol.MCPServerConfig
-	HookURL    string
-	HookToken  string
-	RuntimeDir string
+	CommandsChanged func()
+	ThreadID        string
+	WorktreeID      string
+	Title           string
+	Cwd             string
+	Model           string
+	ReasoningEffort string
+	Policy          string
+	APIProfile      *storedAPIProfile
+	ExtraEnv        map[string]string
+	MCPServers      map[string]protocol.MCPServerConfig
+	HookURL         string
+	HookToken       string
+	RuntimeDir      string
 }
 
 // runtimeHost is the thread-scoped callback surface the manager exposes to runtimes.
@@ -64,4 +72,42 @@ type runtimeHost interface {
 	SetStatus(status, reason string)
 	TurnActive() bool
 	Logf(format string, args ...any)
+}
+
+// Live commands belong to the session that announced them. Other threads on
+// the same worktree may have different extensions or account permissions.
+type runtimeCommand struct{ Name, Description, Source string }
+type sessionCommands struct {
+	mu    sync.Mutex
+	items []runtimeCommand
+}
+
+func (s *sessionCommands) updateCommands(items []runtimeCommand, spec runtimeSpec) {
+	s.mu.Lock()
+	s.items = items
+	s.mu.Unlock()
+	if spec.CommandsChanged != nil {
+		spec.CommandsChanged()
+	}
+}
+func (s *sessionCommands) appendCommands(base []protocol.AgentCommandItem, provider string) []protocol.AgentCommandItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[string]bool{}
+	for _, item := range base {
+		seen[item.Name] = true
+	}
+	for _, item := range s.items {
+		name := "/" + strings.TrimPrefix(strings.TrimSpace(item.Name), "/")
+		if seen[name] || name == "/" || len(name) > 256 || strings.ContainsAny(name, "\r\n") {
+			continue
+		}
+		seen[name] = true
+		category := "command"
+		if item.Source == "skill" {
+			category = "skill"
+		}
+		base = append(base, protocol.AgentCommandItem{Name: name, Provider: provider, Category: category, Description: truncate(item.Description, 240)})
+	}
+	return base
 }

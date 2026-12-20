@@ -1,3 +1,4 @@
+import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import type { AgentProvider, TargetStatus, ThreadStatus, ToolSource } from "@prism-rover/protocol";
 
 export function ThreadStatusDot({ status, size = "sm" }: { status: ThreadStatus; size?: "xs" | "sm" }) {
@@ -22,7 +23,11 @@ const PROVIDER_META: Record<AgentProvider, { short: string; label: string; cls: 
 };
 
 export function ProviderBadge({ provider, full = false }: { provider: AgentProvider; full?: boolean }) {
-  const m = PROVIDER_META[provider] ?? PROVIDER_META.codex;
+  const label = useWorkbenchStore(s=>s.agents.find(a=>a.id===provider)?.label);
+  const m = Object.hasOwn(PROVIDER_META,provider) ? PROVIDER_META[provider] : {
+    short: label ?? provider, label: label ?? provider,
+    cls: "max-w-40 truncate border-[var(--accent-sky)]/30 bg-[var(--accent-sky)]/10 text-[var(--accent-sky)]",
+  };
   return (
     <span className={`inline-flex items-center rounded-md border px-1.5 py-px font-mono-num text-[9.5px] font-semibold tracking-wide ${m.cls}`}>
       {full ? m.label : m.short}

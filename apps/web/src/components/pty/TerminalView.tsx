@@ -1,7 +1,13 @@
-import { useEffect, useRef } from "react";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import { WebLinksAddon } from "@xterm/addon-web-links";
+import { Action, Field } from "@/components/ui/Controls";
+import { activeAppearance, useAppearance } from "@/theme/appearance";
+import { address } from "../documents/formats";
+import { platform } from "@/platform";
+import { useEffect, useRef, useState } from "react";
+import {
+  Terminal,
+  type TerminalHandle as Screen,
+} from "@crackrammer/prism-design-terminal";
+import "@crackrammer/prism-design-terminal/styles.css";
 import { b64ToBytes } from "@/lib/b64";
 import { useResolvedTheme } from "@/theme/useTheme";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
@@ -66,109 +72,328 @@ const LIGHT_THEME = {
   brightWhite: "#FFFFFF",
 };
 
-export function TerminalView({ sessionId, onHandle, className }: TerminalViewProps) {
-  const hostRef = useRef<HTMLDivElement>(null);
-  const termRef = useRef<Terminal | null>(null);
+const OCEAN_THEME = {
+  ...DARK_THEME,
+  background: "#082334",
+  foreground: "#c9f4ff",
+  cursor: "#55deff",
+};
+const AMBER_THEME = {
+  ...DARK_THEME,
+  background: "#211a0e",
+  foreground: "#ffd387",
+  cursor: "#fcaf38",
+};
+
+export function TerminalView({
+  sessionId,
+  onHandle,
+  className,
+}: TerminalViewProps) {
+  const [attachError, setAttachError] = useState(false);
+  const retry = useRef(() => {});
+  const [missing, setMissing] = useState(0);
+  const [controlling, setControl] = useState(false);
+  const canWrite = useRef(false);
+  const line = useRef<HTMLInputElement>(null);
+  const [command, setCommand] = useState("");
+  const [sending, setSending] = useState(false);
+  const [masked, setMasked] = useState(false);
+  const take = useRef<() => void>(() => {});
+  const viewOnly = useWorkbenchStore((s) => s.access === "view");
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
+
+  const termRef = useRef<Screen | null>(null);
   const transport = useWorkbenchStore((s) => s.transport);
   const themePreference = useWorkbenchStore((s) => s.themePreference);
   const { resolved } = useResolvedTheme(themePreference);
 
+  const palette = useAppearance((s) => activeAppearance(s).local.terminal);
+  const terminalTheme =
+    palette === "ocean"
+      ? OCEAN_THEME
+      : palette === "amber"
+        ? AMBER_THEME
+        : (palette && palette !== "auto" ? palette : resolved) === "light"
+          ? LIGHT_THEME
+          : DARK_THEME;
   useEffect(() => {
-    if (termRef.current) {
-      termRef.current.options.theme = resolved === "light" ? LIGHT_THEME : DARK_THEME;
-    }
-  }, [resolved]);
-
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el) return;
-
-    const term = new Terminal({
-      cursorBlink: true,
-      cursorStyle: "bar",
-      fontFamily: "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-      fontSize: 12.5,
-      lineHeight: 1.32,
-      scrollback: 5000,
-      theme: resolved === "light" ? LIGHT_THEME : DARK_THEME,
-      allowProposedApi: true,
-    });
-    termRef.current = term;
-    const fitAddon = new FitAddon();
-    const linksAddon = new WebLinksAddon();
-    term.loadAddon(fitAddon);
-    term.loadAddon(linksAddon);
-    term.open(el);
-
+    const term = termRef.current!;
     let disposed = false;
+    setMissing(0);
     let lastSeq = 0;
-
-    const safeFit = () => {
-      if (disposed || el.clientWidth < 16 || el.clientHeight < 16) return;
-      try {
-        fitAddon.fit();
-        void transport.call("pty.resize", { sessionId, cols: term.cols, rows: term.rows }).catch(() => {});
-      } catch {
-        /* ignore layout transitions */
-      }
+    let attached = false;
+    let generation = 0;
+    let ownership = 0;
+    let pending: { seq: number; dataBase64: string }[] = [];
+    const control = (enabled: boolean) => {
+      if (disposed) return;
+      canWrite.current = enabled;
+      setControl(enabled);
     };
-
+    control(false);
+    const safeFit = () => {
+      if (disposed) return;
+      const size = term.fit();
+      if (size && canWrite.current)
+        void transport
+          .call("pty.resize", { sessionId, ...size })
+          .catch(() => {});
+    };
     const sendInput = (data: string) => {
-      if (disposed || !data) return;
+      if (
+        disposed ||
+        useWorkbenchStore.getState().access === "view" ||
+        !canWrite.current ||
+        !data
+      )
+        return;
       void transport.call("pty.input", { sessionId, data }).catch(() => {});
     };
 
     onHandle?.({
       sendInput,
-      focus: () => term.focus(),
+      focus: () => (platform.isMobileOS ? line.current?.focus() : term.focus()),
       fit: safeFit,
     });
 
-    const dataSub = term.onData((data) => sendInput(data));
-
+    const offControl = transport.on("pty.controlChanged", (event) => {
+      if (event.sessionId !== sessionId) return;
+      ownership++;
+      control(event.controlling);
+    });
+    take.current = () => {
+      if (
+        disposed ||
+        !attached ||
+        useWorkbenchStore.getState().access === "view"
+      )
+        return;
+      const request = ++ownership;
+      void transport
+        .call("pty.takeControl", { sessionId })
+        .then((result) => {
+          if (request !== ownership) return;
+          control(result.controlling);
+          if (!disposed) {
+            safeFit();
+            if (!platform.isMobileOS) term.focus();
+          }
+        })
+        .catch((e) => {
+          if (disposed || request !== ownership) return;
+          control(false);
+          useWorkbenchStore.getState().showToast(String(e), "error");
+        });
+    };
+    const write = (payload: { seq: number; dataBase64: string }) => {
+      if (payload.seq <= lastSeq) return;
+      const bytes = b64ToBytes(payload.dataBase64);
+      const start = payload.seq - bytes.length;
+      if (start > lastSeq) {
+        const gap = start - lastSeq;
+        setMissing((prev) => prev + gap);
+        term.write(
+          "\r\n[Earlier terminal output unavailable · " + gap + " B]\r\n",
+        );
+      }
+      term.write(bytes.subarray(Math.max(0, lastSeq - start)));
+      lastSeq = payload.seq;
+    };
     const offOutput = transport.on("pty.output", (payload) => {
       if (payload.sessionId !== sessionId || disposed) return;
-      if (payload.seq <= lastSeq) return;
-      lastSeq = payload.seq;
-      term.write(b64ToBytes(payload.dataBase64));
+      if (!attached) pending.push(payload);
+      else write(payload);
     });
 
-    const ro = new ResizeObserver(() => safeFit());
-    ro.observe(el);
-
-    void (async () => {
+    const attach = async () => {
+      if (disposed) return;
+      const request = ++generation;
+      const previousControl = ++ownership;
+      setAttachError(false);
+      attached = false;
+      pending = [];
+      control(false);
       try {
-        const snap = await transport.call("pty.attach", { sessionId });
-        if (disposed) return;
-        lastSeq = snap.seq;
-        if (snap.snapshotBase64) {
-          term.write(b64ToBytes(snap.snapshotBase64));
-        }
+        const snap = await transport.call("pty.attach", {
+          sessionId,
+          sinceSeq: lastSeq,
+        });
+        if (disposed || request !== generation) return;
+        write({ seq: snap.seq, dataBase64: snap.snapshotBase64 });
+        pending.forEach(write);
+        pending = [];
+        attached = true;
+        if (previousControl === ownership) control(snap.controlling ?? true);
         requestAnimationFrame(() => safeFit());
       } catch (err) {
-        if (!disposed) {
-          term.writeln(`\x1b[31m[pty.attach failed] ${err instanceof Error ? err.message : String(err)}\x1b[0m`);
-        }
+        if (disposed || request !== generation) return;
+        pending = [];
+        attached = true;
+        control(false);
+        setAttachError(true);
+        term.write("[pty.attach] " + String(err) + "\r\n");
       }
-    })();
+    };
+    retry.current = () => void attach();
+    void attach();
+    const restore = () => {
+      if (
+        !disposed &&
+        document.visibilityState === "visible" &&
+        transport.getState().phase === "open"
+      )
+        void attach();
+    };
+    document.addEventListener("visibilitychange", restore);
+    window.addEventListener("online", restore);
+    const offState = transport.onState((state) => {
+      if (state.phase === "open") void attach();
+      else {
+        generation++;
+        ownership++;
+        pending = [];
+        attached = false;
+        control(false);
+      }
+    });
 
     return () => {
       disposed = true;
-      termRef.current = null;
       onHandle?.(null);
-      ro.disconnect();
       offOutput();
-      dataSub.dispose();
+      offState();
+      document.removeEventListener("visibilitychange", restore);
+      window.removeEventListener("online", restore);
+      offControl();
       void transport.call("pty.detach", { sessionId }).catch(() => {});
-      term.dispose();
     };
   }, [sessionId, transport, onHandle]);
 
   return (
-    <div
-      ref={hostRef}
-      className={`h-full w-full overflow-hidden bg-[var(--bg-canvas)] ${className ?? ""}`}
-      aria-label="Interactive PTY terminal"
-    />
+    <div data-pd-no-swipe="" className="relative flex h-full w-full flex-col">
+      {missing > 0 && (
+        <Action
+          role="status"
+          className="bg-[var(--bg-elevated)] px-3 py-1 text-left text-xs"
+          onClick={() => setMissing(0)}
+        >
+          {zh ? "历史输出缺失" : "Output gap"} · {missing.toLocaleString()} B ×
+        </Action>
+      )}
+      {(attachError || !controlling || viewOnly) && (
+        <Action
+          disabled={viewOnly && !attachError}
+          onClick={() => (attachError ? retry.current() : take.current())}
+          className="absolute right-3 top-1 z-10 rounded bg-[var(--bg-elevated)] px-3 py-1 text-xs"
+        >
+          {attachError
+            ? zh
+              ? "重试连接"
+              : "Retry attachment"
+            : viewOnly
+              ? zh
+                ? "只读"
+                : "Read only"
+              : zh
+                ? "只读 · 接管终端"
+                : "Watching · Take control"}
+        </Action>
+      )}
+      <Terminal
+        key={sessionId}
+        ref={termRef}
+        theme={terminalTheme}
+        readOnly={viewOnly || platform.isMobileOS || !controlling}
+        fontFamily="JetBrains Mono, ui-monospace, monospace"
+        fontSize={12.5}
+        lineHeight={1.32}
+        scrollback={50000}
+        onInput={(data) => {
+          if (!viewOnly && canWrite.current)
+            void transport
+              .call("pty.input", { sessionId, data })
+              .catch(() => {});
+        }}
+        onResize={(cols, rows) => {
+          if (!viewOnly && canWrite.current)
+            void transport
+              .call("pty.resize", { sessionId, cols, rows })
+              .catch(() => {});
+        }}
+        onLink={(url) => {
+          const store = useWorkbenchStore.getState();
+          try {
+            store.openBrowser(address(url));
+          } catch {
+            store.showToast(
+              zh
+                ? "仅支持 HTTPS 或本机开发地址"
+                : "Use HTTPS or a local development URL.",
+              "error",
+            );
+          }
+        }}
+        onError={(e) =>
+          useWorkbenchStore.getState().showToast(String(e), "error")
+        }
+        className={`min-h-0 w-full flex-1 overflow-hidden bg-[var(--bg-canvas)] ${className ?? ""}`}
+        aria-label="Interactive PTY terminal"
+      />
+      {platform.isMobileOS && controlling && !viewOnly && (
+        <form
+          className="flex shrink-0 items-center gap-2 border-t border-[var(--border-subtle)] px-3 py-2 text-xs"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (
+              !canWrite.current ||
+              sending ||
+              useWorkbenchStore.getState().access === "view"
+            )
+              return;
+            setSending(true);
+            try {
+              await transport.call("pty.input", {
+                sessionId,
+                data: command + "\r",
+              });
+              setCommand((previous) => (previous === command ? "" : previous));
+            } catch (error) {
+              useWorkbenchStore.getState().showToast(String(error), "error");
+            } finally {
+              setSending(false);
+            }
+          }}
+        >
+          <Action
+            type="button"
+            aria-pressed={masked}
+            onClick={() => setMasked(!masked)}
+          >
+            {masked ? (zh ? "显示" : "Show") : zh ? "隐藏" : "Hide"}
+          </Action>
+          <Field
+            ref={line}
+            type={masked ? "password" : "text"}
+            enterKeyHint="send"
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={command}
+            onChange={(e) => setCommand(e.currentTarget.value)}
+            placeholder={zh ? "输入命令，回车发送" : "Command · Enter to send"}
+            className="min-w-0 flex-1 bg-transparent font-mono text-sm outline-none"
+          />
+          <Action
+            type="submit"
+            disabled={sending}
+            className="text-[var(--accent-sky)]"
+          >
+            {zh ? "发送" : "Send"} ↵
+          </Action>
+        </form>
+      )}
+    </div>
   );
 }

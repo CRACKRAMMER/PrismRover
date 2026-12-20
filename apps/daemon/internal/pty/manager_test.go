@@ -25,12 +25,15 @@ func TestManagerPersistenceReconnectReplayAndResize(t *testing.T) {
 
 	shell := "/bin/sh"
 	args := []string{}
+	enter := "\n"
 	if runtime.GOOS == "windows" {
 		shell = "cmd.exe"
+		enter = "\r" // ConPTY Enter, LF alone only echoes the command
 	}
 
 	sess, err := mgr.Create(CreateOptions{
 		Title: "test-shell",
+		Cwd:   t.TempDir(),
 		Shell: shell,
 		Args:  args,
 		Cols:  80,
@@ -46,7 +49,7 @@ func TestManagerPersistenceReconnectReplayAndResize(t *testing.T) {
 		t.Fatalf("Attach client-1: %v", err)
 	}
 
-	if _, err := mgr.Write(sess.Metadata().ID, []byte("echo PRISM_MARKER_ONE\n")); err != nil {
+	if _, err := mgr.Write(sess.Metadata().ID, []byte("echo PRISM_MARKER_ONE"+enter)); err != nil {
 		t.Fatalf("Write marker 1: %v", err)
 	}
 
@@ -80,7 +83,7 @@ func TestManagerPersistenceReconnectReplayAndResize(t *testing.T) {
 	}
 
 	// Produce output while NO client is attached
-	if _, err := mgr.Write(sess.Metadata().ID, []byte("echo PRISM_WHILE_DETACHED\n")); err != nil {
+	if _, err := mgr.Write(sess.Metadata().ID, []byte("echo PRISM_WHILE_DETACHED"+enter)); err != nil {
 		t.Fatalf("Write while detached: %v", err)
 	}
 	time.Sleep(250 * time.Millisecond)
@@ -111,7 +114,7 @@ func TestManagerPersistenceReconnectReplayAndResize(t *testing.T) {
 	}
 
 	// Cleanly exit shell and verify OnExit fires
-	if _, err := mgr.Write(sess.Metadata().ID, []byte("exit 0\n")); err != nil {
+	if _, err := mgr.Write(sess.Metadata().ID, []byte("exit 0"+enter)); err != nil {
 		t.Fatalf("Write exit: %v", err)
 	}
 

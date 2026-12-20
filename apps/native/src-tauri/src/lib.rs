@@ -1,5 +1,10 @@
+#[cfg(target_os = "linux")]
+mod appimage;
+mod atomic_file;
 pub mod commands;
+mod documents;
 pub mod local_env;
+mod rtc;
 pub mod ssh_client;
 pub mod storage;
 pub mod tls_pin;
@@ -14,65 +19,110 @@ use std::sync::Arc;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let vault = Arc::new(
-        NativeVault::open(NativeVault::default_dir()).expect("initialize PrismRover native vault"),
-    );
-    let transport = Arc::new(NativeTransportManager::new());
-    let local_daemon = Arc::new(LocalDaemonController::new());
-    let exit_daemon = Arc::clone(&local_daemon);
-
+    #[cfg(target_os = "linux")]
+    if let Err(error) = appimage::register_icon() {
+        eprintln!("PrismRover desktop icon unavailable: {error}");
+    }
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState {
-            vault,
-            transport,
-            local_daemon,
-        })
-        .invoke_handler(tauri::generate_handler![
-            commands::prover_probe_local_env,
-            commands::prover_local_engine_status,
-            commands::prover_local_engine_start,
-            commands::prover_local_engine_stop,
-            commands::prover_pick_local_folder,
-            commands::prover_secure_get,
-            commands::prover_secure_set,
-            commands::prover_secure_delete,
-            commands::prover_device_identity,
-            commands::prover_rotate_dtls_cert,
-            commands::prover_pin_host_fingerprint,
-            commands::prover_list_pinned_hosts,
-            commands::prover_connect_node,
-            commands::prover_disconnect_node,
-            commands::prover_list_connections,
-            commands::prover_rpc_call,
-            commands::prover_coord_request,
-            commands::prover_probe_stun,
-            commands::prover_diagnose_network,
-            commands::prover_ssh_parse_config,
-            commands::prover_ssh_probe_host,
-            commands::prover_update_tray_pending,
-            commands::prover_send_approval_notification,
-        ]);
+        .invoke_handler({
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+                documents::save_download,
+                documents::browse_window,
+                commands::prover_probe_local_env,
+                commands::prover_local_engine_status,
+                commands::prover_local_engine_start,
+                commands::prover_stage_engine_upgrade,
+                prover_exit,
+                commands::prover_pick_local_folder,
+                commands::prover_secure_get,
+                commands::prover_secure_set,
+                commands::prover_secure_delete,
+                commands::prover_device_identity,
+                commands::prover_rotate_dtls_cert,
+                commands::prover_pin_host_fingerprint,
+                commands::prover_list_pinned_hosts,
+                commands::prover_connect_node,
+                commands::prover_disconnect_node,
+                commands::prover_list_connections,
+                commands::prover_rpc_call,
+                commands::prover_coord_request,
+                commands::prover_probe_stun,
+                commands::prover_diagnose_network,
+                commands::prover_ssh_parse_config,
+                commands::prover_ssh_probe_host,
+                commands::prover_update_tray_pending,
+                commands::prover_send_approval_notification,
+            ];
+            move |invoke| invoke.message.webview_ref().label() == "main" && handler(invoke)
+        });
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        builder = builder
-            .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-            .setup(|app| {
-                let _ = tray::desktop::setup_tray_and_shortcuts(app.handle());
-                Ok(())
-            });
+        builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     }
 
     builder
+        .setup(|app| {
+            use tauri::Manager;
+            // Mobile identities must survive cache eviction. Keep the existing
+            // desktop location for upgrades and never fall back to a shared tmp.
+            #[cfg(mobile)]
+            let dir = app.path().app_local_data_dir()?.join("vault");
+            #[cfg(desktop)]
+            let dir = NativeVault::default_dir().ok_or("no local user data directory")?;
+            app.manage(AppState {
+                vault: Arc::new(NativeVault::open(dir)?),
+                transport: Arc::new(NativeTransportManager::new()),
+                local_daemon: Arc::new(LocalDaemonController::new()),
+            });
+            #[cfg(desktop)]
+            let _ = tray::desktop::setup_tray_and_shortcuts(app.handle());
+            Ok(())
+        })
         .build(tauri::generate_context!())
         .expect("error while building PrismRover native application")
-        .run(move |_app, event| {
-            if let tauri::RunEvent::Exit = event {
-                exit_daemon.shutdown_if_local_only();
+        .run(|_app, _event| {
+            #[cfg(desktop)]
+            {
+                use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+                match _event {
+                    RunEvent::WindowEvent {
+                        label,
+                        event: WindowEvent::CloseRequested { api, .. },
+                        ..
+                    } if label == "main" && !EXITING.load(std::sync::atomic::Ordering::Acquire) => {
+                        if let Some(win) = _app.get_webview_window(&label) {
+                            api.prevent_close();
+                            tray::desktop::close_main_window(win);
+                        }
+                    }
+                    RunEvent::ExitRequested { api, .. }
+                        if !EXITING.load(std::sync::atomic::Ordering::Acquire) =>
+                    {
+                        if let Some(win) = _app.get_webview_window("main") {
+                            if win.emit("prover://request-quit", ()).is_ok() {
+                                api.prevent_exit();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         });
+}
+
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn prover_exit(app: tauri::AppHandle) {
+    EXITING.store(true, std::sync::atomic::Ordering::Release);
+    app.exit(0);
 }

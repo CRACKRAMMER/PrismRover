@@ -27,7 +27,7 @@ import {
 } from "./types";
 
 const CLIENT_NAME = "prismrover-web";
-const CLIENT_VERSION = "0.1.0";
+const CLIENT_VERSION = "0.2.0";
 const NODES_KEY = "prismrover.live.nodes";
 const PRIMARY_KEY = "primary";
 const MAX_BACKOFF_MS = 15_000;
@@ -67,6 +67,7 @@ class WsConnection {
   rttMs?: number;
 
   private ws?: WebSocket;
+  private queued?: JsonRpcNotification[];
   private seq = 0;
   private pending = new Map<string | number, Pending>();
   private waiters: Array<() => void> = [];
@@ -75,9 +76,9 @@ class WsConnection {
   private heartbeat?: ReturnType<typeof setInterval>;
   private stopped = false;
   private readonly events: Emitter;
-  private readonly onChange: () => void;
+  private readonly onChange: (metadataOnly?: boolean) => void;
 
-  constructor(key: string, baseUrl: string, name: string, events: Emitter, onChange: () => void) {
+  constructor(key: string, baseUrl: string, name: string, events: Emitter, onChange: (metadataOnly?: boolean) => void) {
     this.key = key;
     this.baseUrl = baseUrl;
     this.name = name;
@@ -89,17 +90,29 @@ class WsConnection {
     return this.node?.id ?? this.key;
   }
 
+  private cursor?: number;
   private get lastEventStorageKey() {
     return `prismrover.lastEventId.${this.key}`;
   }
 
   get lastEventId(): number {
-    const v = Number(localStorage.getItem(this.lastEventStorageKey) ?? "0");
-    return Number.isFinite(v) ? v : 0;
+    if (this.cursor === undefined) {
+      try {
+        const v = Number(localStorage.getItem(this.lastEventStorageKey));
+        this.cursor = Number.isSafeInteger(v) && v > 0 ? v : 0;
+      } catch { this.cursor = 0; }
+    }
+    return this.cursor;
   }
 
   set lastEventId(v: number) {
-    if (v > this.lastEventId) localStorage.setItem(this.lastEventStorageKey, String(v));
+    if (v > this.lastEventId) this.saveCursor(v);
+  }
+
+  private saveCursor(v:number) {
+    this.cursor = v;
+    // Full draft storage must not interrupt live event dispatch or replay.
+    try { localStorage.setItem(this.lastEventStorageKey, String(v)); } catch { /* in-memory cursor */ }
   }
 
   private setState(s: ConnectionState) {
@@ -108,6 +121,8 @@ class WsConnection {
   }
 
   async start(): Promise<void> {
+    if (this.state.phase === "open" || this.state.phase === "connecting") return;
+    clearTimeout(this.reconnectTimer);
     this.stopped = false;
     await this.open();
   }
@@ -133,32 +148,31 @@ class WsConnection {
   private async open(): Promise<void> {
     if (this.stopped) return;
     this.attempt += 1;
-    this.setState({ phase: "connecting", attempt: this.attempt });
-    const token = await platform.secureStore.get(`token.${this.key}`);
-    const url = new URL(toWsUrl(this.baseUrl));
-    if (token) url.searchParams.set("token", token);
-    const last = this.lastEventId;
-    if (last > 0) url.searchParams.set("lastEventId", String(last));
-
+    const opening = { phase: "connecting", attempt: this.attempt } as const;
+    this.setState(opening);
     let ws: WebSocket;
     try {
+      const token = await platform.secureStore.get(`token.${this.key}`);
+      if (this.stopped || this.state !== opening) return;
+      const url = new URL(toWsUrl(this.baseUrl));
+      if (token) url.searchParams.set("token", token);
       ws = new WebSocket(url.toString());
     } catch (err) {
-      this.scheduleReconnect(String(err));
+      if (this.state === opening) this.scheduleReconnect(String(err));
       return;
     }
     this.ws = ws;
 
     ws.onopen = () => {
-      void this.handshake();
+      if (this.ws === ws) void this.handshake(ws);
     };
-    ws.onmessage = (ev) => this.handleRaw(ev.data);
+    ws.onmessage = (ev) => { if (this.ws === ws) this.handleRaw(ev.data); };
     ws.onerror = () => {
       /* onclose follows with details */
     };
     ws.onclose = (ev) => {
-      clearInterval(this.heartbeat);
       if (this.ws !== ws) return;
+      clearInterval(this.heartbeat);
       this.ws = undefined;
       this.rejectAll(new Error(`socket closed (${ev.code})`));
       if (ev.code === 4001 || ev.code === 1008 || /unauthori[sz]ed|token/i.test(ev.reason)) {
@@ -169,7 +183,8 @@ class WsConnection {
     };
   }
 
-  private async handshake() {
+  private async handshake(ws: WebSocket) {
+    this.queued = [];
     try {
       const started = performance.now();
       const hello = await this.rawCall("sync.hello", {
@@ -177,6 +192,10 @@ class WsConnection {
         clientVersion: CLIENT_VERSION,
         lastEventId: this.lastEventId || undefined,
       });
+      if (this.ws !== ws) return;
+      // A replacement host or a restored database can have a smaller log.
+      // Do not drop new events until they catch up to an old high-water mark.
+      if (hello.latestEventId < this.lastEventId) this.saveCursor(hello.latestEventId);
       this.rttMs = Math.round(performance.now() - started);
       this.node = hello.node;
       if (hello.node.protocolVersion !== PROTOCOL_VERSION) {
@@ -189,12 +208,24 @@ class WsConnection {
       for (const ev of hello.missedEvents) {
         this.dispatch({ jsonrpc: "2.0", method: ev.method, params: ev.payload as never, eventId: ev.eventId, timestamp: ev.createdAt });
       }
-      this.lastEventId = hello.latestEventId;
+      while (hello.truncated && this.lastEventId < hello.latestEventId) {
+        const before = this.lastEventId;
+        const page = await this.rawCall("sync.replay", {lastEventId:before, limit:500});
+        if (this.ws !== ws) return;
+        for (const ev of page.events) {
+          this.dispatch({jsonrpc:"2.0",method:ev.method,params:ev.payload as never,eventId:ev.eventId,timestamp:ev.createdAt});
+        }
+        if (!page.hasMore || this.lastEventId===before) break;
+      }
+      this.lastEventId = Math.max(hello.latestEventId,this.lastEventId);
+      for (const msg of this.queued) this.dispatch(msg);
+      this.queued = undefined;
       if (hello.truncated) this.events.emit("__resync", this.nodeId);
       void this.refreshMeta();
       clearInterval(this.heartbeat);
       this.heartbeat = setInterval(() => void this.refreshMeta(), HEARTBEAT_MS);
     } catch (err) {
+      if (this.ws !== ws) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (err instanceof RpcCallError && err.code === JsonRpcErrorCode.Unauthorized) {
         this.setState({ phase: "unauthorized", message: msg });
@@ -210,13 +241,18 @@ class WsConnection {
     if (this.state.phase !== "open") return;
     try {
       const t0 = performance.now();
-      this.telemetry = await this.rawCall("node.telemetry", undefined);
+      const ws = this.ws;
+      const telemetry = await this.rawCall("node.telemetry", undefined);
+      if (this.ws !== ws) return;
+      this.telemetry = telemetry;
       this.rttMs = Math.round(performance.now() - t0);
       if (this.node?.capabilities.ssh) {
         const res = await this.rawCall("ssh.listTargets", { includeConfig: true });
+        if (this.ws !== ws) return;
         this.sshTargets = res.targets;
       }
-      this.setState({ phase: "open", latencyMs: this.rttMs });
+      this.state = { phase: "open", latencyMs: this.rttMs };
+      this.onChange(true);
     } catch (err) {
       console.warn(`[ws] heartbeat failed for ${this.key}`, err);
     }
@@ -259,16 +295,18 @@ class WsConnection {
         if ("error" in msg) p.reject(new RpcCallError(msg.error.code, msg.error.message, msg.error.data));
         else p.resolve(msg.result);
       } else if (isJsonRpcNotification(msg)) {
-        this.dispatch(msg);
+        if (this.queued) this.queued.push(msg);
+        else this.dispatch(msg);
       }
     }
   }
 
   private dispatch(msg: JsonRpcNotification) {
-    if (typeof msg.eventId === "number") this.lastEventId = msg.eventId;
+    if (msg.eventId && msg.eventId <= this.lastEventId) return;
+    if (msg.eventId) this.lastEventId = msg.eventId;
     if (msg.method === "node.telemetry") {
       this.telemetry = (msg.params as { telemetry: NodeTelemetry }).telemetry;
-      this.onChange();
+      this.onChange(true);
     }
     this.events.emit(msg.method, msg.params, { nodeId: this.nodeId, eventId: msg.eventId, timestamp: msg.timestamp }, this.key);
   }
@@ -356,13 +394,14 @@ export class WsRoverTransport implements RoverTransport {
   }
 
   private addConnection(key: string, url: string, name: string): WsConnection {
-    const conn = new WsConnection(key, url, name, this.events, () => this.changed());
+    const conn = new WsConnection(key, url, name, this.events, (metadataOnly) => this.changed(metadataOnly));
     this.conns.set(key, conn);
     return conn;
   }
 
-  private changed() {
-    this.events.emit("__state", this.getState());
+  private changed(metadataOnly = false) {
+    // A heartbeat updates node statistics. It is not a reconnection.
+    if (!metadataOnly) this.events.emit("__state", this.getState());
     this.events.emit("__nodes", this.listNodes());
   }
 
@@ -421,6 +460,7 @@ export class WsRoverTransport implements RoverTransport {
     if (opts?.nodeId) {
       const c = this.findConn(opts.nodeId);
       if (c) return c;
+      throw new RpcCallError(-32004, "Selected host is unavailable");
     }
     if (params && typeof params === "object") {
       const rec = params as Record<string, unknown>;
@@ -647,8 +687,8 @@ export async function capturePairingToken(): Promise<boolean> {
   const url = new URL(window.location.href);
   const token = url.searchParams.get("token");
   if (!token) return false;
-  await platform.secureStore.set(`token.${PRIMARY_KEY}`, token);
   url.searchParams.delete("token");
   window.history.replaceState(null, "", url.pathname + (url.search ? url.search : "") + url.hash);
+  await platform.secureStore.set(`token.${PRIMARY_KEY}`, token);
   return true;
 }

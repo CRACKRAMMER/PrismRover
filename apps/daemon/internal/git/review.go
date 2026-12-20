@@ -135,6 +135,15 @@ func (m *Manager) statusFor(ctx context.Context, wt protocol.Worktree) (protocol
 	}
 	sort.SliceStable(res.Files, func(a, b int) bool { return res.Files[a].Path < res.Files[b].Path })
 	res.Clean = len(res.Files) == 0
+	for _, file := range res.Files {
+		if file.Staged {
+			// An unmerged index cannot be reviewed for commit.
+			if tree, err := m.runGit(ctx, wt.Path, runOpts{}, "write-tree"); err == nil {
+				res.IndexTree = strings.TrimSpace(tree)
+			}
+			break
+		}
+	}
 	return res, nil
 }
 
@@ -493,11 +502,31 @@ func (m *Manager) Commit(ctx context.Context, p protocol.GitCommitParams) (proto
 	unlock := m.lockWorktree(wt.ID)
 	defer unlock()
 
+	var env []string
+	if exp := p.Expected; exp != nil {
+		status, err := m.statusFor(ctx, wt)
+		if err != nil {
+			return res, err
+		}
+		if exp.IndexTree == "" || exp.IndexTree != status.IndexTree || exp.HeadSHA != status.HeadSHA || exp.Branch != status.Branch {
+			return res, protocol.NewRPCError(protocol.ErrCodeConflict, "branch, HEAD or staging area changed. Review the staged diff again")
+		}
+		// Freeze the confirmed tree without replacing a concurrently edited user index.
+		dir, err := os.MkdirTemp("", "prism-index-")
+		if err != nil {
+			return res, err
+		}
+		defer os.RemoveAll(dir)
+		env = []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
+		if _, err = m.runGit(ctx, wt.Path, runOpts{env: env}, "read-tree", exp.IndexTree); err != nil {
+			return res, err
+		}
+	}
 	args := []string{"commit", "-q", "--cleanup=strip", "-F", "-"}
 	if p.Amend {
 		args = append(args, "--amend")
 	}
-	if _, err := m.runGit(ctx, wt.Path, runOpts{stdin: []byte(msg + "\n"), timeout: 5 * time.Minute}, args...); err != nil {
+	if _, err := m.runGit(ctx, wt.Path, runOpts{env: env, stdin: []byte(msg + "\n"), timeout: 5 * time.Minute}, args...); err != nil {
 		return res, gitRPCError("git commit", err)
 	}
 	sha, err := m.runGit(ctx, wt.Path, runOpts{}, "rev-parse", "HEAD")
@@ -543,7 +572,14 @@ func (m *Manager) Push(ctx context.Context, p protocol.GitPushParams) (protocol.
 	if p.SetUpstream {
 		args = append(args, "--set-upstream")
 	}
-	args = append(args, remote, "HEAD:refs/heads/"+branch)
+	source := "HEAD"
+	if p.CommitSHA != "" {
+		if p.Branch == "" || !isObjectID(p.CommitSHA) {
+			return res, errInvalidParams("explicit branch and full commit SHA required")
+		}
+		source = p.CommitSHA
+	}
+	args = append(args, remote, source+":refs/heads/"+branch)
 	stdout, stderr, err := m.runGitFull(ctx, wt.Path, runOpts{timeout: 5 * time.Minute}, args...)
 	res.Output = strings.TrimSpace(strings.TrimSpace(stdout) + "\n" + strings.TrimSpace(stderr))
 	if err != nil {

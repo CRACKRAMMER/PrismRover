@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(desktop)]
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,14 +21,10 @@ pub struct ToolProbe {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalRepoCandidate {
-    pub name: string_alias::Str,
+    pub name: String,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-}
-
-mod string_alias {
-    pub type Str = String;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,19 +49,29 @@ pub struct LocalDaemonStatus {
 pub struct LocalEnvReport {
     pub platform: String,
     pub supports_local: bool,
+    pub has_local_state: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_dir: Option<String>,
     pub git: ToolProbe,
     pub codex: ToolProbe,
     pub claude: ToolProbe,
+    #[serde(default)]
+    pub additional_agents: Vec<String>,
     pub daemon: LocalDaemonStatus,
     pub detected_repos: Vec<LocalRepoCandidate>,
     pub recommendation_codes: Vec<String>,
 }
 
+#[cfg(desktop)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DaemonRuntimeJson {
+    #[serde(default)]
+    desktop_managed: bool,
+    #[serde(default)]
+    instance_id: String,
+    #[serde(default)]
+    node_id: String,
     #[serde(default)]
     pid: u32,
     #[serde(default)]
@@ -89,6 +96,8 @@ struct ManagedChild {
 pub struct LocalDaemonController {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     inner: Mutex<Option<ManagedChild>>,
+    #[cfg(desktop)]
+    starting: Mutex<()>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     _phantom: Mutex<()>,
 }
@@ -104,6 +113,8 @@ impl LocalDaemonController {
         Self {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             inner: Mutex::new(None),
+            #[cfg(desktop)]
+            starting: Mutex::new(()),
             #[cfg(any(target_os = "android", target_os = "ios"))]
             _phantom: Mutex::new(()),
         }
@@ -123,10 +134,12 @@ impl LocalDaemonController {
             LocalEnvReport {
                 platform: std::env::consts::OS.to_string(),
                 supports_local: false,
+                has_local_state: false,
                 home_dir: None,
                 git: empty.clone(),
                 codex: empty.clone(),
                 claude: empty,
+                additional_agents: Vec::new(),
                 daemon: LocalDaemonStatus {
                     binary_found: false,
                     binary_path: None,
@@ -145,9 +158,24 @@ impl LocalDaemonController {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let home = home_dir();
-            let git = probe_git();
-            let codex = probe_codex(home.as_deref());
-            let claude = probe_claude(home.as_deref());
+            // Probe independently so one unresponsive CLI cannot delay the rest.
+            let (git, codex, claude) = std::thread::scope(|scope| {
+                let git = scope.spawn(probe_git);
+                let codex = scope.spawn(|| probe_codex(home.as_deref()));
+                let claude = probe_claude(home.as_deref());
+                (git.join().unwrap(), codex.join().unwrap(), claude)
+            });
+            // Preflight only. The connected engine owns the actual launch catalog,
+            // including user-defined agents, options, versions and permissions.
+            let additional_agents: Vec<String> = [
+                ("opencode", "OpenCode"),
+                ("agy", "Antigravity"),
+                ("pi", "Pi"),
+            ]
+            .into_iter()
+            .filter(|(bin, _)| which_binary(bin).is_some())
+            .map(|(_, label)| label.to_owned())
+            .collect();
             let daemon = self.status();
             let detected_repos = discover_local_git_repos(home.as_deref(), 12);
 
@@ -155,7 +183,7 @@ impl LocalDaemonController {
             if !git.installed {
                 recs.push("install_git".to_string());
             }
-            if !codex.installed && !claude.installed {
+            if !codex.installed && !claude.installed && additional_agents.is_empty() {
                 recs.push("install_agent_cli_or_api".to_string());
             } else {
                 if codex.installed && !codex.configured {
@@ -175,10 +203,15 @@ impl LocalDaemonController {
             LocalEnvReport {
                 platform: std::env::consts::OS.to_string(),
                 supports_local: true,
+                // The runtime file is ephemeral. A clean exit leaves the workspace DB behind.
+                has_local_state: daemon_json_candidates()
+                    .iter()
+                    .any(|file| file.with_file_name("proverd.db").is_file()),
                 home_dir: home.map(|p| p.to_string_lossy().to_string()),
                 git,
                 codex,
                 claude,
+                additional_agents,
                 daemon,
                 detected_repos,
                 recommendation_codes: recs,
@@ -262,6 +295,80 @@ impl LocalDaemonController {
         }
     }
 
+    /// Only the sidecar shipped with this desktop may take over a managed
+    /// runtime. A PATH installation or user-launched service is never upgraded.
+    #[cfg(desktop)]
+    pub fn stage_upgrade(&self, node_id: &str) -> Result<(), String> {
+        let Some(rt) = read_live_daemon_json() else {
+            return Ok(());
+        };
+        if !rt.desktop_managed || rt.node_id != node_id || rt.instance_id.is_empty() {
+            return Ok(());
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let Some(dir) = exe.parent() else {
+            return Ok(());
+        };
+        let bin = dir.join(if cfg!(windows) {
+            "proverd.exe"
+        } else {
+            "proverd"
+        });
+        if !bin.is_file() {
+            return Ok(());
+        }
+        let engine = dir.join(if cfg!(windows) {
+            "rover-engine.exe"
+        } else {
+            "rover-engine"
+        });
+        // The session host may be busy. Attach a newer engine independently.
+        if engine.is_file() {
+            let instance = rt.instance_id.clone();
+            let mut worker = std::process::Command::new(engine);
+            worker
+                .arg(&instance)
+                .args(daemon_json_candidates())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                worker.creation_flags(0x08000000);
+            }
+            std::thread::spawn(move || {
+                for delay in [1, 2, 4, 8] {
+                    if worker.status().is_ok_and(|exit| exit.success()) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(delay));
+                    if read_live_daemon_json().is_none_or(|r| r.instance_id != instance) {
+                        break;
+                    }
+                }
+            });
+        }
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env("PRISM_ROVER_DESKTOP_LAUNCH", "1")
+            .args(LOCAL_ARGS)
+            .arg("--desktop-upgrade-from")
+            .arg(rt.instance_id)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut candidate = cmd.spawn().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = candidate.wait();
+        });
+        Ok(())
+    }
+
     pub fn start_engine(
         &self,
         remote_enabled: bool,
@@ -275,30 +382,34 @@ impl LocalDaemonController {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            // Reuse existing matching engine when already running.
+            // Multiple async callers can request startup before the first
+            // daemon publishes its port. Only the first should spawn a host.
+            let _start = self.starting.lock().unwrap_or_else(|e| e.into_inner());
             let current = self.status();
-            if current.running && current.remote_enabled == remote_enabled {
+            if current.running {
                 return Ok(current);
             }
-
-            // Stop previously managed child before switching between local_loopback and remote.
-            self.stop_engine()?;
+            let _ = (remote_enabled, coord_url);
+            let remote_enabled = false;
 
             let bin = find_proverd_binary().ok_or_else(|| {
                 "proverd binary not found in PATH, ~/.prover/bin/proverd, or alongside the app"
                     .to_string()
             })?;
 
-            let args = build_proverd_args(remote_enabled, coord_url.as_deref());
-            let prev_mtime = daemon_json_mtime();
-
             let mut cmd = std::process::Command::new(&bin);
-            cmd.args(&args)
+            cmd.env("PRISM_ROVER_DESKTOP_LAUNCH", "1")
+                .args(LOCAL_ARGS)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
 
-            let child = cmd
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("spawn {}: {e}", bin.display()))?;
             let pid = child.id();
@@ -307,8 +418,11 @@ impl LocalDaemonController {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4500);
             let mut resolved: Option<DaemonRuntimeJson> = None;
             while std::time::Instant::now() < deadline {
+                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    return Err(format!("proverd exited before ready ({status})"));
+                }
                 if let Some(rt) = read_live_daemon_json() {
-                    if rt.pid == pid || daemon_json_mtime() != prev_mtime {
+                    if rt.pid == pid && !rt.local_http_url.is_empty() {
                         resolved = Some(rt);
                         break;
                     }
@@ -316,10 +430,14 @@ impl LocalDaemonController {
                 std::thread::sleep(std::time::Duration::from_millis(120));
             }
 
+            if resolved.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Timed out waiting for proverd readiness".into());
+            }
             let local_url = resolved
                 .as_ref()
-                .and_then(|r| non_empty(r.local_http_url.clone()))
-                .or_else(|| Some("http://127.0.0.1:7420".to_string()));
+                .and_then(|r| non_empty(r.local_http_url.clone()));
             let auth_token = resolved
                 .as_ref()
                 .and_then(|r| non_empty(r.auth_token.clone()));
@@ -353,114 +471,6 @@ impl LocalDaemonController {
             })
         }
     }
-
-    pub fn stop_engine(&self) -> Result<(), String> {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut mc) = guard.take() {
-                let _ = mc.child.kill();
-                let _ = mc.child.wait();
-            }
-        }
-        Ok(())
-    }
-
-    /// Terminates loopback-only local engine on desktop app exit so no background
-    /// process lingers when Remote Control is OFF.
-    pub fn shutdown_if_local_only(&self) {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mc) = guard.as_ref() {
-                if !mc.remote_enabled {
-                    if let Some(mut owned) = guard.take() {
-                        let _ = owned.child.kill();
-                        let _ = owned.child.wait();
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn pick_local_folder() -> Result<Option<String>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(kdialog) = which_binary("kdialog") {
-            let out = std::process::Command::new(kdialog)
-                .args(["--getexistingdirectory", &home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| ".".to_string())])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if s.is_empty() { None } else { Some(s) });
-            }
-            return Ok(None);
-        }
-        if let Some(zenity) = which_binary("zenity") {
-            let out = std::process::Command::new(zenity)
-                .args(["--file-selection", "--directory", "--title=Select Local Repository"])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if s.is_empty() { None } else { Some(s) });
-            }
-            return Ok(None);
-        }
-        Ok(None)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("osascript")
-            .args(["-e", "POSIX path of (choose folder with prompt \"Select Local Repository\")"])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Ok(if s.is_empty() { None } else { Some(s) });
-        }
-        Ok(None)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Ok(if s.is_empty() { None } else { Some(s) });
-        }
-        Ok(None)
-    }
-}
-
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn pick_local_folder() -> Result<Option<String>, String> {
-    Ok(None)
-}
-
-pub fn build_proverd_args(remote_enabled: bool, coord_url: Option<&str>) -> Vec<String> {
-    if !remote_enabled {
-        return vec![
-            "--direct-only".to_string(),
-            "--listen".to_string(),
-            "127.0.0.1:0".to_string(),
-            "--no-auth".to_string(),
-        ];
-    }
-    let mut args = vec!["--bind".to_string(), "auto".to_string(), "--tls".to_string()];
-    if let Some(url) = coord_url.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--coord".to_string());
-        args.push(url.to_string());
-    } else {
-        args.push("--direct-only".to_string());
-    }
-    args
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -487,14 +497,28 @@ fn home_dir() -> Option<PathBuf> {
 fn which_binary(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(target_os = "windows")]
-    let candidates = [format!("{name}.exe"), format!("{name}.cmd"), name.to_string()];
+    let candidates = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        name.to_string(),
+    ];
     #[cfg(not(target_os = "windows"))]
     let candidates = [name.to_string()];
 
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(&path_var).filter(|dir| dir.is_absolute()) {
         for cand in &candidates {
             let full = dir.join(cand);
             if full.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if !full
+                        .metadata()
+                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                    {
+                        continue;
+                    }
+                }
                 return Some(full);
             }
         }
@@ -507,22 +531,19 @@ fn find_proverd_binary() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let names = ["proverd.exe", "proverd-windows-amd64.exe"];
     #[cfg(not(target_os = "windows"))]
-    let names = ["proverd", "proverd-0.2.0-linux-amd64", "proverd-linux-amd64"];
+    let names = [
+        "proverd",
+        "proverd-0.2.0-linux-amd64",
+        "proverd-linux-amd64",
+    ];
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        if let Some(dir) = PathBuf::from(appimage).parent() {
-            search_dirs.push(dir.to_path_buf());
-        }
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             search_dirs.push(dir.to_path_buf());
+            #[cfg(debug_assertions)]
+            search_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../bin"));
         }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        search_dirs.push(cwd.clone());
-        search_dirs.push(cwd.join("releases"));
     }
     for dir in search_dirs {
         for n in names {
@@ -533,11 +554,20 @@ fn find_proverd_binary() -> Option<PathBuf> {
         }
     }
     if let Some(home) = home_dir() {
-        let p = home.join(".prover").join("bin").join(if cfg!(windows) { "proverd.exe" } else { "proverd" });
+        let p = home.join(".prover").join("bin").join(if cfg!(windows) {
+            "proverd.exe"
+        } else {
+            "proverd"
+        });
         if p.is_file() {
             return Some(p);
         }
-        let go_bin = home.join(".local").join("share").join("go").join("bin").join("proverd");
+        let go_bin = home
+            .join(".local")
+            .join("share")
+            .join("go")
+            .join("bin")
+            .join("proverd");
         if go_bin.is_file() {
             return Some(go_bin);
         }
@@ -547,17 +577,51 @@ fn find_proverd_binary() -> Option<PathBuf> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn command_version(bin: &Path, arg: &str) -> Option<String> {
-    let out = std::process::Command::new(bin)
-        .arg(arg)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let combined = if out.stdout.is_empty() {
-        String::from_utf8_lossy(&out.stderr).to_string()
-    } else {
-        String::from_utf8_lossy(&out.stdout).to_string()
+    command_version_with_timeout(bin, arg, std::time::Duration::from_secs(2))
+}
+
+#[cfg(desktop)]
+fn command_version_with_timeout(
+    bin: &Path,
+    arg: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::{
+        io::{Read, Seek},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
     };
-    combined
+    // A launcher may outlive the probe through a subprocess inheriting its
+    // output handle. Never wait for pipe EOF on the startup path.
+    let mut log = tempfile::tempfile().ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.arg(arg)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().ok()?)
+        .stderr(log.try_clone().ok()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    log.rewind().ok()?;
+    let mut bytes = Vec::new();
+    log.take(4096).read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes)
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -567,7 +631,9 @@ fn command_version(bin: &Path, arg: &str) -> Option<String> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn probe_git() -> ToolProbe {
     let path = which_binary("git");
-    let version = path.as_deref().and_then(|p| command_version(p, "--version"));
+    let version = path
+        .as_deref()
+        .and_then(|p| command_version(p, "--version"));
     ToolProbe {
         installed: path.is_some(),
         path: path.map(|p| p.to_string_lossy().to_string()),
@@ -581,12 +647,14 @@ fn probe_git() -> ToolProbe {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn probe_codex(home: Option<&Path>) -> ToolProbe {
     let path = which_binary("codex");
-    let version = path.as_deref().and_then(|p| command_version(p, "--version"));
+    let version = path
+        .as_deref()
+        .and_then(|p| command_version(p, "--version"));
     let has_env = std::env::var("OPENAI_API_KEY")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
     let has_auth = home
-        .map(|h| h.join(".codex").join("auth.json").is_file() || h.join(".codex").join("config.toml").is_file())
+        .map(|h| h.join(".codex").join("auth.json").is_file())
         .unwrap_or(false);
     let configured = has_env || has_auth;
     ToolProbe {
@@ -595,7 +663,14 @@ fn probe_codex(home: Option<&Path>) -> ToolProbe {
         version,
         configured,
         auth_hint: if configured {
-            Some(if has_auth { "~/.codex" } else { "OPENAI_API_KEY" }.to_string())
+            Some(
+                if has_auth {
+                    "~/.codex"
+                } else {
+                    "OPENAI_API_KEY"
+                }
+                .to_string(),
+            )
         } else {
             Some("codex login".to_string())
         },
@@ -606,16 +681,14 @@ fn probe_codex(home: Option<&Path>) -> ToolProbe {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn probe_claude(home: Option<&Path>) -> ToolProbe {
     let path = which_binary("claude");
-    let version = path.as_deref().and_then(|p| command_version(p, "--version"));
+    let version = path
+        .as_deref()
+        .and_then(|p| command_version(p, "--version"));
     let has_env = std::env::var("ANTHROPIC_API_KEY")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
     let has_auth = home
-        .map(|h| {
-            h.join(".claude").join(".credentials.json").is_file()
-                || h.join(".claude.json").is_file()
-                || h.join(".claude").join("settings.json").is_file()
-        })
+        .map(|h| h.join(".claude").join(".credentials.json").is_file())
         .unwrap_or(false);
     let configured = has_env || has_auth;
     ToolProbe {
@@ -624,7 +697,14 @@ fn probe_claude(home: Option<&Path>) -> ToolProbe {
         version,
         configured,
         auth_hint: if configured {
-            Some(if has_auth { "~/.claude" } else { "ANTHROPIC_API_KEY" }.to_string())
+            Some(
+                if has_auth {
+                    "~/.claude"
+                } else {
+                    "ANTHROPIC_API_KEY"
+                }
+                .to_string(),
+            )
         } else {
             Some("claude login".to_string())
         },
@@ -635,27 +715,28 @@ fn probe_claude(home: Option<&Path>) -> ToolProbe {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn daemon_json_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(home) = home_dir() {
-        paths.push(home.join(".local").join("share").join("prism-rover").join("daemon.json"));
-        paths.push(home.join(".config").join("prism-rover").join("daemon.json"));
-        paths.push(home.join("Library").join("Application Support").join("prism-rover").join("daemon.json"));
+    if let Some(dir) = std::env::var_os("PRISM_ROVER_DATA_DIR").filter(|p| !p.is_empty()) {
+        return vec![PathBuf::from(dir).join("daemon.json")];
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        paths.push(PathBuf::from(xdg).join("prism-rover").join("daemon.json"));
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
+        return vec![PathBuf::from(xdg).join("prism-rover").join("daemon.json")];
+    }
+    if let Some(home) = home_dir() {
+        paths.push(
+            home.join(".local")
+                .join("share")
+                .join("prism-rover")
+                .join("daemon.json"),
+        );
+        paths.push(home.join(".config").join("prism-rover").join("daemon.json"));
+        paths.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("prism-rover")
+                .join("daemon.json"),
+        );
     }
     paths
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn daemon_json_mtime() -> Option<std::time::SystemTime> {
-    for p in daemon_json_candidates() {
-        if let Ok(meta) = std::fs::metadata(&p) {
-            if let Ok(mt) = meta.modified() {
-                return Some(mt);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -670,15 +751,6 @@ fn read_live_daemon_json() -> Option<DaemonRuntimeJson> {
         if !rt.listen_addr.is_empty() && tcp_port_open(&rt.listen_addr) {
             return Some(rt);
         }
-    }
-    if tcp_port_open("127.0.0.1:7420") {
-        return Some(DaemonRuntimeJson {
-            pid: 0,
-            listen_addr: "127.0.0.1:7420".to_string(),
-            local_http_url: "http://127.0.0.1:7420".to_string(),
-            auth_token: String::new(),
-            direct_only: true,
-        });
     }
     None
 }
@@ -702,7 +774,14 @@ fn discover_local_git_repos(home: Option<&Path>, limit: usize) -> Vec<LocalRepoC
         roots.push(cwd);
     }
     if let Some(h) = home {
-        for sub in ["Documents/Code", "Code", "Projects", "Developer", "workspace", "src"] {
+        for sub in [
+            "Documents/Code",
+            "Code",
+            "Projects",
+            "Developer",
+            "workspace",
+            "src",
+        ] {
             let p = h.join(sub);
             if p.is_dir() {
                 roots.push(p);
@@ -771,26 +850,32 @@ fn read_git_head_branch(repo: &Path) -> Option<String> {
     }
 }
 
+#[cfg(any(desktop, test))]
+const LOCAL_ARGS: [&str; 3] = ["--direct-only", "--listen", "127.0.0.1:0"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn proverd_launch_args_enforce_loopback_when_remote_off() {
-        let local = build_proverd_args(false, Some("https://coord.example.com"));
-        assert!(local.contains(&"--direct-only".to_string()));
-        assert!(local.contains(&"127.0.0.1:0".to_string()));
-        assert!(!local.contains(&"--coord".to_string()));
+        assert_eq!(LOCAL_ARGS, ["--direct-only", "--listen", "127.0.0.1:0"]);
+    }
 
-        let remote_with_coord = build_proverd_args(true, Some("https://coord.example.com"));
-        assert!(remote_with_coord.contains(&"--bind".to_string()));
-        assert!(remote_with_coord.contains(&"--tls".to_string()));
-        assert!(remote_with_coord.contains(&"--coord".to_string()));
-        assert!(remote_with_coord.contains(&"https://coord.example.com".to_string()));
-
-        let remote_direct = build_proverd_args(true, None);
-        assert!(remote_direct.contains(&"--bind".to_string()));
-        assert!(remote_direct.contains(&"--direct-only".to_string()));
+    #[cfg(all(desktop, unix))]
+    #[test]
+    fn hanging_version_command_is_reaped_and_failed_probes_have_no_version() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let version =
+            command_version_with_timeout(Path::new("/bin/sleep"), "10", Duration::from_millis(80));
+        assert_eq!(version, None);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(command_version(Path::new("/bin/false"), "test"), None);
+        assert_eq!(
+            command_version(Path::new("/bin/echo"), "v1").as_deref(),
+            Some("v1")
+        );
     }
 
     #[test]

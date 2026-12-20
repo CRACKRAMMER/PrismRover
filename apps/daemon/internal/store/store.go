@@ -246,6 +246,12 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, turn
 		name:    "add_thread_profile_id",
 		sql:     `ALTER TABLE threads ADD COLUMN profile_id TEXT NOT NULL DEFAULT '';`,
 	},
+	{version: 3, name: "paired_devices", sql: `CREATE TABLE remote_listener(port INTEGER PRIMARY KEY CHECK(port BETWEEN 1 AND 65535));
+    CREATE TABLE paired_devices(
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+      access TEXT NOT NULL CHECK(access IN ('view','control'))
+    );`},
+	{version: 4, name: "thread_reasoning_effort", sql: `ALTER TABLE threads ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '';`},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -302,7 +308,12 @@ func (s *Store) AppendEvent(ctx context.Context, stream, method string, payload 
 		return protocol.StoredEvent{}, err
 	}
 	ts := nowUTC()
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return protocol.StoredEvent{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO events (stream, method, payload, created_at) VALUES (?, ?, ?, ?)`,
 		stream, method, string(raw), ts,
 	)
@@ -311,6 +322,17 @@ func (s *Store) AppendEvent(ctx context.Context, stream, method string, payload 
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
+		return protocol.StoredEvent{}, err
+	}
+	// The replay log and thread projection become visible together.
+	if notification, ok := payload.(protocol.ThreadEventNotification); ok && method == protocol.EventThreadEvent {
+		ev := notification.Event
+		_, err = tx.ExecContext(ctx, `INSERT INTO thread_events (id,event_id,thread_id,turn,kind,payload_json,created_at) VALUES(?,?,?,?,?,?,?)`, ev.ID, id, ev.ThreadID, ev.Turn, ev.Kind, string(ev.Payload), ev.Timestamp)
+		if err != nil {
+			return protocol.StoredEvent{}, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
 		return protocol.StoredEvent{}, err
 	}
 	return protocol.StoredEvent{
@@ -644,13 +666,14 @@ func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
 		th.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, profile_id, model, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = excluded.title,
 			provider = excluded.provider,
 			profile_id = excluded.profile_id,
 			model = excluded.model,
+			reasoning_effort = excluded.reasoning_effort,
 			status = excluded.status,
 			view_mode = excluded.view_mode,
 			policy = excluded.policy,
@@ -661,12 +684,12 @@ func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			updated_at = excluded.updated_at
-	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.ProfileID, th.Model, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
+	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.ProfileID, th.Model, th.ReasoningEffort, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
 	return err
 }
 
 func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]protocol.Thread, error) {
-	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, profile_id, model, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
+	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
 	var clauses []string
 	var args []any
 	if worktreeID != "" {
@@ -691,7 +714,7 @@ func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]p
 	out := make([]protocol.Thread, 0)
 	for rows.Next() {
 		var th protocol.Thread
-		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.ProfileID, &th.Model, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
+		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.ProfileID, &th.Model, &th.ReasoningEffort, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, th)
@@ -762,6 +785,32 @@ func (s *Store) ListThreadEvents(ctx context.Context, threadID string, afterEven
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+// RecentConversation returns only the final messages needed to resume a
+// runtime, even when thousands of earlier tool events precede them.
+func (s *Store) RecentConversation(ctx context.Context, id string) ([]protocol.ThreadEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `
+ SELECT turn,kind,payload_json FROM (
+ SELECT turn,kind,payload_json,event_id,rowid AS seq FROM thread_events
+ WHERE thread_id=? AND kind IN ('user_message','assistant_message','handoff')
+ ORDER BY event_id DESC,rowid DESC LIMIT 8
+ ) ORDER BY event_id,seq`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []protocol.ThreadEvent
+	for rows.Next() {
+		var ev protocol.ThreadEvent
+		var payload string
+		if err := rows.Scan(&ev.Turn, &ev.Kind, &payload); err != nil {
+			return nil, err
+		}
+		ev.Payload = json.RawMessage(payload)
+		events = append(events, ev)
+	}
+	return events, rows.Err()
 }
 
 func (s *Store) UpsertPermission(ctx context.Context, p protocol.PermissionRequest) error {
@@ -881,4 +930,97 @@ func boolToInt(b bool) int {
 
 func nowUTC() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+type Device struct {
+	Fingerprint string `json:"-"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Digest      string `json:"-"`
+	Access      string `json:"access"`
+}
+
+func (s *Store) Devices() ([]Device, error) {
+	rows, err := s.db.Query("SELECT id,name,digest,fingerprint,access FROM paired_devices ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	devices := []Device{}
+	for rows.Next() {
+		var d Device
+		if err := rows.Scan(&d.ID, &d.Name, &d.Digest, &d.Fingerprint, &d.Access); err != nil {
+			return nil, err
+		}
+		devices = append(devices, d)
+	}
+	return devices, rows.Err()
+}
+func (s *Store) SaveDevice(d Device) error {
+	if d.Access == "revoke" {
+		_, err := s.db.Exec("DELETE FROM paired_devices WHERE id=?", d.ID)
+		return err
+	}
+	_, err := s.db.Exec("INSERT INTO paired_devices VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET access=excluded.access", d.ID, d.Name, d.Digest, d.Fingerprint, d.Access)
+	return err
+}
+
+func (s *Store) RemotePort() (int, error) {
+	var port int
+	err := s.db.QueryRow("SELECT port FROM remote_listener").Scan(&port)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return port, err
+}
+func (s *Store) RememberRemotePort(port int) error {
+	_, err := s.db.Exec("INSERT INTO remote_listener VALUES(?)", port)
+	return err
+}
+
+// SaveDesk atomically removes a trashed conversation and its replay records.
+// Repository files, worktrees and Git refs are deliberately outside this transaction.
+func (s *Store) SaveDesk(ctx context.Context, key, value, purge string) error {
+	if purge == "" {
+		return s.SetMeta(ctx, key, value)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{"DELETE FROM events WHERE stream='thread:' || ?", "DELETE FROM permissions WHERE thread_id=?", "DELETE FROM checkpoints WHERE thread_id=?", "DELETE FROM thread_events WHERE thread_id=?", "DELETE FROM threads WHERE id=?", "DELETE FROM kv_meta WHERE key='restored.' || ?"} {
+		if _, err = tx.ExecContext(ctx, q, purge); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE kv_meta SET value=?,updated_at=? WHERE key=?", value, nowUTC(), key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type ReferenceMessage struct {
+	ID      string `json:"id"`
+	EventID int64  `json:"eventId"`
+	Kind    string `json:"kind"`
+	Turn    int    `json:"turn"`
+	Text    string `json:"text"`
+}
+
+func (s *Store) ReferenceMessages(ctx context.Context, id string, before int64, event string) ([]ReferenceMessage, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,event_id,turn,kind,json_extract(payload_json,'$.text') FROM thread_events WHERE thread_id=? AND kind IN ('user_message','assistant_message') AND (?=0 OR event_id<?) AND (?='' OR id=?) ORDER BY event_id DESC LIMIT 30`, id, before, before, event, event)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ReferenceMessage{}
+	for rows.Next() {
+		var msg ReferenceMessage
+		if err := rows.Scan(&msg.ID, &msg.EventID, &msg.Turn, &msg.Kind, &msg.Text); err != nil {
+			return nil, err
+		}
+		out = append(out, msg)
+	}
+	return out, rows.Err()
 }

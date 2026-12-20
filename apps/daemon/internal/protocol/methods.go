@@ -5,7 +5,7 @@ const (
 	JSONRPCVersion        = "2.0"
 	ProtocolVersion       = "1.0.0"
 	DefaultDaemonPort     = 7420
-	DefaultPTYBufferBytes = 2 * 1024 * 1024 // 2 MiB
+	DefaultPTYBufferBytes = 8 * 1024 * 1024 // 8 MiB
 )
 
 // Standard JSON-RPC 2.0 and PrismRover application error codes.
@@ -68,6 +68,7 @@ const (
 	MethodFSListTree               = "fs.listTree"
 	MethodFSSearchFiles            = "fs.searchFiles"
 	MethodFSReadFile               = "fs.readFile"
+	MethodFSCreateFile             = "fs.createFile"
 	MethodFSWriteFile              = "fs.writeFile"
 	MethodCheckpointList           = "checkpoint.list"
 	MethodCheckpointDiff           = "checkpoint.diff"
@@ -93,6 +94,10 @@ const (
 	MethodThreadSetPolicy          = "thread.setPolicy"
 	MethodThreadRestart            = "thread.restart"
 	MethodThreadHandoff            = "thread.handoff"
+	MethodAgentListModels          = "agent.listModels"
+	MethodAgentListProviders       = "agent.listProviders"
+	MethodAgentSaveProvider        = "agent.saveProvider"
+	MethodAgentDeleteProvider      = "agent.deleteProvider"
 	MethodAgentListCommands        = "agent.listCommands"
 	MethodQuestionAnswer           = "question.answer"
 	MethodReviewSendInlineComments = "review.sendInlineComments"

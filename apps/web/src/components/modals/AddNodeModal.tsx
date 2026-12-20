@@ -1,3 +1,7 @@
+import { Checkbox } from "@crackrammer/prism-design-react";
+import { Action, Field } from "@/components/ui/Controls";
+import { PairDevice } from "./Pairing";
+import { platform } from "@/platform";
 import { useState, type FormEvent } from "react";
 import { Globe, Loader2, Terminal } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
@@ -71,9 +75,10 @@ export function AddNodeModal() {
 
   return (
     <Modal open={open} onClose={close} title={t("modal.addNode.title")}>
+      {open && platform.kind === "tauri" && <PairDevice close={close} name={name} />}
       {/* Mode Tabs */}
       <div className="mb-4 grid grid-cols-2 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 text-[11.5px]">
-        <button
+        <Action
           type="button"
           onClick={() => setTab("tailscale")}
           className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition-colors ${
@@ -84,8 +89,8 @@ export function AddNodeModal() {
         >
           <Globe className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
           <span>{t("modal.addNode.tabTailscale")}</span>
-        </button>
-        <button
+        </Action>
+        <Action
           type="button"
           onClick={() => setTab("ssh")}
           className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition-colors ${
@@ -96,13 +101,13 @@ export function AddNodeModal() {
         >
           <Terminal className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
           <span>{t("modal.addNode.tabSsh")}</span>
-        </button>
+        </Action>
       </div>
 
       <form onSubmit={(e) => void onSubmit(e)} className="space-y-3">
         <div>
           <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.name")}</label>
-          <input
+          <Field
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -116,7 +121,7 @@ export function AddNodeModal() {
           <>
             <div>
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.url")}</label>
-              <input
+              <Field
                 type="text"
                 required
                 value={url}
@@ -127,7 +132,7 @@ export function AddNodeModal() {
             </div>
             <div>
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.token")}</label>
-              <input
+              <Field
                 type="password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
@@ -139,7 +144,7 @@ export function AddNodeModal() {
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
                 TLS SHA-256 Certificate Pin (Optional · Zero-CA Direct LAN/Tailscale/ZeroTier)
               </label>
-              <input
+              <Field
                 type="text"
                 value={pinnedFingerprint}
                 onChange={(e) => setPinnedFingerprint(e.target.value)}
@@ -153,7 +158,7 @@ export function AddNodeModal() {
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.sshHost")}</label>
-                <input
+                <Field
                   type="text"
                   required
                   value={sshHost}
@@ -163,7 +168,7 @@ export function AddNodeModal() {
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.sshHostname")}</label>
-                <input
+                <Field
                   type="text"
                   required
                   value={sshHostname}
@@ -175,7 +180,7 @@ export function AddNodeModal() {
             <div className="grid grid-cols-3 gap-2.5">
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.sshUser")}</label>
-                <input
+                <Field
                   type="text"
                   required
                   value={sshUser}
@@ -185,7 +190,7 @@ export function AddNodeModal() {
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.sshPort")}</label>
-                <input
+                <Field
                   type="number"
                   value={sshPort}
                   onChange={(e) => setSshPort(e.target.value)}
@@ -194,7 +199,7 @@ export function AddNodeModal() {
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.sshIdentity")}</label>
-                <input
+                <Field
                   type="text"
                   value={sshIdentity}
                   onChange={(e) => setSshIdentity(e.target.value)}
@@ -204,7 +209,7 @@ export function AddNodeModal() {
             </div>
             <div>
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">{t("modal.addNode.sshProxyJump")}</label>
-              <input
+              <Field
                 type="text"
                 value={sshProxyJump}
                 onChange={(e) => setSshProxyJump(e.target.value)}
@@ -213,8 +218,7 @@ export function AddNodeModal() {
               />
             </div>
             <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
+              <Checkbox wrapLabel={false}
                 checked={autoBootstrap}
                 onChange={(e) => setAutoBootstrap(e.target.checked)}
               />
@@ -236,21 +240,21 @@ export function AddNodeModal() {
         )}
 
         <div className="flex justify-end gap-2 pt-2">
-          <button
+          <Action
             type="button"
             onClick={close}
             className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
             {t("modal.cancel")}
-          </button>
-          <button
+          </Action>
+          <Action
             type="submit"
             disabled={busy}
             className="prism-focus inline-flex items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-50"
           >
             {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>{t("modal.connect")}</span>
-          </button>
+          </Action>
         </div>
       </form>
     </Modal>

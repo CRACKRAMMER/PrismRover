@@ -86,3 +86,19 @@ mcpServers:
 		t.Fatalf("unexpected mcpServers: %+v", pc.MCPServers)
 	}
 }
+
+func TestAgyOverridesRetainSafeDefaults(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, GlobalConfigFile)
+	if err := os.WriteFile(file, []byte("agy:\n  task:\n    timeout_sec: 45\n  rate_limit:\n    min_interval_ms: 5000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := cfg.Agy
+	if a.Task.Timeout != 45 || a.Rate.Interval != 5000 || !a.Safety.ReadOnly || a.Rate.Concurrency != 1 || a.Task.Turns != 1 || a.Retry.Attempts != 1 {
+		t.Fatal("lost default or override")
+	}
+}

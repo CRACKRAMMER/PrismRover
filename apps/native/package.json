@@ -6,8 +6,10 @@
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build",
+    "build": "node sidecars.mjs && tauri build --config src-tauri/desktop.conf.json",
     "android:init": "tauri android init",
+    "preandroid:dev": "node android/prepare.mjs",
+    "preandroid:build": "node android/prepare.mjs",
     "android:dev": "tauri android dev",
     "android:build": "tauri android build"
   },

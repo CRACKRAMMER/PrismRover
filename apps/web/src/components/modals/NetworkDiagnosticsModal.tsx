@@ -1,3 +1,4 @@
+import { Action, Field } from "@/components/ui/Controls";
 import { useEffect, useState } from "react";
 import { AlertTriangle, Plus, RefreshCw, ShieldCheck, Smartphone, Wifi } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
@@ -55,13 +56,13 @@ export function NetworkDiagnosticsModal() {
         <div className="flex items-end gap-2">
           <label className="flex-1 text-[11px] text-[var(--text-secondary)]">
             Direct UDP STUN Endpoint (host:3478)
-            <input
+            <Field
               value={stunAddr}
               onChange={(e) => setStunAddr(e.target.value)}
               className="font-mono-num prism-focus mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
             />
           </label>
-          <button
+          <Action
             type="button"
             disabled={running}
             onClick={() => void run()}
@@ -69,7 +70,7 @@ export function NetworkDiagnosticsModal() {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${running ? "animate-spin" : ""}`} />
             <span>Retry Direct / ICE</span>
-          </button>
+          </Action>
         </div>
 
         {/* Diagnostic Results */}
@@ -123,15 +124,15 @@ export function NetworkDiagnosticsModal() {
 
         {/* 3 Explicit Recovery Actions */}
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-          <button
+          <Action
             type="button"
             onClick={() => void run()}
             className="flex items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
             <RefreshCw className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
             <span>Retry ICE Probe</span>
-          </button>
-          <button
+          </Action>
+          <Action
             type="button"
             onClick={() => {
               setModal("diagnosticsOpen", false);
@@ -141,8 +142,8 @@ export function NetworkDiagnosticsModal() {
           >
             <Plus className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
             <span>Direct LAN / TS / ZT</span>
-          </button>
-          <button
+          </Action>
+          <Action
             type="button"
             onClick={() => {
               setModal("diagnosticsOpen", false);
@@ -152,7 +153,7 @@ export function NetworkDiagnosticsModal() {
           >
             <Smartphone className="h-3.5 w-3.5 text-[var(--accent-violet)]" />
             <span>5G IPv6 / Coord Setup</span>
-          </button>
+          </Action>
         </div>
       </div>
     </Modal>

@@ -486,18 +486,40 @@ func (ps *ProfileStore) Test(ctx context.Context, params protocol.ProviderTestPr
 		}, nil
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	var listed *bool
+	if ok && model != "" {
+		var catalog struct {
+			Data   []struct{ ID string }
+			Models []struct{ Name string }
+		}
+		if json.Unmarshal(body, &catalog) == nil && (catalog.Data != nil || catalog.Models != nil) {
+			found := false
+			for _, item := range catalog.Data {
+				if item.ID == model {
+					found = true
+				}
+			}
+			for _, item := range catalog.Models {
+				if strings.TrimPrefix(item.Name, "models/") == strings.TrimPrefix(model, "models/") {
+					found = true
+				}
+			}
+			listed = &found
+		}
+	}
 	msg := "Connected"
 	if !ok {
 		msg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(body)), 200))
 	}
 	return protocol.ProviderTestProfileResult{
-		OK:         ok,
-		RTTMs:      rtt,
-		StatusCode: resp.StatusCode,
-		Model:      model,
-		Message:    msg,
+		ModelListed: listed,
+		OK:          ok,
+		RTTMs:       rtt,
+		StatusCode:  resp.StatusCode,
+		Model:       model,
+		Message:     msg,
 	}, nil
 }

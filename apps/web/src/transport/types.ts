@@ -13,7 +13,7 @@ export type TransportKind = "live";
 export type ConnectionState =
   | { phase: "idle" }
   | { phase: "connecting"; attempt: number }
-  | { phase: "open"; latencyMs?: number }
+  | { phase: "open"; latencyMs?: number; recovery?:{host:string; count:number; gap:boolean} }
   | { phase: "reconnecting"; attempt: number; retryInMs: number; lastError?: string }
   | { phase: "unauthorized"; message: string }
   | { phase: "closed"; lastError?: string };
@@ -23,6 +23,7 @@ export type LinkKind =
   | "lan_direct"
   | "tailscale_direct"
   | "zerotier_direct"
+  | "webrtc"
   | "p2p_ipv6"
   | "ssh_gateway";
 
@@ -57,6 +58,9 @@ export interface TargetNode {
 }
 
 export interface AddNodeRequest {
+  rtc?: import("@/platform").NativeConnectParams["rtc"];
+  expectedHost?: string;
+  endpoints?: string[];
   kind: TargetKind;
   name: string;
   /** Tailscale / direct proverd URL (https://host.ts.net or wss://192.168.x.x:7420). */
@@ -161,4 +165,27 @@ export class Emitter {
   clear(): void {
     this.handlers.clear();
   }
+}
+
+/** A captured route never follows a later UI selection. Discard late replies. */
+export function bindHost(pool: RoverTransport, nodeId: string, active: () => boolean): RoverTransport {
+  return {
+    kind: pool.kind, label: pool.label,
+    connect: pool.connect.bind(pool), disconnect: pool.disconnect.bind(pool),
+    getState: pool.getState.bind(pool), onState: pool.onState.bind(pool),
+    listNodes: pool.listNodes.bind(pool), onNodes: pool.onNodes.bind(pool),
+    addNode: pool.addNode.bind(pool), removeNode: pool.removeNode.bind(pool),
+    callAll: pool.callAll.bind(pool),
+    async call(method, params, opts) {
+      if (!active() && method !== "pty.detach") throw new RpcCallError(-32009, "Host selection changed");
+      const reply = await pool.call(method, params, { ...opts, nodeId });
+      if (!active()) throw new RpcCallError(-32009, "Host selection changed");
+      return reply;
+    },
+    on(event, handler) {
+      return pool.on(event, (payload, meta) => {
+        if (active() && meta.nodeId === nodeId) handler(payload, meta);
+      });
+    },
+  };
 }

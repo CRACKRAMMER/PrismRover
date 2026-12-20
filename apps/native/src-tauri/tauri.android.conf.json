@@ -1,0 +1,6 @@
+{
+  "build": {
+    "beforeBuildCommand": "npm --prefix ../web run build -- --outDir dist-android",
+    "frontendDist": "../../web/dist-android"
+  }
+}

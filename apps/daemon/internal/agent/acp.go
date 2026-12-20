@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prism-rover/prover/apps/daemon/internal/agy"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"github.com/prism-rover/prover/apps/daemon/internal/pty"
 )
@@ -105,17 +106,25 @@ type acpToolState struct {
 }
 
 type acpTurn struct {
-	ctx           context.Context
-	messageID     string
-	text          strings.Builder
-	thought       strings.Builder
-	thoughtStart  time.Time
-	tools         map[string]*acpToolState
-	approvedPaths map[string]bool
+	contextTokens, contextWindow int64
+	ctx                          context.Context
+	messageID                    string
+	text                         strings.Builder
+	thought                      strings.Builder
+	thoughtStart                 time.Time
+	tools                        map[string]*acpToolState
+	approvedPaths                map[string]bool
 }
 
 // acpRuntime drives a native Agent Client Protocol agent over stdio.
+type acpChoice struct {
+	Value   string
+	Options []struct{ Value string }
+}
+
 type acpRuntime struct {
+	guard *agy.Guard
+	sessionCommands
 	host   runtimeHost
 	cfg    ProviderConfig
 	spec   runtimeSpec
@@ -127,12 +136,13 @@ type acpRuntime struct {
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	mu        sync.Mutex
-	pending   map[string]chan *rpcMessage
-	sessionID string
-	alive     bool
-	closing   bool
-	turn      *acpTurn
+	mu            sync.Mutex
+	pending       map[string]chan *rpcMessage
+	sessionModels []string
+	sessionID     string
+	alive         bool
+	closing       bool
+	turn          *acpTurn
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -160,10 +170,13 @@ func (r *acpRuntime) Start(ctx context.Context) error {
 	}
 	cmd := exec.Command(r.cfg.Command, args...)
 	cmd.Dir = r.spec.Cwd
-	cmd.Env = mergeEnv(os.Environ(), r.cfg.Env, map[string]string{
+	cmd.Env = mergeEnv(os.Environ(), r.cfg.Env, r.spec.ExtraEnv, map[string]string{
 		"PRISM_ROVER_THREAD_ID":   r.spec.ThreadID,
 		"PRISM_ROVER_WORKTREE_ID": r.spec.WorktreeID,
 	})
+	if r.guard != nil {
+		cmd.Env = agy.Environment()
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("acp stdin pipe: %w", err)
@@ -182,6 +195,10 @@ func (r *acpRuntime) Start(ctx context.Context) error {
 	r.cmd = cmd
 	r.stdin = stdin
 	r.mirror = newTerminalMirror(r.ptyMgr, r.spec.WorktreeID, r.spec.Cwd, r.spec.Title+" · ACP")
+	if r.guard != nil {
+		r.mirror.Write("Antigravity ACP · read-only · raw transcript disabled\n")
+		r.mirror.muted = true
+	}
 	r.mirror.Write(fmt.Sprintf("\x1b[1m%s\x1b[0m \x1b[2m(ACP · pid %d · %s)\x1b[0m\n", r.cfg.DisplayName, cmd.Process.Pid, r.spec.Cwd))
 
 	r.mu.Lock()
@@ -192,6 +209,10 @@ func (r *acpRuntime) Start(ctx context.Context) error {
 	stderrWG.Add(1)
 	go func() {
 		defer stderrWG.Done()
+		if r.guard != nil {
+			_, _ = io.Copy(io.Discard, stderr)
+			return
+		}
 		sc := bufio.NewScanner(stderr)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		for sc.Scan() {
@@ -217,6 +238,9 @@ func (r *acpRuntime) Start(ctx context.Context) error {
 		if cmd.ProcessState != nil {
 			code = cmd.ProcessState.ExitCode()
 		}
+		if r.guard != nil {
+			r.guard.Exit(code)
+		}
 		r.mirror.Write(fmt.Sprintf("\n\x1b[2m[ACP agent exited with code %d]\x1b[0m\n", code))
 		if !closing {
 			if waitErr != nil || code != 0 {
@@ -236,19 +260,25 @@ func (r *acpRuntime) Start(ctx context.Context) error {
 	initRes, err := r.call(hctx, "initialize", map[string]any{
 		"protocolVersion": ACPProtocolVersion,
 		"clientCapabilities": map[string]any{
-			"fs":       map[string]any{"readTextFile": true, "writeTextFile": true},
+			"fs":       map[string]any{"readTextFile": true, "writeTextFile": r.guard == nil},
 			"terminal": false,
 		},
 		"clientInfo": map[string]any{"name": "proverd", "title": "PrismRover", "version": protocol.ProtocolVersion},
 	})
 	if err != nil {
 		_ = r.Close()
+		if r.guard != nil {
+			return err
+		}
 		return fmt.Errorf("%w: ACP initialize: %v", ErrRuntimeUnavailable, err)
 	}
 	var initInfo struct {
 		ProtocolVersion int `json:"protocolVersion"`
 	}
-	_ = json.Unmarshal(initRes, &initInfo)
+	if json.Unmarshal(initRes, &initInfo) != nil || initInfo.ProtocolVersion != ACPProtocolVersion {
+		_ = r.Close()
+		return fmt.Errorf("%w: unsupported ACP protocol version %d", ErrRuntimeUnavailable, initInfo.ProtocolVersion)
+	}
 
 	newRes, err := r.call(hctx, "session/new", map[string]any{
 		"cwd":        r.spec.Cwd,
@@ -256,9 +286,17 @@ func (r *acpRuntime) Start(ctx context.Context) error {
 	})
 	if err != nil {
 		_ = r.Close()
+		if r.guard != nil {
+			return err
+		}
 		return fmt.Errorf("%w: ACP session/new: %v", ErrRuntimeUnavailable, err)
 	}
 	var sess struct {
+		Models        struct{ AvailableModels []struct{ ModelID string } }
+		ConfigOptions []struct {
+			ID, Category string
+			Options      []acpChoice
+		} `json:"configOptions"`
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(newRes, &sess); err != nil || sess.SessionID == "" {
@@ -267,14 +305,38 @@ func (r *acpRuntime) Start(ctx context.Context) error {
 	}
 	r.mu.Lock()
 	r.sessionID = sess.SessionID
+	for _, opt := range sess.ConfigOptions {
+		if opt.Category == "model" {
+			for _, choice := range opt.Options {
+				r.sessionModels = append(r.sessionModels, choice.Value)
+				for _, sub := range choice.Options {
+					r.sessionModels = append(r.sessionModels, sub.Value)
+				}
+			}
+		}
+	}
+	for _, model := range sess.Models.AvailableModels {
+		r.sessionModels = append(r.sessionModels, model.ModelID)
+	}
 	r.mu.Unlock()
 
 	if r.spec.Model != "" && r.cfg.ModelFlag == "" {
 		mctx, mcancel := context.WithTimeout(ctx, 5*time.Second)
-		if _, err := r.call(mctx, "session/set_model", map[string]any{"sessionId": sess.SessionID, "modelId": r.spec.Model}); err != nil {
-			r.mirror.Write("\x1b[2m[agent does not support session/set_model: " + err.Error() + "]\x1b[0m\n")
+		method := "session/set_model"
+		params := map[string]any{"sessionId": sess.SessionID, "modelId": r.spec.Model}
+		for _, option := range sess.ConfigOptions {
+			if option.Category == "model" && option.ID != "" {
+				method = "session/set_config_option"
+				params = map[string]any{"sessionId": sess.SessionID, "configId": option.ID, "value": r.spec.Model}
+				break
+			}
 		}
+		_, err := r.call(mctx, method, params)
 		mcancel()
+		if err != nil {
+			_ = r.Close()
+			return fmt.Errorf("%w: cannot select model %q: %v", ErrRuntimeUnavailable, r.spec.Model, err)
+		}
 	}
 	r.mirror.Write(fmt.Sprintf("\x1b[2m[ACP v%d session %s ready]\x1b[0m\n", initInfo.ProtocolVersion, sess.SessionID))
 	return nil
@@ -432,6 +494,11 @@ func (r *acpRuntime) handleNotification(msg *rpcMessage) {
 	turn := r.currentTurn()
 
 	switch head.SessionUpdate {
+	case "available_commands_update":
+		var u struct{ AvailableCommands []runtimeCommand }
+		if json.Unmarshal(p.Update, &u) == nil {
+			r.updateCommands(u.AvailableCommands, r.spec)
+		}
 	case "agent_message_chunk":
 		var u struct {
 			Content acpContentBlock `json:"content"`
@@ -468,6 +535,16 @@ func (r *acpRuntime) handleNotification(msg *rpcMessage) {
 		}
 		turn.thought.WriteString(u.Content.Text)
 		r.mu.Unlock()
+	case "usage_update":
+		var u struct {
+			Used *int64
+			Size int64
+		}
+		if turn != nil && json.Unmarshal(p.Update, &u) == nil && u.Used != nil && *u.Used >= 0 && u.Size > 0 {
+			r.mu.Lock()
+			turn.contextTokens, turn.contextWindow = *u.Used, u.Size
+			r.mu.Unlock()
+		}
 	case "plan":
 		var u struct {
 			Entries []struct {
@@ -756,10 +833,18 @@ func (r *acpRuntime) handleRequest(msg *rpcMessage) {
 	r.mirrorJSON("<<<", msg.Method, msg.Params)
 	switch msg.Method {
 	case "session/request_permission":
+		if r.guard != nil {
+			r.respond(msg.ID, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+			return
+		}
 		r.handlePermission(msg)
 	case "fs/read_text_file":
 		r.handleReadFile(msg)
 	case "fs/write_text_file":
+		if r.guard != nil {
+			r.respondError(msg.ID, protocol.ErrCodePermissionDenied, "agy is read-only")
+			return
+		}
 		r.handleWriteFile(msg)
 	default:
 		r.respondError(msg.ID, protocol.ErrCodeMethodNotFound, "method not supported by proverd: "+msg.Method)
@@ -925,7 +1010,23 @@ func (r *acpRuntime) handleReadFile(msg *rpcMessage) {
 		r.respondError(msg.ID, protocol.ErrCodePermissionDenied, err.Error())
 		return
 	}
-	raw, err := os.ReadFile(path)
+	var raw []byte
+	if r.guard != nil {
+		rel, e := filepath.Rel(r.spec.Cwd, path)
+		if e != nil || !filepath.IsLocal(rel) {
+			r.respondError(msg.ID, protocol.ErrCodePermissionDenied, "outside worktree")
+			return
+		}
+		root, e := os.OpenRoot(r.spec.Cwd)
+		if e != nil {
+			r.respondError(msg.ID, protocol.ErrCodeFilesystemError, "worktree unavailable")
+			return
+		}
+		defer root.Close()
+		raw, err = root.ReadFile(rel)
+	} else {
+		raw, err = os.ReadFile(path)
+	}
 	if err != nil {
 		r.respondError(msg.ID, protocol.ErrCodeFilesystemError, err.Error())
 		return
@@ -1003,6 +1104,11 @@ func (r *acpRuntime) handleWriteFile(msg *rpcMessage) {
 }
 
 func (r *acpRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, error) {
+	if r.guard != nil {
+		// A blocked pipe must not outlive the host deadline.
+		stop := context.AfterFunc(ctx, func() { _ = r.cmd.Process.Kill() })
+		defer stop()
+	}
 	r.mu.Lock()
 	if !r.alive {
 		r.mu.Unlock()
@@ -1027,7 +1133,7 @@ func (r *acpRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 	})
 	r.flushReasoning(turn)
 	r.mu.Lock()
-	result := TurnResult{Text: turn.text.String()}
+	result := TurnResult{Text: turn.text.String(), ContextTokens: turn.contextTokens, ContextWindow: turn.contextWindow}
 	mid := turn.messageID
 	r.mu.Unlock()
 	if mid != "" {

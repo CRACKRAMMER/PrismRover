@@ -40,6 +40,7 @@ func newRootCmd() *cobra.Command {
 
 	root.AddCommand(
 		newLoginCmd(),
+		newAgyAuditCmd(),
 		newUpCmd(),
 		newStatusCmd(),
 		newPTYCmd(),

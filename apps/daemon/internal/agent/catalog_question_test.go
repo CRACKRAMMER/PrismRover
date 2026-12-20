@@ -150,3 +150,81 @@ func assertHasCommand(t *testing.T, cmds []protocol.AgentCommandItem, name, cate
 	}
 	t.Fatalf("expected command %s (%s) in %+v", name, category, cmds)
 }
+
+func TestTurnAnswerRetainsPlanAndSurvivesRetry(t *testing.T) {
+	mgr, _, _, _, _ := newTestHarness(t, map[string]ProviderConfig{"acp": acpHelperProvider(t, "acp", "echo")}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	th, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{WorktreeID: "wt_1", Provider: "acp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := mgr.state(th.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	ts.mu.Lock()
+	ts.currentMode = "plan"
+	ts.turnDone = done
+	ts.mu.Unlock()
+	q := mgr.publishTurnQuestion(ts, protocol.QuestionRequest{Questions: []protocol.QuestionItem{{ID: "q", Prompt: "scope"}}})
+	input := protocol.QuestionAnswerParams{QuestionID: q.ID, Answers: map[string][]string{"q": {"offline"}}}
+	expired, stop := context.WithCancel(ctx)
+	stop()
+	if _, err = mgr.AnswerQuestion(expired, input); err == nil || len(mgr.PendingQuestions(th.ID)) != 1 {
+		t.Fatal("lost question")
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { _, err := mgr.AnswerQuestion(ctx, input); results <- err }()
+	}
+	close(done)
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) {
+		t.Fatal(a, b)
+	}
+	if err = mgr.WaitForTurn(ctx, th.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ts.currentTurn() != 1 {
+		t.Fatalf("turns=%d", ts.currentTurn())
+	}
+	got, err := mgr.GetThread(ctx, th.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range got.Events {
+		if ev.Kind == "user_message" && strings.Contains(string(ev.Payload), "\"mode\":\"plan\"") {
+			return
+		}
+	}
+	t.Fatal("missing plan continuation")
+}
+
+func TestRestoreForkPreservesOriginal(t *testing.T) {
+	mgr, _, _, _, _ := newTestHarness(t, nil, nil)
+	ctx := context.Background()
+	th, err := mgr.CreateThread(ctx, protocol.ThreadCreateParams{WorktreeID: "wt_1", Provider: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := mgr.state(th.ID)
+	mgr.emit(ts, 1, "user_message", map[string]any{"text": "keep_this_turn"})
+	mgr.emit(ts, 2, "user_message", map[string]any{"text": "discard_this_turn"})
+	cp := protocol.Checkpoint{ID: "cp_1", ThreadID: th.ID, WorktreeID: th.WorktreeID, Turn: 1}
+	result, err := mgr.Restore(ctx, cp, true, func() (protocol.CheckpointRollbackResult, error) {
+		return protocol.CheckpointRollbackResult{RolledBack: true, BackupRef: "backup"}, nil
+	})
+	if err != nil || result.RestoredThread == nil {
+		t.Fatal(err)
+	}
+	fork, err := mgr.state(result.RestoredThread.ID)
+	if err != nil || fork == ts || !strings.Contains(fork.pendingHandoff, "keep_this_turn") || strings.Contains(fork.pendingHandoff, "discard_this_turn") {
+		t.Fatal(err, fork.pendingHandoff)
+	}
+	src, err := mgr.GetThread(ctx, th.ID)
+	if err != nil || len(src.Events) != 3 {
+		t.Fatal(err, len(src.Events))
+	}
+}

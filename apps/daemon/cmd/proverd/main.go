@@ -41,6 +41,7 @@ func run(args []string) int {
 		authToken    string
 		noAuth       bool
 		showVersion  bool
+		upgradeFrom  string
 	)
 
 	fs.StringVar(&listenAddr, "listen", "", "Local TCP listen address host:port (default from config or 127.0.0.1:7420)")
@@ -57,6 +58,7 @@ func run(args []string) int {
 	fs.StringVar(&dataDir, "data-dir", "", "Override persistent data directory (SQLite DB and daemon.json)")
 	fs.StringVar(&authToken, "token", "", "Override bearer authentication token")
 	fs.BoolVar(&noAuth, "no-auth", false, "Disable bearer token authentication (not recommended outside trusted loopback)")
+	fs.StringVar(&upgradeFrom, "desktop-upgrade-from", "", "Wait for a managed desktop instance to become idle before starting")
 	fs.BoolVar(&showVersion, "version", false, "Print version information and exit")
 
 	fs.Usage = func() {
@@ -96,6 +98,7 @@ func run(args []string) int {
 	defer stop()
 
 	opts := daemon.Options{
+		DesktopManaged: os.Getenv("PRISM_ROVER_DESKTOP_LAUNCH") == "1",
 		ConfigDir:      configDir,
 		DataDir:        dataDir,
 		ListenAddr:     listenAddr,
@@ -116,6 +119,17 @@ func run(args []string) int {
 		OnLog: logf,
 	}
 
+	os.Unsetenv("PRISM_ROVER_DESKTOP_LAUNCH")
+	if upgradeFrom != "" {
+		ready, err := daemon.WaitForUpgrade(ctx, opts, upgradeFrom)
+		if err != nil {
+			logf("upgrade deferred: %v", err)
+			return 1
+		}
+		if !ready {
+			return 0
+		}
+	}
 	app, err := daemon.Start(ctx, opts)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -149,6 +163,11 @@ func run(args []string) int {
 
 	select {
 	case err := <-waitCh:
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if stopErr := app.Shutdown(cleanup); stopErr != nil && err == nil {
+			err = stopErr
+		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(os.Stderr, "proverd: server exited with error: %v\n", err)
 			return 1

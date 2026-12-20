@@ -1,23 +1,40 @@
 {
   "name": "@prism-rover/web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "PrismRover Workbench — React 19 + Vite + Tailwind + Zustand + xterm.js (UI layer for Tauri v2 native app)",
   "scripts": {
+    "test": "vitest run",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@xterm/addon-fit": "^0.11.0",
-    "@xterm/addon-web-links": "^0.12.0",
-    "@xterm/xterm": "^6.0.0",
+    "@crackrammer/prism-design-code-editor": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-code-editor-1.1.0.tgz",
+    "@crackrammer/prism-design-grid": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-grid-1.1.0.tgz",
+    "@crackrammer/prism-design-headless": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-headless-1.1.0.tgz",
+    "@crackrammer/prism-design-image-editor": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-image-editor-1.1.0.tgz",
+    "@crackrammer/prism-design-markdown": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-markdown-1.1.0.tgz",
+    "@crackrammer/prism-design-media": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-media-1.1.0.tgz",
+    "@crackrammer/prism-design-pdf-viewer": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-pdf-viewer-1.1.0.tgz",
+    "@crackrammer/prism-design-react": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-react-1.1.0.tgz",
+    "@crackrammer/prism-design-rich-text": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-rich-text-1.1.0.tgz",
+    "@crackrammer/prism-design-spreadsheet": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-spreadsheet-1.1.0.tgz",
+    "@crackrammer/prism-design-terminal": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-terminal-1.1.0.tgz",
+    "@crackrammer/prism-design-tokens": "file:../../vendor/prism-design-1.1.0/crackrammer-prism-design-tokens-1.1.0.tgz",
+    "jsqr": "^1.4.0",
     "lucide-react": "^1.91.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "zustand": "^5.1.0"
+    "mdast-util-find-and-replace": "^3.0.5",
+    "mdast-util-from-markdown": "^2.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zustand": "^5.1.0",
+    "@tiptap/core": "3.35.3",
+    "@tiptap/starter-kit": "3.35.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -27,6 +44,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   }
 }

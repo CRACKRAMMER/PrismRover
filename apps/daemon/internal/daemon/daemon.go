@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,12 +32,14 @@ import (
 
 // Build metadata injected at compile time via -ldflags.
 var (
-	Version = "0.1.0-dev"
-	Commit  = "dev"
+	Version      = "0.2.0-dev"
+	Commit       = "dev"
+	DesktopBuild = ""
 )
 
 // Options configures a PrismRover daemon instance started via Start.
 type Options struct {
+	DesktopManaged   bool
 	ConfigDir        string
 	DataDir          string
 	ListenAddr       string
@@ -58,6 +62,9 @@ type Options struct {
 
 // RuntimeInfo is persisted atomically to daemon.json (0600) for CLI auto-discovery.
 type RuntimeInfo struct {
+	DesktopBuild        string   `json:"desktopBuild,omitempty"`
+	DesktopManaged      bool     `json:"desktopManaged,omitempty"`
+	InstanceID          string   `json:"instanceId"`
 	NodeID              string   `json:"nodeId"`
 	NodeName            string   `json:"nodeName"`
 	PID                 int      `json:"pid"`
@@ -80,6 +87,9 @@ type RuntimeInfo struct {
 // EventBus fan-out, persistent PTY sessions, SSH/Git/Agent engines, local/pinned TLS HTTP/WS
 // serving, pure-P2P WebRTC DataChannels, and optional tsnet TLS.
 type App struct {
+	core            transport.Engine
+	remote          remoteState
+	dataLock        *os.File
 	cfg             *config.Config
 	store           *store.Store
 	storeMu         sync.RWMutex
@@ -166,6 +176,17 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		cfg.Coord.EnableTLS = true
 	}
 
+	if opts.DesktopManaged {
+		cfg.ListenAddr = "127.0.0.1:0"
+		cfg.Coord.BindMode = "local"
+		cfg.Coord.DirectOnly = true
+		cfg.Coord.EnableTLS = false
+		cfg.Tailscale.Enabled = false
+		cfg.AuthDisabled = false
+		var token [32]byte
+		rand.Read(token[:])
+		cfg.AuthToken = hex.EncodeToString(token[:])
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir %s: %w", cfg.DataDir, err)
 	}
@@ -190,6 +211,23 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		}
 		cfg.ListenAddr = resolvedAddr
 	}
+
+	lock, err := os.OpenFile(filepath.Join(cfg.DataDir, "engine.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockDirectory(lock); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("data directory is already in use: %w", err)
+	}
+	retainLock := false
+	defer func() {
+		if !retainLock {
+			lock.Close()
+		}
+	}()
+	var instance [16]byte
+	rand.Read(instance[:])
 
 	// Persistent Ed25519 + ECDSA P-256 certificate for direct TLS pinning & WebRTC DTLS pinning.
 	p2pIdentity, err := p2p.LoadOrCreateIdentity(cfg.DataDir, cfg.NodeName)
@@ -217,6 +255,7 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 
 	appCtx, appCancel := context.WithCancel(context.Background())
 	app := &App{
+		dataLock:        lock,
 		cfg:             cfg,
 		store:           st,
 		bus:             bus,
@@ -285,6 +324,8 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	app.sshMgr = sshMgr
 
 	agentMgr, err := agent.NewManager(agent.Options{
+		Agy:         &cfg.Agy,
+		Automation:  app.core.Tool,
 		NodeID:      cfg.NodeID,
 		DataDir:     cfg.DataDir,
 		Store:       st,
@@ -358,6 +399,9 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 	})
 	srv.SetP2PInfo(true, p2pIdentity.Fingerprint(), advertisedEps)
 	app.server = srv
+	if opts.DesktopManaged && !opts.AuthDisabled {
+		app.core.Register(srv)
+	}
 	app.p2pIdentity = p2pIdentity
 
 	p2pEngine, err := p2p.NewHostEngine(p2pIdentity, srv, ptyMgr, nil, nil)
@@ -478,6 +522,7 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		authToken = ""
 	}
 	info := RuntimeInfo{
+		DesktopBuild: DesktopBuild, DesktopManaged: opts.DesktopManaged, InstanceID: hex.EncodeToString(instance[:]),
 		NodeID:              cfg.NodeID,
 		NodeName:            cfg.NodeName,
 		PID:                 os.Getpid(),
@@ -498,6 +543,8 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		info.TsnetWSURL = tsNode.WSSURL
 	}
 	app.info = info
+	app.registerEngine()
+	app.registerRemote()
 
 	if err := writeRuntimeInfoAtomic(app.runtimeInfoPath, info); err != nil {
 		appCancel()
@@ -511,6 +558,9 @@ func Start(ctx context.Context, opts Options) (*App, error) {
 		return nil, fmt.Errorf("write runtime info: %w", err)
 	}
 
+	app.serveWG.Add(1)
+	go func() { defer app.serveWG.Done(); agentMgr.RunDesk(appCtx) }()
+	retainLock = true
 	cleanupStore = false
 	cleanupLocalLn = false
 
@@ -594,6 +644,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 
 		// Cancel base context first so active WebSocket read/write loops unwind cleanly.
 		a.appCancel()
+		a.stopRemote()
 
 		if a.tsHTTP != nil {
 			if err := a.tsHTTP.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -667,6 +718,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 			}
 		}
 
+		if a.dataLock != nil {
+			_ = a.dataLock.Close()
+		}
 		a.shutdownErr = errors.Join(errs...)
 	})
 	return a.shutdownErr

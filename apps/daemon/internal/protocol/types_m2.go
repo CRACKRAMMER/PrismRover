@@ -81,6 +81,7 @@ type PortUnforwardResult struct {
 // ============================================================================
 
 type WorktreeCreateParams struct {
+	Isolated         bool   `json:"-"`
 	RepoID           string `json:"repoId"`
 	Branch           string `json:"branch"`
 	BaseBranch       string `json:"baseBranch,omitempty"`
@@ -120,6 +121,7 @@ type GitStatusParams struct {
 }
 
 type GitStatusResult struct {
+	IndexTree  string          `json:"indexTree,omitempty"`
 	WorktreeID string          `json:"worktreeId"`
 	Branch     string          `json:"branch"`
 	HeadSHA    string          `json:"headSha"`
@@ -188,9 +190,11 @@ type GitUnstageParams struct {
 }
 
 type GitCommitParams struct {
-	WorktreeID string `json:"worktreeId"`
-	Message    string `json:"message"`
-	Amend      bool   `json:"amend,omitempty"`
+	OperationID string          `json:"operationId,omitempty"`
+	Expected    *GitExpectation `json:"expected,omitempty"`
+	WorktreeID  string          `json:"worktreeId"`
+	Message     string          `json:"message"`
+	Amend       bool            `json:"amend,omitempty"`
 }
 
 type GitCommitResult struct {
@@ -208,7 +212,15 @@ type GitDraftCommitResult struct {
 	Body    string `json:"body"`
 }
 
+type GitExpectation struct {
+	Branch    string `json:"branch"`
+	HeadSHA   string `json:"headSha"`
+	IndexTree string `json:"indexTree"`
+}
+
 type GitPushParams struct {
+	OperationID string `json:"operationId,omitempty"`
+	CommitSHA   string `json:"commitSha,omitempty"`
 	WorktreeID  string `json:"worktreeId"`
 	Remote      string `json:"remote,omitempty"`
 	Branch      string `json:"branch,omitempty"`
@@ -243,6 +255,7 @@ type FSReadFileParams struct {
 }
 
 type FSReadFileResult struct {
+	Revision string `json:"revision,omitempty"`
 	Path     string `json:"path"`
 	Content  string `json:"content"`
 	Encoding string `json:"encoding"` // utf-8 | base64
@@ -250,13 +263,15 @@ type FSReadFileResult struct {
 }
 
 type FSWriteFileParams struct {
-	WorktreeID string `json:"worktreeId"`
-	Path       string `json:"path"`
-	Content    string `json:"content"`
-	Encoding   string `json:"encoding,omitempty"` // utf-8 | base64
+	ExpectedRevision string `json:"expectedRevision,omitempty"`
+	WorktreeID       string `json:"worktreeId"`
+	Path             string `json:"path"`
+	Content          string `json:"content"`
+	Encoding         string `json:"encoding,omitempty"` // utf-8 | base64
 }
 
 type FSWriteFileResult struct {
+	Revision     string `json:"revision,omitempty"`
 	Path         string `json:"path"`
 	BytesWritten int    `json:"bytesWritten"`
 }
@@ -274,15 +289,18 @@ type CheckpointDiffParams struct {
 }
 
 type CheckpointRollbackParams struct {
+	ExpectedRevision     string `json:"expectedRevision,omitempty"`
 	ThreadID             string `json:"threadId"`
 	CheckpointID         string `json:"checkpointId"`
 	TruncateConversation bool   `json:"truncateConversation,omitempty"`
 }
 
 type CheckpointRollbackResult struct {
-	RolledBack   bool       `json:"rolledBack"`
-	Checkpoint   Checkpoint `json:"checkpoint"`
-	RestoredTurn int        `json:"restoredTurn"`
+	BackupRef      string     `json:"backupRef"`
+	RestoredThread *Thread    `json:"restoredThread,omitempty"`
+	RolledBack     bool       `json:"rolledBack"`
+	Checkpoint     Checkpoint `json:"checkpoint"`
+	RestoredTurn   int        `json:"restoredTurn"`
 }
 
 type FSChangedNotification struct {
@@ -296,13 +314,20 @@ type FSChangedNotification struct {
 // ============================================================================
 
 type ContextAttachment struct {
-	Type      string `json:"type"` // file | terminal | diff_comment | mcp
-	Label     string `json:"label"`
-	Path      string `json:"path,omitempty"`
-	LineStart int    `json:"lineStart,omitempty"`
-	LineEnd   int    `json:"lineEnd,omitempty"`
-	Snippet   string `json:"snippet,omitempty"`
-	Content   string `json:"content,omitempty"`
+	RefID          string `json:"refId,omitempty"`
+	Mime           string `json:"mime,omitempty"`
+	SourceID       string `json:"sourceId,omitempty"`
+	SourcePath     string `json:"sourcePath,omitempty"`
+	SourceRevision string `json:"sourceRevision,omitempty"`
+	SourceThread   string `json:"sourceThread,omitempty"`
+	SourceEvent    string `json:"sourceEvent,omitempty"`
+	Type           string `json:"type"` // file | terminal | diff_comment | mcp | project
+	Label          string `json:"label"`
+	Path           string `json:"path,omitempty"`
+	LineStart      int    `json:"lineStart,omitempty"`
+	LineEnd        int    `json:"lineEnd,omitempty"`
+	Snippet        string `json:"snippet,omitempty"`
+	Content        string `json:"content,omitempty"`
 }
 
 type InlineDiffComment struct {
@@ -380,21 +405,23 @@ type ProviderTestProfileParams struct {
 }
 
 type ProviderTestProfileResult struct {
-	OK         bool   `json:"ok"`
-	RTTMs      int64  `json:"rttMs"`
-	StatusCode int    `json:"statusCode"`
-	Model      string `json:"model,omitempty"`
-	Message    string `json:"message"`
+	ModelListed *bool  `json:"modelListed,omitempty"`
+	OK          bool   `json:"ok"`
+	RTTMs       int64  `json:"rttMs"`
+	StatusCode  int    `json:"statusCode"`
+	Model       string `json:"model,omitempty"`
+	Message     string `json:"message"`
 }
 
 type ThreadCreateParams struct {
-	WorktreeID string `json:"worktreeId"`
-	Title      string `json:"title,omitempty"`
-	Provider   string `json:"provider"`
-	ProfileID  string `json:"profileId,omitempty"`
-	Model      string `json:"model,omitempty"`
-	Policy     string `json:"policy,omitempty"`
-	ViewMode   string `json:"viewMode,omitempty"`
+	WorktreeID      string `json:"worktreeId"`
+	Title           string `json:"title,omitempty"`
+	Provider        string `json:"provider"`
+	ProfileID       string `json:"profileId,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	Policy          string `json:"policy,omitempty"`
+	ViewMode        string `json:"viewMode,omitempty"`
 }
 
 type ThreadCreateResult struct {
@@ -414,6 +441,12 @@ type ThreadGetResult struct {
 }
 
 type ThreadPromptParams struct {
+	ScheduleID  string              `json:"-"`
+	ScheduleAt  int64               `json:"-"`
+	Claim       string              `json:"-"`
+	Answer      bool                `json:"-"`
+	Scheduled   bool                `json:"-"`
+	GrillMe     bool                `json:"grillMe,omitempty"`
 	ThreadID    string              `json:"threadId"`
 	Text        string              `json:"text"`
 	Mode        string              `json:"mode,omitempty"` // plan | execute
@@ -488,6 +521,7 @@ type AgentCommandItem struct {
 }
 
 type AgentListCommandsParams struct {
+	ThreadID   string `json:"threadId,omitempty"`
 	WorktreeID string `json:"worktreeId,omitempty"`
 	Provider   string `json:"provider"`
 }
@@ -543,11 +577,12 @@ type QuestionNotification struct {
 }
 
 type ThreadHandoffParams struct {
-	ThreadID     string `json:"threadId"`
-	ToProvider   string `json:"toProvider"`
-	ToProfileID  string `json:"toProfileId,omitempty"`
-	ToModel      string `json:"toModel,omitempty"`
-	Instructions string `json:"instructions,omitempty"`
+	ThreadID          string `json:"threadId"`
+	ToProvider        string `json:"toProvider"`
+	ToProfileID       string `json:"toProfileId,omitempty"`
+	ToModel           string `json:"toModel,omitempty"`
+	ToReasoningEffort string `json:"toReasoningEffort,omitempty"`
+	Instructions      string `json:"instructions,omitempty"`
 }
 
 type ThreadHandoffResult struct {

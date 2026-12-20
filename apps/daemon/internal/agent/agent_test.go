@@ -554,6 +554,9 @@ func TestACPRuntimeSubprocess(t *testing.T) {
 	if detail.Thread.Status != "blocked" {
 		t.Fatalf("expected status blocked, got %q", detail.Thread.Status)
 	}
+	if !mgr.HasWork() {
+		t.Fatal("upgrade must wait for pending user approval")
+	}
 	if len(detail.PendingPermissions) != 1 || detail.PendingPermissions[0].ID != permReq.ID {
 		t.Fatalf("expected 1 pending permission, got %+v", detail.PendingPermissions)
 	}
@@ -1040,7 +1043,7 @@ func TestMCPInjectionAllProviders(t *testing.T) {
 		"docs":   {URL: "https://mcp.example.com/sse"},
 	}
 
-	for _, mode := range []string{MCPInjectClaude, MCPInjectCodex, MCPInjectOpenCode, MCPInjectGemini, MCPInjectCursor} {
+	for _, mode := range []string{MCPInjectClaude, MCPInjectCodex, MCPInjectOpenCode, MCPInjectCursor} {
 		rtDir := t.TempDir()
 		cwd := t.TempDir()
 		launch, err := injectMCP(mode, servers, rtDir, cwd)
@@ -1064,10 +1067,6 @@ func TestMCPInjectionAllProviders(t *testing.T) {
 		case MCPInjectOpenCode:
 			if launch.Env["OPENCODE_CONFIG"] == "" {
 				t.Fatalf("opencode missing OPENCODE_CONFIG")
-			}
-		case MCPInjectGemini:
-			if launch.Env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] == "" {
-				t.Fatalf("gemini missing GEMINI_CLI_SYSTEM_SETTINGS_PATH")
 			}
 		case MCPInjectCursor:
 			p := filepath.Join(cwd, ".cursor", "mcp.json")

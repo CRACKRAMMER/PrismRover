@@ -15,8 +15,26 @@ type HandlerFunc func(ctx context.Context, conn *ClientConn, params json.RawMess
 
 // Router maps JSON-RPC 2.0 method names to handler functions.
 type Router struct {
-	mu       sync.RWMutex
-	handlers map[string]HandlerFunc
+	// Admit work and seal the old process under the same mutex. A plain
+	// activity snapshot misses prompts still launching their agent.
+	admission sync.Mutex
+	active    int
+	draining  bool
+	mu        sync.RWMutex
+	handlers  map[string]HandlerFunc
+}
+
+// DrainIfIdle runs outside RPC dispatch. Either the current engine keeps
+// accepting work, or all subsequent calls fail before their handler starts.
+func (s *Server) DrainIfIdle(idle func() bool) bool {
+	r := s.router
+	r.admission.Lock()
+	defer r.admission.Unlock()
+	if r.draining || r.active != 0 || !idle() {
+		return false
+	}
+	r.draining = true
+	return true
 }
 
 // NewRouter creates an empty JSON-RPC method router.
@@ -51,6 +69,17 @@ func (r *Router) Dispatch(ctx context.Context, conn *ClientConn, raw []byte) *pr
 		return errorResponse(req.ID, protocol.NewRPCError(protocol.ErrCodeMethodNotFound, fmt.Sprintf("method %q not found", req.Method)))
 	}
 
+	if conn != nil && !conn.allowed(req.Method) {
+		return errorResponse(req.ID, protocol.NewRPCError(protocol.ErrCodePermissionDenied, "device access denied"))
+	}
+	r.admission.Lock()
+	if r.draining {
+		r.admission.Unlock()
+		return errorResponse(req.ID, protocol.NewRPCError(protocol.ErrCodeConflict, "engine restarting, please retry"))
+	}
+	r.active++
+	r.admission.Unlock()
+	defer func() { r.admission.Lock(); r.active--; r.admission.Unlock() }()
 	res, err := handler(ctx, conn, req.Params)
 	if len(req.ID) == 0 || string(req.ID) == "null" {
 		// Client sent a notification without expecting a reply.

@@ -2,6 +2,8 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"sync"
 )
 
@@ -19,8 +21,13 @@ type VirtualSession struct {
 // OpenVirtualSession registers a virtual client connected over WebRTC DataChannel.
 // sendFn is called sequentially from a dedicated writer goroutine with raw JSON-RPC frames.
 func (s *Server) OpenVirtualSession(parent context.Context, sendFn func([]byte) error) *VirtualSession {
+	return s.OpenPairedSession(parent, sendFn, "", nil, nil)
+}
+
+func (s *Server) OpenPairedSession(parent context.Context, sendFn func([]byte) error, device string, role func() string, disconnect func()) *VirtualSession {
 	ctx, cancel := context.WithCancel(parent)
 	conn := &ClientConn{
+		device: device, role: role, disconnect: disconnect,
 		id:       "p2p_" + newClientID(),
 		sendCh:   make(chan []byte, 256),
 		done:     make(chan struct{}),
@@ -47,10 +54,13 @@ func (s *Server) OpenVirtualSession(parent context.Context, sendFn func([]byte) 
 			case <-ctx.Done():
 				return
 			case notif, ok := <-busCh:
-				if !ok {
+				if !ok || !conn.queueJSON(ctx, notif) {
+					if ctx.Err() == nil {
+						conn.dropConnection()
+					}
+					cancel()
 					return
 				}
-				conn.SendJSON(notif)
 			}
 		}
 	}()
@@ -64,6 +74,7 @@ func (s *Server) OpenVirtualSession(parent context.Context, sendFn func([]byte) 
 				return
 			case frame := <-conn.sendCh:
 				if err := sendFn(frame); err != nil {
+					conn.dropConnection()
 					return
 				}
 			}
@@ -75,20 +86,30 @@ func (s *Server) OpenVirtualSession(parent context.Context, sendFn func([]byte) 
 
 // HandleFrame dispatches an incoming raw JSON-RPC 2.0 request frame from the DataChannel.
 func (vs *VirtualSession) HandleFrame(payload []byte) {
-	if vs == nil {
+	if vs == nil || vs.ctx.Err() != nil {
 		return
 	}
 	frameCopy := make([]byte, len(payload))
 	copy(frameCopy, payload)
-	go func() {
+	dispatch := func() {
 		col := &postResponseCollector{}
 		reqCtx := context.WithValue(vs.ctx, postResponseKey{}, col)
 		resp := vs.server.router.Dispatch(reqCtx, vs.conn, frameCopy)
-		if resp != nil {
-			vs.conn.SendJSON(resp)
+		if resp != nil && !vs.conn.queueJSON(vs.ctx, resp) {
+			if vs.ctx.Err() == nil {
+				vs.conn.dropConnection()
+			}
+			vs.cancel()
+			return
 		}
 		col.runAll()
-	}()
+	}
+	var h struct{ Method string }
+	if json.Unmarshal(payload, &h) == nil && strings.HasPrefix(h.Method, "pty.") {
+		dispatch()
+	} else {
+		go dispatch()
+	}
 }
 
 // Close tears down the virtual session, unsubscribes from EventBus, and detaches PTY hooks.
@@ -99,8 +120,9 @@ func (vs *VirtualSession) Close() {
 	vs.closeMu.Do(func() {
 		vs.cancel()
 		vs.busUns()
-		vs.conn.detachAllPTYs()
 		vs.conn.closeMu.Do(func() { close(vs.conn.done) })
+		vs.conn.detachAllPTYs()
+		vs.server.releaseControls(vs.conn)
 		vs.server.mu.Lock()
 		delete(vs.server.conns, vs.conn.id)
 		vs.server.mu.Unlock()

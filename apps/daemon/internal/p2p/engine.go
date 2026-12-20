@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pion/webrtc/v4"
 
@@ -59,6 +60,9 @@ type PortResolver func(portID string) (string, error)
 // HostEngine accepts incoming WebRTC P2P connections for a proverd host and routes
 // SCTP DataChannels (dc_control, dc_pty_*, dc_port_*) directly into local daemon subsystems.
 type HostEngine struct {
+	// Set before signaling starts. Managed hosts require a local pairing in addition to coordinator identity.
+	Authorize func(fingerprint string) (string, func() string)
+
 	identity        *DeviceIdentity
 	server          *transport.Server
 	ptyMgr          *pty.Manager
@@ -72,6 +76,8 @@ type HostEngine struct {
 
 // PeerSession tracks one active P2P WebRTC PeerConnection and its bound virtual session.
 type PeerSession struct {
+	device        string
+	role          func() string
 	PeerID        string
 	PinnedFP      string
 	PC            *webrtc.PeerConnection
@@ -160,6 +166,17 @@ func (e *HostEngine) HandleOffer(
 	offer webrtc.SessionDescription,
 	onICECandidate func(webrtc.ICECandidateInit),
 ) (webrtc.SessionDescription, *PeerSession, error) {
+	var device string
+	var role func() string
+	if e.Authorize != nil {
+		device, role = e.Authorize(pinnedFingerprint)
+		if device == "" || role == nil || role() == "" {
+			return webrtc.SessionDescription{}, nil, errors.New("device not paired")
+		}
+	}
+	if strings.Contains(offer.SDP, " typ relay") {
+		return webrtc.SessionDescription{}, nil, ErrTurnForbidden
+	}
 	// 1. Pre-handshake SDP DTLS SHA-256 fingerprint pin check.
 	if pinnedFingerprint != "" {
 		sdpFP := ExtractSDPFingerprint(offer.SDP)
@@ -190,6 +207,7 @@ func (e *HostEngine) HandleOffer(
 
 	ctx, cancel := context.WithCancel(parent)
 	sess := &PeerSession{
+		device: device, role: role,
 		PeerID:   peerID,
 		PinnedFP: pinnedFingerprint,
 		PC:       pc,
@@ -317,6 +335,12 @@ func (e *HostEngine) removePeer(peerID string, sess *PeerSession) {
 
 func (e *HostEngine) attachDataChannel(sess *PeerSession, dc *webrtc.DataChannel) {
 	label := dc.Label()
+	// Paired clients use the same authorized PTY RPCs as WSS. Never
+	// attach an unguarded binary PTY or arbitrary TCP channel.
+	if sess.role != nil && (label != ChannelControl || sess.role() == "") {
+		_ = dc.Close()
+		return
+	}
 	switch {
 	case label == ChannelControl:
 		e.wireControlChannel(sess, dc)
@@ -348,9 +372,30 @@ func (e *HostEngine) wireControlChannel(sess *PeerSession, dc *webrtc.DataChanne
 					return
 				}
 			}
-			opened := e.server.OpenVirtualSession(sess.ctx, func(frame []byte) error {
+			if sess.role != nil && sess.role() == "" {
+				_ = sess.Close()
+				return
+			}
+			opened := e.server.OpenPairedSession(sess.ctx, func(frame []byte) error {
+				if sess.role == nil {
+					return dc.SendText(string(frame))
+				}
+				if sess.role() == "" {
+					return errors.New("revoked")
+				}
+				// Ordered binary continuation frames followed by the last text frame.
+				for len(frame) > 16000 {
+					n := 16000
+					for n > 0 && !utf8.RuneStart(frame[n]) {
+						n--
+					}
+					if err := dc.Send(frame[:n]); err != nil {
+						return err
+					}
+					frame = frame[n:]
+				}
 				return dc.SendText(string(frame))
-			})
+			}, sess.device, sess.role, func() { _ = sess.Close() })
 			vsMu.Lock()
 			vs = opened
 			vsMu.Unlock()
@@ -367,8 +412,21 @@ func (e *HostEngine) wireControlChannel(sess *PeerSession, dc *webrtc.DataChanne
 		_ = ensureOpen()
 	})
 
+	var partial []byte
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		if cur := ensureOpen(); cur != nil {
+			if sess.role != nil {
+				if len(partial)+len(msg.Data) > 16<<20 {
+					_ = dc.Close()
+					return
+				}
+				if !msg.IsString {
+					partial = append(partial, msg.Data...)
+					return
+				}
+				msg.Data = append(partial, msg.Data...)
+				partial = nil
+			}
 			cur.HandleFrame(msg.Data)
 		}
 	})
@@ -461,7 +519,7 @@ func (e *HostEngine) wirePTYChannel(sess *PeerSession, dc *webrtc.DataChannel, s
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		ensureOpen()
 		if len(msg.Data) > 0 {
-			_, _ = e.ptyMgr.Write(sessionID, msg.Data)
+			_, _ = e.ptyMgr.WriteUser(sessionID, msg.Data)
 		}
 	})
 
@@ -555,7 +613,11 @@ func sendPTYBinaryFrame(dc *webrtc.DataChannel, seq uint64, data []byte) error {
 			end = len(data)
 		}
 		frame := make([]byte, 8+(end-offset))
-		binary.BigEndian.PutUint64(frame[:8], seq)
+		remaining := uint64(len(data) - end)
+		if remaining > seq {
+			return fmt.Errorf("invalid PTY sequence")
+		}
+		binary.BigEndian.PutUint64(frame[:8], seq-remaining)
 		copy(frame[8:], data[offset:end])
 		if err := dc.Send(frame); err != nil {
 			return err
@@ -570,11 +632,11 @@ func verifyActiveDTLSPin(pc *webrtc.PeerConnection, expectedFP string) error {
 	}
 	sctp := pc.SCTP()
 	if sctp == nil || sctp.Transport() == nil {
-		return nil
+		return ErrFingerprintMismatch
 	}
 	der := sctp.Transport().GetRemoteCertificate()
 	if len(der) == 0 {
-		return nil
+		return ErrFingerprintMismatch
 	}
 	actual := FormatCertFingerprint(der)
 	if !VerifyFingerprint(expectedFP, actual) {

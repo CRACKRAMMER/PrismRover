@@ -1,8 +1,15 @@
-import { useEffect, useState } from "react";
+import { scopeOf, useDocuments } from "./store/documents";
+import { QuitController } from "./components/modals/QuitDialog";
+import { AutomationPanel } from "./components/Automation";
+import { WorkspaceSplit } from "@/components/layout/WorkspaceSplit";
+import { Action } from "@/components/ui/Controls";
+import { useEffect, useState, useLayoutEffect, useRef } from "react";
 import { Menu, Settings, X } from "lucide-react";
 import { SidebarContent } from "@/components/layout/Sidebar";
 import { MainCanvas } from "@/components/canvas/MainCanvas";
 import { OnboardingView } from "@/components/onboarding/OnboardingView";
+import { DocumentStage } from "@/components/documents/DocumentStage";
+import { PlanPanel } from "@/components/inspector/PlanPanel";
 import { InspectorPane } from "@/components/inspector/InspectorPane";
 import { DiffReviewer } from "@/components/inspector/DiffReviewer";
 import { FileBrowserEditor } from "@/components/inspector/FileBrowserEditor";
@@ -20,11 +27,18 @@ import { SettingsManagementModal } from "@/components/modals/SettingsManagementM
 import { NetworkDiagnosticsModal } from "@/components/modals/NetworkDiagnosticsModal";
 import { PrismLogo } from "@/components/ui/PrismLogo";
 import { useResolvedTheme } from "@/theme/useTheme";
-import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { platform } from "@/platform";
+import {
+  initialTransport,
+  useT,
+  useWorkbenchStore,
+} from "@/store/useWorkbenchStore";
 
 function useIsMobile() {
   const [mobile, setMobile] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia("(max-width: 767px)").matches : false,
+    typeof window !== "undefined"
+      ? window.matchMedia("(max-width: 767px)").matches
+      : false,
   );
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 767px)");
@@ -36,16 +50,70 @@ function useIsMobile() {
   return mobile;
 }
 
+function useDesktopTray() {
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const online = useWorkbenchStore((s) =>
+    s.nodes.some((n) => n.id === s.activeNodeId && n.status === "online"),
+  );
+  const running = useWorkbenchStore(
+    (s) => s.threads.filter((t) => t.status === "working").length,
+  );
+  const count = useWorkbenchStore(
+    (s) =>
+      [...s.permissions, ...s.questions].filter((p) => p.status === "pending")
+        .length,
+  );
+  useEffect(() => {
+    if (!platform.isMobileOS && platform.native.listenTray)
+      void platform.updateTray({ count, running, zh, online });
+  }, [count, running, zh, online]);
+  useEffect(() => {
+    if (platform.isMobileOS) return;
+    const unsubscribe = platform.native.listenTray?.((action) => {
+      const s = useWorkbenchStore.getState();
+      if (
+        action === "schedules" ||
+        action === "host" ||
+        action === "settings"
+      ) {
+        s.openSettings(action === "settings" ? "general" : action);
+        return;
+      }
+      const ids =
+        action === "pending"
+          ? [...s.permissions, ...s.questions]
+              .filter((p) => p.status === "pending")
+              .map((p) => p.threadId)
+          : s.threads.filter((t) => t.status === "working").map((t) => t.id);
+      const target = ids.find((id) => id !== s.activeThreadId) ?? ids[0];
+      if (target) {
+        s.setModal("settingsOpen", false);
+        void s.selectThread(target);
+      }
+    });
+    return () => {
+      void unsubscribe?.then((off) => off());
+    };
+  }, []);
+}
+
 export function App() {
+  useDesktopTray();
   const t = useT();
+  const viewOnly = useWorkbenchStore((s) => s.access === "view");
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
   const boot = useWorkbenchStore((s) => s.boot);
+  const booting = useWorkbenchStore((s) => s.booting);
+  const started = useRef(false);
   const themePreference = useWorkbenchStore((s) => s.themePreference);
-  const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const setSidebarCollapsed = useWorkbenchStore((s) => s.setSidebarCollapsed);
   const setMobileDrawerOpen = useWorkbenchStore((s) => s.setMobileDrawerOpen);
   const setModal = useWorkbenchStore((s) => s.setModal);
   const openSettings = useWorkbenchStore((s) => s.openSettings);
   const mobileTab = useWorkbenchStore((s) => s.mobileTab);
+  const host = useWorkbenchStore((s) => s.activeNodeId);
+  const inspectorTab = useWorkbenchStore((s) => s.inspectorTab);
+  const inspectorOpen = useWorkbenchStore((s) => s.inspectorOpen);
   const repos = useWorkbenchStore((s) => s.repos);
   const threads = useWorkbenchStore((s) => s.threads);
   const onboardingDismissed = useWorkbenchStore((s) => s.onboardingDismissed);
@@ -56,57 +124,159 @@ export function App() {
   useResolvedTheme(themePreference);
 
   const isMobile = useIsMobile();
-  const [mobileDiffSub, setMobileDiffSub] = useState<"diff" | "files" | "ports">("diff");
+  const [mobileDiffSub, setMobileDiffSub] = useState<
+    "diff" | "files" | "ports" | "plan"
+  >("diff");
 
   useEffect(() => {
+    if (started.current) return;
+    started.current = true;
     void boot();
   }, [boot]);
 
   useEffect(() => {
+    const warn = () =>
+      useWorkbenchStore
+        .getState()
+        .showToast(
+          useWorkbenchStore.getState().locale === "zh"
+            ? "本地存储空间不足，草稿仅保留在内存中"
+            : "Storage unavailable. Drafts are only in memory.",
+          "error",
+        );
+    window.addEventListener("rover-storage-full", warn);
     const onKey = (e: KeyboardEvent) => {
+      if (
+        e.isComposing ||
+        e.defaultPrevented ||
+        document.querySelector("dialog[open]")
+      )
+        return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setModal("cmdKOpen", true);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        setSidebarCollapsed(!useWorkbenchStore.getState().sidebarCollapsed);
+        const s = useWorkbenchStore.getState();
+        if (
+          window.innerWidth < 768 ||
+          (s.inspectorOpen && window.innerWidth < 1050)
+        )
+          s.setMobileDrawerOpen(!s.mobileDrawerOpen);
+        else setSidebarCollapsed(!s.sidebarCollapsed);
       } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
         e.preventDefault();
         openSettings("general");
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("rover-storage-full", warn);
+      window.removeEventListener("keydown", onKey);
+    };
   }, [setModal, setSidebarCollapsed, openSettings]);
 
-  const showOnboarding = !onboardingDismissed || (repos.length === 0 && threads.length === 0);
+  const wasMobile = useRef(isMobile);
+  useLayoutEffect(() => {
+    if (wasMobile.current === isMobile) return;
+    wasMobile.current = isMobile;
+    const docs = useDocuments.getState(),
+      s = useWorkbenchStore.getState();
+    const active = docs.tabs.some(
+      (t) => t.scope === scopeOf(s) && t.id === docs.active,
+    );
+    if (isMobile) {
+      if (!s.inspectorOpen) docs.focus();
+      else if (active) s.setInspectorOpen(false);
+    } else if (active && s.mobileTab === "chat") s.setInspectorOpen(true);
+  }, [isMobile]);
+  useEffect(() => {
+    if (
+      !isMobile ||
+      !inspectorOpen ||
+      !useWorkbenchStore.getState().inspectorOpen
+    )
+      return;
+    if (inspectorTab !== "pty") setMobileDiffSub(inspectorTab);
+    useWorkbenchStore
+      .getState()
+      .setMobileTab(inspectorTab === "pty" ? "pty" : "diff");
+    useWorkbenchStore.getState().setInspectorOpen(false);
+  }, [isMobile, inspectorOpen, inspectorTab]);
+
+  const hasSessions = useWorkbenchStore(
+    (s) => s.ptySessions.length > 0 || s.portForwards.length > 0,
+  );
+  const worktree = useWorkbenchStore((s) => s.activeWorktreeId);
+  const showOnboarding =
+    !onboardingDismissed ||
+    (!hasSessions &&
+      !repos.length &&
+      !threads.length &&
+      (!host || host === initialTransport.localId));
 
   return (
-    <div className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {isMobile ? (
+    <div
+      style={
+        platform.isMobileOS
+          ? {
+              paddingTop: "max(32px,env(safe-area-inset-top))",
+              paddingBottom: "max(16px,env(safe-area-inset-bottom))",
+            }
+          : undefined
+      }
+      className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+    >
+      <AutomationPanel />
+      {viewOnly && !isMobile && (
+        <div
+          role="status"
+          className="fixed top-2 right-3 z-50 pointer-events-none rounded bg-[var(--bg-elevated)] px-3 text-xs"
+        >
+          {zh ? "此设备只读" : "View only"}
+        </div>
+      )}
+      <QuitController />
+      {booting &&
+      platform.kind === "tauri" &&
+      !platform.isMobileOS &&
+      !repos.length ? (
+        <div
+          role="status"
+          className="flex flex-1 items-center justify-center gap-3 text-sm text-[var(--text-secondary)]"
+        >
+          <PrismLogo size={26} />
+          {zh ? "正在恢复工作区…" : "Restoring workspace…"}
+        </div>
+      ) : isMobile ? (
         <>
           {/* Compact Mobile Header */}
-          <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5">
-            <button
+          <header className="mobile-header flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5">
+            <Action
               type="button"
               onClick={() => setMobileDrawerOpen(true)}
               aria-label={t("mobile.openDrawer")}
               className="prism-focus flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <Menu className="h-4 w-4" />
-            </button>
+            </Action>
             <div className="flex items-center gap-1.5">
-              <PrismLogo size={17} />
-              <span className="text-[13px] font-semibold tracking-tight">PrismRover</span>
+              <PrismLogo size={23} />
+              <span className="text-[13px] font-semibold tracking-tight">
+                PrismRover
+              </span>
+              {viewOnly && (
+                <span className="text-xs">{zh ? "· 只读" : "· Read only"}</span>
+              )}
             </div>
-            <button
+            <Action
               type="button"
               onClick={() => openSettings("general")}
               aria-label={t("sidebar.settings")}
               className="prism-focus flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <Settings className="h-4 w-4" />
-            </button>
+            </Action>
           </header>
 
           <MobileApprovalBanner />
@@ -115,7 +285,11 @@ export function App() {
               <OnboardingView />
             ) : (
               <>
-                {mobileTab === "chat" && <MainCanvas />}
+                {mobileTab === "chat" && (
+                  <DocumentStage key={host}>
+                    <MainCanvas />
+                  </DocumentStage>
+                )}
                 {mobileTab === "diff" && (
                   <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                     <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 text-[11.5px]">
@@ -124,9 +298,10 @@ export function App() {
                           ["diff", t("inspector.diff")],
                           ["files", t("inspector.files")],
                           ["ports", t("inspector.ports")],
+                          ["plan", zh ? "计划" : "Plan"],
                         ] as const
                       ).map(([id, label]) => (
-                        <button
+                        <Action
                           key={id}
                           type="button"
                           onClick={() => setMobileDiffSub(id)}
@@ -137,17 +312,24 @@ export function App() {
                           }`}
                         >
                           {label}
-                        </button>
+                        </Action>
                       ))}
                     </div>
                     <div className="min-h-0 flex-1 overflow-hidden">
-                      {mobileDiffSub === "diff" && <DiffReviewer />}
-                      {mobileDiffSub === "files" && <FileBrowserEditor />}
+                      {mobileDiffSub === "diff" && (
+                        <DiffReviewer key={JSON.stringify([host, worktree])} />
+                      )}
+                      {mobileDiffSub === "files" && (
+                        <FileBrowserEditor
+                          key={JSON.stringify([host, worktree])}
+                        />
+                      )}
+                      {mobileDiffSub === "plan" && <PlanPanel />}
                       {mobileDiffSub === "ports" && <PortPreviewPanel />}
                     </div>
                   </div>
                 )}
-                {mobileTab === "pty" && <PtyPanel showVirtualKeys />}
+                {mobileTab === "pty" && <PtyPanel key={host} showVirtualKeys />}
               </>
             )}
           </div>
@@ -155,21 +337,30 @@ export function App() {
           <MobileDrawer />
         </>
       ) : (
-        /* Pure Codex Minimal 3-Zone Desktop Layout (No stacked top bar!) */
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          {!sidebarCollapsed && (
-            <div className="h-full w-[256px] shrink-0 border-r border-[var(--border-subtle)]">
+        <div
+          className="desktop-layout flex min-h-0 flex-1 overflow-hidden"
+          data-tools={inspectorOpen || undefined}
+        >
+          <MobileDrawer />
+          <WorkspaceSplit sidebar>
+            <div className="rover-side h-full w-full">
               <SidebarContent />
             </div>
-          )}
-          {showOnboarding ? <OnboardingView /> : <MainCanvas />}
-          {!showOnboarding && <InspectorPane />}
+            {showOnboarding ? (
+              <OnboardingView />
+            ) : (
+              <WorkspaceSplit>
+                <MainCanvas key={host} />
+                <InspectorPane key={host} />
+              </WorkspaceSplit>
+            )}
+          </WorkspaceSplit>
         </div>
       )}
 
       {/* Native <dialog> Modals */}
       <AddNodeModal />
-      <NewWorktreeModal />
+      <NewWorktreeModal key={host} />
       <HandoffModal />
       <CommandPaletteModal />
       <NodeManagerModal />
@@ -189,9 +380,13 @@ export function App() {
           }`}
         >
           <span className="truncate">{toast.text}</span>
-          <button type="button" onClick={clearToast} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+          <Action
+            type="button"
+            onClick={clearToast}
+            className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
             <X className="h-3.5 w-3.5" />
-          </button>
+          </Action>
         </div>
       )}
     </div>

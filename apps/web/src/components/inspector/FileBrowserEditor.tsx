@@ -1,247 +1,184 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Eye, FileCode2, Folder, Pencil, Save } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  RefreshCw,
+  Search,
+} from "lucide-react";
+import { useWorkbenchStore as useStore } from "@/store/useWorkbenchStore";
+import { scopeOf, useDocuments } from "@/store/documents";
+import { Action, Field } from "../ui/Controls";
+import { FileIcon } from "../documents/DocumentStage";
+import { bytesLabel, fileLimit } from "../documents/formats";
 import type { FileEntry } from "@prism-rover/protocol";
-import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
-function highlightLine(line: string): ReactNode {
-  // Lightweight tokenizer for Go/TS/Markdown without external highlighter weight
-  if (/^\s*(\/\/|#)/.test(line)) {
-    return <span className="text-[var(--text-muted)]">{line}</span>;
-  }
-  const tokens = line.split(
-    /(\b(?:package|import|func|type|struct|interface|return|if|else|for|range|defer|go|var|const|nil|true|false|err|error|string|int|int16|bool|export|async|await)\b|"[^"]*"|`[^`]*`)/g,
-  );
-  return tokens.map((tok, i) => {
-    if (/^(package|import|func|type|struct|interface|return|if|else|for|range|defer|go|var|const|export|async|await)$/.test(tok)) {
-      return (
-        <span key={i} className="text-[var(--accent-violet)]">
-          {tok}
-        </span>
-      );
-    }
-    if (/^(nil|true|false|error|string|int|int16|bool)$/.test(tok)) {
-      return (
-        <span key={i} className="text-[var(--accent-sky)]">
-          {tok}
-        </span>
-      );
-    }
-    if (/^(".*"|`.*`)$/.test(tok)) {
-      return (
-        <span key={i} className="text-[var(--accent-emerald)]">
-          {tok}
-        </span>
-      );
-    }
-    return <span key={i}>{tok}</span>;
-  });
-}
-
+// The explorer and documents share a tab rail. Keep the folder path on return.
+const expandedFolders = new Map<string, Set<string>>();
 export function FileBrowserEditor() {
-  const t = useT();
-  const transport = useWorkbenchStore((s) => s.transport);
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
-  const selectedFilePath = useWorkbenchStore((s) => s.selectedFilePath);
-  const selectedFileLine = useWorkbenchStore((s) => s.selectedFileLine);
-  const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
-  const showToast = useWorkbenchStore((s) => s.showToast);
-
-  const [entriesByDir, setEntriesByDir] = useState<Record<string, FileEntry[]>>({});
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [content, setContent] = useState("");
-  const [savedContent, setSavedContent] = useState("");
-  const [editing, setEditing] = useState(false);
-  const [saving, setSaving] = useState(false);
-
-  const loadDir = async (wtId: string, dir = "") => {
-    try {
-      const res = await transport.call("fs.listTree", { worktreeId: wtId, path: dir || undefined });
-      setEntriesByDir((prev) => ({ ...prev, [dir]: res.entries }));
-      return res.entries;
-    } catch {
-      return [];
-    }
-  };
-
+  const scope = useStore(scopeOf);
+  const zh = useStore((s) => s.locale === "zh"),
+    transport = useStore((s) => s.transport);
+  const tree = useStore((s) => s.activeWorktreeId),
+    active = useDocuments((s) => s.active);
+  const open = useStore((s) => s.openFileInEditor);
+  const [dirs, setDirs] = useState<Record<string, FileEntry[]>>({}),
+    [expanded, toggle] = useState<Set<string>>(
+      () => expandedFolders.get(scope) ?? new Set(),
+    );
+  const [query, type] = useState(""),
+    [hits, setHits] = useState<{ path: string; size?: number }[]>([]);
+  const [error, fail] = useState(""),
+    [epoch, retry] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const t = (a: string, b: string) => (zh ? a : b);
   useEffect(() => {
-    if (!activeWorktreeId) return;
-    setEntriesByDir({});
-    void (async () => {
-      const root = await loadDir(activeWorktreeId, "");
-      for (const e of root) {
-        if (e.isDir && expanded[e.path]) {
-          const sub = await loadDir(activeWorktreeId, e.path);
-          for (const s of sub) if (s.isDir && expanded[s.path]) await loadDir(activeWorktreeId, s.path);
+    if (!tree) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const off = transport.on("fs.changed", (ev) => {
+      if (ev.worktreeId !== tree) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => retry((n) => n + 1), 300);
+    });
+    fail("");
+    const q = query.trim();
+    const request = setTimeout(
+      async () => {
+        try {
+          if (q) {
+            const res = await transport.call("fs.searchFiles", {
+              worktreeId: tree,
+              query: q,
+              limit: 100,
+            });
+            if (alive) setHits(res.files);
+          } else {
+            for (const dir of ["", ...expanded]) {
+              if (!alive) return;
+              const { entries } = await transport.call("fs.listTree", {
+                worktreeId: tree,
+                path: dir || undefined,
+              });
+              if (alive) setDirs((prev) => ({ ...prev, [dir]: entries }));
+            }
+          }
+        } catch (e) {
+          if (alive) fail(String(e));
         }
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeWorktreeId, transport]);
-
-  useEffect(() => {
-    if (!activeWorktreeId || !selectedFilePath) return;
-    let active = true;
-    void (async () => {
-      try {
-        const res = await transport.call("fs.readFile", { worktreeId: activeWorktreeId, path: selectedFilePath });
-        if (active) {
-          setContent(res.content);
-          setSavedContent(res.content);
-        }
-      } catch (err) {
-        if (active) showToast(err instanceof Error ? err.message : String(err), "error");
-      }
-    })();
+      },
+      q ? 180 : 0,
+    );
     return () => {
-      active = false;
+      alive = false;
+      off();
+      clearTimeout(timer);
+      clearTimeout(request);
     };
-  }, [activeWorktreeId, selectedFilePath, transport, showToast]);
-
-  const toggleDir = async (path: string) => {
-    const next = !expanded[path];
-    setExpanded((prev) => ({ ...prev, [path]: next }));
-    if (next && activeWorktreeId && !entriesByDir[path]) {
-      await loadDir(activeWorktreeId, path);
-    }
-  };
-
-  const dirty = content !== savedContent;
-
-  const save = async () => {
-    if (!activeWorktreeId || !selectedFilePath || !dirty) return;
-    setSaving(true);
-    try {
-      await transport.call("fs.writeFile", { worktreeId: activeWorktreeId, path: selectedFilePath, content });
-      setSavedContent(content);
-      showToast(`${selectedFilePath} · ${t("files.saved")}`, "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const renderTree = (dir: string, depth = 0): ReactNode => {
-    const list = entriesByDir[dir] ?? [];
-    return list.map((entry) => {
-      const isOpen = !!expanded[entry.path];
-      const active = selectedFilePath === entry.path;
+  }, [tree, transport, query, epoch, expanded]);
+  function entries(dir: string, depth = 0): ReactNode {
+    return dirs[dir]?.map((e) => {
+      const isOpen = expanded.has(e.path),
+        Icon = isOpen ? ChevronDown : ChevronRight;
       return (
-        <div key={entry.path}>
-          <button
-            type="button"
-            style={{ paddingLeft: `${8 + depth * 12}px` }}
+        <div key={e.path}>
+          <Action
+            style={{ paddingInlineStart: 10 + depth * 14 }}
+            aria-expanded={e.isDir ? isOpen : undefined}
+            aria-current={
+              active ===
+              JSON.stringify([useStore.getState().activeNodeId, tree, e.path])
+            }
             onClick={() => {
-              if (entry.isDir) void toggleDir(entry.path);
-              else openFileInEditor(entry.path);
+              if (!e.isDir) return open(e.path);
+              const next = new Set(expanded);
+              if (isOpen) next.delete(e.path);
+              else next.add(e.path);
+              expandedFolders.set(scope, next);
+              toggle(next);
             }}
-            className={`font-mono-num flex w-full items-center gap-1.5 py-1 pr-2 text-left text-[11.5px] transition-colors ${
-              active
-                ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)]"
-            }`}
           >
-            {entry.isDir ? (
+            {e.isDir ? (
               <>
-                {isOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-                <Folder className="h-3 w-3 shrink-0 text-[var(--accent-sky)]" />
+                <Icon size={13} />
+                <Folder size={15} className="text-[var(--accent-sky)]" />
               </>
             ) : (
               <>
-                <span className="w-3 shrink-0" />
-                <FileCode2 className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                <i />
+                <FileIcon path={e.path} />
               </>
             )}
-            <span className="truncate">{entry.name}</span>
-          </button>
-          {entry.isDir && isOpen && renderTree(entry.path, depth + 1)}
+            <span title={e.path}>{e.name}</span>
+            {!e.isDir && e.size != null && <small>{bytesLabel(e.size)}</small>}
+          </Action>
+          {isOpen && entries(e.path, depth + 1)}
         </div>
       );
     });
-  };
-
-  const lines = content.split("\n");
-
+  }
   return (
-    <div className="flex h-full overflow-hidden bg-[var(--bg-canvas)]">
-      {/* File Tree */}
-      <div className="w-40 shrink-0 overflow-y-auto border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] py-1.5 sm:w-44">
-        {renderTree("")}
+    <section className="file-explorer">
+      <div className="doc-bar">
+        <label>
+          <Search size={14} />
+          <Field
+            placeholder={t("搜索工作树文件", "Find a file")}
+            value={query}
+            onChange={(e) => type(e.target.value)}
+          />
+        </label>
+        <Action
+          title={t("刷新", "Refresh")}
+          onClick={() => retry((n) => n + 1)}
+        >
+          <RefreshCw size={15} />
+        </Action>
       </div>
-
-      {/* Editor / Viewer */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {selectedFilePath ? (
-          <>
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5">
-              <div className="font-mono-num flex min-w-0 items-center gap-2 text-[11.5px]">
-                <span className="truncate text-[var(--text-primary)]">{selectedFilePath}</span>
-                <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                  {lines.length} {t("files.lines")}
-                </span>
-                {dirty && <span className="shrink-0 text-[10px] text-[var(--accent-amber)]">● {t("files.unsaved")}</span>}
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setEditing((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  {editing ? <Eye className="h-3 w-3" /> : <Pencil className="h-3 w-3" />}
-                  <span>{editing ? "Highlight" : "Edit"}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!dirty || saving}
-                  onClick={() => void save()}
-                  className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-40"
-                >
-                  <Save className="h-3 w-3" />
-                  <span>{t("files.save")}</span>
-                </button>
-              </div>
-            </div>
-
-            {editing ? (
-              <textarea
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                    e.preventDefault();
-                    void save();
-                  }
-                }}
-                spellCheck={false}
-                className="font-mono-num flex-1 resize-none bg-[var(--bg-canvas)] p-3 text-[12px] leading-relaxed text-[var(--text-primary)] focus:outline-none"
-              />
-            ) : (
-              <div className="font-mono-num flex-1 overflow-auto py-2 text-[11.5px] leading-[1.55]">
-                {lines.map((line, i) => {
-                  const num = i + 1;
-                  const hi = selectedFileLine === num;
-                  return (
-                    <div
-                      key={i}
-                      onDoubleClick={() => setEditing(true)}
-                      className={`flex px-2 ${hi ? "bg-[var(--accent-sky)]/15" : "hover:bg-[var(--bg-hover)]/50"}`}
-                    >
-                      <span className="w-9 shrink-0 select-none pr-3 text-right text-[10.5px] text-[var(--text-muted)]">
-                        {num}
-                      </span>
-                      <span className="whitespace-pre text-[var(--text-primary)]">{highlightLine(line) || " "}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </>
+      {error && <p className="doc-warning">{error}</p>}
+      <div className="file-list">
+        {query.trim() ? (
+          hits.length ? (
+            hits.map((f) => (
+              <Action key={f.path} title={f.path} onClick={() => open(f.path)}>
+                <FileIcon path={f.path} />
+                <span>{f.path}</span>
+              </Action>
+            ))
+          ) : (
+            <p className="doc-note">{t("无匹配文件", "No matches")}</p>
+          )
+        ) : tree ? (
+          entries("")
         ) : (
-          <div className="flex flex-1 items-center justify-center p-6 text-[12px] text-[var(--text-muted)]">
-            {t("files.empty")}
-          </div>
+          <p className="doc-note">{t("请先选择工作树", "Choose a worktree")}</p>
         )}
       </div>
-    </div>
+      <div className="doc-bar">
+        <input
+          type="file"
+          hidden
+          ref={input}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (!f) return;
+            if (f.size > fileLimit)
+              useStore
+                .getState()
+                .showToast(
+                  t("文件超过 10 MiB 限制", "File exceeds 10 MiB"),
+                  "error",
+                );
+            else useStore.getState().openLocalFile(f);
+          }}
+        />
+        <Action onClick={() => input.current?.click()}>
+          <FolderOpen size={16} />
+          {t("从设备打开", "Open from device")}
+        </Action>
+      </div>
+    </section>
   );
 }

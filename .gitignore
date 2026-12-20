@@ -4,6 +4,8 @@ node_modules/
 
 # Build outputs & release artifacts (never commit binaries or releases/)
 dist/
+/apps/web/dist-android/
+/apps/web/dist-desktop/
 build/
 bin/
 releases/
@@ -16,6 +18,7 @@ releases/
 *.rpm
 apps/daemon/bin/
 apps/native/src-tauri/target/
+apps/engine/target/
 apps/native/src-tauri/gen/android/
 
 # Signing keystores & credentials (NEVER commit!)
@@ -57,3 +60,5 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+
+/apps/native/src-tauri/binaries/

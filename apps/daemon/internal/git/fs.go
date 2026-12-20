@@ -1,9 +1,13 @@
 package git
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -210,7 +214,7 @@ func (m *Manager) ListTree(ctx context.Context, worktreeID, relPath string) ([]p
 // ReadFile reads a worktree file, returning UTF-8 text or base64 for binary content.
 func (m *Manager) ReadFile(ctx context.Context, worktreeID, relPath string) (protocol.FSReadFileResult, error) {
 	var res protocol.FSReadFileResult
-	if strings.TrimSpace(relPath) == "" {
+	if relPath == "" {
 		return res, errInvalidParams("path is required")
 	}
 	wt, err := m.GetWorktree(ctx, worktreeID)
@@ -225,19 +229,29 @@ func (m *Manager) ReadFile(ctx context.Context, worktreeID, relPath string) (pro
 	if err != nil {
 		return res, errFS("stat %s: %v", filepath.ToSlash(clean), err)
 	}
-	if fi.IsDir() {
-		return res, errInvalidParams("path is a directory: %s", filepath.ToSlash(clean))
+	if !fi.Mode().IsRegular() {
+		return res, errInvalidParams("not a regular file: %s", filepath.ToSlash(clean))
 	}
 	if fi.Size() > MaxReadFileBytes {
 		return res, errFS("file too large (%d bytes > %d)", fi.Size(), MaxReadFileBytes)
 	}
-	data, err := os.ReadFile(full)
+	// A log can grow between Stat and Read, even while opened by the editor.
+	f, err := os.Open(full)
+	if err != nil {
+		return res, errFS("open %s: %v", filepath.ToSlash(clean), err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxReadFileBytes+1))
 	if err != nil {
 		return res, errFS("read %s: %v", filepath.ToSlash(clean), err)
 	}
+	if len(data) > MaxReadFileBytes {
+		return res, errFS("file too large (> %d bytes)", MaxReadFileBytes)
+	}
 	res.Path = filepath.ToSlash(clean)
+	res.Revision = fmt.Sprintf("%x", sha256.Sum256(data))
 	res.Size = int64(len(data))
-	if utf8.Valid(data) && !isBinaryContent(data) {
+	if utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
 		res.Encoding = "utf-8"
 		res.Content = string(data)
 	} else {
@@ -250,8 +264,34 @@ func (m *Manager) ReadFile(ctx context.Context, worktreeID, relPath string) (pro
 // WriteFile atomically writes a worktree file (creating parent directories),
 // decoding base64 content when encoding == "base64". Existing file modes are preserved.
 func (m *Manager) WriteFile(ctx context.Context, worktreeID, relPath, content, encoding string) (protocol.FSWriteFileResult, error) {
+	return m.WriteRevision(ctx, worktreeID, relPath, content, encoding, "")
+}
+
+func (m *Manager) WriteRevision(ctx context.Context, worktreeID, relPath, content, encoding, expected string) (protocol.FSWriteFileResult, error) {
+	return m.write(ctx, worktreeID, relPath, content, encoding, expected, false, nil)
+}
+
+// CreateFile publishes a completed, same-directory temporary file without
+// replacing any directory entry. A separate RPC also fails closed on old hosts.
+func (m *Manager) CreateFile(ctx context.Context, p protocol.FSWriteFileParams) (protocol.FSWriteFileResult, error) {
+	return m.write(ctx, p.WorktreeID, p.Path, p.Content, p.Encoding, "", true, nil)
+}
+
+// SaveDocument handles both editor RPCs. Older clients may create a file
+// without a revision, but replacing an existing document requires one.
+func (m *Manager) SaveDocument(ctx context.Context, p protocol.FSWriteFileParams, createOnly bool, canControl func() bool) (protocol.FSWriteFileResult, error) {
+	if canControl == nil || !canControl() {
+		return protocol.FSWriteFileResult{}, errPermission("read only")
+	}
+	if createOnly {
+		p.ExpectedRevision = ""
+	}
+	return m.write(ctx, p.WorktreeID, p.Path, p.Content, p.Encoding, p.ExpectedRevision, p.ExpectedRevision == "", canControl)
+}
+
+func (m *Manager) write(ctx context.Context, worktreeID, relPath, content, encoding, expected string, createOnly bool, canControl func() bool) (protocol.FSWriteFileResult, error) {
 	var res protocol.FSWriteFileResult
-	if strings.TrimSpace(relPath) == "" {
+	if relPath == "" {
 		return res, errInvalidParams("path is required")
 	}
 	var data []byte
@@ -270,6 +310,16 @@ func (m *Manager) WriteFile(ctx context.Context, worktreeID, relPath, content, e
 	if len(data) > MaxWriteFileBytes {
 		return res, errFS("content too large (%d bytes > %d)", len(data), MaxWriteFileBytes)
 	}
+	if (createOnly || expected != "") && len(data) > MaxReadFileBytes {
+		return res, errFS("save would exceed the reopen limit")
+	}
+	// Re-read the registration under the same lock as worktree removal. A
+	// queued save must not recreate a directory that was just removed.
+	if worktreeID == "" {
+		return res, errInvalidParams("worktreeId is required")
+	}
+	unlock := m.lockWorktree(worktreeID)
+	defer unlock()
 	wt, err := m.GetWorktree(ctx, worktreeID)
 	if err != nil {
 		return res, err
@@ -278,8 +328,17 @@ func (m *Manager) WriteFile(ctx context.Context, worktreeID, relPath, content, e
 	if err != nil {
 		return res, err
 	}
+	if createOnly {
+		// resolveWrite follows symlinks for edits. A copy must never follow the
+		// final component, including a symlink pointing inside the worktree.
+		full = filepath.Join(wt.Path, clean)
+	}
 	parent := filepath.Dir(full)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if expected != "" {
+		if _, err := os.Stat(full); errors.Is(err, os.ErrNotExist) {
+			return res, protocol.NewRPCError(protocol.ErrCodeConflict, "File removed on disk. Draft retained.")
+		}
+	} else if err := os.MkdirAll(parent, 0o755); err != nil {
 		return res, errFS("create parent directories: %v", err)
 	}
 	// Re-verify after MkdirAll to close any race with a concurrently planted symlink.
@@ -294,7 +353,12 @@ func (m *Manager) WriteFile(ctx context.Context, worktreeID, relPath, content, e
 
 	mode := os.FileMode(0o644)
 	if fi, err := os.Stat(full); err == nil {
+		if !fi.Mode().IsRegular() {
+			return res, errInvalidParams("not a regular file: %s", filepath.ToSlash(clean))
+		}
 		mode = fi.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return res, errFS("stat %s: %v", filepath.ToSlash(clean), err)
 	}
 	tmp, err := os.CreateTemp(realParent, ".prover-write-*")
 	if err != nil {
@@ -319,7 +383,29 @@ func (m *Manager) WriteFile(ctx context.Context, worktreeID, relPath, content, e
 		return res, errFS("close temp file: %v", err)
 	}
 	dest := filepath.Join(realParent, filepath.Base(full))
-	if err := os.Rename(tmpPath, dest); err != nil {
+	if expected != "" {
+		current, err := m.ReadFile(ctx, worktreeID, relPath)
+		if err != nil || current.Revision != expected {
+			return res, protocol.NewRPCError(protocol.ErrCodeConflict, "File changed on disk. Draft retained.")
+		}
+	}
+	res.Revision = fmt.Sprintf("%x", sha256.Sum256(data))
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	// Permission can change while waiting for a lock or writing a large file.
+	if canControl != nil && !canControl() {
+		return res, errPermission("read only")
+	}
+	if createOnly {
+		if err := os.Link(tmpPath, dest); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return res, protocol.NewRPCError(protocol.ErrCodeConflict, "File already exists")
+			}
+			return res, errFS("create copy: %v", err)
+		}
+		_ = os.Remove(tmpPath)
+	} else if err := os.Rename(tmpPath, dest); err != nil {
 		return res, errFS("rename into place: %v", err)
 	}
 	ok = true
@@ -536,9 +622,8 @@ func (m *Manager) SearchFiles(ctx context.Context, worktreeID, query string, lim
 	}
 
 	var paths []string
-	if out, gerr := m.runGit(ctx, root, runOpts{timeout: 10 * time.Second}, "ls-files", "-z", "--cached", "--others", "--exclude-standard"); gerr == nil && out != "" {
+	if out, gerr := m.runGit(ctx, root, runOpts{timeout: 10 * time.Second}, "ls-files", "-z", "--cached", "--others", "--exclude-standard"); gerr == nil {
 		for _, entry := range strings.Split(out, "\x00") {
-			entry = strings.TrimSpace(entry)
 			if entry == "" || hasGitDirComponent(entry) {
 				continue
 			}
@@ -549,6 +634,9 @@ func (m *Manager) SearchFiles(ctx context.Context, worktreeID, query string, lim
 		}
 	} else {
 		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+			if ctx.Err() != nil {
+				return filepath.SkipAll
+			}
 			if werr != nil || p == root {
 				return nil
 			}
@@ -574,6 +662,9 @@ func (m *Manager) SearchFiles(ctx context.Context, worktreeID, query string, lim
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	type scored struct {
 		path  string

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIST_DIR="${ROOT_DIR}/bin/dist"
+DIST_DIR="${DIST_DIR:-${ROOT_DIR}/bin/dist}"
 VERSION="${VERSION:-0.2.0}"
 COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "dev")"
 LDFLAGS="-s -w -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Version=${VERSION} -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Commit=${COMMIT}"
@@ -37,6 +37,10 @@ EOF
   esac
 done
 
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Invalid release version" >&2
+  exit 2
+fi
 mkdir -p "${DIST_DIR}"
 
 if [[ "${SKIP_WEB}" -eq 0 ]]; then
@@ -53,10 +57,14 @@ TARGETS=(
   "windows amd64"
 )
 
+artifacts=()
 for pair in "${TARGETS[@]}"; do
   read -r os arch <<< "${pair}"
   ext=""
   if [[ "${os}" == "windows" ]]; then ext=".exe"; fi
+  for tool in prover proverd prover-coord; do
+    artifacts+=("${tool}-${os}-${arch}${ext}")
+  done
   echo "  -> ${os}/${arch}"
   (
     cd "${ROOT_DIR}/apps/daemon"
@@ -70,9 +78,12 @@ echo "==> Generating SHA256SUMS.txt..."
 (
   cd "${DIST_DIR}"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum prover-* proverd-* prover-coord-* > SHA256SUMS.txt
+    sha256sum "${artifacts[@]}" > SHA256SUMS.txt
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 prover-* proverd-* prover-coord-* > SHA256SUMS.txt
+    shasum -a 256 "${artifacts[@]}" > SHA256SUMS.txt
+  else
+    echo "Missing SHA-256 utility" >&2
+    exit 1
   fi
 )
 

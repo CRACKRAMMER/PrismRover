@@ -1,3 +1,5 @@
+import { Modal } from "../ui/Modal";
+import { Action, TextField } from "@/components/ui/Controls";
 import { useMemo, useState } from "react";
 import {
   Check,
@@ -5,6 +7,7 @@ import {
   GitCommit,
   MessageSquarePlus,
   Minus,
+  History,
   Plus,
   Rows3,
   Send,
@@ -14,6 +17,45 @@ import {
 } from "lucide-react";
 import type { GitDiffLine, GitFileDiff } from "@prism-rover/protocol";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
+
+function RestoreFiles({ threadId, checkpointId, turn }: {
+  threadId: string; checkpointId: string; turn: number;
+}) {
+  const zh = useWorkbenchStore(s => s.locale === "zh");
+  const [preview, setPreview] = useState<{revision: string; changed: number; staged: number}>();
+  const [busy, setBusy] = useState(false);
+  const label = zh ? "恢复此轮文件…" : "Restore files from this turn…";
+  const inspect = async () => {
+    setBusy(true);
+    const { transport, showToast } = useWorkbenchStore.getState();
+    try {
+      setPreview(await transport.call("checkpoint.preview", { checkpointId }));
+    } catch (error) {
+      showToast(String(error), "error");
+    } finally { setBusy(false); }
+  };
+  return <>
+    <Action type="button" title={label} aria-label={label} disabled={busy} onClick={inspect} className="shrink-0 p-1">
+      <History size={16} />
+    </Action>
+    {preview && <Modal open title={zh ? `恢复到第 ${turn} 轮结束时？` : `Restore files after turn ${turn}?`}
+      onClose={() => setPreview(undefined)}>
+      <p className="text-sm leading-relaxed">{zh
+        ? `将备份当前工作区，再恢复 ${preview.changed} 个文件。此轮之后新增的文件可能被移除。保留暂存区（${preview.staged} 个文件）和原会话，从此轮新建会话。`
+        : `Back up this worktree and restore ${preview.changed} files. This may remove later files. Keep the index (${preview.staged} staged) and original chat, and start a new chat from this turn.`}</p>
+      <div className="mt-4 flex justify-end gap-3">
+        <Action type="button" onClick={() => setPreview(undefined)}>{zh ? "取消" : "Cancel"}</Action>
+        <Action type="button" className="rounded-lg bg-[var(--accent-amber)] px-3 py-2 text-white"
+          onClick={() => {
+            setPreview(undefined);
+            const state = useWorkbenchStore.getState();
+            if (state.activeThreadId === threadId && state.checkpointDiffView?.checkpointId === checkpointId && state.access !== "view")
+              void state.rollbackCheckpoint(threadId, checkpointId, preview.revision);
+          }}>{zh ? "备份并恢复" : "Back up and restore"}</Action>
+      </div>
+    </Modal>}
+  </>;
+}
 
 interface CommentTarget {
   filePath: string;
@@ -88,14 +130,14 @@ function InlineCommentBox({
             {target.filePath}:{target.line}
           </span>
         </div>
-        <button type="button" onClick={onCancel} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+        <Action type="button" onClick={onCancel} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
           <X className="h-3.5 w-3.5" />
-        </button>
+        </Action>
       </div>
       <pre className="font-mono-num mb-2 overflow-x-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-code)] px-2 py-1 text-[11px] text-[var(--text-primary)]">
         {target.snippet}
       </pre>
-      <textarea
+      <TextField
         rows={2}
         autoFocus
         value={comment}
@@ -111,14 +153,14 @@ function InlineCommentBox({
         className="prism-focus w-full resize-none rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
       />
       <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
-        <button
+        <Action
           type="button"
           onClick={onCancel}
           className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
         >
           {t("modal.cancel")}
-        </button>
-        <button
+        </Action>
+        <Action
           type="button"
           disabled={!comment.trim() || sending}
           onClick={() => {
@@ -129,8 +171,8 @@ function InlineCommentBox({
         >
           <Plus className="h-3 w-3" />
           <span>{t("inspector.queueComment")}</span>
-        </button>
-        <button
+        </Action>
+        <Action
           type="button"
           disabled={!comment.trim() || sending}
           onClick={() => void send()}
@@ -138,7 +180,7 @@ function InlineCommentBox({
         >
           <Send className="h-3 w-3" />
           <span>{t("inspector.sendToAgent")}</span>
-        </button>
+        </Action>
       </div>
     </div>
   );
@@ -170,6 +212,11 @@ export function DiffReviewer() {
   const [commentTarget, setCommentTarget] = useState<CommentTarget | null>(null);
   const [commitMsg, setCommitMsg] = useState("");
   const [drafting, setDrafting] = useState(false);
+  const retryPush = useWorkbenchStore(s=>s.retryPush);
+  const pending = useWorkbenchStore(s=>s.pendingPush[JSON.stringify([s.activeNodeId,activeWorktreeId])]);
+  const zh = useWorkbenchStore(s=>s.locale==="zh");
+  const readOnly = useWorkbenchStore(s=>s.access==="view");
+  const [review,setReview] = useState<{snapshot:typeof gitStatusMap[string];push:boolean;message:string}>();
   const [committing, setCommitting] = useState(false);
 
   const liveDiff = activeWorktreeId ? gitDiffMap[activeWorktreeId] : undefined;
@@ -198,14 +245,20 @@ export function DiffReviewer() {
 
   const handleCommit = async (pushAfter: boolean) => {
     if (!activeWorktreeId || !commitMsg.trim()) return;
+    if (!status?.indexTree || !stagedSet.size || readOnly) return;
+    setReview({snapshot:status,push:pushAfter,message:commitMsg});
+    setDiffScope("staged");
+  };
+
+  const confirmCommit=async()=>{
+    if(!review || !activeWorktreeId || committing || readOnly) return;
     setCommitting(true);
     try {
-      if (stagedSet.size === 0) {
-        await stageFiles(activeWorktreeId, { all: true });
+      if (await commitChanges(activeWorktreeId, review.message.trim(),review.snapshot,review.push)) {
+        setCommitMsg((current) => current === review.message ? "" : current);
       }
-      await commitChanges(activeWorktreeId, commitMsg.trim(), pushAfter);
-      setCommitMsg("");
     } finally {
+      setReview(undefined);
       setCommitting(false);
     }
   };
@@ -249,15 +302,17 @@ export function DiffReviewer() {
       {checkpointDiffView && (
         <div className="flex items-center justify-between gap-2 border-b border-[var(--accent-violet)]/30 bg-[var(--accent-violet)]/10 px-3 py-1.5 text-[11px]">
           <span className="truncate text-[var(--accent-violet)]">
-            {t("inspector.viewingCheckpoint")} (T{checkpointDiffView.turn}) · {checkpointDiffView.summary}
+            {zh ? `第 ${checkpointDiffView.turn} 轮更改` : `Turn ${checkpointDiffView.turn} changes`} · {checkpointDiffView.summary.replace(/^Turn \d+:\s*/, "")}
           </span>
-          <button
+          {!readOnly && activeThreadId && <RestoreFiles key={checkpointDiffView.checkpointId}
+            {...checkpointDiffView} threadId={activeThreadId} />}
+          <Action
             type="button"
             onClick={clearCheckpointDiff}
             className="shrink-0 rounded border border-[var(--accent-violet)]/40 bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-violet)] hover:bg-[var(--bg-hover)]"
           >
             {t("inspector.backToLiveDiff")}
-          </button>
+          </Action>
         </div>
       )}
 
@@ -268,21 +323,21 @@ export function DiffReviewer() {
             {queuedComments.length} queued inline comment{queuedComments.length > 1 ? "s" : ""}
           </span>
           <div className="flex items-center gap-1.5">
-            <button
+            <Action
               type="button"
               onClick={clearQueuedComments}
               className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               {t("inspector.clearBatch")}
-            </button>
-            <button
+            </Action>
+            <Action
               type="button"
               onClick={() => void flushQueuedComments()}
               className="inline-flex items-center gap-1 rounded bg-[var(--btn-primary-bg)] px-2.5 py-0.5 text-[10.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
             >
               <Send className="h-3 w-3" />
               <span>{t("inspector.sendBatch")}</span>
-            </button>
+            </Action>
           </div>
         </div>
       )}
@@ -299,7 +354,7 @@ export function DiffReviewer() {
                   ["staged", t("inspector.scope.staged")],
                 ] as const
               ).map(([scopeId, label]) => (
-                <button
+                <Action
                   key={scopeId}
                   type="button"
                   onClick={() => setDiffScope(scopeId)}
@@ -310,12 +365,12 @@ export function DiffReviewer() {
                   }`}
                 >
                   {label}
-                </button>
+                </Action>
               ))}
             </div>
           )}
           <span className="font-mono-num rounded bg-[var(--bg-elevated)] px-1.5 py-px text-[var(--text-primary)]">
-            {diff?.files.length ?? 0}
+            {diff?.files.length ?? 0}{checkpointDiffView && (zh ? " 个文件" : diff?.files.length === 1 ? " file" : " files")}
           </span>
           {diff && (diff.totalAdditions > 0 || diff.totalDeletions > 0) && (
             <span className="font-mono-num text-[11px]">
@@ -326,8 +381,9 @@ export function DiffReviewer() {
         </div>
 
         <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[10.5px]">
-          <button
+          <Action
             type="button"
+            aria-pressed={diffViewMode === "unified"}
             onClick={() => setDiffViewMode("unified")}
             className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
               diffViewMode === "unified"
@@ -337,9 +393,10 @@ export function DiffReviewer() {
           >
             <Rows3 className="h-3 w-3" />
             <span>{t("inspector.unified")}</span>
-          </button>
-          <button
+          </Action>
+          <Action
             type="button"
+            aria-pressed={diffViewMode === "split"}
             onClick={() => setDiffViewMode("split")}
             className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
               diffViewMode === "split"
@@ -349,7 +406,7 @@ export function DiffReviewer() {
           >
             <Columns2 className="h-3 w-3" />
             <span>{t("inspector.split")}</span>
-          </button>
+          </Action>
         </div>
       </div>
 
@@ -375,7 +432,7 @@ export function DiffReviewer() {
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <button
+                  <Action
                     type="button"
                     onClick={() => {
                       setSelectedDiffFile(f.path);
@@ -385,14 +442,14 @@ export function DiffReviewer() {
                   >
                     <span className={`w-3 shrink-0 font-bold uppercase ${badgeColor}`}>{f.status[0]}</span>
                     <span className="truncate">{f.path}</span>
-                  </button>
+                  </Action>
                   <div className="flex shrink-0 items-center gap-2">
                     <span className="font-mono-num text-[10.5px]">
                       <span className="text-[var(--accent-emerald)]">+{f.additions}</span>{" "}
                       <span className="text-[var(--accent-rose)]">-{f.deletions}</span>
                     </span>
                     {!checkpointDiffView && activeWorktreeId && (
-                      <button
+                      <Action
                         type="button"
                         onClick={() =>
                           void stageFiles(activeWorktreeId, { paths: [f.path], unstage: staged })
@@ -405,7 +462,7 @@ export function DiffReviewer() {
                       >
                         {staged ? <Check className="h-2.5 w-2.5" /> : <Plus className="h-2.5 w-2.5" />}
                         <span>{staged ? t("inspector.unstage") : t("inspector.stage")}</span>
-                      </button>
+                      </Action>
                     )}
                   </div>
                 </div>
@@ -433,6 +490,9 @@ export function DiffReviewer() {
                   {diffViewMode === "unified" ? (
                     <div>
                       {hunk.lines.map((line, lIdx) => {
+                        // The protocol preserves the hunk marker for patch export.
+                        // It is already displayed above and has no commentable line.
+                        if (line.type === "hunk") return null;
                         const key = `u-${hIdx}-${lIdx}`;
                         const bg =
                           line.type === "add"
@@ -449,7 +509,7 @@ export function DiffReviewer() {
                               : "text-[var(--text-muted)]";
                         return (
                           <div key={key}>
-                            <button
+                            <Action
                               type="button"
                               onClick={() => openLineComment(activeFile.path, line, key)}
                               className={`group flex w-full items-stretch text-left hover:bg-[var(--accent-sky)]/10 ${bg}`}
@@ -467,7 +527,7 @@ export function DiffReviewer() {
                                   <MessageSquarePlus className="h-3 w-3" />
                                 </span>
                               )}
-                            </button>
+                            </Action>
                             {commentTarget?.key === key && (
                               <div className="px-3 py-1">
                                 <InlineCommentBox
@@ -490,7 +550,7 @@ export function DiffReviewer() {
                         return (
                           <div key={rIdx}>
                             <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
-                              <button
+                              <Action
                                 type="button"
                                 disabled={!row.left}
                                 onClick={() => row.left && openLineComment(activeFile.path, row.left, lKey)}
@@ -506,9 +566,9 @@ export function DiffReviewer() {
                                 <span className="min-w-0 flex-1 overflow-x-hidden whitespace-pre px-1.5">
                                   {row.left?.content ?? ""}
                                 </span>
-                              </button>
+                              </Action>
 
-                              <button
+                              <Action
                                 type="button"
                                 disabled={!row.right}
                                 onClick={() => row.right && openLineComment(activeFile.path, row.right, rKey)}
@@ -524,7 +584,7 @@ export function DiffReviewer() {
                                 <span className="min-w-0 flex-1 overflow-x-hidden whitespace-pre px-1.5">
                                   {row.right?.content ?? ""}
                                 </span>
-                              </button>
+                              </Action>
                             </div>
                             {(commentTarget?.key === lKey || commentTarget?.key === rKey) && (
                               <div className="px-3 py-1">
@@ -555,9 +615,21 @@ export function DiffReviewer() {
       {/* Bottom Git Stage / AI Draft Commit / Commit & Push Bar */}
       {!checkpointDiffView && activeWorktreeId && (
         <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5">
+          {pending && <Action className="mb-2 block text-xs text-amber-500" disabled={readOnly || committing}
+            onClick={async()=>{setCommitting(true);try{await retryPush(activeWorktreeId);}finally{setCommitting(false);}}}>
+            {zh?"仅重试推送":"Retry push only"} · {pending.commitSha.slice(0,8)} → {pending.branch}
+          </Action>}
+          {review && <section className="mb-2 rounded border border-[var(--border-strong)] p-2 text-xs">
+            <strong>{review.snapshot.branch} · {review.push?"Commit & Push":"Commit"}</strong>
+            <p className="truncate">{review.message}</p>
+            <ul className="my-1 max-h-24 overflow-auto">{review.snapshot.files.filter(f=>f.staged).map(f=><li key={f.path}>{f.path}</li>)}</ul>
+            <Action className="mr-4 text-[var(--accent-sky)]" disabled={committing || readOnly || commitMsg!==review.message || review.snapshot.indexTree!==status?.indexTree}
+              onClick={()=>void confirmCommit()}>{zh?"确认已审阅的暂存内容":"Confirm staged changes"}</Action>
+            <Action disabled={committing} onClick={()=>setReview(undefined)}>{zh?"取消":"Cancel"}</Action>
+          </section>}
           <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex items-center gap-1.5">
-              <button
+              <Action
                 type="button"
                 disabled={!diff || diff.files.length === 0}
                 onClick={() => void stageFiles(activeWorktreeId, { all: true })}
@@ -565,8 +637,8 @@ export function DiffReviewer() {
               >
                 <Plus className="h-3 w-3" />
                 <span>{t("inspector.stageAll")}</span>
-              </button>
-              <button
+              </Action>
+              <Action
                 type="button"
                 disabled={stagedSet.size === 0}
                 onClick={() => void stageFiles(activeWorktreeId, { all: true, unstage: true })}
@@ -574,13 +646,13 @@ export function DiffReviewer() {
               >
                 <Minus className="h-3 w-3" />
                 <span>{t("inspector.unstageAll")}</span>
-              </button>
+              </Action>
               <span className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
                 {stagedSet.size} {t("inspector.stagedCount")}
               </span>
             </div>
 
-            <button
+            <Action
               type="button"
               disabled={drafting || !diff || diff.files.length === 0}
               onClick={() => void handleDraft()}
@@ -588,10 +660,10 @@ export function DiffReviewer() {
             >
               <Sparkles className="h-3 w-3" />
               <span>{t("inspector.draftCommit")}</span>
-            </button>
+            </Action>
           </div>
 
-          <textarea
+          <TextField
             rows={2}
             value={commitMsg}
             onChange={(e) => setCommitMsg(e.target.value)}
@@ -600,24 +672,24 @@ export function DiffReviewer() {
           />
 
           <div className="mt-1.5 flex items-center justify-end gap-1.5">
-            <button
+            <Action
               type="button"
-              disabled={!commitMsg.trim() || committing}
+              disabled={readOnly || !status?.indexTree || !stagedSet.size || !commitMsg.trim() || committing}
               onClick={() => void handleCommit(false)}
               className="prism-focus inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
             >
               <GitCommit className="h-3 w-3" />
               <span>{t("inspector.commit")}</span>
-            </button>
-            <button
+            </Action>
+            <Action
               type="button"
-              disabled={!commitMsg.trim() || committing}
+              disabled={readOnly || !status?.indexTree || !stagedSet.size || !commitMsg.trim() || committing}
               onClick={() => void handleCommit(true)}
               className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-40"
             >
               <Upload className="h-3 w-3" />
               <span>{t("inspector.commitPush")}</span>
-            </button>
+            </Action>
           </div>
         </div>
       )}

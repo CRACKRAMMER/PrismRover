@@ -1,0 +1,85 @@
+import { create } from "zustand";
+import { useMemo, useEffect, useState } from "react";
+import type { AgentCommandItem } from "@prism-rover/protocol";
+import { LocalDrafts } from "./persistent";
+import { useWorkbenchStore as store } from "./useWorkbenchStore";
+
+const prefs = new LocalDrafts<{ hidden: string[]; pinned: string[] }>(
+  "commands",
+  (x) => Array.isArray(x.pinned) && Array.isArray(x.hidden),
+);
+const changed = create(() => ({ version: 0 }));
+export const commandId = (c: AgentCommandItem) => c.category + ":" + c.name;
+export function useCommands(
+  provider: string,
+  worktreeId: string,
+  threadId?: string,
+  fetch = false,
+) {
+  const transport = store((s) => s.transport);
+  const host = store((s) => s.activeNodeId);
+  const live = store((s) => s.agentCommands);
+  const [data, set] = useState<{
+    key: string;
+    commands: AgentCommandItem[];
+    failed?: boolean;
+  }>();
+  const version = changed((s) => s.version);
+  const key = JSON.stringify([host, worktreeId, provider]);
+  const reload = () => changed.setState((x) => ({ version: x.version + 1 }));
+  useEffect(() => {
+    if (!fetch || !worktreeId || !provider) return;
+    let current = true;
+    set(undefined);
+    void transport
+      .call("agent.listCommands", { worktreeId, provider, threadId })
+      .then((r) => {
+        if (current) set({ key, commands: r.commands ?? [] });
+      })
+      .catch(() => {
+        if (current) set({ key, commands: [], failed: true });
+      });
+    return () => {
+      current = false;
+    };
+  }, [fetch, key, provider, threadId, transport, worktreeId, version]);
+  const { hidden, pinned } = useMemo(
+    () => prefs.get(key) ?? { hidden: [], pinned: [] },
+    [key, version],
+  );
+  const commands = useMemo(
+    () =>
+      (fetch ? (data?.key === key ? data.commands : []) : live)
+        .filter((c) => c.provider === provider)
+        .sort(
+          (a, b) =>
+            Number(pinned.includes(commandId(b))) -
+            Number(pinned.includes(commandId(a))),
+        ),
+    [fetch, data, key, live, provider, pinned],
+  );
+  const visible = useMemo(
+    () => commands.filter((c) => !hidden.includes(commandId(c))),
+    [commands, hidden],
+  );
+  function toggle(c: AgentCommandItem, field: "hidden" | "pinned") {
+    const id = commandId(c),
+      list = field === "hidden" ? hidden : pinned;
+    prefs.set(key, {
+      hidden,
+      pinned,
+      [field]: list.includes(id) ? list.filter((k) => k !== id) : [...list, id],
+    });
+    reload();
+  }
+  return {
+    commands,
+    visible,
+    pinned,
+    hidden,
+    toggle,
+    loading: fetch && !data,
+    failed: data?.failed,
+    reload,
+  };
+}

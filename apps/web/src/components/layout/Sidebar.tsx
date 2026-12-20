@@ -1,7 +1,20 @@
-import { useState } from "react";
+import {SessionRow} from "../modals/SessionSettings";
+import { createPortal } from "react-dom";
+import { useAnchoredMenu } from "../ui/useAnchoredMenu";
+import type { Worktree } from "@prism-rover/protocol";
+import { Action } from "@/components/ui/Controls";
+import { useEffect, useRef, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
+  FolderMinus,
   ChevronDown,
   FolderGit2,
+  FolderOpen,
+  SquarePen,
+  Ellipsis,
+  Copy,
+  Check,
   GitBranch,
   Monitor,
   Moon,
@@ -14,7 +27,11 @@ import {
   Sun,
 } from "lucide-react";
 import { PrismLogo } from "@/components/ui/PrismLogo";
-import { NodeStatusDot, ProviderBadge, ThreadStatusDot } from "@/components/ui/Badges";
+import {
+  NodeStatusDot,
+  ProviderBadge,
+  ThreadStatusDot,
+} from "@/components/ui/Badges";
 import { platform } from "@/platform";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import type { ThemePreference } from "@/theme/useTheme";
@@ -26,17 +43,20 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const activeNodeId = useWorkbenchStore((s) => s.activeNodeId);
   const selectNode = useWorkbenchStore((s) => s.selectNode);
   const repos = useWorkbenchStore((s) => s.repos);
+  const archived = useWorkbenchStore((s) => s.archivedProjects);
+  const [showArchive, expand] = useState(false);
   const worktrees = useWorkbenchStore((s) => s.worktrees);
   const threads = useWorkbenchStore((s) => s.threads);
   const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
   const selectWorktree = useWorkbenchStore((s) => s.selectWorktree);
-  const createThread = useWorkbenchStore((s) => s.createThread);
   const setModal = useWorkbenchStore((s) => s.setModal);
   const openSettings = useWorkbenchStore((s) => s.openSettings);
   const setSidebarCollapsed = useWorkbenchStore((s) => s.setSidebarCollapsed);
-  const setOnboardingDismissed = useWorkbenchStore((s) => s.setOnboardingDismissed);
+  const setOnboardingDismissed = useWorkbenchStore(
+    (s) => s.setOnboardingDismissed,
+  );
   const themePreference = useWorkbenchStore((s) => s.themePreference);
   const setThemePreference = useWorkbenchStore((s) => s.setThemePreference);
   const remoteControlEnabled = useWorkbenchStore((s) => s.remoteControlEnabled);
@@ -44,10 +64,29 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const toggleRemoteControl = useWorkbenchStore((s) => s.toggleRemoteControl);
   const localEnv = useWorkbenchStore((s) => s.localEnv);
 
+  const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
 
+  const hostMenu = useRef<HTMLDivElement>(null);
+  const hostButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!hostMenuOpen) return;
+    const dismiss = (event: Event) => {
+      if (!hostMenu.current?.contains(event.target as Node))
+        setHostMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("focusin", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("focusin", dismiss);
+    };
+  }, [hostMenuOpen]);
+
   const activeNode = nodes.find((n) => n.id === activeNodeId) ?? nodes[0];
-  const supportsLocal = localEnv ? localEnv.supportsLocal : !platform.isMobileOS;
+  const supportsLocal = localEnv
+    ? localEnv.supportsLocal
+    : !platform.isMobileOS;
 
   const cycleTheme = () => {
     const order: ThemePreference[] = ["system", "light", "dark"];
@@ -55,7 +94,12 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
     setThemePreference(order[(idx + 1) % order.length]);
   };
 
-  const ThemeIcon = themePreference === "light" ? Sun : themePreference === "dark" ? Moon : Monitor;
+  const ThemeIcon =
+    themePreference === "light"
+      ? Sun
+      : themePreference === "dark"
+        ? Moon
+        : Monitor;
   const themeLabel =
     themePreference === "light"
       ? t("settings.theme.light")
@@ -64,24 +108,63 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         : t("settings.theme.system");
 
   return (
-    <aside className="flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
-      {/* Top Brand + Compact Host Switcher + Collapse */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-1.5 px-3">
-        <div className="relative min-w-0 flex-1">
-          <button
+    <aside className="rover-side flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
+      <div className="wb-brand">
+        <PrismLogo size={26} />
+        PrismRover
+        <div className="flex shrink-0 items-center gap-0.5">
+          <Action
             type="button"
+            onClick={() => setModal("cmdKOpen", true)}
+            title="⌘K"
+            aria-label={t("modal.cmdk.title")}
+            className="prism-focus flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Search className="h-3.5 w-3.5" />
+          </Action>
+          <Action
+            type="button"
+            onClick={() => setSidebarCollapsed(true)}
+            title={t("top.toggleSidebar")}
+            aria-label={t("top.toggleSidebar")}
+            className="prism-focus hidden h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+          >
+            <PanelLeftClose className="h-3.5 w-3.5" />
+          </Action>
+        </div>
+      </div>
+
+      <div className="wb-host">
+        <div
+          className="relative min-w-0 flex-1"
+          ref={hostMenu}
+          onKeyDown={(e) => {
+            if (!hostMenuOpen || e.key !== "Escape") return;
+            e.preventDefault();
+            setHostMenuOpen(false);
+            hostButton.current?.focus();
+          }}
+        >
+          <Action
+            type="button"
+            ref={hostButton}
+            aria-expanded={hostMenuOpen}
             onClick={() => setHostMenuOpen((v) => !v)}
             className="prism-focus flex max-w-full items-center gap-2 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-[var(--bg-hover)]"
           >
-            <PrismLogo size={18} />
+            {activeNode ? (
+              <NodeStatusDot status={activeNode.status} />
+            ) : (
+              <Monitor size={16} />
+            )}
             <span className="truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
               {activeNode ? activeNode.name : t("sidebar.localHost")}
             </span>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          </button>
+          </Action>
 
           {hostMenuOpen && (
-            <div className="absolute top-full left-0 z-40 mt-1 w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 shadow-xl">
+            <div className="absolute top-full left-0 z-40 mt-1 max-h-[55dvh] w-full overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 shadow-xl">
               <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
                 {t("sidebar.nodes")}
               </div>
@@ -94,8 +177,9 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                 nodes.map((node) => {
                   const active = node.id === activeNode?.id;
                   return (
-                    <button
+                    <Action
                       key={node.id}
+                      aria-pressed={active}
                       type="button"
                       onClick={() => {
                         selectNode(node.id);
@@ -103,7 +187,9 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                         onNavigate?.();
                       }}
                       className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
-                        active ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                        active
+                          ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       }`}
                     >
                       <span className="flex min-w-0 items-center gap-1.5">
@@ -111,14 +197,16 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                         <span className="truncate">{node.name}</span>
                       </span>
                       {node.rttMs !== undefined && (
-                        <span className="font-mono-num shrink-0 text-[10.5px] text-[var(--text-muted)]">{node.rttMs}ms</span>
+                        <span className="font-mono-num shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                          {node.rttMs}ms
+                        </span>
                       )}
-                    </button>
+                    </Action>
                   );
                 })
               )}
               <div className="my-1 border-t border-[var(--border-subtle)]" />
-              <button
+              <Action
                 type="button"
                 onClick={() => {
                   setHostMenuOpen(false);
@@ -128,8 +216,8 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>{t("sidebar.addNode")}</span>
-              </button>
-              <button
+              </Action>
+              <Action
                 type="button"
                 onClick={() => {
                   setHostMenuOpen(false);
@@ -139,159 +227,186 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
               >
                 <Server className="h-3.5 w-3.5" />
                 <span>{t("top.nodes")}</span>
-              </button>
+              </Action>
             </div>
           )}
         </div>
-
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => setModal("cmdKOpen", true)}
-            title="⌘K"
-            aria-label={t("modal.cmdk.title")}
-            className="prism-focus flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <Search className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setSidebarCollapsed(true)}
-            title={t("top.toggleSidebar")}
-            aria-label={t("top.toggleSidebar")}
-            className="prism-focus hidden h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
-          >
-            <PanelLeftClose className="h-3.5 w-3.5" />
-          </button>
-        </div>
       </div>
-
-      {/* Primary Action: New Task / Open Local Repo */}
-      <div className="px-2.5 pb-2">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
+      {!viewOnly && !repos.length && (
+        <div className="side-primary">
+          <Action
+            className="wb-primary"
             onClick={() => {
-              if (repos.length === 0) {
+              if (supportsLocal) {
                 setOnboardingDismissed(false);
-              } else {
-                setModal("newWorktreeOpen", true);
-              }
+                void platform.native.pickLocalFolder().then((path) => {
+                  if (path)
+                    void useWorkbenchStore.getState().openLocalRepository(path);
+                  else document.getElementById("local-repo-path")?.focus();
+                });
+              } else setModal("addNodeOpen", true);
               onNavigate?.();
             }}
-            className="prism-focus flex flex-1 items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
           >
-            <Plus className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{repos.length === 0 ? t("sidebar.openRepo") : t("sidebar.newWorktree")}</span>
-          </button>
-          {repos.length > 0 && (
-            <button
-              type="button"
+            <Plus size={17} />
+            {supportsLocal ? t("sidebar.openRepo") : t("sidebar.addNode")}
+          </Action>
+        </div>
+      )}
+      <div className="side-projects">
+        {locale === "zh" ? "项目" : "Projects"}
+        {!viewOnly && repos.length > 0 && (
+          <>
+            <Action
+              title={t("sidebar.newWorktree")}
               onClick={() => {
-                setOnboardingDismissed(false);
+                setModal("newWorktreeOpen", true);
                 onNavigate?.();
               }}
-              title={t("sidebar.openRepo")}
-              className="prism-focus flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <FolderGit2 className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
+              <GitBranch size={16} />
+            </Action>
+            {supportsLocal && (
+              <Action
+                title={t("sidebar.openRepo")}
+                onClick={() => {
+                  setOnboardingDismissed(false);
+                  onNavigate?.();
+                }}
+              >
+                <FolderGit2 size={17} />
+              </Action>
+            )}
+          </>
+        )}
       </div>
-
       {/* Clean Codex-Style Projects, Worktrees & Threads List */}
       <div className="flex-1 overflow-y-auto px-2 pb-3">
         {repos.length === 0 ? (
           <div className="px-2.5 py-6 text-center text-[12px] text-[var(--text-muted)]">
-            {locale === "zh" ? "尚未打开本地或远程项目" : "No projects opened yet"}
+            {locale === "zh"
+              ? "尚未打开本地或远程项目"
+              : "No projects opened yet"}
           </div>
         ) : (
           <div className="space-y-4">
             {repos.map((repo) => {
               const repoWts = worktrees.filter((w) => w.repoId === repo.id);
+              const current = repoWts.find((w) => w.id === activeWorktreeId);
+              const target =
+                current ?? repoWts.find((w) => w.isMain) ?? repoWts[0];
+              const open = (compose: boolean) => {
+                if (!target) return;
+                void selectWorktree(target.id, true);
+                onNavigate?.();
+                if (compose)
+                  requestAnimationFrame(() =>
+                    document
+                      .querySelector<HTMLTextAreaElement>(".starter textarea")
+                      ?.focus(),
+                  );
+              };
               return (
                 <div key={repo.id} className="space-y-1">
-                  <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                    <span className="truncate">{repo.name}</span>
-                    <span className="font-mono-num text-[10px]">{repo.defaultBranch}</span>
+                  <div
+                    className="side-tree flex items-center rounded-lg"
+                    data-current={!!current && !activeThreadId}
+                  >
+                    <Action
+                      className="side-repo flex-1"
+                      title={repo.name}
+                      disabled={!target}
+                      onClick={() => open(false)}
+                    >
+                      <FolderOpen size={18} />
+                      <span className="truncate">{repo.name}</span>
+                    </Action>
+                    <ProjectMenu
+                      repoId={repo.id}
+                      trees={repoWts}
+                      target={target}
+                      onNavigate={onNavigate}
+                    />
+                    {!viewOnly && target && (
+                      <Action
+                        className="side-new"
+                        title={t("sidebar.newThread")}
+                        aria-label={t("sidebar.newThread")}
+                        onClick={() => open(true)}
+                      >
+                        <SquarePen size={16} />
+                      </Action>
+                    )}
                   </div>
-
-                  {repoWts.map((wt) => {
-                    const wtThreads = threads.filter((th) => th.worktreeId === wt.id);
-                    const wtActive = wt.id === activeWorktreeId;
-                    return (
-                      <div key={wt.id} className="space-y-0.5">
-                        <div
-                          className={`group flex items-center justify-between gap-1 rounded-lg px-2 py-1 text-[11.5px] transition-colors ${
-                            wtActive ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  {threads
+                    .filter((th) => repoWts.some((w) => w.id === th.worktreeId))
+                    .map((th) => {
+                      const selected = th.id === activeThreadId;
+                      return (
+                        <SessionRow key={th.id} thread={th}><Action
+                          title={th.title}
+                          type="button"
+                          onClick={() => {
+                            void selectThread(th.id);
+                            onNavigate?.();
+                          }}
+                          aria-current={selected}
+                          className={`side-thread relative flex w-full items-center justify-between gap-2 rounded-lg py-1.5 pr-2 pl-4 text-left transition-colors ${
+                            selected
+                              ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/70 hover:text-[var(--text-primary)]"
                           }`}
                         >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void selectWorktree(wt.id);
-                              onNavigate?.();
-                            }}
-                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                          >
-                            <GitBranch className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                            <span className="font-mono-num truncate font-medium">{wt.branch}</span>
-                          </button>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {(wt.additions > 0 || wt.deletions > 0) && (
-                              <span className="font-mono-num text-[10px]">
-                                <span className="text-[var(--accent-emerald)]">+{wt.additions}</span>{" "}
-                                <span className="text-[var(--accent-rose)]">-{wt.deletions}</span>
-                              </span>
-                            )}
-                            <button
-                              type="button"
-                              title={t("sidebar.newThread")}
-                              onClick={() => void createThread(wt.id)}
-                              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] opacity-70 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] hover:opacity-100"
-                            >
-                              <Plus className="h-3 w-3" />
-                            </button>
+                          {selected && (
+                            <span
+                              aria-hidden="true"
+                              className="prism-indicator absolute inset-y-1.5 left-1 w-[2.5px] rounded-full"
+                            />
+                          )}
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <ThreadStatusDot status={th.status} />
+                            <span className="truncate text-[12.5px]">
+                              {th.title}
+                            </span>
                           </div>
-                        </div>
-
-                        {wtThreads.map((th) => {
-                          const selected = th.id === activeThreadId;
-                          return (
-                            <button
-                              key={th.id}
-                              type="button"
-                              onClick={() => {
-                                void selectThread(th.id);
-                                onNavigate?.();
-                              }}
-                              className={`relative flex w-full items-center justify-between gap-2 rounded-lg py-1.5 pr-2 pl-4 text-left transition-colors ${
-                                selected
-                                  ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
-                                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/70 hover:text-[var(--text-primary)]"
-                              }`}
-                            >
-                              {selected && (
-                                <span
-                                  aria-hidden="true"
-                                  className="prism-indicator absolute inset-y-1.5 left-1 w-[2.5px] rounded-full"
-                                />
-                              )}
-                              <div className="flex min-w-0 flex-1 items-center gap-2">
-                                <ThreadStatusDot status={th.status} />
-                                <span className="truncate text-[12.5px]">{th.title}</span>
-                              </div>
-                              <ProviderBadge provider={th.provider} />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
+                          <ProviderBadge provider={th.provider} />
+                        </Action></SessionRow>
+                      );
+                    })}
                 </div>
               );
             })}
+          </div>
+        )}
+        {archived.length > 0 && (
+          <div className="project-archive">
+            <Action
+              className="model-row"
+              aria-expanded={showArchive}
+              onClick={() => expand(!showArchive)}
+            >
+              <Archive size={16} />
+              {locale === "zh" ? "已归档" : "Archived"} · {archived.length}
+              <ChevronDown size={14} />
+            </Action>
+            {showArchive &&
+              archived.map((repo) => (
+                <Action
+                  key={repo.id}
+                  className="model-row"
+                  disabled={viewOnly}
+                  title={
+                    locale === "zh" ? "恢复到项目列表" : "Restore to projects"
+                  }
+                  onClick={() => {
+                    void useWorkbenchStore.getState().changeProject(repo.id);
+                    onNavigate?.();
+                  }}
+                >
+                  <span className="truncate">{repo.name}</span>
+                  <ArchiveRestore size={16} />
+                </Action>
+              ))}
           </div>
         )}
       </div>
@@ -299,7 +414,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
       {/* Bottom-Left Anchored Dock: Settings + Theme Switcher + Remote Control Status */}
       <div className="shrink-0 border-t border-[var(--border-subtle)] px-2.5 py-2">
         <div className="flex items-center justify-between gap-1">
-          <button
+          <Action
             type="button"
             onClick={() => {
               openSettings("general");
@@ -309,10 +424,10 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           >
             <Settings className="h-4 w-4 shrink-0" />
             <span className="truncate">{t("sidebar.settings")}</span>
-          </button>
+          </Action>
 
           {/* Quick Theme Switch (System / Light / Dark) */}
-          <button
+          <Action
             type="button"
             onClick={cycleTheme}
             title={`${t("settings.theme.title")}: ${themeLabel}`}
@@ -320,15 +435,19 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
             className="prism-focus flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <ThemeIcon className="h-4 w-4" />
-          </button>
+          </Action>
 
           {/* Desktop Remote Control Quick Toggle */}
           {supportsLocal && (
-            <button
+            <Action
               type="button"
-              disabled={remoteControlBusy}
+              disabled={viewOnly || remoteControlBusy}
               onClick={() => void toggleRemoteControl(!remoteControlEnabled)}
-              title={remoteControlEnabled ? t("settings.remote.onDesc") : t("settings.remote.offDesc")}
+              title={
+                remoteControlEnabled
+                  ? t("settings.remote.onDesc")
+                  : t("settings.remote.offDesc")
+              }
               className={`prism-focus inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                 remoteControlEnabled
                   ? "border-[var(--accent-emerald)]/35 bg-[var(--accent-emerald)]/10 text-[var(--accent-emerald)]"
@@ -336,11 +455,168 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
               }`}
             >
               <Radio className="h-3 w-3" />
-              <span>{remoteControlEnabled ? t("sidebar.remoteOn") : t("sidebar.remoteOff")}</span>
-            </button>
+              <span>
+                {remoteControlEnabled
+                  ? t("sidebar.remoteOn")
+                  : t("sidebar.remoteOff")}
+              </span>
+            </Action>
           )}
         </div>
       </div>
     </aside>
+  );
+}
+
+function ProjectMenu({
+  repoId,
+  trees,
+  target,
+  onNavigate,
+}: {
+  repoId: string;
+  trees: Worktree[];
+  target?: Worktree;
+  onNavigate?: () => void;
+}) {
+  const [menu, setMenu] = useState<{
+    anchor: HTMLElement;
+    page: string;
+  } | null>(null);
+  const popup = useAnchoredMenu(menu, () => setMenu(null));
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const t = useT();
+  const viewOnly = useWorkbenchStore((s) => s.access === "view");
+  const store = useWorkbenchStore.getState;
+  const select = (tree: Worktree) => {
+    setMenu(null);
+    void store().selectWorktree(tree.id, true);
+    onNavigate?.();
+  };
+  const copy = async () => {
+    if (!target) return;
+    setMenu(null);
+    try {
+      await platform.clipboard.writeText(target.path);
+      store().showToast(
+        zh ? "已复制工作区路径" : "Workspace path copied",
+        "success",
+      );
+    } catch {
+      store().showToast(
+        zh ? "无法访问剪贴板" : "Clipboard unavailable",
+        "error",
+      );
+    }
+  };
+  return (
+    <>
+      <Action
+        type="button"
+        className="side-more"
+        title={zh ? "项目选项" : "Project options"}
+        aria-expanded={!!menu}
+        onClick={(e) =>
+          setMenu(menu ? null : { anchor: e.currentTarget, page: "project" })
+        }
+      >
+        <Ellipsis size={17} />
+      </Action>
+      {menu &&
+        createPortal(
+          <div
+            ref={popup}
+            className="runtime-menu project-menu"
+            role="group"
+            aria-label={zh ? "项目选项" : "Project options"}
+          >
+            {menu.page === "remove" ? (
+              <>
+                <p className="p-2 text-sm">
+                  {zh
+                    ? "仅从本机列表移除。代码、分支和会话均会保留，可在「设置 → 通用」恢复。"
+                    : "Keep code, branches and sessions. Restore this project in Settings → General."}
+                </p>
+                <Action className="model-row" onClick={() => setMenu(null)}>
+                  {zh ? "取消" : "Cancel"}
+                </Action>
+                <Action
+                  className="model-row project-remove"
+                  onClick={() => {
+                    setMenu(null);
+                    void store().changeProject(repoId, "removed");
+                  }}
+                >
+                  {zh ? "确认移除" : "Remove from list"}
+                </Action>
+              </>
+            ) : (
+              <>
+                {target && (
+                  <Action
+                    className="model-row"
+                    title={target.path}
+                    onClick={() => void copy()}
+                  >
+                    <Copy size={15} />
+                    {zh ? "复制工作区路径" : "Copy workspace path"}
+                  </Action>
+                )}
+                {!viewOnly && target && (
+                  <Action
+                    className="model-row"
+                    onClick={() => {
+                      select(target);
+                      store().setModal("newWorktreeOpen", true);
+                    }}
+                  >
+                    <GitBranch size={15} />
+                    {t("sidebar.newWorktree")}
+                  </Action>
+                )}
+                {trees.length > 1 && (
+                  <>
+                    <header>{zh ? "切换工作树" : "Switch worktree"}</header>
+                    {trees.map((w) => (
+                      <Action
+                        key={w.id}
+                        className="model-row"
+                        title={w.path}
+                        aria-pressed={w.id === target?.id}
+                        onClick={() => select(w)}
+                      >
+                        <span className="truncate">{w.branch}</span>
+                        {w.id === target?.id && <Check size={15} />}
+                      </Action>
+                    ))}
+                  </>
+                )}
+                {!viewOnly && (
+                  <div className="mt-1 border-t border-[var(--border-subtle)] pt-1">
+                    <Action
+                      className="model-row"
+                      onClick={() => {
+                        setMenu(null);
+                        void store().changeProject(repoId, "archived");
+                      }}
+                    >
+                      <Archive size={15} />
+                      {zh ? "归档项目" : "Archive project"}
+                    </Action>
+                    <Action
+                      className="model-row project-remove"
+                      onClick={() => setMenu({ ...menu, page: "remove" })}
+                    >
+                      <FolderMinus size={15} />
+                      {zh ? "从本机列表移除…" : "Remove from this device…"}
+                    </Action>
+                  </div>
+                )}
+              </>
+            )}
+          </div>,
+          menu.anchor.closest("dialog,.rover-root") ?? document.body,
+        )}
+    </>
   );
 }

@@ -1,6 +1,7 @@
+import { Action } from "@/components/ui/Controls";
 import { useCallback, useRef, useState } from "react";
 import { ClipboardPaste, Plus, Terminal, X } from "lucide-react";
-import { TerminalView, type TerminalHandle } from "@/components/pty/TerminalView";
+import { TerminalView, type TerminalHandle } from "@/components/pty/LazyTerminal";
 import { platform } from "@/platform";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
@@ -49,7 +50,7 @@ function VirtualKeyBar({
       aria-label="Android virtual terminal keys"
     >
       {keys.map((k) => (
-        <button
+        <Action
           key={k.label}
           type="button"
           onPointerDown={(e) => {
@@ -65,9 +66,9 @@ function VirtualKeyBar({
           }`}
         >
           {k.label}
-        </button>
+        </Action>
       ))}
-      <button
+      <Action
         type="button"
         onPointerDown={(e) => {
           e.preventDefault();
@@ -77,13 +78,14 @@ function VirtualKeyBar({
       >
         <ClipboardPaste className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
         <span>{t("pty.paste")}</span>
-      </button>
+      </Action>
     </div>
   );
 }
 
 export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolean }) {
   const t = useT();
+  const viewOnly = useWorkbenchStore(s=>s.access==="view");
   const ptySessions = useWorkbenchStore((s) => s.ptySessions);
   const activePtyId = useWorkbenchStore((s) => s.activePtyId);
   const setActivePtyId = useWorkbenchStore((s) => s.setActivePtyId);
@@ -105,8 +107,9 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
 
   const handlePaste = async () => {
     try {
+      const target = handleRef.current;
       const txt = await platform.clipboard.readText();
-      if (txt) handleRef.current?.sendInput(txt);
+      if (txt && target === handleRef.current) target?.sendInput(txt);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Clipboard unavailable", "error");
     }
@@ -128,7 +131,7 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
                     : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                <button
+                <Action
                   type="button"
                   onClick={() => setActivePtyId(s.id)}
                   className="flex items-center gap-1.5"
@@ -140,27 +143,27 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
                   />
                   <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
                   <span className="font-mono-num max-w-[140px] truncate">{s.title}</span>
-                </button>
-                <button
+                </Action>
+                <Action
                   type="button"
-                  title={t("pty.closeTab")}
+                  hidden={viewOnly} title={t("pty.closeTab")}
                   onClick={() => void killPty(s.id)}
                   className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3 w-3" />
-                </button>
+                </Action>
               </div>
             );
           })}
 
-          <button
+          <Action
             type="button"
-            onClick={() => void createPty()}
+            hidden={viewOnly} disabled={viewOnly} onClick={() => void createPty().catch(e=>showToast(String(e),"error"))}
             className="prism-focus inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Plus className="h-3 w-3" />
             <span>{t("pty.newTab")}</span>
-          </button>
+          </Action>
         </div>
 
         <span className="font-mono-num hidden shrink-0 items-center gap-1.5 rounded border border-[var(--accent-emerald)]/30 bg-[var(--accent-emerald)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-emerald)] sm:inline-flex">
@@ -176,19 +179,19 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
             <p>{t("pty.empty")}</p>
-            <button
+            <Action
               type="button"
-              onClick={() => void createPty()}
+              hidden={viewOnly} disabled={viewOnly} onClick={() => void createPty().catch(e=>showToast(String(e),"error"))}
               className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11.5px] font-semibold text-[var(--btn-primary-fg)]"
             >
               <Plus className="h-3.5 w-3.5" />
               {t("pty.newTab")}
-            </button>
+            </Action>
           </div>
         )}
       </div>
 
-      {showVirtualKeys && activeSession && <VirtualKeyBar onKey={handleKey} onPaste={() => void handlePaste()} />}
+      {!viewOnly && showVirtualKeys && activeSession && <VirtualKeyBar key={activeSession.id} onKey={handleKey} onPaste={() => void handlePaste()} />}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-use crate::local_env::{pick_local_folder, LocalDaemonController, LocalDaemonStatus, LocalEnvReport};
+use crate::local_env::{LocalDaemonController, LocalDaemonStatus, LocalEnvReport};
 use crate::ssh_client::{parse_local_ssh_config, probe_ssh_host, ParsedSshHost, SshProbeResult};
 use crate::storage::{DeviceIdentitySummary, NativeVault};
 use crate::transport::{
@@ -18,36 +18,85 @@ pub struct AppState {
 }
 
 #[tauri::command]
-pub fn prover_probe_local_env(state: State<'_, AppState>) -> LocalEnvReport {
-    state.local_daemon.probe_env()
+pub async fn prover_probe_local_env(state: State<'_, AppState>) -> Result<LocalEnvReport, String> {
+    let local = state.local_daemon.clone();
+    tauri::async_runtime::spawn_blocking(move || local.probe_env())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn prover_local_engine_status(state: State<'_, AppState>) -> LocalDaemonStatus {
-    state.local_daemon.status()
+pub async fn prover_local_engine_status(
+    state: State<'_, AppState>,
+) -> Result<LocalDaemonStatus, String> {
+    let local = state.local_daemon.clone();
+    tauri::async_runtime::spawn_blocking(move || local.status())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn prover_local_engine_start(
+pub async fn prover_stage_engine_upgrade(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let local = state.local_daemon.clone();
+        tauri::async_runtime::spawn_blocking(move || local.stage_upgrade(&node_id))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, node_id);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn prover_local_engine_start(
     state: State<'_, AppState>,
     remote_enabled: bool,
     coord_url: Option<String>,
 ) -> Result<LocalDaemonStatus, String> {
-    state.local_daemon.start_engine(remote_enabled, coord_url)
+    let local = state.local_daemon.clone();
+    tauri::async_runtime::spawn_blocking(move || local.start_engine(remote_enabled, coord_url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn prover_local_engine_stop(state: State<'_, AppState>) -> Result<(), String> {
-    state.local_daemon.stop_engine()
+pub async fn prover_pick_local_folder(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(folder) = app.dialog().file().blocking_pick_folder() else {
+                return Ok(None);
+            };
+            let path = folder.into_path().map_err(|e| e.to_string())?;
+            let name = path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "Folder path is not UTF-8")?;
+            Ok(Some(name))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok(None)
+    }
 }
 
 #[tauri::command]
-pub fn prover_pick_local_folder() -> Result<Option<String>, String> {
-    pick_local_folder()
-}
-
-#[tauri::command]
-pub fn prover_secure_get(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
+pub fn prover_secure_get(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<Option<String>, String> {
     state.vault.secret_get(&key)
 }
 
@@ -66,9 +115,7 @@ pub fn prover_secure_delete(state: State<'_, AppState>, key: String) -> Result<(
 }
 
 #[tauri::command]
-pub fn prover_device_identity(
-    state: State<'_, AppState>,
-) -> Result<DeviceIdentitySummary, String> {
+pub fn prover_device_identity(state: State<'_, AppState>) -> Result<DeviceIdentitySummary, String> {
     state.vault.identity_summary()
 }
 
@@ -101,7 +148,10 @@ pub async fn prover_connect_node(
     state: State<'_, AppState>,
     params: ConnectNodeParams,
 ) -> Result<ConnectionSummary, String> {
-    state.transport.connect_node(app, params).await
+    state
+        .transport
+        .connect_node(app, params, &state.vault)
+        .await
 }
 
 #[tauri::command]
@@ -182,14 +232,21 @@ pub async fn prover_ssh_probe_host(hostname: String, port: u16) -> Result<SshPro
 }
 
 #[tauri::command]
-pub fn prover_update_tray_pending(app: AppHandle, count: u32) -> Result<(), String> {
+pub fn prover_update_tray_pending(
+    app: AppHandle,
+    count: u32,
+    running: u32,
+    online: bool,
+    zh: bool,
+) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        crate::tray::desktop::update_pending_count(&app, count)?;
+        crate::tray::desktop::update_status(&app, zh, online, running, count)
+            .map_err(|e| e.to_string())?;
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (&app, count);
+        let _ = (&app, count, running, online, zh);
     }
     Ok(())
 }

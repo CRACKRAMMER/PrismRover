@@ -1,16 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+
+import { restoreMessage } from "./PromptExtras";
+import { platform } from "@/platform";
+import type {ContextAttachment} from "@prism-rover/protocol";
+import { Action } from "@/components/ui/Controls";
+import { createElement, type ReactNode, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeftRight,
-  Brain,
+  ListChecks,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   FileCode2,
-  GitCommitHorizontal,
-  ListChecks,
-  RotateCcw,
+  FileDiff,
   ShieldAlert,
   Sparkles,
   Terminal,
@@ -19,6 +22,7 @@ import {
 } from "lucide-react";
 import type {
   Checkpoint,
+  GitDiffResult,
   PermissionRequest,
   QuestionRequest,
   Thread,
@@ -27,92 +31,32 @@ import type {
 import { ProviderBadge, ToolSourceBadge } from "@/components/ui/Badges";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
-const PROVER_QUESTION_FENCE = /```prover-question[\s\S]*?```/g;
+import { PlanCard, stripQuestionBlock } from "../inspector/PlanPanel";
 
-function stripQuestionBlock(text: string): string {
-  return text.replace(PROVER_QUESTION_FENCE, "").trim();
-}
+type Expansion = { open: boolean; toggle: () => void };
 
-function ReasoningBlock({ ev }: { ev: ThreadEvent<"reasoning"> }) {
-  const t = useT();
-  const [open, setOpen] = useState(false);
-  const secs = (ev.payload.durationMs / 1000).toFixed(1);
-  return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
-          <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--accent-violet)]" />
-          <span className="truncate font-medium">
-            {t("timeline.reasoning")} · {ev.payload.summary}
-          </span>
-        </div>
-        <span className="font-mono-num shrink-0 text-[11px] text-[var(--text-muted)]">{secs}s</span>
-      </button>
-      {open && (
-        <div className="border-t border-[var(--border-subtle)] px-3.5 py-2.5 text-[12px] whitespace-pre-wrap text-[var(--text-secondary)]">
-          {ev.payload.content}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function PlanCard({ ev }: { ev: ThreadEvent<"plan"> }) {
-  return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
-      <div className="mb-2 flex items-center gap-2 text-[12px] font-semibold text-[var(--text-primary)]">
-        <ListChecks className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
-        <span>{ev.payload.title}</span>
-      </div>
-      <ul className="space-y-1.5">
-        {ev.payload.steps.map((step) => (
-          <li key={step.id} className="flex items-center gap-2 text-[12.5px]">
-            {step.status === "done" ? (
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-emerald)]" />
-            ) : step.status === "in_progress" ? (
-              <span className="dot-working h-2.5 w-2.5 shrink-0 rounded-full" />
-            ) : (
-              <span className="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--border-strong)]" />
-            )}
-            <span
-              className={
-                step.status === "done"
-                  ? "text-[var(--text-muted)] line-through"
-                  : step.status === "in_progress"
-                    ? "font-medium text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)]"
-              }
-            >
-              {step.title}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
+import { LiveStatus, MessageActions, ProgressNote, Reply, streamingText } from "./ChatParts";
 
 function ToolCallRow({
   callEv,
   resultEv,
+  open,
+  toggle,
 }: {
   callEv: ThreadEvent<"tool_call">;
   resultEv?: ThreadEvent<"tool_result">;
-}) {
+} & Expansion) {
   const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
-  const [open, setOpen] = useState(false);
 
+  const zh=useWorkbenchStore(s=>s.locale==="zh");
+  const names: Record<string,string>={read:"读取文件",list:"列出目录",search:"搜索",exec:"执行命令",patch:"编辑文件",webSearch:"搜索网页"};
   return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+    <div className="chat-call">
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[12px]">
-        <button
+        <Action
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          onClick={toggle}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           {open ? (
@@ -120,14 +64,14 @@ function ToolCallRow({
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           )}
-          <ToolSourceBadge source={callEv.payload.source} />
-          <span className="font-mono-num shrink-0 font-medium text-[var(--text-primary)]">{callEv.payload.toolName}</span>
+          {callEv.payload.source==="native"?<Terminal size={14} className="shrink-0 text-[var(--text-muted)]"/>:<ToolSourceBadge source={callEv.payload.source} />}
+          <span className="font-mono-num shrink-0 font-medium text-[var(--text-primary)]">{zh ? names[callEv.payload.toolName]??callEv.payload.toolName : callEv.payload.toolName}</span>
           <span className="truncate text-[var(--text-secondary)]">{callEv.payload.summary}</span>
-        </button>
+        </Action>
 
         <div className="flex shrink-0 items-center gap-2">
           {callEv.payload.filePath && (
-            <button
+            <Action
               type="button"
               onClick={() => openFileInEditor(callEv.payload.filePath!, callEv.payload.line)}
               className="font-mono-num inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent-sky)] hover:border-[var(--border-strong)]"
@@ -137,7 +81,7 @@ function ToolCallRow({
                 {callEv.payload.filePath.split("/").pop()}
                 {callEv.payload.line ? `:${callEv.payload.line}` : ""}
               </span>
-            </button>
+            </Action>
           )}
           {resultEv && (
             <span className="font-mono-num inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
@@ -146,7 +90,7 @@ function ToolCallRow({
               ) : (
                 <XCircle className="h-3.5 w-3.5 text-[var(--accent-rose)]" />
               )}
-              {resultEv.payload.durationMs !== undefined && <span>{resultEv.payload.durationMs}ms</span>}
+              {!!resultEv.payload.durationMs && <span>{resultEv.payload.durationMs}ms</span>}
             </span>
           )}
         </div>
@@ -154,13 +98,14 @@ function ToolCallRow({
 
       {open && (
         <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2.5 text-[11.5px]">
+          {!callEv.payload.command&&!resultEv?.payload.output&&<p>{callEv.payload.summary||callEv.payload.toolName} · {resultEv?(resultEv.payload.ok?(zh?"已完成":"Completed"):(zh?"失败":"Failed")):(zh?"等待结果":"Waiting for result")}</p>}
           {callEv.payload.command && (
             <div className="font-mono-num flex items-center gap-1.5 rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 text-[var(--text-primary)]">
               <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
               <span>$ {callEv.payload.command}</span>
             </div>
           )}
-          {resultEv && (
+          {resultEv?.payload.output && (
             <pre className="font-mono-num max-h-52 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
               {resultEv.payload.output}
             </pre>
@@ -245,82 +190,127 @@ function QuestionAuditPill({ question }: { question: QuestionRequest }) {
   );
 }
 
-function CheckpointDivider({ checkpoint, threadId }: { checkpoint: Checkpoint; threadId: string }) {
-  const t = useT();
+function TurnChanges({ checkpoint }: { checkpoint: Checkpoint }) {
   const viewCheckpointDiff = useWorkbenchStore((s) => s.viewCheckpointDiff);
-  const rollbackCheckpoint = useWorkbenchStore((s) => s.rollbackCheckpoint);
-  const [confirming, setConfirming] = useState(false);
+  const transport=useWorkbenchStore(s=>s.transport);
+  const zh=useWorkbenchStore(s=>s.locale==="zh");
 
+  const [expanded,expand]=useState(false);
+  const [diff,setDiff]=useState<GitDiffResult>();
+  const [busy,loading]=useState(false);
+  const count=checkpoint.filesChanged;
+  const toggle=async()=>{
+    expand(!expanded);
+    if(expanded||diff||busy)return;
+    loading(true);
+    try{setDiff(await transport.call("checkpoint.diff",{checkpointId:checkpoint.id}));}
+    catch(err){expand(false);useWorkbenchStore.getState().showToast(String(err),"error")}
+    finally{loading(false)}
+  };
   return (
-    <div className="my-1">
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)]/40 px-3 py-1.5 text-[11px]">
-        <GitCommitHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--accent-sky)]" />
-        <span className="font-mono-num font-medium text-[var(--text-primary)]">
-          {t("timeline.checkpoint")} #{checkpoint.turn}
-        </span>
-        <span className="truncate text-[var(--text-secondary)]">{checkpoint.summary}</span>
-        <span className="font-mono-num text-[10.5px]">
-          <span className="text-[var(--accent-emerald)]">+{checkpoint.additions}</span>{" "}
-          <span className="text-[var(--accent-rose)]">-{checkpoint.deletions}</span>
-        </span>
-        <div className="ml-auto flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => void viewCheckpointDiff(checkpoint)}
-            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            {t("timeline.viewTurnDiff")}
-          </button>
-          {confirming ? (
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirming(false);
-                  void rollbackCheckpoint(threadId, checkpoint.id);
-                }}
-                className="rounded-lg bg-[var(--accent-amber)] px-2 py-0.5 text-[11px] font-medium text-white"
-              >
-                {t("timeline.rollbackConfirmAction")}
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirming(false)}
-                className="rounded-lg px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              >
-                {t("modal.cancel")}
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirming(true)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent-amber)]/50 hover:text-[var(--accent-amber)]"
-            >
-              <RotateCcw className="h-3 w-3" />
-              <span>{t("timeline.rollback")}</span>
-            </button>
-          )}
-        </div>
+    <div className="turn-review">
+      <div className="turn-summary">
+        <Action type="button" aria-expanded={expanded} onClick={()=>void toggle()}>
+          <span>{zh?count+" 个文件已更改":count+(count===1?" file changed":" files changed")}</span>
+          <ChangeCount {...checkpoint}/>
+          {expanded?<ChevronDown size={14}/>:<ChevronRight size={14}/>}
+        </Action>
+        <Action className="turn-open" type="button" onClick={()=>void viewCheckpointDiff(checkpoint)}>
+          <FileDiff size={15}/>{zh?"审查":"Review"}
+        </Action>
       </div>
-      {confirming && (
-        <p className="mt-1 px-2 text-[11px] text-[var(--accent-amber)]">{t("timeline.rollbackConfirmBody")}</p>
-      )}
+      {expanded&&<div className="turn-details">
+        {busy&&<div role="status">{zh?"正在读取更改…":"Loading changes…"}</div>}
+        {diff?.files?.map(file=><Action type="button" key={file.path} title={file.path} className="turn-file" onClick={()=>void viewCheckpointDiff(checkpoint,file.path)}>
+          <FileCode2 size={15}/><span>{file.path}</span><ChangeCount {...file}/>
+        </Action>)}
+      </div>}
     </div>
   );
+}
+
+function ChangeCount({additions,deletions}:{additions:number;deletions:number}) {
+ return <span className="turn-count font-mono-num"><span className="text-[var(--accent-emerald)]">+{additions}</span><span className="text-[var(--accent-rose)]">−{deletions}</span></span>
+}
+
+// Read old events without rewriting the database. A cooked PTY can print the
+// bracketed-paste delimiters literally, including the injected handoff.
+function displayReply(raw:string){
+  let text=raw.trim();
+  if(/^(?:\^\[|\x1b)\[200~/.test(text)){
+    const end=/(?:\^\[|\x1b)\[201~/.exec(text);
+    if(!end)return "";
+    text=text.slice(end.index+end[0].length).trim();
+  }
+  if(/^\[Handoff Context\]\s*Handoff from /.test(text)||/^\[Mode: Plan only [^\n]+\]\s*Enter interactive Grill-Me/.test(text))return "";
+  if(/(?:\^\[|\x1b)\[200~/.test(text)&&/Handoff instructions:|\[Turn \d+ · Assistant\]|Interview me about this topic/.test(text))return null;
+  return stripQuestionBlock(text);
 }
 
 const EMPTY_EVENTS: ThreadEvent[] = [];
 const EMPTY_DELTAS: Record<string, string> = {};
 
+// Subscribe here so each incoming chunk only renders the live tail of the thread.
+function StreamingMessages({ threadId, worktreeId, follow }: { threadId: string; worktreeId: string; follow: () => void }) {
+  const t = useT();
+  const deltas = useWorkbenchStore((s) => s.streamingDeltas[threadId] ?? EMPTY_DELTAS);
+  useLayoutEffect(follow, [deltas, follow]);
+
+  return Object.entries(deltas).map(([id, text]) => {
+    if (id.startsWith("call-") || !text) return null;
+    const visible = streamingText(text);
+    if(!visible.trim())return null;
+    return (
+      <div key={id} className="streaming-reply space-y-1.5 px-1" aria-busy="true">
+        <div className="flex items-center gap-1.5 text-[11px] text-[var(--accent-sky)]">
+          <Clock className="h-3 w-3 animate-pulse" />
+          <span>{t("timeline.streaming")}</span>
+        </div>
+        <Reply text={visible} worktreeId={worktreeId}/>
+      </div>
+    );
+  });
+}
+
+import {WorkspaceTools} from "./WorkspaceStart";
+import {PrismBeam} from "@/components/ui/PrismLogo";
+
 export function EventTimeline({ thread }: { thread: Thread }) {
   const t = useT();
+  const permissions = useWorkbenchStore(s=>s.permissions);
+  const questions = useWorkbenchStore(s=>s.questions);
   const events = useWorkbenchStore((s) => s.threadEvents[thread.id] ?? EMPTY_EVENTS);
-  const deltas = useWorkbenchStore((s) => s.streamingDeltas[thread.id] ?? EMPTY_DELTAS);
   const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
   const toggleInspectorTab = useWorkbenchStore((s) => s.toggleInspectorTab);
   const setModal = useWorkbenchStore((s) => s.setModal);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const [expanded, setExpanded] = useState(() => new Set<string>());
+  function expansion(id: string): Expansion {
+    return {
+      open: expanded.has(id),
+      toggle: () => setExpanded(previous => {
+        const next = new Set(previous);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      }),
+    };
+  }
+
+  // One audit entry per decision, including after a history reload.
+  const decisions = useMemo(() => {
+    const approvals = new Map(permissions.map((p) => [p.id, p]));
+    const answers = new Map(questions.map((q) => [q.id, q]));
+    const requested = new Set<string>();
+    for (const e of events) {
+      if (e.kind === "permission_requested") requested.add("p:" + e.payload.permission.id);
+      if (e.kind === "question_requested") requested.add("q:" + e.payload.question.id);
+      if (e.kind === "permission_resolved") approvals.set(e.payload.permission.id, e.payload.permission);
+      if (e.kind === "question_resolved") answers.set(e.payload.question.id, e.payload.question);
+    }
+    return { approvals, answers, requested };
+  }, [events, permissions, questions]);
 
   const toolResults = useMemo(() => {
     const map = new Map<string, ThreadEvent<"tool_result">>();
@@ -330,73 +320,136 @@ export function EventTimeline({ thread }: { thread: Thread }) {
     return map;
   }, [events]);
 
-  const liveMessages = useMemo(
-    () => Object.entries(deltas).filter(([k, v]) => !k.startsWith("call-") && v.length > 0),
-    [deltas],
-  );
+  const activity=useMemo(()=>{
+    const groups=new Map<number,ThreadEvent<"tool_call"|"reasoning">[]>();
+    for(const e of events){
+      if(e.kind!=="tool_call"&&e.kind!=="reasoning")continue;
+      const group=groups.get(e.turn)??[];
+      group.push(e);groups.set(e.turn,group);
+    }
+    return groups;
+  },[events]);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [events.length, liveMessages.length]);
+  // A stream can grow without changing the number of messages. Follow new
+  // content only if the reader was at the end before the update.
+  const follow = useCallback(() => {
+    const view = viewport.current;
+    if (view && following.current) view.scrollTop = view.scrollHeight;
+  }, []);
+  useLayoutEffect(follow, [events, follow]);
+  const lastPrompt=events.findLast(e=>e.kind==="user_message");
+  useLayoutEffect(()=>{
+    const view=viewport.current;
+    if(!view)return;
+    const observer=new ResizeObserver(follow);
+    observer.observe(view);
+    // Expanding files, late images and Markdown layout change the content
+    // height without resizing the viewport or adding a new chat event.
+    if (view.firstElementChild) observer.observe(view.firstElementChild, { box: "border-box" });
+    return ()=>observer.disconnect();
+  },[!!lastPrompt,follow]);
+  const zh=useWorkbenchStore(s=>s.locale==="zh");
+  const label=useWorkbenchStore(s=>s.agents.find(a=>a.id===thread.provider)?.label);
+  if (!thread.turnCount && thread.status==="idle" && events.every(e=>e.kind==="handoff" || (e.kind==="system" && e.payload.message.startsWith("Thread created")))){
+    return <div className="wb-scroll"><section className="wb-start empty-chat">
+      <PrismBeam/>
+      <h1>{label??thread.provider}</h1>
+      <p>{zh?"输入任务开始会话，或先浏览工作区。":"Start a conversation or explore your workspace."}</p>
+      <WorkspaceTools/>
+    </section></div>
+  }
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-      <div className="mx-auto flex max-w-3xl flex-col gap-3.5">
+    <div
+      ref={viewport}
+      onScroll={({ currentTarget: view }) => {
+        following.current = view.scrollHeight - view.clientHeight - view.scrollTop <= 2;
+      }}
+      className="thread-events bg-[var(--bg-canvas)] flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+    >
+      <div className="mx-auto flex max-w-[760px] flex-col gap-3.5">
         {events.map((ev) => {
           switch (ev.kind) {
             case "user_message":
               return (
-                <div key={ev.id} className="flex justify-end">
+                <div key={ev.id} className="sent-prompt flex flex-col items-end">
                   <div className="max-w-[85%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[13.5px] text-[var(--text-primary)]">
-                    {ev.payload.attachments && ev.payload.attachments.length > 0 && (
+                    {ev.payload.attachments && ev.payload.attachments.some(a=>!a.refId) && (
                       <div className="mb-1.5 flex flex-wrap gap-1.5">
-                        {ev.payload.attachments.map((att, idx) => (
-                          <button
+                        {ev.payload.attachments.filter(a=>!a.refId).map((att, idx) => (
+                          <Action
                             key={idx}
                             type="button"
                             onClick={() => {
                               if (att.type === "file" && att.path) openFileInEditor(att.path, att.lineStart);
                               else if (att.type === "terminal") toggleInspectorTab("pty");
+                              else if (att.type === "diff_comment") toggleInspectorTab("diff");
                             }}
                             className="font-mono-num inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--accent-sky)]"
                           >
                             <span>@{att.type === "file" ? att.path ?? att.label : att.label}</span>
-                          </button>
+                          </Action>
                         ))}
                       </div>
                     )}
-                    <p className="whitespace-pre-wrap leading-relaxed">{ev.payload.text}</p>
+                    <MessageText text={ev.payload.text} attachments={ev.payload.attachments}/>
                   </div>
+                  <MessageActions text={ev.payload.text} prompt={ev} threadId={thread.id}/>
                 </div>
               );
 
             case "reasoning":
-              return <ReasoningBlock key={ev.id} ev={ev} />;
+            case "tool_call": {
+              const items=activity.get(ev.turn)!;
+              if(items[0]!==ev)return null;
+              const live=(lastPrompt?.turn??thread.turnCount)===ev.turn && (thread.status==="working" || thread.status==="blocked");
+              const tools=items.filter(e=>e.kind==="tool_call");
+              const failed=tools.some(e=>toolResults.get(e.payload.callId)?.payload.ok===false);
+              const group=expansion("turn:"+ev.turn);
+              const compact=items.length>1&&!live;
+              return <section className="chat-process" key={ev.id}>
+                {compact&&<Action className="process-summary" type="button" aria-expanded={group.open} onClick={group.toggle}>
+                  <ListChecks size={16}/>{zh?"执行过程":"Activity"}
+                  {tools.length>0&&<span>{zh?tools.length+" 次工具调用":tools.length+" tool calls"}</span>}
+                  {failed&&<AlertCircle size={14} className="text-[var(--accent-rose)]"/>}
+                  {group.open?<ChevronDown size={14}/>:<ChevronRight size={14}/>}
+                </Action>}
+                {(!compact||group.open)&&<div className="process-steps">{items.map(item=>item.kind==="reasoning"?
+                  <ProgressNote key={item.id} ev={item}/>:
+                  <ToolCallRow key={item.id} {...expansion(item.id)} callEv={item} resultEv={toolResults.get(item.payload.callId)}/>
+                )}</div>}
+              </section>
+            }
 
             case "plan":
-              return <PlanCard key={ev.id} ev={ev} />;
-
-            case "tool_call":
-              return <ToolCallRow key={ev.id} callEv={ev} resultEv={toolResults.get(ev.payload.callId)} />;
+              return <div key={ev.id} className="wrap-anywhere">
+                <PlanCard ev={ev} />
+                <Action className="mt-1 text-xs text-[var(--accent-sky)]" onClick={()=>useWorkbenchStore.getState().setInspectorTab("plan")}>{t("timeline.plan")} ↗</Action>
+              </div>;
 
             case "tool_result":
               return null;
 
             case "permission_requested":
-              return <PermissionAuditPill key={ev.id} permission={ev.payload.permission} />;
+              return <PermissionAuditPill key={ev.id} permission={decisions.approvals.get(ev.payload.permission.id) ?? ev.payload.permission} />;
 
             case "permission_resolved":
-              return null;
+              return decisions.requested.has("p:" + ev.payload.permission.id)
+                ? null
+                : <PermissionAuditPill key={ev.id} permission={ev.payload.permission} />;
 
             case "question_requested":
-              return <QuestionAuditPill key={ev.id} question={ev.payload.question} />;
+              return <QuestionAuditPill key={ev.id} question={decisions.answers.get(ev.payload.question.id) ?? ev.payload.question} />;
 
             case "question_resolved":
+              if (decisions.requested.has("q:" + ev.payload.question.id)) return null;
               return <QuestionAuditPill key={ev.id} question={ev.payload.question} />;
 
             case "assistant_message": {
-              const cleanText = stripQuestionBlock(ev.payload.text);
+              const cleanText = displayReply(ev.payload.text);
+              if(cleanText===null)return <p className="wb-note" key={ev.id}>{zh?"已隐藏旧版终端的混合回显":"Legacy terminal redraws hidden"}</p>;
               if (!cleanText) return null;
+              if(/─{12,}/.test(cleanText)&&/Waiting\s*for\s*startup|prover-question|EnterinteractiveGrill/i.test(cleanText))return <details key={ev.id} className="wb-note"><summary>{zh?"旧版终端回显":"Legacy terminal echo"}</summary><pre className="whitespace-pre-wrap">{cleanText}</pre></details>;
               return (
                 <div key={ev.id} className="space-y-1.5 px-1">
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
@@ -410,17 +463,17 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                       </span>
                     )}
                   </div>
-                  <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-primary)]">
-                    {cleanText}
-                  </div>
+                  <Reply text={cleanText} worktreeId={thread.worktreeId}/>
+                  <MessageActions text={cleanText} threadId={thread.id}/>
                 </div>
               );
             }
 
             case "checkpoint":
-              return <CheckpointDivider key={ev.id} checkpoint={ev.payload.checkpoint} threadId={thread.id} />;
+              return ev.payload.checkpoint.filesChanged > 0 ? <TurnChanges key={ev.id} checkpoint={ev.payload.checkpoint} /> : null;
 
             case "handoff":
+              if(ev.payload.fromProvider===ev.payload.toProvider) return <p key={ev.id} className="wb-note text-center">{zh?"模型已切换至":"Model changed to"} {ev.payload.toModel||(zh?"默认":"default")}</p>;
               return (
                 <div
                   key={ev.id}
@@ -461,19 +514,20 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                       </div>
                     </div>
                     {ev.payload.quotaExhausted && (
-                      <button
+                      <Action
                         type="button"
                         onClick={() => setModal("handoffOpen", true)}
                         className="prism-focus shrink-0 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--btn-primary-fg)]"
                       >
                         {t("thread.handoff")}
-                      </button>
+                      </Action>
                     )}
                   </div>
                 </div>
               );
 
             case "system":
+              if(ev.payload.message.startsWith("Thread created (")) return null;
               return (
                 <div key={ev.id} className="flex items-center gap-2 px-1 text-[11.5px] text-[var(--text-muted)]">
                   <Wrench className="h-3 w-3 shrink-0" />
@@ -487,18 +541,46 @@ export function EventTimeline({ thread }: { thread: Thread }) {
         })}
 
         {/* Active streaming delta */}
-        {liveMessages.map(([id, text]) => (
-          <div key={id} className="space-y-1 px-1">
-            <div className="flex items-center gap-1.5 text-[11px] text-[var(--accent-sky)]">
-              <Clock className="h-3 w-3 animate-pulse" />
-              <span>{t("timeline.streaming")}</span>
-            </div>
-            <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-primary)]">{text}</div>
-          </div>
-        ))}
-
-        <div ref={bottomRef} />
+        {thread.status==="working"&&<LiveStatus threadId={thread.id}/>}
+        <StreamingMessages threadId={thread.id} worktreeId={thread.worktreeId} follow={follow} />
       </div>
     </div>
   );
+}
+
+function MessageText({text,attachments}:{text:string;attachments?:ContextAttachment[]}) {
+  const [preview,show]=useState<string>();
+  const legacy=text.match(/^Enter interactive Grill-Me interview mode about: ([\s\S]+?)\.\nAsk ONE focused/);
+  if (legacy) text="!grill-me "+legacy[1];
+  const lines = useMemo(() => restoreMessage({text, attachments:attachments ?? [], grillMe:/[!/]grill-me/.test(text)}).doc!.content!, [text,attachments]);
+  const selected = preview && attachments?.find(a=>a.refId===preview);
+  return <div className="whitespace-pre-wrap leading-relaxed">{lines.map((line,n) => {
+    const content = line.content?.map((part,i) => {
+      const attrs = part.attrs;
+      if (attrs?.refId) {
+        const file = attachments?.find(a=>a.refId===attrs.refId);
+        if (file) return <Action key={i} type="button" data-rover-ref={file.type} title={file.label}
+          onClick={()=>{
+            if(file.type==="file"&&file.path)useWorkbenchStore.getState().openFileInEditor(file.path);
+            else show(v=>v===file.refId?undefined:file.refId)
+          }}>{file.label}</Action>;
+      }
+      if (attrs) return <span key={i} data-rover-ref={attrs.kind}>{attrs.label}</span>;
+      let node: ReactNode = part.text?.split(/(\/[a-zA-Z][\w.:-]*)(?=\s|$)/g).map((piece,index,parts) =>
+        index%2===0||/[^\s\p{Script=Han}]$/u.test(parts[index-1]??"") ? piece :
+          <span key={index} data-rover-ref="skill">{piece.slice(1)}</span>
+      );
+      for(const mark of part.marks ?? []) {
+        if(mark.type==="bold") node=<strong>{node}</strong>;
+        if(mark.type==="italic") node=<em>{node}</em>;
+        if(mark.type==="link") {
+          const href = mark.attrs!.href;
+          node=<a href={href} onClick={e=>{e.preventDefault();void platform.openExternal(href)}}>{node}</a>;
+        }
+      }
+      return <span key={i}>{node}</span>;
+    });
+    return createElement(line.type==="heading" ? "h"+line.attrs!.level : "div",{key:n},content?.length ? content : <br/>);
+  })}{selected && (selected.type==="image" ? <img alt={selected.label} src={"data:"+selected.mime+";base64,"+selected.content}/> :
+    <pre className="max-h-52 overflow-auto whitespace-pre-wrap">{selected.snippet||selected.label}</pre>)}</div>;
 }

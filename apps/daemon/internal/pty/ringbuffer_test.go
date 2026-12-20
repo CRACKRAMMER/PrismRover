@@ -53,10 +53,10 @@ func TestRingBufferWrapAndReadSince(t *testing.T) {
 	}
 }
 
-func TestRingBufferDefault2MiBAndConcurrency(t *testing.T) {
+func TestRingBufferDefault8MiBAndConcurrency(t *testing.T) {
 	rb := NewRingBuffer(0)
-	if rb.Cap() != 2*1024*1024 {
-		t.Fatalf("expected 2MiB default capacity, got %d", rb.Cap())
+	if rb.Cap() != 8*1024*1024 {
+		t.Fatalf("expected 8MiB default capacity, got %d", rb.Cap())
 	}
 
 	var wg sync.WaitGroup
@@ -76,7 +76,21 @@ func TestRingBufferDefault2MiBAndConcurrency(t *testing.T) {
 	if rb.TotalWritten() != 8*100*4096 {
 		t.Fatalf("unexpected total written: %d", rb.TotalWritten())
 	}
-	if rb.Len() != rb.Cap() {
-		t.Fatalf("expected buffer saturated at %d, got %d", rb.Cap(), rb.Len())
+	if rb.Len() != 8*100*4096 {
+		t.Fatalf("lost history above 2 MiB, got %d", rb.Len())
+	}
+}
+
+func TestReadSinceBoundedAcrossWrap(t *testing.T) {
+	r := NewRingBuffer(7)
+	r.Write([]byte("123456"))
+	r.Write([]byte("789"))
+	first, seq, dropped := r.readSince(0, 4)
+	if string(first) != "3456" || seq != 6 || dropped != 2 {
+		t.Fatalf("first chunk = %q,%d,%d", first, seq, dropped)
+	}
+	next, seq, dropped := r.readSince(seq, 4)
+	if string(next) != "789" || seq != 9 || dropped != 0 {
+		t.Fatalf("final chunk = %q,%d,%d", next, seq, dropped)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prism-rover/prover/apps/daemon/internal/agy"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 )
 
@@ -17,6 +18,7 @@ import (
 const (
 	ProtocolCLI = "cli"
 	ProtocolACP = "acp"
+	ProtocolPi  = "pi-rpc"
 	ProtocolAPI = "api"
 )
 
@@ -26,7 +28,6 @@ const (
 	MCPInjectClaude   = "claude"   // --mcp-config <file>
 	MCPInjectCodex    = "codex"    // -c mcp_servers.<name>.* TOML overrides
 	MCPInjectOpenCode = "opencode" // OPENCODE_CONFIG=<file>
-	MCPInjectGemini   = "gemini"   // GEMINI_CLI_SYSTEM_SETTINGS_PATH=<file>
 	MCPInjectCursor   = "cursor"   // <worktree>/.cursor/mcp.json (only when absent)
 )
 
@@ -100,9 +101,7 @@ var tuiBusyPatterns = []string{
 	`(?i)\bworking\s*\(`,
 }
 
-// BuiltinProviders returns the v1 provider table (SPEC.md §1 & §5.4):
-// claude_code, codex, and api. Additional CLI or ACP adapters can be added via
-// Manager.RegisterProvider or Options.Providers without code changes.
+// BuiltinProviders declares launch protocols. Availability is resolved on the engine host.
 func BuiltinProviders() map[string]ProviderConfig {
 	tui := func(p ProviderConfig) ProviderConfig {
 		p.Protocol = ProtocolCLI
@@ -150,6 +149,9 @@ func BuiltinProviders() map[string]ProviderConfig {
 		claude.Name: claude,
 		codex.Name:  codex,
 		api.Name:    api,
+		"opencode":  {Name: "opencode", DisplayName: "OpenCode", Protocol: ProtocolACP, Command: "opencode", Args: []string{"acp"}},
+		"agy":       {Name: "agy", DisplayName: "Antigravity", Protocol: ProtocolACP, Command: agy.Defaults().BinPath, Args: []string{"acp", "--sandbox"}},
+		"pi":        {Name: "pi", DisplayName: "Pi", Protocol: ProtocolPi, Command: "pi", Args: []string{"--mode", "rpc", "--no-session"}, ModelFlag: "--model"},
 	}
 }
 
@@ -407,17 +409,6 @@ func injectMCP(mode string, servers map[string]protocol.MCPServerConfig, runtime
 			return out, fmt.Errorf("write opencode config: %w", err)
 		}
 		out.Env = map[string]string{"OPENCODE_CONFIG": path}
-		out.CreatedFiles = append(out.CreatedFiles, path)
-	case MCPInjectGemini:
-		cfg := map[string]any{}
-		for _, n := range names {
-			cfg[n] = standardMCPEntry(servers[n], "httpUrl")
-		}
-		path := filepath.Join(runtimeDir, "gemini-settings.json")
-		if err := writePrivateJSON(path, map[string]any{"mcpServers": cfg}); err != nil {
-			return out, fmt.Errorf("write gemini settings: %w", err)
-		}
-		out.Env = map[string]string{"GEMINI_CLI_SYSTEM_SETTINGS_PATH": path}
 		out.CreatedFiles = append(out.CreatedFiles, path)
 	case MCPInjectCursor:
 		dir := filepath.Join(cwd, ".cursor")

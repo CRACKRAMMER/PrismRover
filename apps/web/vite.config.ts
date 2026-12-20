@@ -1,13 +1,55 @@
 import { fileURLToPath, URL } from "node:url";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
+
+// PDF.js uses fixed relative names for CMaps, fallback fonts and codecs.
+// Resolve beside the viewer so production and native builds keep the exact version.
+function pdfResources(): Plugin {
+  return {
+    name: "rover-pdf-resources",
+    apply: "build",
+    generateBundle() {
+      const viewer = import.meta.resolve(
+        "@crackrammer/prism-design-pdf-viewer",
+      );
+      const root = dirname(
+        createRequire(viewer).resolve("pdfjs-dist/package.json"),
+      );
+      for (const dir of ["cmaps", "standard_fonts", "wasm"]) {
+        for (const name of readdirSync(join(root, dir))) {
+          this.emitFile({
+            type: "asset",
+            fileName: "pdf-assets/" + dir + "/" + name,
+            source: readFileSync(join(root, dir, name)),
+          });
+        }
+      }
+    },
+  };
+}
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 // proverd default port (packages/protocol DEFAULT_DAEMON_PORT = 7420)
 const DAEMON = process.env.PROVERD_URL ?? "http://127.0.0.1:7420";
 
+// Tauri embeds these files during compilation. Keep Vite's build lock per
+// output so different targets can run together, but duplicate builds cannot.
+const nativeOutputCache: Plugin = {
+  name: "rover-native-output-cache",
+  apply: "build",
+  config({ build }) {
+    const out = build?.outDir;
+    if (out === "dist-desktop" || out === "dist-android") {
+      return { cacheDir: `node_modules/.vite-${out}` };
+    }
+  },
+};
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [nativeOutputCache, react(), tailwindcss(), pdfResources()],
   resolve: {
     alias: {
       "@prism-rover/protocol": fileURLToPath(
@@ -24,6 +66,7 @@ export default defineConfig({
   },
   build: {
     target: "es2022",
+    license: { fileName: "third-party-licenses.txt" },
     outDir: "dist",
     emptyOutDir: true,
     chunkSizeWarningLimit: 900,

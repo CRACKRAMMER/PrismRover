@@ -1,39 +1,50 @@
 import { useId } from "react";
 
-export function PrismLogo({ size = 18 }: { size?: number }) {
-  const uid = useId();
-  const strokeId = `${uid}-stroke`;
-  const facetId = `${uid}-facet`;
-
+export function PrismLogo({ size = 24 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
-      <defs>
-        <linearGradient id={strokeId} x1="4" y1="3" x2="19" y2="20" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" />
-          <stop offset="55%" stopColor="#38BDF8" />
-          <stop offset="100%" stopColor="#A78BFA" />
-        </linearGradient>
-        <linearGradient id={facetId} x1="11.2" y1="3.4" x2="17" y2="19.2" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FAFAFA" stopOpacity="0.18" />
-          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.06" />
-        </linearGradient>
-      </defs>
-      {/* Incoming beam */}
-      <path d="M1.8 14.3L8.2 12.1" stroke="#FAFAFA" strokeOpacity="0.88" strokeWidth="1.5" strokeLinecap="round" />
-      {/* Refracted spectrum rays */}
-      <path d="M14.3 10.9L22.2 9.2" stroke="#38BDF8" strokeWidth="1.45" strokeLinecap="round" />
-      <path d="M14.9 12.4L22.5 12.5" stroke="#A78BFA" strokeWidth="1.45" strokeLinecap="round" />
-      <path d="M15.5 13.9L22.1 15.8" stroke="#10B981" strokeWidth="1.45" strokeLinecap="round" />
-      {/* Faceted glass prism */}
-      <polygon points="11.2,3.4 4.2,19.4 18.2,19.4" fill={`url(#${facetId})`} />
-      <path d="M11.2 3.4V13.4M4.8 19L11.2 13.4L17.6 19" stroke="#E4E4E7" strokeOpacity="0.38" strokeWidth="1" strokeLinecap="round" />
-      <polygon
-        points="11.2,3.4 4.2,19.4 18.2,19.4"
-        stroke={`url(#${strokeId})`}
-        strokeWidth="1.65"
-        strokeLinejoin="round"
-      />
-      <circle cx="11.2" cy="13.4" r="1.25" fill="#FAFAFA" />
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 48 48"
+      aria-hidden
+      className="shrink-0"
+    >
+      <path d="M23 2 2 41l17-9Z" fill="#0ab5cf" />
+      <path d="M23 2 19 32l12-11Z" fill="#64daf1" />
+      <path d="M23 2 46 41 31 21Z" fill="#426bf6" />
+      <path d="m31 21 15 20-27-9Z" fill="#6254ed" />
+      <path d="M2 41h44l-27-9Z" fill="#3350c4" />
+      <path d="m19 32 12-11 5 12Z" fill="#9691ff" />
     </svg>
+  );
+}
+
+// A small optical motif shared by the welcome screen and empty conversations.
+export function PrismBeam() {
+  const id = useId();
+  return (
+    <div className="prism-beam" aria-hidden>
+      <svg viewBox="0 0 640 112" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id={id}>
+            <stop stopColor="#19c2d8" stopOpacity="0" />
+            <stop offset=".4" stopColor="#1cb8ee" />
+            <stop offset=".56" stopColor="#516aff" />
+            <stop offset="1" stopColor="#aa6ef2" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        {Array.from({ length: 15 }, (_, i) => (
+          <path
+            key={i}
+            d={`M0 ${22 + i * 5} C120 ${i * 8 + 44} 165 ${-24 + i * 4} 303 63 M339 62 C440 ${5 + i * 8} 510 ${145 - i * 7} 640 ${i * 6 + 4}`}
+            fill="none"
+            stroke={`url(#${id})`}
+            strokeOpacity={0.22 + i * 0.024}
+            strokeWidth=".9"
+          />
+        ))}
+      </svg>
+      <PrismLogo size={62} />
+    </div>
   );
 }

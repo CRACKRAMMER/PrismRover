@@ -339,6 +339,7 @@ type Checkpoint struct {
 // ============================================================================
 
 type PTYSession struct {
+	InternalMirror  bool   `json:"internalMirror,omitempty"`
 	ID              string `json:"id"`
 	WorktreeID      string `json:"worktreeId,omitempty"`
 	TargetID        string `json:"targetId"`
@@ -386,6 +387,7 @@ type PTYAttachParams struct {
 }
 
 type PTYAttachResult struct {
+	Controlling    bool       `json:"controlling"`
 	Session        PTYSession `json:"session"`
 	SnapshotBase64 string     `json:"snapshotBase64"`
 	Seq            uint64     `json:"seq"`
@@ -449,25 +451,26 @@ type PTYExitNotification struct {
 // ============================================================================
 
 type Thread struct {
-	ID           string `json:"id"`
-	WorktreeID   string `json:"worktreeId"`
-	RepoID       string `json:"repoId"`
-	TargetID     string `json:"targetId"`
-	Title        string `json:"title"`
-	Provider     string `json:"provider"`
-	ProfileID    string `json:"profileId,omitempty"`
-	Model        string `json:"model"`
-	Status       string `json:"status"`   // working | blocked | idle | error | quota_exhausted
-	ViewMode     string `json:"viewMode"` // chat | raw_cli
-	Policy       string `json:"policy"`   // supervised | auto_edit | full_access
-	PTYSessionID string `json:"ptySessionId,omitempty"`
-	TurnCount    int    `json:"turnCount"`
-	Additions    int    `json:"additions"`
-	Deletions    int    `json:"deletions"`
-	InputTokens  int64  `json:"inputTokens"`
-	OutputTokens int64  `json:"outputTokens"`
-	CreatedAt    string `json:"createdAt"`
-	UpdatedAt    string `json:"updatedAt"`
+	ID              string `json:"id"`
+	WorktreeID      string `json:"worktreeId"`
+	RepoID          string `json:"repoId"`
+	TargetID        string `json:"targetId"`
+	Title           string `json:"title"`
+	Provider        string `json:"provider"`
+	ProfileID       string `json:"profileId,omitempty"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	Status          string `json:"status"`   // working | blocked | idle | error | quota_exhausted
+	ViewMode        string `json:"viewMode"` // chat | raw_cli
+	Policy          string `json:"policy"`   // supervised | auto_edit | full_access
+	PTYSessionID    string `json:"ptySessionId,omitempty"`
+	TurnCount       int    `json:"turnCount"`
+	Additions       int    `json:"additions"`
+	Deletions       int    `json:"deletions"`
+	InputTokens     int64  `json:"inputTokens"`
+	OutputTokens    int64  `json:"outputTokens"`
+	CreatedAt       string `json:"createdAt"`
+	UpdatedAt       string `json:"updatedAt"`
 }
 
 type ThreadEvent struct {

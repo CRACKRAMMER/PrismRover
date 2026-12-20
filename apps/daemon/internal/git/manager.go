@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prism-rover/prover/apps/daemon/internal/config"
@@ -40,21 +41,27 @@ type EventPublisher interface {
 // Manager orchestrates repositories, worktrees, review operations, hidden
 // checkpoints and worktree filesystem access.
 type Manager struct {
-	store  *store.Store
-	cfg    *config.Config
-	bus    EventPublisher
-	gitBin string
-	logf   func(format string, args ...any)
+	operations atomic.Int64
+	store      *store.Store
+	cfg        *config.Config
+	bus        EventPublisher
+	gitBin     string
+	logf       func(format string, args ...any)
 
 	setupTimeout time.Duration
 
 	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	locks   map[string]*worktreeLock
 
 	watchMu       sync.Mutex
 	watchers      map[string]*worktreeWatcher
 	watchInterval time.Duration
 	stopped       bool
+}
+
+type worktreeLock struct {
+	mu    sync.Mutex
+	users int // holder and waiters, protected by Manager.locksMu
 }
 
 // NewManager constructs a git engine backed by the SQLite store, global config
@@ -77,7 +84,7 @@ func NewManager(st *store.Store, cfg *config.Config, bus EventPublisher) *Manage
 		bus:           bus,
 		gitBin:        gitBin,
 		setupTimeout:  10 * time.Minute,
-		locks:         make(map[string]*sync.Mutex),
+		locks:         make(map[string]*worktreeLock),
 		watchers:      make(map[string]*worktreeWatcher),
 		watchInterval: 1500 * time.Millisecond,
 	}
@@ -109,14 +116,23 @@ func (m *Manager) log(format string, args ...any) {
 
 func (m *Manager) lockWorktree(id string) func() {
 	m.locksMu.Lock()
-	mu, ok := m.locks[id]
+	lock, ok := m.locks[id]
 	if !ok {
-		mu = &sync.Mutex{}
-		m.locks[id] = mu
+		lock = &worktreeLock{}
+		m.locks[id] = lock
 	}
+	lock.users++
 	m.locksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		m.locksMu.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(m.locks, id)
+		}
+		m.locksMu.Unlock()
+	}
 }
 
 func randHex(n int) string {
@@ -466,6 +482,9 @@ func (m *Manager) CreateWorktree(ctx context.Context, p protocol.WorktreeCreateP
 		wcfg = *pc.Worktree
 	}
 
+	if p.Isolated {
+		wcfg.SharedDirectories = nil
+	}
 	root, err := m.worktreeRoot(repo, wcfg)
 	if err != nil {
 		return res, err
@@ -492,6 +511,9 @@ func (m *Manager) CreateWorktree(ctx context.Context, p protocol.WorktreeCreateP
 	}
 
 	var addArgs []string
+	if p.Isolated && branchExists {
+		return res, errInvalidParams("branch already exists")
+	}
 	if branchExists {
 		addArgs = []string{"worktree", "add", wtPath, branch}
 	} else {
@@ -842,8 +864,6 @@ func (m *Manager) RemoveWorktree(ctx context.Context, p protocol.WorktreeRemoveP
 	if err != nil {
 		return false, errNotFound("repository %s not found", wt.RepoID)
 	}
-	m.UnwatchWorktree(wt.ID)
-
 	var rels []string
 	if pc, err := config.LoadProjectConfig(repo.Path); err == nil && pc != nil && pc.Worktree != nil {
 		rels = pc.Worktree.SharedDirectories
@@ -869,10 +889,13 @@ func (m *Manager) RemoveWorktree(ctx context.Context, p protocol.WorktreeRemoveP
 			m.linkSharedDirs(ctx, repo.Path, wt.Path, sharedRelPaths(wt.SharedLinks))
 			return false, gitRPCError("git worktree remove", err)
 		}
-	} else {
+	} else if errors.Is(statErr, os.ErrNotExist) {
 		_, _ = m.runGit(ctx, repo.Path, runOpts{}, "worktree", "prune")
+	} else {
+		return false, errFS("stat worktree: %v", statErr)
 	}
 
+	m.UnwatchWorktree(wt.ID)
 	if _, err := m.store.DeleteWorktree(ctx, wt.ID); err != nil {
 		return false, err
 	}
@@ -1045,7 +1068,8 @@ func cleanRelPath(rel string) (string, error) {
 	if strings.ContainsRune(rel, 0) {
 		return "", errPermission("path contains NUL byte")
 	}
-	rel = strings.TrimSpace(rel)
+	// Tree and NUL-delimited Git paths are exact names. Trimming here can
+	// redirect a save (or a restore) to a different existing file.
 	if rel == "" {
 		return ".", nil
 	}

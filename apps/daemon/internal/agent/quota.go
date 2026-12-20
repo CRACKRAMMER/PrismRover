@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
@@ -90,14 +91,11 @@ func DetectQuotaExhausted(text string) (QuotaFailure, bool) {
 	return qf, true
 }
 
-// SuggestedHandoffProviders returns prioritized v1 fallback providers
-// (claude_code, codex, api) excluding the currently failing provider.
-func SuggestedHandoffProviders(current string) []string {
-	tier1 := []string{"claude_code", "codex", "api"}
-	out := make([]string, 0, len(tier1))
-	for _, p := range tier1 {
-		if p != current {
-			out = append(out, p)
+func (m *Manager) handoffOptions(current, worktree string) []string {
+	var out []string
+	for _, a := range m.discover(context.Background(), false, false) {
+		if a.ID != current && a.Available && (a.ID != "agy" || slices.Contains(a.AllowedWorktrees, worktree)) {
+			out = append(out, a.ID)
 		}
 	}
 	return out
@@ -118,7 +116,10 @@ func (m *Manager) ExportHandoffBundle(ctx context.Context, threadID string) (Por
 	ts.mu.Unlock()
 
 	wtInfo, _ := m.resolveWorktree(ctx, th.WorktreeID)
-	events, _ := m.opts.Store.ListThreadEvents(ctx, th.ID, 0, 200)
+	events, err := m.opts.Store.RecentConversation(ctx, th.ID)
+	if err != nil {
+		return PortableHandoffSnapshot{}, err
+	}
 	checkpoints, _ := m.opts.Store.ListCheckpoints(ctx, th.ID)
 	var latestCP *protocol.Checkpoint
 	if len(checkpoints) > 0 {
@@ -126,7 +127,7 @@ func (m *Manager) ExportHandoffBundle(ctx context.Context, threadID string) (Por
 		latestCP = &cp
 	}
 
-	suggested := SuggestedHandoffProviders(th.Provider)
+	suggested := m.handoffOptions(th.Provider, th.WorktreeID)
 	summary := buildPortableHandoffSummary(th, wtInfo, events, latestCP, "", "", "", failedPrompt, quotaFail)
 
 	return PortableHandoffSnapshot{
@@ -206,6 +207,13 @@ func buildPortableHandoffSummary(
 			role := "User"
 			if ev.Kind == "assistant_message" {
 				role = "Assistant"
+				body.Text = dropInputEcho(body.Text)
+				if body.Text == "" || (codexPaste.MatchString(body.Text) && (strings.Contains(body.Text, "Handoff instructions:") || strings.Contains(body.Text, "· Assistant]") || strings.Contains(body.Text, "Interview me about this topic"))) || strings.HasPrefix(body.Text, "[Handoff Context]") || strings.HasPrefix(body.Text, "[Mode: Plan only —") {
+					continue
+				}
+			} else if strings.HasPrefix(body.Text, "Enter interactive Grill-Me interview mode about: ") {
+				topic, _, _ := strings.Cut(strings.TrimPrefix(body.Text, "Enter interactive Grill-Me interview mode about: "), ".\nAsk ONE focused")
+				body.Text = "!grill-me " + topic
 			}
 			highlights = append(highlights, highlight{turn: ev.Turn, role: role, text: truncate(strings.TrimSpace(body.Text), 240)})
 		}

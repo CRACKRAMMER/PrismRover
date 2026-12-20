@@ -20,6 +20,7 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectNodeParams {
+    pub rtc: Option<crate::rtc::Route>,
     pub node_id: String,
     pub ws_url: String,
     pub auth_token: Option<String>,
@@ -69,17 +70,49 @@ pub struct NetworkDiagnosis {
     pub recommendations: Vec<String>,
 }
 
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type Connections = Arc<Mutex<HashMap<String, ActiveConn>>>;
+
+struct Outbound {
+    id: u64,
+    frame: String,
+}
+
+const SEND_TIMEOUT: Duration = Duration::from_secs(25);
+
 struct ActiveConn {
     summary: ConnectionSummary,
-    tx: mpsc::UnboundedSender<String>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    tx: mpsc::Sender<Outbound>,
+    pending: Pending,
     shutdown: oneshot::Sender<()>,
 }
 
+// A stale read loop must not retire a replacement that reuses the handle.
+async fn retire(conns: &Connections, id: &str, pending: &Pending) -> bool {
+    let mut connections = conns.lock().await;
+    let current = connections
+        .get(id)
+        .is_some_and(|c| Arc::ptr_eq(&c.pending, pending));
+    if current {
+        connections.remove(id);
+    }
+    drop(connections);
+    for (_, waiter) in pending.lock().await.drain() {
+        let _ = waiter.send(Err("connection closed".to_owned()));
+    }
+    current
+}
+
 pub struct NativeTransportManager {
-    conns: Mutex<HashMap<String, ActiveConn>>,
+    conns: Connections,
     req_seq: AtomicU64,
     http: reqwest::Client,
+}
+
+impl Default for NativeTransportManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NativeTransportManager {
@@ -89,7 +122,7 @@ impl NativeTransportManager {
             .build()
             .unwrap_or_default();
         Self {
-            conns: Mutex::new(HashMap::new()),
+            conns: Arc::new(Mutex::new(HashMap::new())),
             req_seq: AtomicU64::new(1),
             http,
         }
@@ -100,95 +133,74 @@ impl NativeTransportManager {
         &self,
         app: AppHandle,
         params: ConnectNodeParams,
+        vault: &NativeVault,
     ) -> Result<ConnectionSummary, String> {
-        let mut req = params
-            .ws_url
-            .clone()
-            .into_client_request()
-            .map_err(|e| format!("invalid wsUrl: {e}"))?;
+        let mut peer = None;
+        let mut socket = None;
+        if let Some(route) = &params.rtc {
+            let pin = params
+                .pinned_fingerprint
+                .as_deref()
+                .ok_or("missing pinned host")?;
+            peer = Some(
+                crate::rtc::dial(vault, route, pin)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+        } else {
+            let mut req = params
+                .ws_url
+                .clone()
+                .into_client_request()
+                .map_err(|e| format!("invalid wsUrl: {e}"))?;
 
-        if let Some(tok) = params.auth_token.as_deref().filter(|s| !s.trim().is_empty()) {
-            let hdr = HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
-                .map_err(|e| format!("invalid auth token header: {e}"))?;
-            req.headers_mut().insert("Authorization", hdr);
-        }
+            if let Some(tok) = params
+                .auth_token
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let hdr = HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
+                    .map_err(|e| format!("invalid auth token header: {e}"))?;
+                req.headers_mut().insert("Authorization", hdr);
+            }
 
-        let connector = if let Some(fp) = params
-            .pinned_fingerprint
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            if params.ws_url.starts_with("wss://") {
-                Some(Connector::Rustls(build_pinned_tls_config(fp)?))
+            let connector = if let Some(fp) = params
+                .pinned_fingerprint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                if params.ws_url.starts_with("wss://") {
+                    Some(Connector::Rustls(build_pinned_tls_config(fp)?))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
-        let (ws_stream, _) = timeout(
-            Duration::from_secs(10),
-            connect_async_tls_with_config(req, None, false, connector),
-        )
-        .await
-        .map_err(|_| format!("WebSocket connect to {} timed out", params.ws_url))?
-        .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+            let (ws_stream, _) = timeout(
+                Duration::from_secs(10),
+                connect_async_tls_with_config(req, None, false, connector),
+            )
+            .await
+            .map_err(|_| format!("WebSocket connect to {} timed out", params.ws_url))?
+            .map_err(|e| format!("WebSocket connect failed: {e}"))?;
 
-        let (mut ws_sink, mut ws_read) = ws_stream.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+            socket = Some(ws_stream.split());
+        }
+        let (tx, mut rx) = mpsc::channel::<Outbound>(256);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (shut_tx, mut shut_rx) = oneshot::channel::<()>();
 
         let node_id = params.node_id.clone();
         let pending_reader = Arc::clone(&pending);
         let app_clone = app.clone();
 
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shut_rx => {
-                        let _ = ws_sink.close().await;
-                        break;
-                    }
-                    Some(outbound) = rx.recv() => {
-                        if ws_sink.send(Message::Text(outbound.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    incoming = ws_read.next() => {
-                        match incoming {
-                            Some(Ok(Message::Text(txt))) => {
-                                handle_incoming_frame(&app_clone, &node_id, &pending_reader, txt.as_str()).await;
-                            }
-                            Some(Ok(Message::Ping(p))) => {
-                                let _ = ws_sink.send(Message::Pong(p)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | None => break,
-                            Some(Err(_)) => break,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            // Fail any in-flight RPC callers cleanly.
-            let mut guard = pending_reader.lock().await;
-            for (_, waiter) in guard.drain() {
-                let _ = waiter.send(Err("connection closed".to_string()));
-            }
-            let _ = app_clone.emit(
-                "prover://node-disconnected",
-                json!({ "nodeId": node_id }),
-            );
-        });
-
+        let connections = Arc::downgrade(&self.conns);
         let summary = ConnectionSummary {
             node_id: params.node_id.clone(),
             ws_url: params.ws_url,
-            link_kind: params
-                .link_kind
-                .unwrap_or_else(|| "lan_direct".to_string()),
+            link_kind: params.link_kind.unwrap_or_else(|| "lan_direct".to_string()),
             pinned_fingerprint: params.pinned_fingerprint,
             connected: true,
             turn_enabled: false,
@@ -207,6 +219,70 @@ impl NativeTransportManager {
                 shutdown: shut_tx,
             },
         );
+        drop(guard);
+
+        tokio::spawn(async move {
+            if let Some(mut rtc) = peer {
+                loop {
+                    tokio::select! {
+                        _ = &mut shut_rx => break,
+                        Some(outbound) = rx.recv() => {
+                            if !pending_reader.lock().await.contains_key(&outbound.id) {continue;}
+                            if !matches!(timeout(SEND_TIMEOUT,rtc.send(outbound.frame)).await,Ok(Ok(()))) {break;}
+                        }
+                        incoming = rtc.incoming.recv() => match incoming {
+                            Some(Some(txt)) => handle_incoming_frame(&app_clone,&node_id,&pending_reader,&txt).await,
+                            _ => break,
+                        }
+                    }
+                }
+                rtc.incoming.close();
+                let _ = timeout(Duration::from_secs(2), rtc.pc.close()).await;
+            } else if let Some((mut ws_sink, mut ws_read)) = socket {
+                let mut heartbeat = tokio::time::interval(Duration::from_secs(8));
+                let mut received = Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = &mut shut_rx => {
+                            let _ = timeout(Duration::from_secs(2),ws_sink.close()).await;
+                            break;
+                        }
+                        Some(outbound) = rx.recv() => {
+                            if !pending_reader.lock().await.contains_key(&outbound.id) {continue;}
+                            if !matches!(timeout(SEND_TIMEOUT,ws_sink.send(Message::Text(outbound.frame.into()))).await,Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                        _ = heartbeat.tick() => {
+                            if received.elapsed() > Duration::from_secs(24) {break;}
+                            if !matches!(timeout(Duration::from_secs(5),ws_sink.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))) {break;}
+                        }
+                        incoming = ws_read.next() => {
+                            received=Instant::now();
+                            match incoming {
+                                Some(Ok(Message::Text(txt))) => {
+                                    handle_incoming_frame(&app_clone, &node_id, &pending_reader, txt.as_str()).await;
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    if !matches!(timeout(Duration::from_secs(5),ws_sink.send(Message::Pong(p))).await,Ok(Ok(()))) {break;}
+                                }
+                                Some(Ok(Message::Close(_))) | None => break,
+                                Some(Err(_)) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            rx.close();
+            if let Some(connections) = connections.upgrade() {
+                if retire(&connections, &node_id, &pending_reader).await {
+                    let _ =
+                        app_clone.emit("prover://node-disconnected", json!({ "nodeId": node_id }));
+                }
+            }
+        });
+
         Ok(summary)
     }
 
@@ -247,9 +323,17 @@ impl NativeTransportManager {
             "method": method,
             "params": params,
         });
-        if tx.send(frame.to_string()).is_err() {
+        if let Err(e) = tx.try_send(Outbound {
+            id,
+            frame: frame.to_string(),
+        }) {
             pending.lock().await.remove(&id);
-            return Err(format!("node {node_id} transport closed"));
+            return Err(match e {
+                mpsc::error::TrySendError::Closed(_) => format!("node {node_id} transport closed"),
+                mpsc::error::TrySendError::Full(_) => {
+                    format!("node {node_id} transport busy, request not sent")
+                }
+            });
         }
 
         let wait = Duration::from_millis(timeout_ms.unwrap_or(30_000));
@@ -259,13 +343,17 @@ impl NativeTransportManager {
             Ok(Err(_)) => Err("rpc waiter dropped".to_string()),
             Err(_) => {
                 pending.lock().await.remove(&id);
-                Err(format!("rpc {method} timed out after {}ms", wait.as_millis()))
+                Err(format!(
+                    "rpc {method} timed out after {}ms",
+                    wait.as_millis()
+                ))
             }
         }
     }
 
     /// Executes an HTTP call to prover-coord with optional Citadel Bearer token AND
     /// optional Ed25519 device signature headers (supporting dual-auth /api/v1/admin/*).
+    #[allow(clippy::too_many_arguments)]
     pub async fn coord_request(
         &self,
         vault: &NativeVault,
@@ -318,7 +406,10 @@ impl NativeTransportManager {
             .await
             .map_err(|e| format!("coord request failed: {e}"))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("read coord response: {e}"))?;
         if !status.is_success() {
             return Err(format!("coord HTTP {}: {}", status.as_u16(), text.trim()));
         }
@@ -329,12 +420,7 @@ impl NativeTransportManager {
     }
 }
 
-async fn handle_incoming_frame(
-    app: &AppHandle,
-    node_id: &str,
-    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
-    txt: &str,
-) {
+async fn handle_incoming_frame(app: &AppHandle, node_id: &str, pending: &Pending, txt: &str) {
     let Ok(val) = serde_json::from_str::<Value>(txt) else {
         return;
     };
@@ -473,7 +559,10 @@ pub async fn probe_stun_udp(stun_addr: &str) -> StunProbeResult {
     }
 }
 
-pub fn parse_stun_binding_response(buf: &[u8], expected_tx: &[u8; 12]) -> Result<SocketAddr, String> {
+pub fn parse_stun_binding_response(
+    buf: &[u8],
+    expected_tx: &[u8; 12],
+) -> Result<SocketAddr, String> {
     if buf.len() < 20 {
         return Err("STUN response too short".to_string());
     }
@@ -584,6 +673,92 @@ pub async fn diagnose_network(stun_addr: Option<String>) -> NetworkDiagnosis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connection(id: &str, tx: mpsc::Sender<Outbound>, pending: Pending) -> ActiveConn {
+        ActiveConn {
+            summary: ConnectionSummary {
+                node_id: id.to_owned(),
+                ws_url: "rtc".into(),
+                link_kind: "webrtc".into(),
+                pinned_fingerprint: None,
+                connected: true,
+                turn_enabled: false,
+            },
+            tx,
+            pending,
+            shutdown: oneshot::channel().0,
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_fails_waiters_and_does_not_remove_a_newer_connection() {
+        let manager = NativeTransportManager::new();
+        let current = Pending::default();
+        let old = Pending::default();
+        let (request, response) = oneshot::channel();
+        old.lock().await.insert(1, request);
+        let (tx, _rx) = mpsc::channel(1);
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("test".into(), connection("test", tx, current.clone()));
+        assert!(!retire(&manager.conns, "test", &old).await);
+        assert!(response.await.unwrap().is_err());
+        assert_eq!(manager.list_connections().await.len(), 1);
+        assert!(retire(&manager.conns, "test", &current).await);
+        assert!(manager.list_connections().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_and_rejected_frames_leave_no_pending_writes() {
+        let manager = NativeTransportManager::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let pending = Pending::default();
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("test".into(), connection("test", tx, pending.clone()));
+        assert!(manager
+            .rpc_call("test", "fs.writeFile", Value::Null, Some(10))
+            .await
+            .unwrap_err()
+            .contains("timed out"));
+        assert!(manager
+            .rpc_call("test", "fs.createFile", Value::Null, None)
+            .await
+            .unwrap_err()
+            .contains("not sent"));
+        let queued = rx.recv().await.unwrap();
+        assert!(!pending.lock().await.contains_key(&queued.id));
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupted_coord_response_is_not_a_successful_empty_update() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let vault = NativeVault::open(dir.path().to_owned()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = [0; 2048];
+            assert!(stream.read(&mut bytes).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n{")
+                .unwrap();
+        });
+        let response = NativeTransportManager::new()
+            .coord_request(&vault, &url, "POST", "/test", None, None, None)
+            .await;
+        server.join().unwrap();
+        assert!(response.unwrap_err().contains("read coord response"));
+    }
 
     #[test]
     fn parses_rfc5389_xor_mapped_address_ipv4() {

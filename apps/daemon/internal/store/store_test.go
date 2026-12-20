@@ -188,3 +188,52 @@ func TestStorePersistenceAcrossReopen(t *testing.T) {
 		t.Fatalf("unexpected thread events: %+v (err=%v)", events, err)
 	}
 }
+
+func TestUpgradeFromV2PreservesWorkAndDeviceAccess(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "工作 space.sqlite")
+	open := func() *Store {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	s := open()
+	// Reconstruct the pre-pairing schema without modifying global migrations.
+	if _, err := s.db.Exec("DROP TABLE paired_devices; DROP TABLE remote_listener; DELETE FROM schema_migrations WHERE version = 3"); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := s.AppendEvent(ctx, "thread:1", protocol.EventThreadEvent, map[string]string{"text": "before upgrade"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	if list, err := s.Devices(); err != nil || len(list) != 0 {
+		t.Fatalf("unexpected devices on upgrade: %v %v", list, err)
+	}
+	device := Device{ID: "phone", Name: "test", Digest: "d", Fingerprint: "f", Access: "view"}
+	if err := s.SaveDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RememberRemotePort(41123); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	if list, err := s.Devices(); err != nil || len(list) != 1 || list[0] != device {
+		t.Fatalf("device after reopen: %v %v", list, err)
+	}
+	if port, err := s.RemotePort(); err != nil || port != 41123 {
+		t.Fatalf("port after reopen: %d %v", port, err)
+	}
+	if events, _, err := s.ListEventsAfter(ctx, 0, 10); err != nil || len(events) != 1 || events[0].EventID != ev.EventID {
+		t.Fatalf("lost events: %v %v", events, err)
+	}
+}

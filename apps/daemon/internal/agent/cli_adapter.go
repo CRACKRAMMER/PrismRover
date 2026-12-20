@@ -162,13 +162,16 @@ func (s *OutputStateMachine) Tick(now time.Time) string {
 	return StateIdle
 }
 
-// MarkWorking records that input was just sent to the agent.
+// MarkWorking starts a fresh prompt. A previous turn's prompt must not cause
+// a quiet, slow-starting turn to be classified as complete.
 func (s *OutputStateMachine) MarkWorking(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastOutput = now
 	s.errorLines = nil
 	if s.state != StateBlocked {
+		s.tail = ""
+		s.partial = ""
 		s.state = StateWorking
 	}
 }
@@ -179,6 +182,7 @@ func (s *OutputStateMachine) ResolveApproval(now time.Time) {
 	defer s.mu.Unlock()
 	s.approvalPending = false
 	s.tail = ""
+	s.partial = ""
 	s.lastOutput = now
 	s.state = StateWorking
 }
@@ -243,8 +247,12 @@ func classifyApproval(context string) PermissionAsk {
 // ----------------------------------------------------------------------------
 
 type cliTurn struct {
-	signal  chan string
-	capture strings.Builder
+	screen    strings.Builder
+	started   bool
+	settled   time.Time
+	signal    chan string
+	capture   strings.Builder
+	submitted bool
 }
 
 // cliRuntime hosts a CLI coding agent inside a persistent pty.Manager session.
@@ -257,6 +265,7 @@ type cliRuntime struct {
 	spec     runtimeSpec
 	sm       *OutputStateMachine
 	stripper ansiStripper
+	console  *codexConsole
 
 	mu           sync.Mutex
 	sessionID    string
@@ -275,7 +284,7 @@ type cliRuntime struct {
 func newCLIRuntime(host runtimeHost, cfg ProviderConfig, spec runtimeSpec, ptyMgr *pty.Manager) *cliRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	cfg = cfg.withDefaults()
-	return &cliRuntime{
+	r := &cliRuntime{
 		host:   host,
 		ptyMgr: ptyMgr,
 		cfg:    cfg,
@@ -285,15 +294,25 @@ func newCLIRuntime(host runtimeHost, cfg ProviderConfig, spec runtimeSpec, ptyMg
 		cancel: cancel,
 		done:   make(chan struct{}),
 	}
+	if cfg.Name == "codex" && cfg.BracketedPaste {
+		r.console = &codexConsole{ready: make(chan struct{})}
+	}
+	return r
 }
 
 // buildLaunch computes argv + env for the CLI, injecting MCP servers, the
 // permission hook, the model and policy flags.
 func (r *cliRuntime) buildLaunch() ([]string, map[string]string, error) {
 	args := append([]string{}, r.cfg.Args...)
+	if r.console != nil {
+		args = append(args, "--no-alt-screen")
+	}
 	env := map[string]string{
 		"PRISM_ROVER_THREAD_ID":   r.spec.ThreadID,
 		"PRISM_ROVER_WORKTREE_ID": r.spec.WorktreeID,
+	}
+	if r.console != nil {
+		env["TERM"] = "xterm-256color"
 	}
 	for k, v := range r.cfg.Env {
 		env[k] = v
@@ -305,6 +324,7 @@ func (r *cliRuntime) buildLaunch() ([]string, map[string]string, error) {
 		args = append(args, r.cfg.ModelFlag, r.spec.Model)
 	}
 
+	args = append(args, effortArgs(r.cfg.Name, r.spec.ReasoningEffort)...)
 	hookActive := false
 	if r.cfg.PermissionHook == HookClaude && r.spec.HookURL != "" {
 		path := filepath.Join(r.spec.RuntimeDir, "claude-settings.json")
@@ -358,7 +378,7 @@ func (r *cliRuntime) Start(ctx context.Context) error {
 		r.cleanupFiles()
 		return err
 	}
-	sess, err := r.ptyMgr.Create(pty.CreateOptions{
+	sess, err := r.ptyMgr.Create(pty.CreateOptions{Internal: true,
 		WorktreeID: r.spec.WorktreeID,
 		Title:      r.spec.Title,
 		Shell:      path,
@@ -415,11 +435,13 @@ func (r *cliRuntime) pump(stream <-chan pty.OutputChunk, sess *pty.Session) {
 
 func (r *cliRuntime) onOutput(data []byte) {
 	text := r.stripper.Feed(data)
+	r.mu.Lock()
+	r.observeCodex(data)
 	if text == "" {
+		r.mu.Unlock()
 		return
 	}
 	events := r.sm.Feed(text, time.Now())
-	r.mu.Lock()
 	t := r.turn
 	if t != nil {
 		t.capture.WriteString(text)
@@ -457,12 +479,14 @@ func (r *cliRuntime) handleApproval(context string) {
 	id := r.sessionID
 	alive := r.alive
 	r.mu.Unlock()
+	// A fast CLI may print its next prompt before Write returns. Reset the
+	// answered prompt first so that output cannot be cleared afterwards.
+	r.sm.ResolveApproval(time.Now())
 	if alive {
 		if _, werr := r.ptyMgr.Write(id, []byte(input)); werr != nil {
 			r.host.Logf("cli[%s] write approval answer: %v", r.spec.ThreadID, werr)
 		}
 	}
-	r.sm.ResolveApproval(time.Now())
 }
 
 func (r *cliRuntime) ticker() {
@@ -475,13 +499,27 @@ func (r *cliRuntime) ticker() {
 		case <-r.ctx.Done():
 			return
 		case now := <-t.C:
-			st := r.sm.Tick(now)
+			r.mu.Lock()
+			turn := r.turn
+			if turn != nil && !turn.submitted {
+				r.mu.Unlock()
+				continue
+			}
+			var st string
+			if turn != nil && r.console != nil && turn.started {
+				if !turn.settled.IsZero() && now.Sub(turn.settled) >= 200*time.Millisecond && r.sm.State() != StateBlocked {
+					st = StateIdle
+					if r.console.state == "error" || len(r.sm.ErrorLines()) > 0 {
+						st = StateError
+					}
+				}
+			} else {
+				st = r.sm.Tick(now)
+			}
+			r.mu.Unlock()
 			if st == "" {
 				continue
 			}
-			r.mu.Lock()
-			turn := r.turn
-			r.mu.Unlock()
 			if turn != nil {
 				select {
 				case turn.signal <- st:
@@ -544,6 +582,9 @@ func (r *cliRuntime) write(data string) error {
 }
 
 func (r *cliRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, error) {
+	if err := r.awaitCodex(ctx); err != nil {
+		return TurnResult{}, err
+	}
 	t := &cliTurn{signal: make(chan string, 4)}
 	r.mu.Lock()
 	if !r.alive {
@@ -555,6 +596,7 @@ func (r *cliRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 		return TurnResult{}, ErrTurnInProgress
 	}
 	r.turn = t
+	r.sm.MarkWorking(time.Now())
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -564,8 +606,12 @@ func (r *cliRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 		r.mu.Unlock()
 	}()
 
-	text := in.Text
-	r.sm.MarkWorking(time.Now())
+	text := strings.ReplaceAll(in.Text, "\r\n", "\n")
+	for _, c := range text {
+		if c < 32 && c != '\n' && c != '\t' || c == 127 || c >= 128 && c <= 159 {
+			return TurnResult{}, invalidf("unsupported terminal control character")
+		}
+	}
 	if r.cfg.BracketedPaste {
 		if err := r.write("\x1b[200~" + text + "\x1b[201~"); err != nil {
 			return TurnResult{}, err
@@ -586,10 +632,22 @@ func (r *cliRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 			return TurnResult{}, err
 		}
 	}
-	r.sm.MarkWorking(time.Now())
+	// Do not reset state here. The PTY may have already delivered a prompt,
+	// approval request, or error while Write was returning.
+	r.mu.Lock()
+	t.submitted = true
+	r.mu.Unlock()
 
 	select {
 	case sig := <-t.signal:
+		if r.console != nil && sig == StateIdle && !strings.HasPrefix(strings.TrimSpace(text), "/") {
+			r.mu.Lock()
+			accepted := t.started
+			r.mu.Unlock()
+			if !accepted {
+				return TurnResult{}, errors.New("Codex did not confirm submission. Check Raw CLI before retrying.")
+			}
+		}
 		res := TurnResult{Text: r.turnText(t, text), StopReason: "end_turn"}
 		switch {
 		case sig == StateError:
@@ -626,7 +684,14 @@ func (r *cliRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 func (r *cliRuntime) turnText(t *cliTurn, prompt string) string {
 	r.mu.Lock()
 	raw := t.capture.String()
+	screen := t.screen.String()
 	r.mu.Unlock()
+	if r.cfg.Name == "codex" {
+		if msg, ok := codexTranscript(screen); ok {
+			return msg
+		}
+		raw = cleanCodexFrames(dropInputEcho(raw), prompt)
+	}
 	return cleanCapture(raw, prompt)
 }
 
@@ -953,4 +1018,28 @@ func questionFromClaudeHook(raw map[string]any) (protocol.QuestionRequest, bool)
 		TotalSteps: len(items),
 		Questions:  items,
 	}, true
+}
+
+// A full-screen input box can be repainted several times with no intervening
+// newline. Filter only the transcript, never the PTY, approvals or raw view.
+var codexBorder = regexp.MustCompile(`─{12,}`)
+var codexStatus = regexp.MustCompile(`(?i)^[\s·•]*(?:\?\s*for\s*)?shortcuts\s*$|(?i)^[\s·•]*waiting\s*for\s*startup[^\n]*?esc\s*(?:to\s*)?cancel[^\n]*`)
+
+func cleanCodexFrames(raw, prompt string) string {
+	if !codexBorder.MatchString(raw) {
+		return raw
+	}
+	compact := func(s string) string { return strings.Join(strings.Fields(s), "") }
+	fingerprint := []rune(compact(prompt))
+	fingerprint = fingerprint[:min(24, len(fingerprint))]
+	parts := codexBorder.Split(raw, -1)
+	for i, part := range parts {
+		body := strings.TrimSpace(part)
+		if strings.HasPrefix(body, "›") && len(fingerprint) > 0 && strings.HasPrefix(compact(strings.TrimPrefix(body, "›")), string(fingerprint)) {
+			parts[i] = ""
+			continue
+		}
+		parts[i] = codexStatus.ReplaceAllString(part, "")
+	}
+	return strings.Join(parts, "\n")
 }

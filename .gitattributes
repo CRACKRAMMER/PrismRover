@@ -1,0 +1,6 @@
+# Keep the exact bytes used by the GitHub release hashes on every checkout.
+vendor/prism-design-1.1.0/*.tgz binary
+vendor/prism-design-1.1.0/*.md text eol=lf
+vendor/prism-design-1.1.0/LICENSE text eol=lf
+vendor/prism-design-1.1.0/SHA256SUMS text eol=lf
+apps/web/public/PrismDesign-LICENSE.txt text eol=lf

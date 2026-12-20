@@ -1,6 +1,9 @@
+import { handleBack } from "@crackrammer/prism-design-react";
+import { Action } from "@/components/ui/Controls";
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles/index.css";
+import { AppearanceRoot } from "@/theme/AppearanceRoot";
 import { App } from "./App";
 
 interface ErrorBoundaryState {
@@ -29,13 +32,13 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
               {"\n"}
               {this.state.error.stack}
             </pre>
-            <button
+            <Action
               type="button"
               onClick={() => window.location.reload()}
               className="mt-3 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)]"
             >
               Reload
-            </button>
+            </Action>
           </div>
         </div>
       );
@@ -45,6 +48,9 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
 }
 
 if (typeof window !== "undefined") {
+  window.addEventListener("prismrover-back", (event) => {
+    if (handleBack(document)) event.preventDefault();
+  });
   window.addEventListener("error", (ev) => {
     (window as unknown as { __PRISMROVER_BOOT_ERR__?: string }).__PRISMROVER_BOOT_ERR__ =
       ev.error?.stack || ev.message || String(ev);
@@ -58,7 +64,7 @@ if (typeof window !== "undefined") {
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <RootErrorBoundary>
-      <App />
+      <AppearanceRoot><App /></AppearanceRoot>
     </RootErrorBoundary>
   </StrictMode>,
 );

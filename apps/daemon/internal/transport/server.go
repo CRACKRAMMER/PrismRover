@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -46,6 +47,8 @@ type ServerConfig struct {
 
 // Server serves the WebSocket JSON-RPC 2.0 control plane, health endpoints, and embedded Web UI.
 type Server struct {
+	controlMu sync.Mutex
+	owners    map[string]*ClientConn
 	cfg       *config.Config
 	store     *store.Store
 	ptyMgr    *pty.Manager
@@ -70,12 +73,16 @@ type Server struct {
 
 // ClientConn represents a single authenticated WebSocket client connection.
 type ClientConn struct {
-	id      string
-	ws      *websocket.Conn
-	sendCh  chan []byte
-	done    chan struct{}
-	closeMu sync.Once
-	tsPeer  *TailscalePeerIdentity
+	disconnect func()
+	device     string
+	role       func() string
+	local      bool
+	id         string
+	ws         *websocket.Conn
+	sendCh     chan []byte
+	done       chan struct{}
+	closeMu    sync.Once
+	tsPeer     *TailscalePeerIdentity
 
 	ptyMu    sync.Mutex
 	ptyHooks map[string]func()
@@ -146,9 +153,33 @@ func (c *ClientConn) SendJSON(v any) bool {
 	return c.SendRaw(raw)
 }
 
+// queueJSON applies backpressure to this connection's producers only. A full
+// outbound queue must not silently drop a reply or stop a live terminal stream.
+// Never call this with the server/ownership locks held.
+func (c *ClientConn) queueJSON(ctx context.Context, v any) bool {
+	frame, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.done:
+		return false
+	case c.sendCh <- frame:
+		return true
+	}
+}
+
 func (c *ClientConn) trackPTY(sessionID string, detach func()) {
 	c.ptyMu.Lock()
 	defer c.ptyMu.Unlock()
+	select {
+	case <-c.done:
+		detach()
+		return
+	default:
+	}
 	if prev, ok := c.ptyHooks[sessionID]; ok {
 		prev()
 	}
@@ -396,6 +427,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.serveSocket(w, r, "", nil)
+}
+
+// ServeDevice is called only after authentication by the dedicated TLS listener.
+func (s *Server) ServeDevice(w http.ResponseWriter, r *http.Request, id string, role func() string) {
+	s.serveSocket(w, r, id, role)
+}
+func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, device string, role func() string) {
 	acceptOpts := &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionContextTakeover,
 	}
@@ -419,7 +458,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		tsPeer = &peerCopy
 	}
 
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	conn := &ClientConn{
+		device: device, role: role,
+		local:    role == nil && net.ParseIP(host).IsLoopback() && tsPeer == nil,
 		id:       newClientID(),
 		ws:       ws,
 		sendCh:   make(chan []byte, 256),
@@ -432,32 +474,82 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.conns[conn.id] = conn
 	s.mu.Unlock()
 
-	busCh, busUnsub := s.bus.Subscribe(conn.id, 128)
+	defer s.releaseControls(conn)
+	// Engine workers are RPC peers only. Keep private thread events and
+	// high-volume output out of both current and standby workers.
+	var busCh <-chan protocol.Notification
+	busUnsub := func() {}
+	if !conn.Local() || r.Header.Get("X-Rover-Engine") != "1" {
+		busCh, busUnsub = s.bus.Subscribe(conn.id, 128)
+	}
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer func() {
 		cancel()
 		busUnsub()
-		conn.detachAllPTYs()
 		conn.closeMu.Do(func() { close(conn.done) })
+		conn.detachAllPTYs()
 		s.mu.Lock()
 		delete(s.conns, conn.id)
 		s.mu.Unlock()
 		_ = ws.Close(websocket.StatusNormalClosure, "closed")
 	}()
 
-	// Optional automatic event replay if client passed ?lastEventId=<n>
+	if role != nil && role() == "" {
+		return
+	}
+	// Start the writer before replay. A single replay page is larger than the
+	// outbound queue. Waiting for a writer afterwards would deadlock here.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case frame := <-conn.sendCh:
+				writeCtx, writeCancel := context.WithTimeout(ctx, 15*time.Second)
+				err := ws.Write(writeCtx, websocket.MessageText, frame)
+				writeCancel()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	// Subscribe first, then replay to a fixed high-water mark and filter any
+	// overlap with the live stream. New writes must not extend replay forever.
+	var replayed int64
 	if rawLast := r.URL.Query().Get("lastEventId"); rawLast != "" {
 		if lastID, parseErr := strconv.ParseInt(rawLast, 10, 64); parseErr == nil && lastID >= 0 {
-			if missed, _, err := s.store.ListEventsAfter(ctx, lastID, 500); err == nil {
+			latest, err := s.store.LatestEventID(ctx)
+			if err != nil {
+				return
+			}
+			replayed = min(lastID, latest)
+			for replayed < latest {
+				before := replayed
+				missed, _, err := s.store.ListEventsAfter(ctx, replayed, 500)
+				if err != nil || len(missed) == 0 {
+					return
+				}
 				for _, ev := range missed {
-					conn.SendJSON(protocol.Notification{
+					if ev.EventID > latest {
+						break
+					}
+					if !conn.queueJSON(ctx, protocol.Notification{
 						JSONRPC:   protocol.JSONRPCVersion,
 						Method:    ev.Method,
 						Params:    ev.Payload,
 						EventID:   ev.EventID,
 						Timestamp: ev.CreatedAt,
-					})
+					}) {
+						return
+					}
+					replayed = ev.EventID
+				}
+				if replayed == before {
+					return
 				}
 			}
 		}
@@ -471,27 +563,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				return
 			case notif, ok := <-busCh:
 				if !ok {
+					cancel()
 					return
 				}
-				conn.SendJSON(notif)
-			}
-		}
-	}()
-
-	// Dedicated single writer goroutine so websocket.Conn.Write is strictly serialized.
-	writeErrCh := make(chan error, 1)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				writeErrCh <- ctx.Err()
-				return
-			case frame := <-conn.sendCh:
-				writeCtx, writeCancel := context.WithTimeout(ctx, 15*time.Second)
-				err := ws.Write(writeCtx, websocket.MessageText, frame)
-				writeCancel()
-				if err != nil {
-					writeErrCh <- err
+				if notif.EventID > 0 && notif.EventID <= replayed {
+					continue
+				}
+				if !conn.queueJSON(ctx, notif) {
+					cancel()
 					return
 				}
 			}
@@ -504,15 +583,23 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		go func(payload []byte) {
+		dispatch := func(payload []byte) {
 			col := &postResponseCollector{}
 			reqCtx := context.WithValue(ctx, postResponseKey{}, col)
 			resp := s.router.Dispatch(reqCtx, conn, payload)
-			if resp != nil {
-				conn.SendJSON(resp)
+			if resp != nil && !conn.queueJSON(ctx, resp) {
+				cancel()
+				return
 			}
 			col.runAll()
-		}(data)
+		}
+		// Keep PTY attach/detach, writes and control changes in wire order.
+		var header struct{ Method string }
+		if json.Unmarshal(data, &header) == nil && strings.HasPrefix(header.Method, "pty.") {
+			dispatch(data)
+		} else {
+			go dispatch(data)
+		}
 	}
 }
 
@@ -617,6 +704,13 @@ func (s *Server) registerCoreMethods() {
 			}
 			return protocol.PTYCreateResult{Session: sess.Metadata()}, nil
 		}
+		if p.Cwd == "" && p.WorktreeID != "" && s.gitMgr != nil {
+			wt, err := s.gitMgr.GetWorktree(ctx, p.WorktreeID)
+			if err != nil {
+				return nil, err
+			}
+			p.Cwd = wt.Path
+		}
 		sess, err := s.ptyMgr.Create(pty.CreateOptions{
 			WorktreeID: p.WorktreeID,
 			TargetID:   p.TargetID,
@@ -642,6 +736,7 @@ func (s *Server) registerCoreMethods() {
 		return protocol.PTYListResult{Sessions: s.ptyMgr.List(p.WorktreeID)}, nil
 	})
 
+	s.registerControl()
 	s.router.Register(protocol.MethodPTYAttach, func(ctx context.Context, conn *ClientConn, raw json.RawMessage) (any, error) {
 		var p protocol.PTYAttachParams
 		if err := DecodeParams(raw, &p); err != nil {
@@ -674,14 +769,14 @@ func (s *Server) registerCoreMethods() {
 						},
 						Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 					}
-					if !conn.SendJSON(notif) {
+					if !conn.queueJSON(ctx, notif) {
 						return
 					}
 				}
 			}()
 		})
 
-		return protocol.PTYAttachResult{
+		return protocol.PTYAttachResult{Controlling: s.acquire(conn, p.SessionID, false),
 			Session:        att.Session,
 			SnapshotBase64: base64.StdEncoding.EncodeToString(att.Snapshot),
 			Seq:            att.Seq,
@@ -694,10 +789,11 @@ func (s *Server) registerCoreMethods() {
 		if err := DecodeParams(raw, &p); err != nil {
 			return nil, err
 		}
+		s.releaseControl(conn, p.SessionID)
 		return protocol.PTYDetachResult{Detached: conn.detachPTY(p.SessionID)}, nil
 	})
 
-	s.router.Register(protocol.MethodPTYInput, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+	s.router.Register(protocol.MethodPTYInput, func(_ context.Context, conn *ClientConn, raw json.RawMessage) (any, error) {
 		var p protocol.PTYInputParams
 		if err := DecodeParams(raw, &p); err != nil {
 			return nil, err
@@ -715,7 +811,12 @@ func (s *Server) registerCoreMethods() {
 		} else {
 			payload = []byte(p.Data)
 		}
-		n, err := s.ptyMgr.Write(p.SessionID, payload)
+		s.controlMu.Lock()
+		defer s.controlMu.Unlock()
+		if s.owners[p.SessionID] != conn || !conn.canControl() {
+			return nil, protocol.NewRPCError(protocol.ErrCodePermissionDenied, "take terminal control first")
+		}
+		n, err := s.ptyMgr.WriteUser(p.SessionID, payload)
 		if err != nil {
 			if errors.Is(err, pty.ErrSessionNotFound) {
 				return nil, protocol.NewRPCError(protocol.ErrCodeNotFound, err.Error())
@@ -725,13 +826,18 @@ func (s *Server) registerCoreMethods() {
 		return protocol.PTYInputResult{BytesWritten: n}, nil
 	})
 
-	s.router.Register(protocol.MethodPTYResize, func(_ context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+	s.router.Register(protocol.MethodPTYResize, func(_ context.Context, conn *ClientConn, raw json.RawMessage) (any, error) {
 		var p protocol.PTYResizeParams
 		if err := DecodeParams(raw, &p); err != nil {
 			return nil, err
 		}
 		if p.SessionID == "" || p.Cols <= 0 || p.Rows <= 0 {
 			return nil, protocol.NewRPCError(protocol.ErrCodeInvalidParams, "sessionId, cols (>0), and rows (>0) are required")
+		}
+		s.controlMu.Lock()
+		defer s.controlMu.Unlock()
+		if s.owners[p.SessionID] != conn || !conn.canControl() {
+			return nil, protocol.NewRPCError(protocol.ErrCodePermissionDenied, "take terminal control first")
 		}
 		if err := s.ptyMgr.Resize(p.SessionID, p.Cols, p.Rows); err != nil {
 			if errors.Is(err, pty.ErrSessionNotFound) {
@@ -895,7 +1001,7 @@ func (s *Server) registerCoreMethods() {
 		return protocol.SSHDeleteTargetResult{Deleted: deleted}, nil
 	})
 
-	s.router.Register(protocol.MethodThreadList, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+	s.router.Register(protocol.MethodThreadList, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
 		var p protocol.ThreadListParams
 		if err := DecodeParams(raw, &p); err != nil {
 			return nil, err
@@ -904,7 +1010,7 @@ func (s *Server) registerCoreMethods() {
 		if err != nil {
 			return nil, err
 		}
-		return protocol.ThreadListResult{Threads: threads}, nil
+		return map[string]any{"threads": threads}, nil
 	})
 
 	s.router.Register(protocol.MethodThreadEvents, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -1140,12 +1246,19 @@ func (s *Server) registerMilestone2Methods() {
 			return s.gitMgr.Unstage(ctx, p)
 		})
 
+		s.router.Register("git.operation", func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p struct{ OperationID string }
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.Operation(ctx, p.OperationID)
+		})
 		s.router.Register(protocol.MethodGitCommit, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.GitCommitParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			return s.gitMgr.Commit(ctx, p)
+			return s.gitMgr.RunOperation(ctx, p.OperationID, p, func(run context.Context) (any, error) { return s.gitMgr.Commit(run, p) })
 		})
 
 		s.router.Register(protocol.MethodGitDraftCommit, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -1161,7 +1274,7 @@ func (s *Server) registerMilestone2Methods() {
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			return s.gitMgr.Push(ctx, p)
+			return s.gitMgr.RunOperation(ctx, p.OperationID, p, func(run context.Context) (any, error) { return s.gitMgr.Push(run, p) })
 		})
 
 		s.router.Register(protocol.MethodFSListTree, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -1202,12 +1315,19 @@ func (s *Server) registerMilestone2Methods() {
 			return s.gitMgr.ReadFile(ctx, p.WorktreeID, p.Path)
 		})
 
-		s.router.Register(protocol.MethodFSWriteFile, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+		s.router.Register(protocol.MethodFSCreateFile, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.FSWriteFileParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			return s.gitMgr.WriteFile(ctx, p.WorktreeID, p.Path, p.Content, p.Encoding)
+			return s.gitMgr.SaveDocument(ctx, p, true, c.canControl)
+		})
+		s.router.Register(protocol.MethodFSWriteFile, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.FSWriteFileParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.SaveDocument(ctx, p, false, c.canControl)
 		})
 
 		s.router.Register(protocol.MethodCheckpointList, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -1233,12 +1353,28 @@ func (s *Server) registerMilestone2Methods() {
 			return s.gitMgr.DiffCheckpoint(ctx, p.CheckpointID)
 		})
 
+		s.router.Register("checkpoint.preview", func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p protocol.CheckpointRollbackParams
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			return s.gitMgr.PreviewRollback(ctx, p.CheckpointID)
+		})
 		s.router.Register(protocol.MethodCheckpointRollback, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.CheckpointRollbackParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			return s.gitMgr.RollbackCheckpoint(ctx, p)
+			if s.agentMgr == nil {
+				return s.gitMgr.RollbackCheckpoint(ctx, p)
+			}
+			cp, err := s.gitMgr.GetCheckpoint(ctx, p.CheckpointID)
+			if err != nil {
+				return nil, err
+			}
+			return s.agentMgr.Restore(ctx, cp, p.TruncateConversation, func() (protocol.CheckpointRollbackResult, error) {
+				return s.gitMgr.RollbackCheckpoint(ctx, p)
+			})
 		})
 	}
 
@@ -1256,7 +1392,31 @@ func (s *Server) registerMilestone2Methods() {
 			return protocol.ThreadCreateResult{Thread: th}, nil
 		})
 
-		s.router.Register(protocol.MethodThreadList, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+		s.router.Register("reference.preview", func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			var p agent.ReferenceRequest
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			res, err := s.agentMgr.Reference(ctx, p)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return res, nil
+		})
+		s.router.Register("desk.edit", func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			var p agent.DeskEdit
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			if p.Action == "finish" || p.Action == "expire" || !c.canControl() {
+				return nil, protocol.NewRPCError(protocol.ErrCodePermissionDenied, "control required")
+			}
+			if err := s.agentMgr.EditDesk(ctx, p, c.Local()); err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return map[string]bool{"ok": true}, nil
+		})
+		s.router.Register(protocol.MethodThreadList, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.ThreadListParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
@@ -1268,7 +1428,7 @@ func (s *Server) registerMilestone2Methods() {
 			if threads == nil {
 				threads = []protocol.Thread{}
 			}
-			return protocol.ThreadListResult{Threads: threads}, nil
+			return map[string]any{"threads": threads, "desk": s.agentMgr.DeskSnapshot(c.Local(), c.canControl())}, nil
 		})
 
 		s.router.Register(protocol.MethodThreadGet, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -1362,12 +1522,59 @@ func (s *Server) registerMilestone2Methods() {
 			return protocol.ThreadRestartResult{Thread: th}, nil
 		})
 
+		s.router.Register(protocol.MethodAgentListModels, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p struct {
+				Provider string `json:"provider"`
+				ThreadID string `json:"threadId,omitempty"`
+			}
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			models, err := s.agentMgr.ListModels(ctx, p.Provider, p.ThreadID)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return map[string]any{"models": models}, nil
+		})
+		s.router.Register(protocol.MethodAgentListProviders, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			local := c.Local()
+			return map[string]any{"providers": s.agentMgr.Discover(ctx, local), "canManage": local}, nil
+		})
+		// Only the owner connection can register executables. Paired clients receive summaries only.
+		s.router.Register(protocol.MethodAgentSaveProvider, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			if !c.Local() {
+				return nil, protocol.NewRPCError(protocol.ErrCodePermissionDenied, "host only")
+			}
+			var p agent.CustomProvider
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			if err := s.agentMgr.SaveProvider(ctx, p); err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return map[string]bool{"saved": true}, nil
+		})
+		s.router.Register(protocol.MethodAgentDeleteProvider, func(ctx context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
+			if !c.Local() {
+				return nil, protocol.NewRPCError(protocol.ErrCodePermissionDenied, "host only")
+			}
+			var p struct {
+				ID string `json:"id"`
+			}
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			if err := s.agentMgr.DeleteProvider(ctx, p.ID); err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return map[string]bool{"deleted": true}, nil
+		})
 		s.router.Register(protocol.MethodAgentListCommands, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.AgentListCommandsParams
 			if err := DecodeParams(raw, &p); err != nil {
 				return nil, err
 			}
-			cmds := s.agentMgr.ListCommands(ctx, p.WorktreeID, p.Provider)
+			cmds := s.agentMgr.ListCommands(ctx, p.WorktreeID, p.Provider, p.ThreadID)
 			if cmds == nil {
 				cmds = []protocol.AgentCommandItem{}
 			}
@@ -1498,3 +1705,5 @@ func shortRandHex(n int) string {
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
+
+func (c *ClientConn) Local() bool { return c != nil && c.local }

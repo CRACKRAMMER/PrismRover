@@ -16,6 +16,7 @@ const mirrorRingBytes = 512 * 1024
 // backs it with a real pty.Manager session (a raw-mode `cat` sink) so clients can
 // pty.attach to the ACP thread exactly like a CLI thread when switching to Raw CLI.
 type terminalMirror struct {
+	muted     bool
 	mu        sync.Mutex
 	ring      []byte
 	ptyMgr    *pty.Manager
@@ -42,7 +43,7 @@ func newTerminalMirror(ptyMgr *pty.Manager, worktreeID, cwd, title string) *term
 
 func (t *terminalMirror) startPTY(worktreeID, cwd, title string) {
 	script := `stty raw -echo 2>/dev/null; printf '\033[2m[prism-rover] ACP protocol mirror attached\033[0m\r\n'; exec cat`
-	sess, err := t.ptyMgr.Create(pty.CreateOptions{
+	sess, err := t.ptyMgr.Create(pty.CreateOptions{Internal: true,
 		WorktreeID: worktreeID,
 		Title:      title,
 		Shell:      "/bin/sh",
@@ -99,7 +100,7 @@ func (t *terminalMirror) pump() {
 
 // Write appends terminal text to the mirror (LF is rendered as CRLF).
 func (t *terminalMirror) Write(s string) {
-	if s == "" {
+	if t.muted || s == "" {
 		return
 	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
