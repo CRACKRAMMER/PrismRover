@@ -16,6 +16,7 @@ const { chromium } = createRequire(import.meta.url)(
 const home = await mkdtemp(join(tmpdir(), "rover-agents-"));
 const env = {
   HOME: home,
+  SHELL:"/bin/sh",
   TMPDIR: tmpdir(),
   PATH: process.env.PATH,
   PRISM_ROVER_CONFIG_DIR: join(home, "config"),
@@ -270,6 +271,20 @@ try {
         await menu.getByLabel("Search models").waitFor();
         assert.equal(await dialog.count(), 0);
       };
+      const configureModel = async (agent,id) => {
+        await menu.getByLabel("Search models").fill(id);
+        await menu.getByText("No matching models").waitFor();
+        assert.equal(await menu.getByText(/Use ID/).count(),0);
+        await menu.getByRole("button",{name:"Configure models"}).click();
+        await dialog.getByLabel("Full model ID").fill(id);
+        await dialog.getByRole("button",{name:"Add model",exact:true}).click();
+        await dialog.getByLabel("Remove "+id,{exact:true}).waitFor();
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({state:"hidden"});
+        await agentModels(agent);
+        await menu.getByLabel("Search models").fill(id);
+        await menu.locator(".catalog-items .model-row").filter({hasText:id}).first().click();
+      };
       const pick = async (id, effort) => {
         await menu.getByLabel("Search models").fill(id);
         await menu
@@ -358,8 +373,7 @@ try {
       if (width !== 390) {
         await agentModels("Native API Agent");
         const longID = "provider/very-long-model-".repeat(5);
-        await menu.getByLabel("Search models").fill(longID);
-        await menu.getByRole("button", { name: /^Use ID/ }).click();
+        await configureModel("Native API Agent",longID);
         if (await menu.locator(".runtime-effort").isVisible())
           await menu
             .locator(".runtime-effort")
@@ -421,6 +435,7 @@ try {
           .waitFor();
         const initial = (await call("thread.list")).threads[0];
         assert.equal(initial.policy, "request_review");
+        assert(!initial.title.includes("[[ref:") && initial.title.includes("a.txt"));
         assert.equal(initial.model, "rover-test-a");
         assert.match(
           sentMessages.at(-1),
@@ -435,18 +450,15 @@ try {
         await page.keyboard.press("Escape");
         await page.setViewportSize({ width: 1366, height: 800 });
         const chat = page.locator(".chat-canvas");
-        await chat.getByTitle("Plan", { exact: true }).click();
-        const rail = page.locator(".document-rail");
-        await page
-          .locator(".document-stage")
-          .getByText("No plan yet.", { exact: true })
-          .waitFor();
-        await page
-          .locator(".document-stage")
-          .getByText("Plan next message")
-          .click();
+        assert.equal(await chat.getByTitle("Plan",{exact:true}).count(),0);
+        assert.equal(await page.locator(".chat-plan-link").count(),0);
+        const rail=page.locator(".document-rail");
+        await page.locator(".desktop-layout .prompt-box").waitFor();
+        await box.press("Shift+Tab");
         await page.locator(".planning-badge").click();
         await box.fill("Keep this draft");
+        if(!await rail.isVisible()) await chat.getByTitle("Files",{exact:true}).click();
+        assert.equal(await rail.getByTitle("Plan",{exact:true}).count(),0);
         await rail.getByTitle("Files", { exact: true }).click();
         await page.locator(".file-list").getByText("README.md").click();
         await page.locator(".doc-body").waitFor();
@@ -461,6 +473,25 @@ try {
           .first()
           .waitFor();
         await snap("split");
+        await rail.getByTitle("PTY",{exact:true}).click();
+        for (const code of [0,7]) {
+          await page.getByText("New Shell",{exact:true}).first().click();
+          await page.getByTitle("Close terminal").waitFor();
+          const session=(await call("pty.list")).sessions.find(s=>s.status==="running"&&!s.internalMirror&&s.worktreeId===initial.worktreeId);
+          assert(session);
+          const terminal=page.locator(".xterm-helper-textarea").first();
+          await terminal.waitFor({state:"attached"});
+          await page.getByText("Watching · Take control",{exact:true}).waitFor({state:"hidden"});
+          await terminal.focus();
+          await page.keyboard.type("exit "+code);
+          await page.keyboard.press("Enter");
+          if(code){
+            await page.getByText("Exit 7",{exact:true}).waitFor();
+            await page.getByTitle("Close terminal").click();
+          }
+          await page.getByTitle("Close terminal").waitFor({state:"detached"});
+        }
+        console.log("PASS real shell exit and failed tab dismissal");
         await rail.getByTitle("Collapse panel").click();
         await page.setViewportSize({ width, height: 820 });
         assert(initial.profileId);
@@ -479,16 +510,23 @@ try {
           .waitFor();
         assert.deepEqual(requestedModels, ["rover-test-a", "rover-test-b"]);
         assert.deepEqual(requestedEfforts, ["medium", "high"]);
+        await page.getByLabel("Branch into new chat",{exact:true}).first().click();
+        await page.getByTitle("Return to original chat").waitFor();
+        assert.equal(await chat.getByText("Received rover-test-b",{exact:true}).count(),0);
+        const fork=(await call("thread.list")).threads.find(t=>t.id!==initial.id);
+        assert(fork && fork.turnCount===1 && fork.worktreeId===initial.worktreeId);
+        assert.deepEqual(requestedModels, ["rover-test-a", "rover-test-b"]);
+        await page.getByTitle("Return to original chat").click();
+        await chat.getByText("Received rover-test-b",{exact:true}).waitFor();
         await agentModels(/^Pi/i);
-        await menu.getByLabel("Search models").fill("local/model");
-        await menu.getByRole("button", { name: /^Use ID/ }).click();
+        await configureModel(/^Pi/i,"local/model");
         if (await menu.locator(".runtime-effort").isVisible())
           await menu
             .locator(".runtime-effort")
             .getByText("Default", { exact: true })
             .click();
         await menu.waitFor({ state: "hidden" });
-        const current = (await call("thread.list")).threads[0];
+        const current = (await call("thread.list")).threads.find(t=>t.id===initial.id);
         assert.equal(current.provider, "pi");
         assert.equal(current.model, "local/model");
         assert.equal(current.reasoningEffort, undefined);

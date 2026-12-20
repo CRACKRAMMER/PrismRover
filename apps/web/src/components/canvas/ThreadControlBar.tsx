@@ -7,7 +7,6 @@ import {
   GitCompare,
   Globe,
   MessageSquare,
-  ListChecks,
   Terminal,
 } from "lucide-react";
 import type { Thread, Worktree } from "@prism-rover/protocol";
@@ -48,7 +47,6 @@ export function ThreadControlBar({
       badge: diffFiles,
     },
     { id: "files", icon: FileCode2, label: t("inspector.files") },
-    { id: "plan", icon: ListChecks, label: zh ? "计划" : "Plan" },
     { id: "pty", icon: Terminal, label: t("inspector.pty") },
     {
       id: "browser",

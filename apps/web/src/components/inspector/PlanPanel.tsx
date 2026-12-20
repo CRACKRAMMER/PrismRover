@@ -1,6 +1,4 @@
-import { agentAvailable } from "@/store/agentAvailability";
 import { Reply } from "../canvas/ChatParts";
-import { useDocuments } from "@/store/documents";
 import { Action } from "../ui/Controls";
 import { CheckCircle2, ListChecks } from "lucide-react";
 import type { ThreadEvent } from "@prism-rover/protocol";
@@ -64,7 +62,12 @@ export function PlanCard({ ev }: { ev: ThreadEvent<"plan"> }) {
   );
 }
 
-type Plan = { turn: number; steps?: ThreadEvent<"plan">; body?: string };
+type Plan = {
+  turn: number;
+  steps?: ThreadEvent<"plan">;
+  body?: string;
+  bodyId?: string;
+};
 
 // Planning is an input mode, not evidence that a plan was returned. Keep the
 // last step snapshot of each turn alongside any explicitly identified plan.
@@ -83,7 +86,12 @@ export function conversationPlans(events: ThreadEvent[] = []) {
           ? ev.payload.text
           : "";
     if (text?.trim())
-      plans.set(turn, { ...plans.get(turn), turn, body: text.trim() });
+      plans.set(turn, {
+        ...plans.get(turn),
+        turn,
+        body: text.trim(),
+        bodyId: ev.id,
+      });
   }
   return plans;
 }
@@ -98,6 +106,23 @@ function planTitle(plan: Plan, zh: boolean) {
     (zh ? "计划 " : "Plan ") +
     plan.turn +
     (name ? " · " + name.slice(0, 72) : "")
+  );
+}
+
+export function PlanLink({ plan }: { plan: Plan | undefined }) {
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
+  if (!plan) return null;
+  const { turn } = plan;
+  const label = planTitle(plan, zh);
+  return (
+    <Action
+      type="button"
+      className="chat-plan-link"
+      onClick={() => useWorkbenchStore.getState().openPlan(turn, label)}
+    >
+      <ListChecks size={15} />
+      <span className="truncate">{label}</span>↗
+    </Action>
   );
 }
 
@@ -128,66 +153,5 @@ export function PlanDocument({
       {plan.steps && <PlanCard ev={plan.steps} />}
       {plan.body && <Reply text={plan.body} worktreeId={thread.worktreeId} />}
     </article>
-  );
-}
-
-export function PlanPanel() {
-  const canCompose = useWorkbenchStore(
-    (s) =>
-      s.access === "control" &&
-      !!s.activeWorktreeId &&
-      (!!s.activeThreadId ||
-        s.agents.some((a) => agentAvailable(a, s.activeWorktreeId))),
-  );
-  const events = useWorkbenchStore((s) =>
-    s.activeThreadId ? s.threadEvents[s.activeThreadId] : undefined,
-  );
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const plans = conversationPlans(events);
-  const open = useWorkbenchStore((s) => s.openPlan);
-  return (
-    <section className="h-full overflow-auto p-4 text-sm wrap-anywhere">
-      <h2 className="mb-4 flex items-center gap-2 font-semibold">
-        <ListChecks size={17} />
-        {zh ? "执行计划" : "Execution plan"}
-      </h2>
-      {canCompose && (
-        <Action
-          className="wb-secondary mb-4"
-          onClick={() => {
-            const s = useWorkbenchStore.getState();
-            if (window.innerWidth < 768) useDocuments.getState().focus();
-            useWorkbenchStore.setState({
-              planRequest: JSON.stringify([
-                s.activeNodeId,
-                s.activeWorktreeId,
-                s.activeThreadId,
-              ]),
-              mobileTab: "chat",
-            });
-          }}
-        >
-          {zh ? "规划下一条消息" : "Plan next message"}
-        </Action>
-      )}
-      {!plans.size && (
-        <p className="text-[var(--text-muted)]">
-          {zh ? "当前会话暂无计划。" : "No plan yet."}
-        </p>
-      )}
-      {[...plans.values()].reverse().map((plan) => {
-        const label = planTitle(plan, zh);
-        return (
-          <Action
-            key={plan.turn}
-            className="model-row flex gap-2 items-center"
-            onClick={() => open(plan.turn, label)}
-          >
-            <ListChecks size={16} />
-            <span className="truncate">{label}</span>
-          </Action>
-        );
-      })}
-    </section>
   );
 }

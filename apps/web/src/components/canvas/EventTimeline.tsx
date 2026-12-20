@@ -31,7 +31,7 @@ import type {
 import { ProviderBadge, ToolSourceBadge } from "@/components/ui/Badges";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
-import { PlanCard, stripQuestionBlock } from "../inspector/PlanPanel";
+import { PlanCard, PlanLink, conversationPlans, stripQuestionBlock } from "../inspector/PlanPanel";
 
 type Expansion = { open: boolean; toggle: () => void };
 
@@ -320,10 +320,12 @@ export function EventTimeline({ thread }: { thread: Thread }) {
     return map;
   }, [events]);
 
+  const plans=useMemo(()=>conversationPlans(events),[events]);
   const activity=useMemo(()=>{
     const groups=new Map<number,ThreadEvent<"tool_call"|"reasoning">[]>();
     for(const e of events){
       if(e.kind!=="tool_call"&&e.kind!=="reasoning")continue;
+      if(e.kind==="reasoning"&&e.payload.phase==="plan")continue;
       const group=groups.get(e.turn)??[];
       group.push(e);groups.set(e.turn,group);
     }
@@ -400,6 +402,10 @@ export function EventTimeline({ thread }: { thread: Thread }) {
 
             case "reasoning":
             case "tool_call": {
+              if(ev.kind==="reasoning"&&ev.payload.phase==="plan"){
+                const plan=plans.get(ev.turn);
+                return plan?.bodyId===ev.id && !plan.steps ? <PlanLink key={ev.id} plan={plan}/> : null;
+              }
               const items=activity.get(ev.turn)!;
               if(items[0]!==ev)return null;
               const live=(lastPrompt?.turn??thread.turnCount)===ev.turn && (thread.status==="working" || thread.status==="blocked");
@@ -422,9 +428,10 @@ export function EventTimeline({ thread }: { thread: Thread }) {
             }
 
             case "plan":
+              if(plans.get(ev.turn)?.steps!==ev)return null;
               return <div key={ev.id} className="wrap-anywhere">
                 <PlanCard ev={ev} />
-                <Action className="mt-1 text-xs text-[var(--accent-sky)]" onClick={()=>useWorkbenchStore.getState().openPlan(ev.turn, t("timeline.plan")+" "+ev.turn)}>{t("timeline.plan")} ↗</Action>
+                <PlanLink plan={plans.get(ev.turn)}/>
               </div>;
 
             case "tool_result":
@@ -464,8 +471,8 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                     )}
                   </div>
                   <Reply text={cleanText} worktreeId={thread.worktreeId}/>
-                  {ev.payload.isPlan && <Action className="wb-secondary" onClick={()=>useWorkbenchStore.getState().openPlan(ev.turn, t("timeline.plan")+" "+ev.turn)}>{t("timeline.plan")} ↗</Action>}
-                  <MessageActions text={cleanText} threadId={thread.id}/>
+                  {ev.payload.isPlan && plans.get(ev.turn)?.bodyId===ev.id && !plans.get(ev.turn)?.steps && <PlanLink plan={plans.get(ev.turn)}/>}
+                  <MessageActions text={cleanText} threadId={thread.id} reply={ev}/>
                 </div>
               );
             }

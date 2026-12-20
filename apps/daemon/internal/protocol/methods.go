@@ -85,6 +85,7 @@ const (
 	MethodProviderDeleteProfile    = "provider.deleteProfile"
 	MethodProviderTestProfile      = "provider.testProfile"
 	MethodThreadCreate             = "thread.create"
+	MethodThreadFork               = "thread.fork"
 	MethodThreadList               = "thread.list"
 	MethodThreadGet                = "thread.get"
 	MethodThreadEvents             = "thread.events"

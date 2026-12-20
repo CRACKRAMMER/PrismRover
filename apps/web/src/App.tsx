@@ -9,7 +9,6 @@ import { SidebarContent } from "@/components/layout/Sidebar";
 import { MainCanvas } from "@/components/canvas/MainCanvas";
 import { OnboardingView } from "@/components/onboarding/OnboardingView";
 import { DocumentStage } from "@/components/documents/DocumentStage";
-import { PlanPanel } from "@/components/inspector/PlanPanel";
 import { InspectorPane } from "@/components/inspector/InspectorPane";
 import { DiffReviewer } from "@/components/inspector/DiffReviewer";
 import { FileBrowserEditor } from "@/components/inspector/FileBrowserEditor";
@@ -124,8 +123,9 @@ export function App() {
   useResolvedTheme(themePreference);
 
   const isMobile = useIsMobile();
+  const hasPorts = useWorkbenchStore(s=>s.portForwards.some(p=>p.status!=="closed" && (!p.worktreeId || p.worktreeId===s.activeWorktreeId)));
   const [mobileDiffSub, setMobileDiffSub] = useState<
-    "diff" | "files" | "ports" | "plan"
+    "diff" | "files" | "ports"
   >("diff");
 
   useEffect(() => {
@@ -298,9 +298,8 @@ export function App() {
                           ["diff", t("inspector.diff")],
                           ["files", t("inspector.files")],
                           ["ports", t("inspector.ports")],
-                          ["plan", zh ? "计划" : "Plan"],
                         ] as const
-                      ).map(([id, label]) => (
+                      ).filter(([id])=>id!=="ports" || hasPorts || mobileDiffSub==="ports").map(([id, label]) => (
                         <Action
                           key={id}
                           type="button"
@@ -324,7 +323,6 @@ export function App() {
                           key={JSON.stringify([host, worktree])}
                         />
                       )}
-                      {mobileDiffSub === "plan" && <PlanPanel />}
                       {mobileDiffSub === "ports" && <PortPreviewPanel />}
                     </div>
                   </div>

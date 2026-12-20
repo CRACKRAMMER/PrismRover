@@ -1,8 +1,9 @@
+import {terminalTabs,forgetTerminal} from "./terminalTabs";
 import type {Desk} from "@prism-rover/protocol";
 import {busyProject,projectItems,projectList,markProject,type ProjectState} from "./projects";
 import {scopeOf,useDocuments,nextTabId} from "./documents";
 import {LocalDrafts, remember} from "./persistent";
-import { threadDrafts } from "./threadDrafts";
+import { promptTitle, threadDrafts } from "./threadDrafts";
 import { restoreDevices, forgetDevice } from "@/transport/pairing";
 import { create } from "zustand";
 import type {
@@ -55,11 +56,11 @@ import {
 
 export type LayoutMode = "split" | "focus" | "inspector";
 const desktopWorkspace = () => window.matchMedia("(min-width: 768px)").matches;
-export type InspectorTab = "plan" | "diff" | "files" | "pty" | "ports";
+export type InspectorTab = "diff" | "files" | "pty" | "ports";
 export type MobileTab = "chat" | "diff" | "pty";
 export type DiffViewMode = "unified" | "split";
 export type DiffScope = "unstaged" | "staged" | "base";
-export type SettingsTab = "sessions"|"schedules"|"shortcuts"| "extensions" | "host" | "agents" | "appearance" | "general" | "profiles" | "coord" | "ssh";
+export type SettingsTab = "models" | "sessions"|"schedules"|"shortcuts"| "extensions" | "host" | "agents" | "appearance" | "general" | "profiles" | "coord" | "ssh";
 
 export interface ToastMessage {
   id: number;
@@ -138,7 +139,6 @@ interface WorkbenchState {
 
   // UI & Layout (Codex-Minimal: Inspector collapsed by default)
   sidebarCollapsed: boolean;
-  planRequest:string|null;
   inspectorOpen: boolean;
   layoutMode: LayoutMode;
   inspectorTab: InspectorTab;
@@ -286,6 +286,7 @@ interface WorkbenchState {
     policy: PermissionPolicy;
     runSetupCommands: boolean;
   }) => Promise<void>;
+  forkThread: (threadId:string, messageId:string)=>Promise<void>;
   createThread: (worktreeId: string, provider?: AgentProvider, model?: string, profileId?: string, first?: {text:string; doc?:import("@tiptap/core").JSONContent; attachments?:ContextAttachment[]; grillMe?:boolean; mode:"plan"|"execute"; policy?:PermissionPolicy}, reasoningEffort?: string) => Promise<boolean | void>;
   createPty: (opts?: { worktreeId?: string; targetId?: string; title?: string }) => Promise<PtySession>;
   killPty: (sessionId: string) => Promise<void>;
@@ -388,7 +389,8 @@ function attachTransportListeners(
         let nextThreads = s.threads;
         let nextCheckpoints = s.checkpoints;
 
-        if (event.kind === "status_changed") {
+        if(event.kind==="user_message"){nextThreads=s.threads.map(t=>t.id===tid?{...t,turnCount:Math.max(t.turnCount,event.turn)}:t);}
+        else if (event.kind === "status_changed") {
           nextThreads = s.threads.map((t) => (t.id === tid ? { ...t, status: event.payload.current, updatedAt: event.timestamp } : t));
         } else if (event.kind === "assistant_message") {
           nextThreads = s.threads.map((t) =>
@@ -482,9 +484,8 @@ function attachTransportListeners(
   unsubs.push(
     transport.on("pty.exit", ({ sessionId, exitCode, exitedAt }, meta) => {
       if (meta.nodeId !== get().activeNodeId) return;
-      set((s) => ({
-        ptySessions: s.ptySessions.map((p) => (p.id === sessionId ? { ...p, status: "exited", exitCode, exitedAt } : p)),
-      }));
+      if(exitCode===0)forgetTerminal(transport,sessionId);
+      set(s=>terminalTabs(s,s.ptySessions.map(p=>p.id===sessionId ? {...p,status:"exited",exitCode,exitedAt}:p),transport));
     }),
   );
 }
@@ -574,7 +575,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   lastDiagnosis: null,
 
   sidebarCollapsed: false,
-  planRequest:null,
   inspectorOpen: false,
   layoutMode: "split",
   inspectorTab: "diff",
@@ -837,10 +837,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (activeNodeId && activeWorktreeId) {
         lastSelection.set(activeNodeId,{activeWorktreeId,activeThreadId:activeThread?.id ?? null});
       }
-      const activePtyId =
-        get().activePtyId && ptyRes.sessions.some((p) => p.id === get().activePtyId)
-          ? get().activePtyId
-          : (ptyRes.sessions[0]?.id ?? null);
       const activePortId =
         get().activePortId && portRes.forwards.some((p) => p.id === get().activePortId)
           ? get().activePortId
@@ -857,8 +853,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         activeThreadId: activeThread?.id ?? null,
         activeWorktreeId,
         permissions: permRes.permissions,
-        ptySessions: ptyRes.sessions,
-        activePtyId,
+        ...terminalTabs(get(),ptyRes.sessions,transport),
         portForwards: portRes.forwards,
         activePortId,
       });
@@ -1530,6 +1525,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     );
   },
 
+  forkThread: async (threadId,messageId) => {
+    const {transport,access,locale} = get();
+    if(access!=="control")return;
+    try {
+      const {thread}=await transport.call("thread.fork",{threadId,messageId});
+      if(get().transport!==transport)return;
+      await get().refreshAll();
+      if(get().transport!==transport || get().activeThreadId!==threadId)return;
+      await get().selectThread(thread.id);
+      if (get().activeThreadId===thread.id) get().showToast(locale==="zh"?"已创建会话分支，工作区文件保持不变":"Branched chat. Workspace files unchanged.","success");
+    } catch(err) {
+      if(get().transport===transport)get().showToast(err instanceof Error ? err.message : String(err),"error");
+    }
+  },
   createThread: async (worktreeId, provider, model, profileId, first, reasoningEffort) => {
     const { transport, access } = get();
     if (access === "view") return;
@@ -1539,7 +1548,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
     try {
-      const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, policy: first?.policy ?? "auto", title:first?.text.trim().split("\n")[0].slice(0,55) });
+      const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, policy: first?.policy ?? "auto", title:first && promptTitle(first) });
       if (get().transport !== transport) return;
       remember(get().activeNodeId,get().worktrees.find(w=>w.id===worktreeId)?.repoId,provider,model,profileId,reasoningEffort);
       if(first){
@@ -1568,25 +1577,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       targetId: opts?.targetId ?? activeNodeId ?? undefined,
       title: opts?.title,
     });
-    get().setInspectorTab("pty");
-    set((s) => ({
-      ptySessions: [...s.ptySessions, res.session],
-      activePtyId: res.session.id,
-
-    }));
+    if (get().transport !== transport || get().activeNodeId !== activeNodeId) return res.session;
+    const focus=get().activeWorktreeId === activeWorktreeId;
+    if(focus)get().setInspectorTab("pty");
+    set(s=>terminalTabs(
+      focus ? {...s,activePtyId:res.session.id} : s,
+      [...s.ptySessions.filter(p=>p.id!==res.session.id),res.session],transport
+    ));
     return res.session;
   },
 
   killPty: async (sessionId) => {
     const { transport } = get();
-    await transport.call("pty.kill", { sessionId });
-    set((s) => {
-      const remaining = s.ptySessions.filter((p) => p.id !== sessionId);
-      return {
-        ptySessions: remaining,
-        activePtyId: s.activePtyId === sessionId ? (remaining[0]?.id ?? null) : s.activePtyId,
-      };
-    });
+    if(get().ptySessions.find(p=>p.id===sessionId)?.status==="running")await transport.call("pty.kill",{sessionId});
+    if(get().transport!==transport)return;
+    forgetTerminal(transport,sessionId);
+    set(s=>terminalTabs(s,s.ptySessions,transport));
   },
 
   forwardPort: async (opts) => {
@@ -1612,9 +1618,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     for (const tab of docs.tabs) if(tab.kind==="port" && tab.portId===id && tab.scope===scopeOf(get()))docs.close(tab.id);
     set((s) => {
       const next = s.portForwards.filter((p) => p.id !== id);
+      const neighbor=next.find(p=>p.status!=="closed"&&(!p.worktreeId||p.worktreeId===s.activeWorktreeId));
       return {
         portForwards: next,
-        activePortId: s.activePortId === id ? (next[0]?.id ?? null) : s.activePortId,
+        inspectorTab: !neighbor && s.inspectorTab==="ports" ? "files" : s.inspectorTab,
+        activePortId: s.activePortId === id ? (neighbor?.id ?? null) : s.activePortId,
       };
     });
   },

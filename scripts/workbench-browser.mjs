@@ -41,6 +41,7 @@ const server = await createServer({
           if(!visible)return null;
           return <aside style={{position:"fixed",inset:0,zIndex:99,background:"white"}}><InspectorPane/></aside>
         }
+        import {AutomationPanel} from "./components/Automation";
         import {MainCanvas} from "./components/canvas/MainCanvas";
         import {MobileBottomTabs} from "./components/mobile/MobileBottomTabs";
         import {MobileApprovalBanner} from "./components/mobile/MobileApprovalBanner";
@@ -81,8 +82,13 @@ const server = await createServer({
           resolvePermission:async(...args)=>{window.calls.push(["permission", ...args])},
           answerQuestion:async(...args)=>{window.calls.push(["answer", ...args])},
           setThemePreference:()=>{},
-          transport:{call:async(method,params)=>{
+          transport:{on:()=>()=>{},call:async(method,params)=>{
             window.calls.push([method,params]);
+            if(method==="automation.run"){
+              if(params.op==="capabilities")return {browser:true,computer:false};
+              if(params.op==="status")return {authorized:true,remainingSec:745,revision:1};
+              return {title:"Sample",image:window.fixtureImage,items:[{label:"Find",id:"find",fill:true,rect:[.2,.2,.5,.2]}]};
+            }
             if(method==="fs.searchFiles")return {files:Array.from({length:80},(_,i)=>({path:"tests/feature_"+i+"/smoke_"+i+".py"}))};
             if(method==="reference.preview")return {messages:params.threadId === "empty"?[]:
               Array.from({length:params.before ? 2:30},(_,i)=>{
@@ -102,7 +108,7 @@ const server = await createServer({
           <div className="flex h-dvh flex-col overflow-hidden">
             <button className="mobile-header" id="outside">Outside</button>
             <QuitTest/><MobileApprovalBanner/>
-            <MainCanvas/><TestPanel/>
+            <MainCanvas/><AutomationPanel/><TestPanel/>
             <MobileBottomTabs/>
             <NewWorktreeModal/>
           </div>
@@ -144,6 +150,31 @@ try {
       },
     ],
   });
+  await page.evaluate(()=>{
+    const c=document.createElement("canvas");c.width=320;c.height=150;
+    const ctx=c.getContext("2d");ctx.fillStyle="#fff";ctx.fillRect(0,0,320,150);
+    ctx.fillStyle="#222";ctx.fillText("Find",78,48);window.fixtureImage=c.toDataURL("image/jpeg").split(",")[1];
+  });
+  await update({canManageAgents:true});
+  await page.getByLabel("Automation",{exact:true}).click();
+  const panel=page.locator(".auto-panel");
+  await panel.getByText("Computer Use",{exact:true}).click();
+  await panel.getByText(/Window control requires/).waitFor();
+  await panel.getByText("Browser Use",{exact:true}).click();
+  await panel.getByRole("checkbox").check();
+  await panel.getByText("Start isolated preview").click();
+  await panel.getByLabel("Select Find").click();
+  assert(!(await calls()).some(([m,a])=>m==="automation.run"&&a.op==="click"));
+  await shot("control-small");
+  await page.setViewportSize({width:1366,height:810});
+  await panel.getByText("Expand",{exact:true}).click();
+  await shot("control-full");
+  await panel.getByText("Revoke",{exact:true}).click();
+  await panel.getByText("Revoke",{exact:true}).waitFor({state:"hidden"});
+  await panel.getByText("Stop",{exact:true}).click();
+  await panel.getByLabel("Close",{exact:true}).click();
+  await update({canManageAgents:false});
+  await page.evaluate(()=>{window.calls=[]});
   // A landscape phone after the status bar and IME consume most of its height.
   await page.setViewportSize({ width: 800, height: 100 });
   await box.fill("Rotation draft");
@@ -390,24 +421,27 @@ try {
     ),
   );
   const savedEvents=await page.evaluate(()=>window.workbench.getState().threadEvents);
-  await update({showTestPanel:true,inspectorOpen:true,inspectorTab:"plan",threadEvents:{thread:[
+  await update({showTestPanel:true,inspectorOpen:true,inspectorTab:"files",threadEvents:{thread:[
     {kind:"user_message",id:"ask",turn:1,payload:{mode:"plan",text:"!grill-me",grillMe:true}},
     {kind:"assistant_message",id:"re",turn:1,payload:{text:"Leaked history"}},
     {kind:"user_message",id:"ask2",turn:2,payload:{mode:"plan",text:"plan"}},
     {kind:"assistant_message",id:"re2",turn:2,payload:{text:"Question, not a plan"}}
   ]}});
   const stage = page.locator(".document-stage");
-  await stage.getByText("No plan yet.").waitFor();
+  await stage.locator(".panel-tools").waitFor();
+  assert.equal(await stage.locator(".panel-tools button").count(),3);
+  assert.equal(await page.locator(".chat-plan-link").count(),0);
+  assert.equal(await stage.getByTitle("Plan",{exact:true}).count(),0);
   assert(!/Leaked history|Question, not a plan/.test(await stage.innerText()));
   await update({threadEvents:{thread:[
     {kind:"plan",id:"first",turn:3,payload:{title:"Draft",steps:[{id:"1",title:"Old",status:"pending"}]}},
     {kind:"plan",id:"next",turn:3,payload:{title:"Build",steps:[{id:"1",title:"Run tests",status:"done"}]}},
+    {kind:"reasoning",id:"draft-step",turn:4,payload:{phase:"plan",content:"Preliminary plan"}},
     {kind:"assistant_message",id:"second",turn:4,payload:{text:"# Release notes",isPlan:true}}
   ]},portForwards:[{id:"port",label:"My service",proxyUrl:new URL("/preview-test",server.resolvedUrls.local[0]).href,localPort:3001,remotePort:3000}]});
-  await stage.getByText("Plan 3 · Run tests").click();
+  await page.locator(".chat-plan-link").filter({hasText:"Plan 3 · Run tests"}).dispatchEvent("click");
   await stage.getByText("Run tests",{exact:true}).waitFor();
-  await stage.getByTitle("Plan",{exact:true}).click();
-  await stage.getByText("Plan 4 · Release notes").click();
+  await page.locator(".chat-plan-link").filter({hasText:"Plan 4 · Release notes"}).dispatchEvent("click");
   await stage.getByRole("heading",{name:"Release notes"}).waitFor();
   await stage.getByTitle("Ports",{exact:true}).click();
   assert.equal(await stage.locator("iframe").count(),0);

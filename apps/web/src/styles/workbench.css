@@ -496,8 +496,7 @@ button.agent-choice:focus-visible {
 .model-field + .catalog {
   margin-top: 10px;
 }
-.catalog-filter,
-.manual-model {
+.catalog-filter {
   background: var(--bg-canvas);
   border: 1px solid var(--border-strong);
   border-radius: var(--wb-radius);
@@ -507,7 +506,7 @@ button.agent-choice:focus-visible {
   border-color: var(--accent-sky);
 }
 .catalog-filter input,
-.manual-line input {
+.manual-line select {
   flex: 1;
   min-width: 0;
 }
@@ -1683,9 +1682,6 @@ button.agent-choice:focus-visible {
 .runtime-picker .model-row + .model-row {margin-top:2px}
 .runtime-picker .runtime-detail .catalog-items {scroll-padding-block:4px;scroll-snap-type:y proximity}
 .runtime-picker .catalog-items .model-row {scroll-snap-align:start}
-.rover-root .catalog .use-model-id {color:var(--accent-sky);display:flex;gap:8px;align-items:center}
-.use-model-id span:first-child {flex:none}
-.use-model-id span:last-child {min-width:0;color:var(--text-secondary)}
 .runtime-picker .runtime-agents .model-name small {font-size:11px;line-height:1.35}
 .runtime-picker .runtime-effort p {padding-bottom:6px}
 
@@ -1931,3 +1927,9 @@ button.agent-choice:focus-visible {
   .rover-root .composer-options { padding: 1px; border-radius: 9px; }
   .composer-options [role=option] { min-height: 28px; padding: 3px 8px; font-size: 13px; }
 }
+
+.rover-root .chat-plan-link {display:inline-flex;align-items:center;gap:7px;max-width:100%;padding:6px 9px;margin-top:5px;border-radius:8px;color:var(--accent-sky);font-size:13px}
+.rover-root .chat-plan-link:hover {background:var(--wb-soft)}
+.panel-tools .command-live {position:absolute;top:3px;left:3px;width:7px;height:7px;border-radius:50%;background:var(--accent-emerald);box-shadow:0 0 0 2px var(--bg-surface)}
+.rover-root .chat-actions span button {display:flex;width:auto;padding:0 6px;gap:4px}
+.panel-tools button {position:relative}

@@ -1380,6 +1380,21 @@ func (s *Server) registerMilestone2Methods() {
 
 	// --- Multi-Agent Threads, Inline Review & Permissions ---
 	if s.agentMgr != nil {
+		s.router.Register(protocol.MethodThreadFork, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p struct {
+				ThreadID  string `json:"threadId"`
+				MessageID string `json:"messageId"`
+			}
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			th, err := s.agentMgr.ForkThread(ctx, p.ThreadID, p.MessageID)
+			if err != nil {
+				return nil, agent.ToRPCError(err)
+			}
+			return protocol.ThreadCreateResult{Thread: th}, nil
+		})
+
 		s.router.Register(protocol.MethodThreadCreate, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.ThreadCreateParams
 			if err := DecodeParams(raw, &p); err != nil {

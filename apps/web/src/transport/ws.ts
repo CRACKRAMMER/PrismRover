@@ -503,6 +503,7 @@ export class WsRoverTransport implements RoverTransport {
         mark(r.threads);
         break;
       case "thread.create":
+      case "thread.fork":
       case "thread.setPolicy":
       case "thread.setViewMode":
       case "thread.handoff":

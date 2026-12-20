@@ -240,8 +240,8 @@ export function PromptInput({
       panel.style.maxHeight =
         Math.max(0, Math.min(search.chatId ? 400 : 320, up ? above : below)) +
         "px";
-      panel.style.top =
-        (up ? box.top - gap - panel.offsetHeight : box.bottom + gap) + "px";
+      panel.style.top = up ? "auto" : box.bottom + gap + "px";
+      panel.style.bottom = up ? innerHeight - box.top + gap + "px" : "auto";
     };
     const close = (e: Event) => {
       const el = e.target as Node;

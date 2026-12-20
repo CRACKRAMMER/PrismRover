@@ -1,3 +1,5 @@
+import { ModelSettings } from "./ModelSettings";
+import { Layers3 } from "lucide-react";
 import {Schedules,Sessions,Power} from "./SessionSettings";
 import {Shortcuts} from "./Shortcuts";
 import {Archive,CalendarClock,Keyboard} from "lucide-react";
@@ -278,6 +280,7 @@ export function SettingsManagementModal() {
       {id:"shortcuts",label:zh?"快捷键":"Shortcuts",icon:Keyboard},
       {id:"sessions",label:zh?"归档与回收站":"Archive & trash",icon:Archive},
       {id:"schedules",label:zh?"定时任务":"Schedules",icon:CalendarClock},
+      {id:"models",label:zh?"模型":"Models",icon:Layers3},
       { id: "agents", label: zh ? "助手" : "Agents", icon: Bot },
       {id:"extensions",label:zh?"技能与 MCP":"Skills & MCP",icon:Blocks},
       { id: "profiles", label: t("settings.tab.profiles"), icon: KeyRound },
@@ -400,6 +403,7 @@ export function SettingsManagementModal() {
               {tab==="sessions"&&<Sessions key={activeHost}/>}
               {tab==="schedules"&&<Schedules key={activeHost}/>}
               {tab==="shortcuts"&&<Shortcuts/>}
+              {tab==="models"&&<ModelSettings key={activeHost}/>}
               {tab==="extensions"&&<Extensions key={activeHost} close={close}/>}
               <Activity mode={tab === "agents" ? "visible" : "hidden"}>
                 <AgentSettings key={activeHost} />

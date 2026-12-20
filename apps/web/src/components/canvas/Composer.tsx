@@ -102,7 +102,7 @@ export function Composer({ thread }: { thread: Thread }) {
   const inFlight = useRef(false);
   const { text, attachments } = message;
   useEffect(() => {
-    if (text || attachments.length || previous)
+    if (text || attachments.length || previous || mode === "plan")
       threadDrafts.set(key, { ...message, mode, previous });
     else threadDrafts.delete(key);
   }, [key, message, mode, text, attachments, previous]);

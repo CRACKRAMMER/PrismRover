@@ -43,7 +43,7 @@ func (c *ClientConn) allowed(method string) bool {
 	switch method {
 	case "agent.listProviders", "appearance.get", "node.info", "node.telemetry", "sync.hello", "sync.replay", "repo.list", "worktree.list", "git.status", "git.diff", "fs.listTree", "fs.searchFiles", "fs.readFile", "checkpoint.list", "checkpoint.diff", "pty.list", "pty.attach", "pty.detach", "thread.list", "thread.get", "thread.events", "permission.list", "port.list", "device.access":
 		return true
-	case "reference.preview", "desk.edit", "appearance.save", "worktree.create", "worktree.remove", "git.stage", "git.unstage", "git.commit", "git.draftCommit", "git.push", "git.operation", "fs.createFile", "fs.writeFile", "checkpoint.preview", "checkpoint.rollback", "pty.create", "pty.input", "pty.resize", "pty.kill", "pty.takeControl", "thread.create", "thread.prompt", "thread.cancel", "thread.setViewMode", "thread.setPolicy", "thread.restart", "thread.handoff", "agent.listCommands", "agent.listModels", "question.answer", "review.sendInlineComments", "permission.resolve":
+	case "reference.preview", "desk.edit", "appearance.save", "worktree.create", "worktree.remove", "git.stage", "git.unstage", "git.commit", "git.draftCommit", "git.push", "git.operation", "fs.createFile", "fs.writeFile", "checkpoint.preview", "checkpoint.rollback", "pty.create", "pty.input", "pty.resize", "pty.kill", "pty.takeControl", "thread.create", "thread.fork", "thread.prompt", "thread.cancel", "thread.setViewMode", "thread.setPolicy", "thread.restart", "thread.handoff", "agent.listCommands", "agent.listModels", "question.answer", "review.sendInlineComments", "permission.resolve":
 		return role == "control"
 	}
 	return false

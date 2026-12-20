@@ -17,7 +17,12 @@ import { address } from "./formats";
 
 export function Browser({ tab }: { tab: DocumentTab }) {
   const zh = useStore((s) => s.locale === "zh"),
-    ports = useStore((s) => s.portForwards),
+    forwards = useStore((s) => s.portForwards),
+    worktree = useStore((s) => s.activeWorktreeId),
+    ports = forwards.filter(
+      (p) =>
+        p.status !== "closed" && (!p.worktreeId || p.worktreeId === worktree),
+    ),
     open = useStore((s) => s.toggleInspectorTab);
   const [history, setHistory] = useState<string[]>([]);
   const [index, pick] = useState(-1),

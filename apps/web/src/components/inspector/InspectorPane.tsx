@@ -1,12 +1,11 @@
 import { Action } from "@/components/ui/Controls";
-import { Files, GitCompare, ListChecks, Network, Terminal } from "lucide-react";
+import { Files, GitCompare, Network, Terminal } from "lucide-react";
 import { DocumentStage } from "../documents/DocumentStage";
 import { scopeOf, useDocuments } from "@/store/documents";
 import { DiffReviewer } from "./DiffReviewer";
 import { FileBrowserEditor } from "./FileBrowserEditor";
 import { PtyPanel } from "./PtyPanel";
 import { PortPreviewPanel } from "./PortPreviewPanel";
-import { PlanPanel } from "./PlanPanel";
 import {
   useT,
   useWorkbenchStore,
@@ -27,17 +26,46 @@ function ToolTabs() {
   );
   const running = useWorkbenchStore(
     (s) =>
-      s.ptySessions.filter((p) => p.status === "running" && !p.internalMirror)
-        .length,
+      s.ptySessions.filter(
+        (p) =>
+          p.status === "running" &&
+          !p.internalMirror &&
+          (!p.worktreeId || p.worktreeId === s.activeWorktreeId),
+      ).length,
   );
-  const ports = useWorkbenchStore((s) => s.portForwards.length);
+  const ports = useWorkbenchStore(
+    (s) =>
+      s.portForwards.filter(
+        (p) =>
+          p.status !== "closed" &&
+          (!p.worktreeId || p.worktreeId === s.activeWorktreeId),
+      ).length,
+  );
+  const commands = useWorkbenchStore((s) =>
+    s.threads.reduce((n, t) => {
+      if (t.worktreeId !== s.activeWorktreeId || t.status !== "working")
+        return n;
+      const pending = new Set<string>();
+      for (const e of s.threadEvents[t.id] ?? []) {
+        if (e.turn !== t.turnCount) continue;
+        if (
+          e.kind === "tool_call" &&
+          (e.payload.command ||
+            /^(exec|shell|bash|run_command)$/i.test(e.payload.toolName))
+        )
+          pending.add(e.payload.callId);
+        if (e.kind === "tool_result") pending.delete(e.payload.callId);
+      }
+      return n + pending.size;
+    }, 0),
+  );
   const tools: [InspectorTab, string, typeof Files, number?][] = [
     ["files", t("inspector.files"), Files],
     ["diff", t("inspector.diff"), GitCompare, changes],
     ["pty", t("inspector.pty"), Terminal, running],
-    ["plan", zh ? "计划" : "Plan", ListChecks],
-    ["ports", t("inspector.ports"), Network, ports],
   ];
+  if (ports || (!doc && tab === "ports"))
+    tools.push(["ports", t("inspector.ports"), Network, ports]);
   return (
     <div
       className="panel-tools"
@@ -47,12 +75,24 @@ function ToolTabs() {
       {tools.map(([id, label, Icon, count]) => (
         <Action
           key={id}
-          title={label}
+          title={
+            id === "pty" && commands
+              ? zh
+                ? `正在执行 ${commands} 条命令`
+                : `${commands} running commands`
+              : label
+          }
           aria-label={label}
           aria-pressed={!doc && tab === id}
           onClick={() => select(id)}
         >
           <Icon size={16} />
+          {id === "pty" && commands > 0 && (
+            <i
+              className="command-live"
+              aria-label={zh ? "命令执行中" : "Running command"}
+            />
+          )}
           <span>{label}</span>
           {!!count && <small>{count}</small>}
         </Action>
@@ -75,7 +115,6 @@ export function InspectorPane() {
           {tab === "files" && <FileBrowserEditor key={scope} />}
           {tab === "pty" && <PtyPanel />}
           {tab === "ports" && <PortPreviewPanel />}
-          {tab === "plan" && <PlanPanel />}
         </div>
       )}
     </DocumentStage>

@@ -1,3 +1,7 @@
+import {
+  useConfiguredModels,
+  useModelSettings,
+} from "@/store/configuredModels";
 import { agentAvailable } from "@/store/agentAvailability";
 import { useEffect, useId, useState, useRef } from "react";
 import { useAnchoredMenu } from "./useAnchoredMenu";
@@ -52,6 +56,9 @@ function effortLabel(zh: boolean, id?: string) {
 
 function useCatalog(provider: string, threadId?: string) {
   const transport = useWorkbenchStore((s) => s.transport);
+  const host = useWorkbenchStore((s) => s.activeNodeId);
+  const profiles = useWorkbenchStore((s) => s.apiProfiles);
+  const { models } = useConfiguredModels(host, provider);
   const [attempt, retry] = useState(0);
   const [data, setData] = useState<{
     provider: string;
@@ -74,8 +81,16 @@ function useCatalog(provider: string, threadId?: string) {
       active = false;
     };
   }, [provider, threadId, transport, attempt]);
+  const options: Option[] =
+    data?.provider === provider ? [...data.options] : [];
+  for (const m of models) {
+    const profile = profiles.find((p) => p.id === m.profileId);
+    if (provider === "api" && !profile) continue;
+    if (!options.some((o) => o.id === m.id && o.profileId === m.profileId))
+      options.push({ ...m, profileName: profile?.name });
+  }
   return {
-    options: data?.provider === provider ? data.options : [],
+    options,
     loading: !!provider && data?.provider !== provider,
     failed: data?.failed,
     refresh: () => retry((n) => n + 1),
@@ -110,6 +125,7 @@ function ModelList({
   onChange,
   catalog,
   commit,
+  close,
   preview,
   cancel,
 }: Props & {
@@ -119,39 +135,22 @@ function ModelList({
   preview?: (v: Selection) => void;
   cancel?: () => void;
   commit?: (v: Selection) => void;
+  close?: () => void;
 }) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const threads = useWorkbenchStore((s) => s.threads);
   const agent = useWorkbenchStore((s) =>
     s.agents.find((a) => a.id === provider),
   );
   const [query, setQuery] = useState("");
   const { options, loading, failed, refresh } = catalog;
-  const recent =
-    provider === "api"
-      ? []
-      : [
-          ...new Set(
-            threads
-              .filter((t) => t.provider === provider && t.model)
-              .map((t) => t.model),
-          ),
-        ]
-          .slice(0, 8)
-          .filter((id) => !options.some((o) => o.id === id));
   const needle = query.trim().toLowerCase();
   const current = applied === undefined ? value : applied;
   const matchesModel = (o: Option, selection?: Selection | null) =>
     !!selection &&
     sameModel(selection, { model: o.id, profileId: o.profileId });
   const selected = (o: Option) => matchesModel(o, current);
-  const available = [...options, ...recent.map((id): Option => ({ id }))];
-  // Retain a checkable row for a configured ID missing from the host catalog.
-  if (current?.model && !available.some(selected)) {
-    available.unshift({ id: current.model, profileId: current.profileId });
-  }
-  const matches = available.filter(
-    (o) => (o.id + " " + (o.profileName ?? "")).toLowerCase().includes(needle),
+  const matches = options.filter((o) =>
+    (o.id + " " + (o.profileName ?? "")).toLowerCase().includes(needle),
   );
   const pick = (o: Option, hover = false) => {
     const next: Selection = {
@@ -175,7 +174,7 @@ function ModelList({
       title={o.id || undefined}
       aria-pressed={selected(o)}
       data-browsing={matchesModel(o, browsing) || undefined}
-      onPointerEnter={(e) => {
+      onPointerMove={(e) => {
         if (preview && e.pointerType === "mouse" && innerWidth >= 820)
           pick(o, true);
       }}
@@ -189,24 +188,12 @@ function ModelList({
         {o.id || (zh ? "使用助手默认模型" : "Agent default")}
         {o.profileName && <small>{o.profileName}</small>}
       </span>
-      {recent.includes(o.id) && <small>{zh ? "最近使用" : "Recent"}</small>}
       {selected(o) && <Check size={16} />}
       {commit &&
         efforts(agent, { model: o.id, profileId: o.profileId }, options)
           .length > 0 && <ChevronRight size={15} />}
     </Action>
   );
-  const custom = !!value.model && !options.some((o) => matchesModel(o, value));
-  const manualID = query.trim();
-  const canUseID =
-    manualID &&
-    !/\s/.test(manualID) &&
-    !matches.some(
-      (o) =>
-        o.id === manualID &&
-        (provider !== "api" || o.profileId === value.profileId),
-    );
-  const useID = () => pick({ id: manualID, profileId: value.profileId });
   return (
     <div className="catalog">
       <div className="catalog-filter">
@@ -215,11 +202,13 @@ function ModelList({
           type="search"
           value={query}
           maxLength={256}
-          placeholder={
-            zh ? "搜索模型或输入完整 ID" : "Search models or enter an ID"
-          }
+          placeholder={zh ? "搜索模型" : "Search models"}
           aria-label={zh ? "搜索模型" : "Search models"}
-          onChange={(e) => setQuery(e.target.value)}
+          onFocus={cancel}
+          onChange={(e) => {
+            cancel?.();
+            setQuery(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (
               e.key === "Enter" &&
@@ -228,7 +217,6 @@ function ModelList({
             ) {
               e.preventDefault();
               if (needle && matches.length === 1) pick(matches[0]);
-              else if (canUseID && !matches.length && !loading) useID();
             }
           }}
         />
@@ -244,75 +232,32 @@ function ModelList({
       <div className="catalog-items" key={needle}>
         {!needle && row({ id: "" })}
         {matches.map(row)}
-        {canUseID && !loading && (
-          <Action
-            type="button"
-            className="model-row use-model-id"
-            title={manualID}
-            onClick={useID}
-          >
-            <span>{zh ? "使用 ID" : "Use ID"}</span>
-            <span className="truncate">{manualID}</span>
-          </Action>
-        )}
-        {needle && !matches.length && !canUseID && !loading && (
-          <p>{zh ? "未找到匹配模型" : "No matching models"}</p>
+        {needle && !matches.length && !loading && (
+          <p>{zh ? "未找到匹配的模型" : "No matching models"}</p>
         )}
       </div>
-      {(loading || failed || !options.length || provider === "claude_code") && (
+      {loading && (
+        <p role="status">{zh ? "正在读取主机模型…" : "Reading host models…"}</p>
+      )}
+      {failed && (
         <p role="status">
-          {loading
-            ? zh
-              ? "读取主机模型中…"
-              : "Reading host models…"
-            : failed
-              ? zh
-                ? "读取失败，可重试或输入 ID"
-                : "Retry or enter a model ID."
-              : !options.length
-                ? zh
-                  ? "可使用默认模型或输入 ID"
-                  : "Use the default or enter an ID."
-                : zh
-                  ? "可用模型取决于账号"
-                  : "Availability depends on your account."}
+          {zh
+            ? "读取失败，可刷新重试"
+            : "Model discovery failed. Refresh to retry."}
         </p>
       )}
-      {provider === "api" && (
-        <Choice
-          className="manual-model"
-          aria-label={zh ? "API 配置" : "API profile"}
-          disabled={loading}
-          value={value.profileId ?? ""}
-          onChange={(e) => {
-            const profile = options.find((o) => o.profileId === e.target.value);
-            onChange({
-              profileId: profile?.profileId,
-              model: custom ? value.model : profile?.id,
-            });
+      {!loading && !matches.length && commit && (
+        <Action
+          className="wb-secondary"
+          type="button"
+          onClick={() => {
+            close?.();
+            useModelSettings.setState({ provider });
+            useWorkbenchStore.getState().openSettings("models");
           }}
         >
-          <option value="">
-            {zh ? "默认 API 配置" : "Default API profile"}
-          </option>
-          {value.profileId &&
-            !options.some((o) => o.profileId === value.profileId) && (
-              <option disabled value={value.profileId}>
-                {loading
-                  ? zh
-                    ? "读取中…"
-                    : "Loading…"
-                  : zh
-                    ? "配置不可用"
-                    : "Profile unavailable"}
-              </option>
-            )}
-          {options.map((o) => (
-            <option key={o.profileId} value={o.profileId}>
-              {o.profileName}
-            </option>
-          ))}
-        </Choice>
+          {zh ? "配置模型" : "Configure models"}
+        </Action>
       )}
     </div>
   );
@@ -530,7 +475,7 @@ export function ModelPicker({
                     className="model-row"
                     aria-pressed={a.id === provider}
                     data-browsing={menu.target === a.id || undefined}
-                    onPointerEnter={(e) => {
+                    onPointerMove={(e) => {
                       if (
                         e.pointerType !== "mouse" ||
                         innerWidth < 640 ||
@@ -594,6 +539,7 @@ export function ModelPicker({
                 </header>
                 <ModelList
                   key={target}
+                  close={() => close(false)}
                   provider={target}
                   value={pending}
                   applied={target === provider ? value : null}

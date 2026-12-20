@@ -85,8 +85,10 @@ function VirtualKeyBar({
 
 export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolean }) {
   const t = useT();
+  const zh = useWorkbenchStore(s=>s.locale==="zh");
   const viewOnly = useWorkbenchStore(s=>s.access==="view");
-  const ptySessions = useWorkbenchStore((s) => s.ptySessions);
+  const worktreeId = useWorkbenchStore(s=>s.activeWorktreeId);
+  const ptySessions = useWorkbenchStore((s) => s.ptySessions).filter(p=>!p.worktreeId||p.worktreeId===worktreeId);
   const activePtyId = useWorkbenchStore((s) => s.activePtyId);
   const setActivePtyId = useWorkbenchStore((s) => s.setActivePtyId);
   const createPty = useWorkbenchStore((s) => s.createPty);
@@ -143,11 +145,12 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
                   />
                   <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
                   <span className="font-mono-num max-w-[140px] truncate">{s.title}</span>
+                  {s.status==="exited" && <small className="text-[var(--accent-rose)]">{zh?"退出码":"Exit"} {s.exitCode??"?"}</small>}
                 </Action>
                 <Action
                   type="button"
                   hidden={viewOnly} title={t("pty.closeTab")}
-                  onClick={() => void killPty(s.id)}
+                  onClick={() => void killPty(s.id).catch(e=>showToast(String(e),"error"))}
                   className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3 w-3" />
@@ -166,10 +169,10 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
           </Action>
         </div>
 
-        <span className="font-mono-num hidden shrink-0 items-center gap-1.5 rounded border border-[var(--accent-emerald)]/30 bg-[var(--accent-emerald)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-emerald)] sm:inline-flex">
+        {activeSession?.status==="running" && <span className="font-mono-num hidden shrink-0 items-center gap-1.5 rounded border border-[var(--accent-emerald)]/30 bg-[var(--accent-emerald)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-emerald)] sm:inline-flex">
           <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-emerald)]" />
           {t("pty.attachedBadge")}
-        </span>
+        </span>}
       </div>
 
       {/* Terminal viewport */}

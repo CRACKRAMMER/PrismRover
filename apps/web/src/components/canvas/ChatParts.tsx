@@ -2,6 +2,8 @@ import { useState, memo } from "react";
 import {
   Check,
   Copy,
+  GitFork,
+  CornerUpLeft,
   Pencil,
   Brain,
   ChevronRight,
@@ -32,14 +34,22 @@ import { Action } from "@/components/ui/Controls";
 export function MessageActions({
   text,
   prompt,
+  reply,
   threadId,
 }: {
   text: string;
   prompt?: ThreadEvent<"user_message">;
+  reply?: ThreadEvent<"assistant_message">;
   threadId: string;
 }) {
   const zh = store((s) => s.locale === "zh");
   const viewOnly = store((s) => s.access === "view");
+  const parent = reply?.payload.forkedFrom;
+  const available = store(
+    (s) => !!parent && s.threads.some((t) => t.id === parent),
+  );
+  const [forking, setForking] = useState(false);
+  const forkLabel = zh ? "从此处分支到新会话" : "Branch into new chat";
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -72,6 +82,47 @@ export function MessageActions({
       >
         {copied ? <Check size={15} /> : <Copy size={15} />}
       </Action>
+      {reply && reply.turn > 0 && !viewOnly && (
+        <Action
+          type="button"
+          aria-label={forkLabel}
+          title={
+            forkLabel +
+            (zh
+              ? "（保留至此的对话，共用当前工作区）"
+              : " (through this reply, shared workspace)")
+          }
+          disabled={forking}
+          onClick={async () => {
+            setForking(true);
+            try {
+              await store.getState().forkThread(threadId, reply.id);
+            } finally {
+              setForking(false);
+            }
+          }}
+        >
+          <GitFork size={15} />
+        </Action>
+      )}
+      {parent && (
+        <span className="text-xs text-[var(--text-muted)]">
+          {available ? (
+            <Action
+              type="button"
+              title={zh ? "返回原会话" : "Return to original chat"}
+              onClick={() => void store.getState().selectThread(parent)}
+            >
+              <CornerUpLeft size={14} />
+              {zh ? "原会话" : "Original chat"}
+            </Action>
+          ) : zh ? (
+            "会话分支"
+          ) : (
+            "Branched chat"
+          )}
+        </span>
+      )}
       {prompt && !viewOnly && (
         <Action
           type="button"

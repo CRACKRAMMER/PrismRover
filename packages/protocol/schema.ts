@@ -606,6 +606,7 @@ export interface ThreadEventPayloadMap {
   };
   assistant_message: {
     text: string;
+    forkedFrom?: string;
     isPlan?: boolean;
     model?: string;
     inputTokens?: number;
@@ -729,7 +730,8 @@ export interface AutomationSnapshot {
   computer?: boolean;
   image?: string;
   logs?: string[];
-  items?: { id:string; label:string; fill?:boolean }[];
+  items?: { id:string; label:string; fill?:boolean; rect?:[number,number,number,number] }[];
+  authorized?:boolean; remainingSec?:number; revision?:number;
   text?: string;
   title?:string;
   sensitive?:boolean;
@@ -1230,6 +1232,7 @@ export interface RpcMethodMap {
   };
 
   // --- Multi-Agent Threads, Inline Review & Permissions ---
+  "thread.fork": { params: {threadId:string;messageId:string}; result: {thread:Thread} };
   "thread.create": {
     params: {
       worktreeId: string;
@@ -1502,6 +1505,7 @@ export const RpcMethods = {
   ProviderUpsertProfile: "provider.upsertProfile",
   ProviderDeleteProfile: "provider.deleteProfile",
   ProviderTestProfile: "provider.testProfile",
+  ThreadFork: "thread.fork",
   ThreadCreate: "thread.create",
   ThreadList: "thread.list",
   ThreadGet: "thread.get",

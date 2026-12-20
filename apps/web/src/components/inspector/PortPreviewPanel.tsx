@@ -7,7 +7,7 @@ import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 export function PortPreviewPanel() {
   const t = useT();
-  const portForwards = useWorkbenchStore((s) => s.portForwards);
+  const forwards = useWorkbenchStore((s) => s.portForwards);
   const activePortId = useWorkbenchStore((s) => s.activePortId);
   const openPreview = useWorkbenchStore((s) => s.openPortPreview);
   const activeNodeId = useWorkbenchStore((s) => s.activeNodeId);
@@ -21,7 +21,13 @@ export function PortPreviewPanel() {
   const [localPort, setLocalPort] = useState("");
   const [label, setLabel] = useState("");
 
-  const activePort = portForwards.find((p) => p.id === activePortId);
+  const portForwards = forwards.filter(
+    (p) =>
+      p.status !== "closed" &&
+      (!p.worktreeId || p.worktreeId === activeWorktreeId),
+  );
+  const activePort =
+    portForwards.find((p) => p.id === activePortId) ?? portForwards[0];
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();

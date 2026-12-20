@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -330,6 +331,10 @@ func (m *Manager) MirrorSnapshot(threadID string) []byte {
 
 // CreateThread creates and persists a new coding-agent thread bound to a worktree.
 func (m *Manager) CreateThread(ctx context.Context, params protocol.ThreadCreateParams) (protocol.Thread, error) {
+	return m.createThread(ctx, params, nil)
+}
+
+func (m *Manager) createThread(ctx context.Context, params protocol.ThreadCreateParams, fork *forkPoint) (protocol.Thread, error) {
 	if strings.TrimSpace(params.WorktreeID) == "" {
 		return protocol.Thread{}, invalidf("worktreeId is required")
 	}
@@ -427,11 +432,19 @@ func (m *Manager) CreateThread(ctx context.Context, params protocol.ThreadCreate
 		UpdatedAt:       now,
 	}
 
-	if err := m.opts.Store.UpsertThread(ctx, th); err != nil {
+	if fork != nil {
+		if err := m.opts.Store.ForkConversation(ctx, &th, fork.threadID, fork.messageID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return protocol.Thread{}, invalidf("reply is not available in this conversation")
+			}
+			return protocol.Thread{}, fmt.Errorf("fork conversation: %w", err)
+		}
+	} else if err := m.opts.Store.UpsertThread(ctx, th); err != nil {
 		return protocol.Thread{}, fmt.Errorf("persist thread: %w", err)
 	}
 
 	ts := &threadState{
+		restored:   fork != nil,
 		thread:     th,
 		allowRules: make(map[string]bool),
 		hookToken:  newID("hk"),
@@ -619,6 +632,15 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 			return protocol.ThreadPromptResult{}, err
 		}
 		summary := buildPortableHandoffSummary(previous, WorktreeInfo{}, events, nil, previous.Provider, previous.Model, "Use this history for context only. Follow the new request.", "", nil)
+		if len(events) > 0 && events[len(events)-1].Kind == "assistant_message" {
+			var last struct{ ForkedFrom string }
+			if json.Unmarshal(events[len(events)-1].Payload, &last) == nil && last.ForkedFrom != "" {
+				summary, err = m.forkContext(ctx, previous.ID)
+				if err != nil {
+					return protocol.ThreadPromptResult{}, err
+				}
+			}
+		}
 		if len(events) > 0 && events[len(events)-1].Kind == "handoff" {
 			var event struct{ Summary string }
 			if json.Unmarshal(events[len(events)-1].Payload, &event) == nil && event.Summary != "" {

@@ -659,6 +659,12 @@ func (s *Store) MarkOrphanPTYsExited(ctx context.Context) error {
 // ============================================================================
 
 func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
+	return upsertThread(ctx, s.db, th)
+}
+
+func upsertThread(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, th protocol.Thread) error {
 	now := nowUTC()
 	if th.CreatedAt == "" {
 		th.CreatedAt = now
@@ -666,7 +672,7 @@ func (s *Store) UpsertThread(ctx context.Context, th protocol.Thread) error {
 	if th.UpdatedAt == "" {
 		th.UpdatedAt = now
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
