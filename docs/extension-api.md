@@ -1,0 +1,33 @@
+# Extension API 1.0.0
+
+[公开类型](../packages/extension-api/index.ts)是工作台和第一方扩展的契约。注册、依赖与生命周期由 [ExtensionHost](../packages/extension-host/index.ts) 管理。首版只信任与产品一同编译和审核的代码。扩展与宿主共用 React、PrismDesign 和 DOM，错误边界不具备安全隔离能力。
+
+## 启动与销毁
+
+每个模块默认导出一个 `Extension`。manifest 提供唯一分层 id、name、三段 version、engines.rover、activationEvents。可指定 requires、surfaces 和 commands。版本使用精确值或同主版本下的最低版本，例如 `^1.0.0`。命名空间不允许重叠。声明不支持当前设备的模块会被跳过。
+
+通过 onStartup、onCommand:demo.open 或 onFileType:report 激活。依赖先激活，缺失、循环、重复后缀、重复贡献或越界命名会导致失败。activate 同步注册，返回清理函数。注册中途失败、停用和卸载均逆序回收，依赖方优先停用。diagnostics() 返回版本、激活状态和错误。每个视图有独立 React 错误边界，异步事件错误应由扩展处理。
+
+| 注册方法 | 约定 |
+| --- | --- |
+| commands.register | 在 manifest 声明同名命令以进入命令面板，可用 Mod+Shift+D 形式的快捷键 |
+| views.register | 传入唯一 id、location、component 和可选 when(frame)。条件计算失败时隐藏 |
+| documents.registerEditor | 一个或多个小写后缀，组件通过 editor 获取当前标签与保存生命周期 |
+| context.register | 同步产生小型业务引用，返回 undefined 表示不参与本次消息 |
+| cleanup | 登记监听器、订阅、缓存等的释放函数 |
+
+普通插槽包括 activity、sidebar、home、settings、status、chat 和 composer。专业文档还提供 toolbar、editor、inspector、bottom 和 contextMenu。chat 接收工具事件。宿主负责页面结构和导航。快捷键以宿主已处理事件和输入法组合状态为先。
+
+## 范围与文档
+
+Frame 描述 workspace、threadId、path、readOnly、language 和 surface。工作空间由 hostId 与工作空间 id 共同定位，projectId 指向根项目。Git 有主工作区和多个链接工作树，普通目录和专业空间拥有独立的主工作区。远端属性与目录类型分开。网关继续使用 worktreeId，已有客户端可以继续访问原来的项目。
+
+Workbench 提供 open、browser、command、notify、call 和轻量 state。state 隔离到当前产品、主机、工作区与扩展，适合视图设置，禁止存入凭据。异步操作要处理切换工作区、失败和用户取消。call 的 AbortSignal 在前端检查操作有效性，不能保证已发出的写入回滚。
+
+editor.change(draft) 标记未保存，change() 清除。仅存储恢复必需的引用，实际复杂草稿由业务引擎持久化。onSave 接受另存目标，抛错时保留草稿。save 走宿主保存流程，onChange 监听文件及同源窗口通知。关闭未保存标签需要确认，discard 可执行带版本校验的放弃操作。保存端必须再次验证文档版本。当前复用宿主窗口和标签，不开放任意原生窗口权限。内置文件类型继续使用原有渲染器，可按后缀逐步迁移，避免一次替换 PDF、图片或表格的缓存和写回逻辑。
+
+## 模型工具
+
+专业能力由受信任产品声明，前端无权向执行端添加程序。Go Registry 提供 Register、Lookup、List、Enable、Unregister，Host.Execute 校验参数后执行。工具 id 按命名空间分层，转换为模型名称时点号替换成双下划线。工具描述包含 parameters、permission、service、method、risk、agent、ui、write 和 timeoutSec。大结果通过业务分页或相对资源路径返回。
+
+内置 API 运行时每步生成工具清单，执行前再次核对。专业 Agent 使用所声明的工具、提示、Skills 和上下文提供者。既有编码工具继续由原沙箱实现并按产品能力过滤。MCP 接入使用预声明的 stdio 工具映射。外部 CLI 和 ACP 保留其原生模型、MCP 与审批机制，未声明支持时拒绝专业快照，不会自动注入私人上下文。

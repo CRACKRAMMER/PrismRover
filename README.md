@@ -2,9 +2,13 @@
 
 PrismRover is a local-first development workbench for Windows, macOS and Linux, with a companion Android client. The desktop package includes a Rust automation engine, a persistent Go session service and the CLI. Local work needs no PrismRover account, coordination service or AI provider.
 
+## Platform 1.0.0
+
+The first-party SDK supports independent desktop products. See the [architecture review](docs/platform-architecture.md), [extension API](docs/extension-api.md), [development guide](docs/extension-development.md), [product configuration](docs/product-profile.md), [service lifecycle](docs/service-manager.md), [permissions](docs/permission-model.md), [SDK versioning](docs/platform-versioning.md) and [BI Harness verification](docs/bi-harness-integration.md).
+
 ## Getting started
 
-1. Launch the desktop application and open a local repository. Use the editor, Git review and terminals directly. Install Git for repository operations. Configure an assistant only when needed.
+1. Launch the desktop application and open a local folder or Git repository. Use the editor, Git review and terminals directly. Install Git for repository operations. Configure an assistant only when needed.
 2. To continue on another device, enable remote access in Settings and create a short-lived invitation. Import it on the other device, then approve the device on the host.
 3. Grant view or development access. A developer explicitly takes control of each terminal before typing. The host can downgrade or revoke access during a session.
 4. Keep the engine running when leaving the desktop to preserve live work. The host must stay awake and reachable.
