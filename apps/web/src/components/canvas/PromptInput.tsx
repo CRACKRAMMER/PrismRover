@@ -2,6 +2,7 @@ import { createPortal } from "react-dom";
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -92,6 +93,7 @@ function liftAtStart(ed: Editor) {
   );
 }
 type Search = {
+  chatId?: string;
   menu: "at" | "workbench" | "agent" | "project";
   query: string;
   from: number;
@@ -117,8 +119,7 @@ export function PromptInput({
   const [search, show] = useState<Search>(),
     [idx, pick] = useState(0),
     [paths, list] = useState<{ path: string }[]>([]);
-  const [source, choose] = useState<string>(),
-    [preview, inspect] = useState<ContextAttachment>();
+  const [preview, inspect] = useState<ContextAttachment>();
   const [mounted, setMounted] = useState<Editor>();
   const editor = useRef<Editor | null>(null),
     root = useRef<HTMLDivElement>(null),
@@ -136,13 +137,43 @@ export function PromptInput({
   const repos = store((s) => s.repos),
     trees = store((s) => s.worktrees);
   const target = trees.find((t) => t.id === worktree);
-  const projects = repos.filter(
-    (r) =>
-      target &&
-      r.id !== target.repoId &&
-      r.name.toLowerCase().includes(query) &&
-      trees.some((w) => w.repoId === r.id && w.status === "ready"),
-  );
+  const threads = store((s) => s.threads);
+  const host = store((s) => s.activeNodeId);
+  const chats = useMemo(() => {
+    if (!target) return [];
+    const projects = new Map(repos.map((r) => [r.id, r.name]));
+    const ready = new Map(
+      trees
+        .filter((w) => w.repoId !== target.repoId && w.status === "ready")
+        .map((w) => [w.id, w]),
+    );
+    return threads
+      .flatMap((chat) => {
+        const tree = ready.get(chat.worktreeId);
+        const project = tree && projects.get(tree.repoId);
+        if (!tree || !project) return [];
+        const hint = chat.title.endsWith(" · " + tree.branch)
+          ? chat.title
+          : [chat.title, tree.branch].filter(Boolean).join(" · ");
+        return [
+          {
+            chat,
+            project,
+            hint,
+            keywords: (project + " " + hint).toLowerCase(),
+          },
+        ];
+      })
+      .sort((a, b) => b.chat.updatedAt.localeCompare(a.chat.updatedAt));
+  }, [repos, trees, threads, target]);
+  const source = search?.chatId
+    ? chats.find((c) => c.chat.id === search.chatId)
+    : undefined;
+  function dismiss() {
+    show(undefined);
+    range.current = undefined;
+    editor.current?.commands.focus();
+  }
   const work = WORKBENCH_COMMANDS.filter(
     (c) =>
       (threadId ||
@@ -207,7 +238,8 @@ export function PromptInput({
       panel.style.width = box.width + "px";
       panel.style.left = box.left + "px";
       panel.style.maxHeight =
-        Math.max(0, Math.min(320, up ? above : below)) + "px";
+        Math.max(0, Math.min(search.chatId ? 400 : 320, up ? above : below)) +
+        "px";
       panel.style.top =
         (up ? box.top - gap - panel.offsetHeight : box.bottom + gap) + "px";
     };
@@ -377,15 +409,14 @@ export function PromptInput({
             })),
           ]
         : search?.menu === "project"
-          ? projects.map((r) => ({
-              label: r.name,
-              hint: zh ? "选择对话" : "Choose conversation",
-              Icon: MessagesSquare,
-              run: () => {
-                show(undefined);
-                choose(r.id);
-              },
-            }))
+          ? chats
+              .filter((c) => c.keywords.includes(query))
+              .map(({ chat, project, hint }) => ({
+                label: project,
+                hint,
+                Icon: MessagesSquare,
+                run: () => show({ ...search, chatId: chat.id }),
+              }))
           : [
               ...(!query && threadId
                 ? [
@@ -432,9 +463,6 @@ export function PromptInput({
       case "plan":
         toggle();
         return;
-      case "project":
-        choose("");
-        return;
       case "upload":
         upload.current?.click();
         return;
@@ -480,6 +508,20 @@ export function PromptInput({
         range.current = undefined;
         return true;
       }
+      if (source) {
+        if (e.key === "Enter" && !e.shiftKey) {
+          if (!e.repeat)
+            popup.current
+              ?.querySelector<HTMLButtonElement>("[data-attach-chat]")
+              ?.click();
+          return true;
+        }
+        if (e.key === "Tab" && !e.shiftKey) {
+          popup.current?.querySelector<HTMLElement>("button")?.focus();
+          return true;
+        }
+        return false;
+      }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         navigated.current = true;
         if (rows.length)
@@ -489,17 +531,19 @@ export function PromptInput({
         return true;
       }
       if (!e.shiftKey && (e.key === "Enter" || e.key === "Tab")) {
-        // A bare heading marker needs an explicit choice before opening a project.
+        // Typing a lone currency or heading marker is not an explicit choice.
         if (
-          keys.project === "#" &&
           search.menu === "project" &&
+          search.from !== search.to &&
           !search.query &&
           e.key === "Enter" &&
           !navigated.current
         ) {
           show(undefined);
           range.current = undefined;
-          return ed.commands.splitBlock();
+          if (keys.project === "#") return ed.commands.splitBlock();
+          submit();
+          return true;
         }
         if (rows[idx]) {
           rows[idx].run();
@@ -559,12 +603,7 @@ export function PromptInput({
       (menu === "project" &&
         (/^\d/.test(q) ||
           q.includes(keys.project) ||
-          (q &&
-            !repos.some(
-              (r) =>
-                r.id !== target?.repoId &&
-                r.name.toLowerCase().includes(q.toLowerCase()),
-            ))))
+          !chats.some((c) => c.keywords.includes(q.toLowerCase()))))
     ) {
       range.current = undefined;
       show(undefined);
@@ -737,30 +776,80 @@ export function PromptInput({
         <SelectionToolbar editor={mounted} zh={zh} />
       )}
       {search &&
+        !disabled &&
         createPortal(
-          <div ref={popup} role="listbox" className="composer-options">
-            {rows.length === 0 && <p>{zh ? "未找到匹配项" : "No matches"}</p>}
-            {rows.map(({ label, hint, Icon, run }, i) => (
-              <Action
-                type="button"
-                key={i}
-                id={"rover-option-" + i}
-                role="option"
-                aria-selected={i === idx}
-                aria-label={label}
-                onPointerMove={(e) => {
-                  if (e.pointerType === "mouse") pick(i);
+          <div
+            ref={popup}
+            role={source ? "group" : "listbox"}
+            className={source ? "project-reference" : "composer-options"}
+            aria-label={
+              search.menu === "project"
+                ? zh
+                  ? "引用其他项目的对话"
+                  : "Reference project chat"
+                : undefined
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                dismiss();
+              }
+            }}
+          >
+            {source ? (
+              <ProjectReference
+                key={JSON.stringify([host, worktree, source.chat.id])}
+                chat={source.chat}
+                project={source.project}
+                provider={provider}
+                add={attach}
+                back={() => {
+                  show({ ...search, chatId: undefined });
+                  editor.current?.commands.focus();
                 }}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={run}
-              >
-                <Icon size={15} />
-                <span>
-                  {search.menu === "agent" ? label.replace(/^\//, "") : label}
-                </span>
-                {hint && <small>{hint}</small>}
-              </Action>
-            ))}
+                close={dismiss}
+              />
+            ) : (
+              <>
+                {rows.length === 0 && (
+                  <p>
+                    {search.menu === "project"
+                      ? zh
+                        ? "其他项目暂无可引用的会话"
+                        : "No available chats in other projects"
+                      : zh
+                        ? "未找到匹配项"
+                        : "No matches"}
+                  </p>
+                )}
+                {rows.map(({ label, hint, Icon, run }, i) => (
+                  <Action
+                    type="button"
+                    key={i}
+                    id={"rover-option-" + i}
+                    role="option"
+                    aria-selected={i === idx}
+                    aria-label={
+                      search.menu === "project" ? label + " · " + hint : label
+                    }
+                    onPointerMove={(e) => {
+                      if (e.pointerType === "mouse") pick(i);
+                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={run}
+                  >
+                    <Icon size={15} />
+                    <span>
+                      {search.menu === "agent"
+                        ? label.replace(/^\//, "")
+                        : label}
+                    </span>
+                    {hint && <small>{hint}</small>}
+                  </Action>
+                ))}
+              </>
+            )}
           </div>,
           root.current?.closest(".rover-root") ?? document.body,
         )}
@@ -809,19 +898,6 @@ export function PromptInput({
         />
         {children}
       </div>
-      {source !== undefined && !disabled && (
-        <ProjectReference
-          provider={provider}
-          initialRepo={source}
-          target={worktree}
-          add={attach}
-          close={() => {
-            choose(undefined);
-            if (range.current) editor.current?.commands.focus();
-            range.current = undefined;
-          }}
-        />
-      )}
       {preview && (
         <Modal open onClose={() => inspect(undefined)} title={preview.label}>
           <div className="desk-pane">

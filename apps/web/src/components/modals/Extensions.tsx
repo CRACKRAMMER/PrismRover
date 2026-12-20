@@ -92,8 +92,8 @@ export function Extensions({ close }: { close: () => void }) {
       </div>
       <p>
         {zh
-          ? "置顶和隐藏只影响当前工作树与助手的快捷菜单。实际运行权限和工具可用性由助手配置决定。"
-          : "Pin or hide shortcuts for this worktree and agent. Tool access is controlled by the agent configuration."}
+          ? "列表包含项目配置和助手发现的用户级配置。在这里新建的技能和 MCP 服务保存在当前项目。置顶和隐藏仅影响本设备上当前工作树与助手的快捷菜单。"
+          : "This list can include user and project settings. New skills and MCP servers are saved in this project. Pinning and hiding only affect this device, worktree and agent."}
       </p>
       <Field
         type="search"

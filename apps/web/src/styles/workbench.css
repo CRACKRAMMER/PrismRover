@@ -1069,10 +1069,6 @@ button.agent-choice:focus-visible {
 .runtime-menu .catalog-items {
   max-height: min(26dvh, 230px);
 }
-.runtime-menu .manual-line {
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
-}
 .runtime-menu :is(input, select) {
   min-height: 36px;
   min-width: 0;
@@ -1680,7 +1676,16 @@ button.agent-choice:focus-visible {
 .runtime-picker header {font-size:13px;color:var(--text-secondary);font-weight:550}
 .rover-root .runtime-picker .model-row {min-height:36px;gap:6px;padding:7px 9px;border-radius:8px;line-height:1.4}
 .runtime-picker .model-row .lucide-chevron-right {color:var(--text-muted);flex:none}
-.rover-root .runtime-picker .model-row[data-browsing]:not([aria-pressed=true]) {background:var(--bg-hover)}
+.rover-root .runtime-picker .model-row[aria-pressed=true] {background:transparent;color:var(--accent-sky);font-weight:550}
+.rover-root .runtime-picker .model-row[data-browsing] {background:var(--bg-hover)}
+.rover-root .runtime-picker :is(.runtime-agents,.catalog-items):has(.model-row:hover) .model-row:not(:hover) {background:transparent}
+.rover-root .runtime-picker .model-row:is(:hover,:focus-visible) {background:var(--bg-hover)}
+.runtime-picker .model-row + .model-row {margin-top:2px}
+.runtime-picker .runtime-detail .catalog-items {scroll-padding-block:4px;scroll-snap-type:y proximity}
+.runtime-picker .catalog-items .model-row {scroll-snap-align:start}
+.rover-root .catalog .use-model-id {color:var(--accent-sky);display:flex;gap:8px;align-items:center}
+.use-model-id span:first-child {flex:none}
+.use-model-id span:last-child {min-width:0;color:var(--text-secondary)}
 .runtime-picker .runtime-agents .model-name small {font-size:11px;line-height:1.35}
 .runtime-picker .runtime-effort p {padding-bottom:6px}
 
@@ -1690,14 +1695,14 @@ button.agent-choice:focus-visible {
  .runtime-picker[data-nested]{align-items:stretch;height:382px}
  .runtime-picker[data-nested] .runtime-detail {display:flex;flex-direction:column}
  .runtime-picker .runtime-detail .catalog {display:flex;flex:1;min-height:180px;flex-direction:column}
- .runtime-picker .runtime-detail .catalog-items {flex:1;max-height:none}
+ .runtime-picker .runtime-detail .catalog-items {flex:1;max-height:none;min-height:0}
  .runtime-picker[data-reverse] :is(.runtime-agents,.catalog-items) .lucide-chevron-right {transform:rotate(180deg)}
  .runtime-picker[data-page=agent] .runtime-agents {border:none;padding:0}
 
  .runtime-picker[data-nested] fieldset {max-height:100%;overflow:auto}
  .runtime-picker[data-reverse]{direction:rtl}
  .runtime-picker[data-reverse] fieldset{direction:ltr}
- .runtime-picker[data-reverse] .runtime-agents{padding:0 0 0 8px;border-right:none;border-left:1px solid var(--border-subtle)}
+ .runtime-picker[data-reverse][data-nested] .runtime-agents{padding:0 0 0 8px;border-right:none;border-left:1px solid var(--border-subtle)}
  .runtime-picker[data-reverse] .runtime-effort{padding:0 7px 0 0;border-left:none;border-right:1px solid var(--border-subtle)}
 }
 @media (min-width:640px) and (max-width:819px){
@@ -1730,7 +1735,7 @@ button.agent-choice:focus-visible {
 .add-menu .model-row small,.composer-options small,.composer-options span,.add-menu .model-row span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .add-menu .model-row small,.composer-options small{color:var(--text-muted);font-weight:400;font-size:12.5px;flex:1}
 .add-menu kbd{margin-left:auto;font:12px system-ui;background:var(--bg-elevated);border-radius:6px;padding:2px 6px;color:var(--text-secondary)}
-.rover-root .composer-options {
+.rover-root :is(.composer-options,.project-reference) {
   position:fixed;
   z-index:150;
   box-sizing:border-box;
@@ -1778,14 +1783,23 @@ button.agent-choice:focus-visible {
 .rover-root .desk-pane button.desk-primary,.rover-root .ref-lines button{background:var(--btn-primary-bg);color:var(--btn-primary-fg);justify-content:center}
 .rover-root .danger,.rover-root .desk-pane button.danger{color:var(--accent-rose)}
 .shortcut-settings input{width:110px;text-align:center}
-.project-reference {container-type:inline-size}
-.ref-source {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
-.ref-source select {width:100%;text-overflow:ellipsis}
-@container (max-width:390px){
- .ref-source {grid-template-columns:minmax(0,1fr)}
+.rover-root .project-reference {container-type:inline-size;display:flex;flex-direction:column;gap:6px;padding:7px;overscroll-behavior:contain}
+.project-reference > :not(.ref-chat) {flex:none}
+.project-reference header {display:flex;align-items:center;gap:6px}
+.project-reference header strong,.project-reference header span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.project-reference header strong {max-width:40%;font-size:13px}
+.project-reference header span {flex:1;color:var(--text-muted)}
+.rover-root .project-reference header button {flex:none;padding:6px;background:transparent}
+.ref-tools {display:flex;gap:5px;flex-wrap:wrap}
+.rover-root .ref-tools button {font-size:12px;padding:5px 8px}
+.ref-chat {flex:1 1 auto;min-height:60px;overflow:auto;overscroll-behavior:contain;display:grid;gap:3px;align-content:start}
+.project-reference .ref-lines {border-top:1px solid var(--border-subtle);padding:6px 2px 0}
+.project-reference .ref-lines small {flex:1;min-width:0;overflow-wrap:anywhere}
+.rover-root .ref-lines button {flex:none}
+@container (max-width:390px) {
+ .rover-root .ref-tools button {font-size:11px;padding:5px 6px}
+ .project-reference .ref-lines small {font-size:11px}
 }
-.ref-tools {display:flex;gap:6px;flex-wrap:wrap}
-.ref-chat {min-height:72px;max-height:clamp(100px, calc(86dvh - 315px),390px);overflow:auto;overscroll-behavior:contain;display:grid;gap:4px;align-content:start}
 .ref-chat label {display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:start;cursor:pointer;padding:10px;border-radius:10px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .ref-chat label:hover {background:var(--bg-hover)}
 .ref-chat label:has(input:checked) {background:var(--wb-soft)}

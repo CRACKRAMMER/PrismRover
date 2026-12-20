@@ -5,128 +5,27 @@ import type {
   Thread,
 } from "@prism-rover/protocol";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
-import { Action, Choice } from "../ui/Controls";
-import { Modal } from "../ui/Modal";
+import { Action } from "../ui/Controls";
+import { ChevronLeft, X } from "lucide-react";
 
 type Entry = NonNullable<RpcResult<"reference.preview">["messages"]>[number];
 type Props = {
   provider: string;
-  initialRepo?: string;
-  target: string;
+  chat: Thread;
+  project: string;
   add: (a: ContextAttachment) => void;
   close: () => void;
+  back: () => void;
 };
 
-export function ProjectReference({ target, initialRepo, ...props }: Props) {
-  const zh = store((s) => s.locale === "zh");
-  const repos = store((s) => s.repos);
-  const trees = store((s) => s.worktrees);
-  const threads = store((s) => s.threads);
-  const host = store((s) => s.activeNodeId);
-  const own = trees.find((w) => w.id === target)?.repoId;
-  const ready = trees.filter(
-    (w) => w.status === "ready" && own && w.repoId !== own,
-  );
-  const projects = repos.filter((r) => ready.some((w) => w.repoId === r.id));
-  const [repo, setRepo] = useState(initialRepo || projects[0]?.id);
-  const project = projects.find((r) => r.id === repo);
-  const sources = ready.filter((w) => w.repoId === repo);
-  const chats = threads
-    .filter((t) => sources.some((w) => w.id === t.worktreeId))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const [session, setSession] = useState<string>();
-  const chat = session ? chats.find((t) => t.id === session) : chats[0];
-  return (
-    <Modal
-      open
-      onClose={props.close}
-      title={zh ? "引用其他项目的对话" : "Reference project chat"}
-      subtitle={
-        zh
-          ? "仅将勾选的消息快照保存到当前草稿和对话。请先检查敏感信息。"
-          : "Only checked messages are saved in this draft and chat. Check for sensitive information."
-      }
-    >
-      <div className="project-reference">
-        {!projects.length ? (
-          <p>
-            {zh
-              ? "请先在同一主机打开另一个项目。"
-              : "Open another project on this host first."}
-          </p>
-        ) : (
-          <>
-            <div className="ref-source">
-              <Choice
-                aria-label={zh ? "来源项目" : "Source project"}
-                value={project?.id ?? ""}
-                onChange={(e) => {
-                  setRepo(e.target.value);
-                  setSession(undefined);
-                }}
-              >
-                {!project && (
-                  <option value="" disabled>
-                    {zh ? "选择项目" : "Choose project"}
-                  </option>
-                )}
-                {projects.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-              </Choice>
-              <Choice
-                aria-label={zh ? "来源会话" : "Source chat"}
-                value={chat?.id ?? ""}
-                disabled={!chats.length}
-                onChange={(e) => setSession(e.target.value)}
-              >
-                {!chat && (
-                  <option value="" disabled>
-                    {zh ? "选择会话" : "Choose chat"}
-                  </option>
-                )}
-                {chats.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title} ·{" "}
-                    {sources.find((w) => w.id === t.worktreeId)?.branch}
-                  </option>
-                ))}
-              </Choice>
-            </div>
-            {!chats.length && project && (
-              <p role="status">
-                {zh
-                  ? "这个项目暂无可引用的会话。"
-                  : "This project has no available chats."}
-              </p>
-            )}
-            {project && chat && (
-              <Conversation
-                key={JSON.stringify([host, target, chat.id])}
-                project={project.name}
-                chat={chat}
-                {...props}
-              />
-            )}
-          </>
-        )}
-      </div>
-    </Modal>
-  );
-}
-
-function Conversation({
+export function ProjectReference({
   chat,
   project,
   provider,
   add,
   close,
-}: Pick<Props, "provider" | "add" | "close"> & {
-  chat: Thread;
-  project: string;
-}) {
+  back,
+}: Props) {
   const zh = store((s) => s.locale === "zh");
   const transport = store((s) => s.transport);
   const list = useRef<HTMLDivElement>(null);
@@ -188,6 +87,24 @@ function Conversation({
   }
   return (
     <>
+      <header>
+        <Action
+          type="button"
+          aria-label={zh ? "返回会话列表" : "Back to chats"}
+          onClick={back}
+        >
+          <ChevronLeft size={16} />
+        </Action>
+        <strong title={project}>{project}</strong>
+        <span title={chat.title}>{chat.title}</span>
+        <Action
+          type="button"
+          aria-label={zh ? "关闭" : "Close"}
+          onClick={close}
+        >
+          <X size={15} />
+        </Action>
+      </header>
       {status === "loading" && (
         <p role="status">{zh ? "正在读取对话…" : "Loading conversation…"}</p>
       )}
@@ -262,9 +179,11 @@ function Conversation({
           <div className="ref-lines">
             <small>
               {zh ? `已选 ${chosen.length} 条` : `${chosen.length} selected`} ·{" "}
-              {snippet.length}/12000 → {provider}
+              {zh ? "仅引用所选快照" : "Snapshot only"} → {provider}
             </small>
             <Action
+              data-attach-chat=""
+              type="button"
               disabled={!chosen.length || tooLarge || status !== "ready"}
               onClick={() => {
                 add({
@@ -275,7 +194,6 @@ function Conversation({
                   snippet,
                   label: `${project} · ${chat.title} (${chosen.length})`,
                 });
-                close();
               }}
             >
               {zh ? "引用对话" : "Attach chat"}

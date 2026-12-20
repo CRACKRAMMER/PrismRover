@@ -126,7 +126,6 @@ function ModelList({
     s.agents.find((a) => a.id === provider),
   );
   const [query, setQuery] = useState("");
-  const [typing, setTyping] = useState(false);
   const { options, loading, failed, refresh } = catalog;
   const recent =
     provider === "api"
@@ -141,14 +140,19 @@ function ModelList({
           .slice(0, 8)
           .filter((id) => !options.some((o) => o.id === id));
   const needle = query.trim().toLowerCase();
-  const matches = [...options, ...recent.map((id): Option => ({ id }))].filter(
-    (o) => (o.id + " " + (o.profileName ?? "")).toLowerCase().includes(needle),
-  );
   const current = applied === undefined ? value : applied;
   const matchesModel = (o: Option, selection?: Selection | null) =>
     !!selection &&
     sameModel(selection, { model: o.id, profileId: o.profileId });
   const selected = (o: Option) => matchesModel(o, current);
+  const available = [...options, ...recent.map((id): Option => ({ id }))];
+  // Retain a checkable row for a configured ID missing from the host catalog.
+  if (current?.model && !available.some(selected)) {
+    available.unshift({ id: current.model, profileId: current.profileId });
+  }
+  const matches = available.filter(
+    (o) => (o.id + " " + (o.profileName ?? "")).toLowerCase().includes(needle),
+  );
   const pick = (o: Option, hover = false) => {
     const next: Selection = {
       model: o.id || undefined,
@@ -160,7 +164,6 @@ function ModelList({
     )
       next.reasoningEffort = value.reasoningEffort;
     if (hover) return preview?.(next);
-    setTyping(false);
     (commit ?? onChange)(next);
     setQuery("");
   };
@@ -169,6 +172,7 @@ function ModelList({
       type="button"
       key={JSON.stringify([o.profileId, o.id])}
       className="model-row"
+      title={o.id || undefined}
       aria-pressed={selected(o)}
       data-browsing={matchesModel(o, browsing) || undefined}
       onPointerEnter={(e) => {
@@ -192,8 +196,17 @@ function ModelList({
           .length > 0 && <ChevronRight size={15} />}
     </Action>
   );
-  const custom =
-    !!value.model && (typing || !options.some((o) => matchesModel(o, value)));
+  const custom = !!value.model && !options.some((o) => matchesModel(o, value));
+  const manualID = query.trim();
+  const canUseID =
+    manualID &&
+    !/\s/.test(manualID) &&
+    !matches.some(
+      (o) =>
+        o.id === manualID &&
+        (provider !== "api" || o.profileId === value.profileId),
+    );
+  const useID = () => pick({ id: manualID, profileId: value.profileId });
   return (
     <div className="catalog">
       <div className="catalog-filter">
@@ -202,7 +215,9 @@ function ModelList({
           type="search"
           value={query}
           maxLength={256}
-          placeholder={zh ? "搜索模型" : "Search models"}
+          placeholder={
+            zh ? "搜索模型或输入完整 ID" : "Search models or enter an ID"
+          }
           aria-label={zh ? "搜索模型" : "Search models"}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
@@ -213,6 +228,7 @@ function ModelList({
             ) {
               e.preventDefault();
               if (needle && matches.length === 1) pick(matches[0]);
+              else if (canUseID && !matches.length && !loading) useID();
             }
           }}
         />
@@ -228,16 +244,19 @@ function ModelList({
       <div className="catalog-items" key={needle}>
         {!needle && row({ id: "" })}
         {matches.map(row)}
-        {needle && !matches.length && !loading && (
+        {canUseID && !loading && (
           <Action
             type="button"
-            className="model-row"
-            onClick={() =>
-              pick({ id: query.trim(), profileId: value.profileId })
-            }
+            className="model-row use-model-id"
+            title={manualID}
+            onClick={useID}
           >
-            {zh ? "使用 ID" : "Use ID"} · {query.trim()}
+            <span>{zh ? "使用 ID" : "Use ID"}</span>
+            <span className="truncate">{manualID}</span>
           </Action>
+        )}
+        {needle && !matches.length && !canUseID && !loading && (
+          <p>{zh ? "未找到匹配模型" : "No matching models"}</p>
         )}
       </div>
       {(loading || failed || !options.length || provider === "claude_code") && (
@@ -295,43 +314,6 @@ function ModelList({
           ))}
         </Choice>
       )}
-      <div className="manual-line">
-        <Field
-          className="manual-model"
-          placeholder={zh ? "输入完整模型 ID" : "Full model ID"}
-          aria-label={zh ? "自定义模型 ID" : "Custom model ID"}
-          maxLength={256}
-          value={custom ? value.model : ""}
-          onChange={(e) => {
-            setQuery("");
-            setTyping(true);
-            onChange({
-              model: e.target.value.trim() || undefined,
-              profileId: value.profileId,
-            });
-          }}
-          onKeyDown={(e) => {
-            if (
-              commit &&
-              e.key === "Enter" &&
-              !e.nativeEvent.isComposing &&
-              e.keyCode !== 229
-            ) {
-              e.preventDefault();
-              if (custom) commit(value);
-            }
-          }}
-        />
-        {commit && (
-          <Action
-            type="button"
-            className="wb-secondary"
-            onClick={() => commit(value)}
-          >
-            {zh ? "应用" : "Apply"}
-          </Action>
-        )}
-      </div>
     </div>
   );
 }

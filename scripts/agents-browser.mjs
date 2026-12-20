@@ -303,6 +303,12 @@ try {
       };
       if (width === 1366) {
         await page.locator(".agent-choice").click();
+        const single = menu.locator(".runtime-agents");
+        assert(await single.evaluate(el => {
+          const css = getComputedStyle(el);
+          return css.borderLeftWidth === "0px" && css.paddingLeft === "0px";
+        }));
+        await snap("agents-single");
         await menu
           .locator(".model-row")
           .filter({ hasText: "OpenAI Codex" })
@@ -320,7 +326,7 @@ try {
         await page.keyboard.press("Escape");
       }
       await agentModels("OpenCode");
-      await menu.getByPlaceholder("Full model ID").fill("sample/choice");
+      await menu.getByLabel("Search models").fill("sample/choice");
       await page.keyboard.press("Escape");
       await page.locator(".runtime-menu[data-page=agent]").waitFor();
       await page.keyboard.press("Escape");
@@ -352,8 +358,8 @@ try {
       if (width !== 390) {
         await agentModels("Native API Agent");
         const longID = "provider/very-long-model-".repeat(5);
-        await menu.getByPlaceholder("Full model ID").fill(longID);
-        await menu.getByRole("button", { name: "Apply" }).click();
+        await menu.getByLabel("Search models").fill(longID);
+        await menu.getByRole("button", { name: /^Use ID/ }).click();
         if (await menu.locator(".runtime-effort").isVisible())
           await menu
             .locator(".runtime-effort")
@@ -474,8 +480,8 @@ try {
         assert.deepEqual(requestedModels, ["rover-test-a", "rover-test-b"]);
         assert.deepEqual(requestedEfforts, ["medium", "high"]);
         await agentModels(/^Pi/i);
-        await menu.getByPlaceholder("Full model ID").fill("local/model");
-        await menu.getByRole("button", { name: "Apply" }).click();
+        await menu.getByLabel("Search models").fill("local/model");
+        await menu.getByRole("button", { name: /^Use ID/ }).click();
         if (await menu.locator(".runtime-effort").isVisible())
           await menu
             .locator(".runtime-effort")
