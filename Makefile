@@ -3,7 +3,7 @@
 BIN_DIR := bin
 DAEMON_DIR := apps/daemon
 WEB_DIR := apps/web
-VERSION ?= 0.1.0-dev
+VERSION ?= 0.2.0
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 LDFLAGS := -s -w -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Version=$(VERSION) -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Commit=$(COMMIT)
 
@@ -35,16 +35,7 @@ build-daemon:
 	cd $(DAEMON_DIR) && CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/prover-coord ./cmd/prover-coord
 
 build-all:
-	@mkdir -p $(BIN_DIR)/dist
-	@for pair in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64" "windows amd64"; do \
-		set -- $$pair; \
-		os=$$1; arch=$$2; ext=""; \
-		if [ "$$os" = "windows" ]; then ext=".exe"; fi; \
-		echo "Building $$os/$$arch..."; \
-		(cd $(DAEMON_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/dist/prover-$$os-$$arch$$ext ./cmd/prover); \
-		(cd $(DAEMON_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/dist/proverd-$$os-$$arch$$ext ./cmd/proverd); \
-		(cd $(DAEMON_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/dist/prover-coord-$$os-$$arch$$ext ./cmd/prover-coord); \
-	done
+	@VERSION="$(VERSION)" DIST_DIR="$(abspath $(BIN_DIR))/dist" bash scripts/build-all.sh --skip-web
 
 run-up:
 	cd $(DAEMON_DIR) && CGO_ENABLED=0 go run ./cmd/prover up

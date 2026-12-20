@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PrismRover · 协作与评审原型</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      color-scheme: light dark;
+      --fg: light-dark(#212735, #ecf0f7);
+      --sub: light-dark(#606a7f, #a5b0c4);
+      --line: light-dark(#e2e6ed, #343b49);
+      --paper: light-dark(white, #1c2029);
+      --bg: light-dark(#f6f8fb, #12151c);
+      --accent: light-dark(#4856ce, #a7b3ff);
+      --soft: light-dark(#eef0ff, #2b3253);
+      --good: light-dark(#067955, #64d6ae);
+      --bad: light-dark(#b13d20, #ff9988);
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font:
+        14px/1.65 system-ui,
+        sans-serif;
+    }
+    main {
+      max-width: 1060px;
+      margin: auto;
+      padding: 24px;
+    }
+    header,
+    nav,
+    .row,
+    footer {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    header {
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 16px;
+      margin-bottom: 28px;
+    }
+    header strong {
+      font-size: 17px;
+      letter-spacing: -0.5px;
+    }
+    svg {
+      width: 28px;
+      height: 28px;
+    }
+    small,
+    p,
+    header span {
+      color: var(--sub);
+      font-size: 13px;
+    }
+    button,
+    input,
+    textarea,
+    select {
+      font: inherit;
+      color: inherit;
+      border-radius: 9px;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      padding: 8px 13px;
+      min-width: 0;
+    }
+    button,
+    select {
+      cursor: pointer;
+    }
+    button:enabled:hover {
+      border-color: var(--accent);
+    }
+    button[aria-pressed="true"] {
+      color: var(--accent);
+      background: var(--soft);
+      border-color: var(--soft);
+      font-weight: 600;
+    }
+    button:disabled {
+      opacity: 0.47;
+      cursor: default;
+    }
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    header button,
+    footer button:last-child,
+    .end {
+      margin-left: auto;
+    }
+    h1 {
+      font-size: 24px;
+      margin: 6px 0 20px;
+      letter-spacing: -0.6px;
+    }
+    h2 {
+      font-size: 16px;
+      margin: 0 0 12px;
+    }
+    p {
+      margin: 5px 0 14px;
+    }
+    nav {
+      gap: 5px;
+    }
+    nav button {
+      background: transparent;
+      border-color: transparent;
+      color: var(--sub);
+    }
+    section {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 23px;
+      margin: 16px 0;
+    }
+    textarea {
+      width: 100%;
+      display: block;
+      resize: vertical;
+      margin: 8px 0 14px;
+      min-height: 85px;
+    }
+    .row {
+      margin: 10px 0;
+    }
+    .primary {
+      border-color: transparent;
+      background: #4856ce;
+      color: #fff;
+      font-weight: 550;
+    }
+    label {
+      font-weight: 550;
+    }
+    label select {
+      margin-left: 8px;
+      font-weight: 400;
+    }
+    details {
+      margin: 14px 0;
+    }
+    summary {
+      cursor: pointer;
+      color: var(--accent);
+    }
+    code,
+    pre {
+      font:
+        13px/1.8 ui-monospace,
+        monospace;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+    pre {
+      padding: 16px;
+      background: var(--bg);
+      border-radius: 9px;
+    }
+    footer {
+      border-top: 1px solid var(--line);
+      padding-top: 16px;
+      margin-top: 18px;
+    }
+    .good {
+      color: var(--good);
+    }
+    .bad {
+      color: var(--bad);
+    }
+    #cards {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    #cards button {
+      display: grid;
+      gap: 5px;
+      text-align: left;
+      padding: 15px;
+      color: var(--fg);
+      background: var(--paper);
+      border-radius: 12px;
+    }
+    #cards button[aria-pressed="true"] {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+      background: var(--soft);
+      font-weight: 400;
+    }
+    #cards strong {
+      font-size: 15px;
+    }
+    #cards b {
+      color: var(--accent);
+      font-size: 12px;
+    }
+    .stage {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      border-top: 1px solid var(--line);
+      padding: 14px 0;
+    }
+    .stage i {
+      background: var(--soft);
+      font-style: normal;
+      color: var(--accent);
+      width: 30px;
+      line-height: 30px;
+      border-radius: 50%;
+      text-align: center;
+      flex: none;
+    }
+    .stage div {
+      flex: 1;
+      min-width: 0;
+    }
+    .stage small {
+      display: block;
+    }
+    aside {
+      color: var(--sub);
+      font-size: 12px;
+      text-align: center;
+      margin-top: 24px;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 680px) {
+      main {
+        padding: 14px;
+      }
+      section {
+        padding: 15px;
+      }
+      #cards {
+        grid-template-columns: 1fr;
+      }
+      #cards button {
+        grid-template-columns: 1fr auto;
+        gap: 3px 10px;
+        padding: 10px 12px;
+      }
+      #cards code {
+        grid-column: 1/-1;
+      }
+      header {
+        margin-bottom: 17px;
+      }
+      header span {
+        order: 3;
+        width: 100%;
+      }
+      h1 {
+        font-size: 21px;
+      }
+      nav {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+      }
+      button,
+      select {
+        min-height: 43px;
+      }
+      .stage {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .stage select {
+        max-width: 125px;
+      }
+      footer button:last-child {
+        margin-left: 0;
+      }
+      footer small {
+        width: 100%;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <svg viewBox="0 0 36 36" aria-hidden="true">
+        <path fill="#17b4c8" d="M18 2 2 32 18 24z" />
+        <path fill="#6059db" d="M18 2 34 32 18 24z" />
+        <path fill="#3545a5" d="M2 32 18 24 34 32z" />
+      </svg>
+      <strong>PrismRover</strong><span>设计原型　/　协作任务</span
+      ><button id="reset">重置演示</button>
+    </header>
+    <small>clean-copy.nvim　 /　任务 042</small>
+    <h1>修复复制多行文本时丢失末尾换行的问题</h1>
+    <nav aria-label="协作方式"></nav>
+    <div id="view" aria-live="polite"></div>
+    <aside>
+      本地交互原型 · 数据与测试结果均为示例 · 不调用助手，不修改仓库
+    </aside>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const modes = ["委派助手", "编排分工", "工作流", "并行择优"];
+    const agents = ["Codex", "Claude Code", "Pi", "OpenCode"];
+    const data = [
+      {
+        agent: "Codex",
+        branch: "trial/42-a",
+        title: "按选区恢复换行",
+        tests: "28 / 28",
+        diff: "+24 −8",
+        files: "2 个文件",
+        time: "2 分 12 秒",
+        summary: "仅修改复制入口，并补充行选区测试。保留字符选区原有行为。",
+        patch: '+ if mode == "V" then\n+   text = text .. "\\n"\n+ end',
+        risk: "风险较低，已覆盖行选区和字符选区。",
+      },
+      {
+        agent: "Claude Code",
+        branch: "trial/42-b",
+        title: "统一处理选区格式",
+        tests: "28 / 28",
+        diff: "+91 −36",
+        files: "6 个文件",
+        time: "3 分 05 秒",
+        summary: "将换行逻辑移入共享格式化器，可复用到其他入口。",
+        patch:
+          '- return table.concat(lines, "\\n")\n+ return formatter.join(lines, selection)',
+        risk: "改动涉及共享模块，建议再验证其他插件调用。",
+      },
+      {
+        agent: "Pi",
+        branch: "trial/42-c",
+        title: "始终追加换行",
+        tests: "26 / 28",
+        diff: "+9 −1",
+        files: "1 个文件",
+        time: "1 分 36 秒",
+        summary: "改动最少，但字符选区和空选区出现回归。",
+        patch: '- return text\n+ return text .. "\\n"',
+        risk: "两项必测用例失败，不能采用。",
+      },
+    ];
+    let mode = 3,
+      selected = 0,
+      winner = null,
+      recipient = "Claude Code",
+      note = "复查行选区与字符选区的差异，返回最小复现与测试建议。";
+    const assignments = [
+      ["Claude Code", "Pi"],
+      ["Codex", "Pi", "Claude Code"],
+    ];
+    const options = (value, skip = "") =>
+      agents
+        .filter((a) => a !== skip)
+        .map(
+          (a) =>
+            "<option " +
+            (value === a ? "selected" : "") +
+            ">" +
+            a +
+            "</option>",
+        )
+        .join("");
+    function draw() {
+      document.querySelector("nav").innerHTML = modes
+        .map(
+          (m, i) =>
+            '<button data-mode="' +
+            i +
+            '" aria-pressed="' +
+            (i === mode) +
+            '">' +
+            m +
+            "</button>",
+        )
+        .join("");
+      if (mode === 3) {
+        review();
+        return;
+      }
+      if (mode === 0) {
+        $("view").innerHTML =
+          '<section><h2>Codex 委派子任务</h2><div class="row"><label>交给<select id="recipient">' +
+          options(recipient, "Codex") +
+          '</select></label><small>仅共享选中的上下文</small></div><label>任务说明<textarea id="note"></textarea></label><details><summary>查看共享内容 · 2 项</summary><p>任务目标、lua/clean-copy.lua 的当前差异。凭证、终端记录与其他对话均不共享。</p></details><footer><small>只读 · 限时 5 分钟 · 禁止再次委派</small><button class="primary" id="delegate">模拟委派</button></footer><div id="result"></div></section>';
+        $("note").value = note;
+        $("note").oninput = (e) => {
+          note = e.target.value;
+          $("delegate").disabled = !note.trim();
+        };
+        $("recipient").onchange = (e) => (recipient = e.target.value);
+        $("delegate").onclick = () => {
+          $("result").innerHTML =
+            "<h2>" +
+            recipient +
+            " · 已返回给 Codex</h2><p>仅行选区应保留末尾换行。建议补充空选区测试。主会话仍由 Codex 负责。</p>";
+          $("delegate").disabled = true;
+        };
+        return;
+      }
+      const parallel = mode === 1;
+      const rows = parallel
+        ? [
+            ["修复复制逻辑", "仅写入 lua/ 目录"],
+            ["补充回归用例", "仅写入 tests/ 目录"],
+          ]
+        : [
+            ["复现问题", "只读 · 产出复现步骤"],
+            ["提交修复", "等待复现步骤 · 独立工作树"],
+            ["审查改动", "等待测试通过 · 只读"],
+          ];
+      const state = assignments[mode - 1];
+      $("view").innerHTML =
+        "<section><h2>" +
+        (parallel ? "并行分工 · 汇总全部结果" : "修复模板 · 按依赖顺序执行") +
+        "</h2><p>" +
+        (parallel
+          ? "两个子任务从同一个提交出发，完成后由 Codex 集成并重跑全部测试。"
+          : "每一步只读取上一步确认的产物。失败时暂停后续步骤。") +
+        "</p>" +
+        rows
+          .map(
+            ([title, desc], i) =>
+              '<div class="stage"><i>' +
+              (parallel ? String.fromCharCode(i + 65) : i + 1) +
+              "</i><div>" +
+              title +
+              "<small>" +
+              desc +
+              '</small></div><select aria-label="' +
+              title +
+              '" data-slot="' +
+              i +
+              '">' +
+              options(state[i]) +
+              "</select></div>",
+          )
+          .join("") +
+        '<footer><small>最终变更均需本人确认</small><button id="run" class="primary">模拟执行</button></footer><p id="result"></p></section>';
+      document.querySelectorAll("[data-slot]").forEach(
+        (s) =>
+          (s.onchange = () => {
+            state[s.dataset.slot] = s.value;
+            $("result").textContent = "";
+          }),
+      );
+      $("run").onclick = () => {
+        $("result").textContent = parallel
+          ? "两项产物已合入临时集成分支，28 项测试通过。等待你审核集成差异。"
+          : "步骤 2 有两项测试失败。步骤 3 已暂停。";
+        if (!parallel) {
+          const b = document.createElement("button");
+          b.textContent = "模拟修复后重试步骤 2";
+          b.onclick = () =>
+            ($("result").textContent =
+              "已复用步骤 1 的复现结果。测试通过，审查完成，等待你确认。");
+          $("result").append(b);
+        }
+      };
+    }
+    function review() {
+      const c = data[selected],
+        failed = selected === 2;
+      if (winner !== null) {
+        $("view").innerHTML =
+          '<section><h2 class="good">已采用方案 ' +
+          "ABC"[winner] +
+          " · " +
+          data[winner].title +
+          '</h2><p>已在本地集成分支生成一个提交，复测 28 项全部通过。其他两份候选已归档，保留原分支与审查记录。</p><footer><small>未推送 · 未删除分支</small><button id="undo">撤销采用</button></footer></section>';
+        $("undo").onclick = () => {
+          winner = null;
+          review();
+        };
+        return;
+      }
+      $("view").innerHTML =
+        '<section><div class="row"><h2>候选比较</h2><small class="end">同一基线 8e2a342 · 3 个独立工作树</small></div><p>两份通过必测项。独立评审建议 A，测试覆盖相同，改动范围更小。</p><div id="cards">' +
+        data
+          .map(
+            (d, i) =>
+              '<button aria-pressed="' +
+              (i === selected) +
+              '" data-i="' +
+              i +
+              '"><strong>' +
+              "ABC"[i] +
+              " · " +
+              d.agent +
+              "</strong><b>" +
+              (i === 0 ? "建议采用" : i === 1 ? "可采用" : "需修复") +
+              "</b><code>" +
+              d.branch +
+              '</code><span class="' +
+              (i === 2 ? "bad" : "good") +
+              '">测试 ' +
+              d.tests +
+              "</span><span>" +
+              d.files +
+              "　" +
+              d.diff +
+              "</span><small>" +
+              d.time +
+              "</small></button>",
+          )
+          .join("") +
+        '</div></section><section><div class="row"><h2>' +
+        "ABC"[selected] +
+        " · " +
+        c.title +
+        '</h2><small class="end">OpenCode · 独立只读评审</small></div><p>' +
+        c.summary +
+        '</p><code>lua/clean-copy.lua</code><pre id="patch"></pre><span class="' +
+        (failed ? "bad" : "good") +
+        '">' +
+        c.risk +
+        '</span><footer><small>目标为本地集成分支 · 保留其余候选</small><button id="adopt" class="primary" ' +
+        (failed ? "disabled" : "") +
+        ">采用方案 " +
+        "ABC"[selected] +
+        '</button></footer><div id="confirm"></div></section>';
+      $("patch").textContent = c.patch;
+      document.querySelectorAll("[data-i]").forEach(
+        (b) =>
+          (b.onclick = () => {
+            selected = Number(b.dataset.i);
+            review();
+            document
+              .querySelector('[data-i="' + selected + '"]')
+              .focus({ preventScroll: true });
+          }),
+      );
+      $("adopt").onclick = () => {
+        if (failed) return;
+        $("adopt").disabled = true;
+        $("confirm").innerHTML =
+          "<p>将 " +
+          c.branch +
+          ' 的变更应用到 integrate/42 并重新测试。基线已核对，工作区干净。</p><div class="row"><button id="cancel">取消</button><button id="yes" class="primary">确认模拟采用</button></div>';
+        $("confirm").scrollIntoView({ block: "nearest" });
+        $("cancel").onclick = review;
+        $("yes").onclick = () => {
+          winner = selected;
+          review();
+        };
+      };
+    }
+    document.querySelector("nav").onclick = (e) => {
+      if (e.target.dataset.mode !== undefined) {
+        mode = Number(e.target.dataset.mode);
+        draw();
+      }
+    };
+    $("reset").onclick = () => location.reload();
+    draw();
+  </script>
+</html>

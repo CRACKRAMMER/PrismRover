@@ -21,7 +21,7 @@ PrismRover is an Apache-2.0 four-platform native remote development and multi-Co
 │  - TCP 443 behind Nginx/Caddy (off)  │   ┌──────────────────────────────────────────┐
 │  - UDP 3478 direct STUN (No-TURN)    │◄──┤        proverd Host Daemon (Go)          │
 │  - SQLite: devices + pairing_tokens  │   │  - SQLite Event Sourcing (modernc)       │
-│  - Unix Socket CLI (/run/...)        │   │  - Persistent PTY (Unix + ConPTY, 2 MiB) │
+│  - Unix Socket CLI (/run/...)        │   │  - Persistent PTY (Unix + ConPTY, 8 MiB) │
 │  - Zero Business Data / Zero Logs    │   │  - Git Worktrees + Hidden Checkpoints    │
 └──────────────────────────────────────┘   │  - Agent Control Plane (Claude/Codex/API)│
                                            │  - Lightweight SSH + Auto-Bootstrap      │
@@ -41,7 +41,7 @@ PrismRover is an Apache-2.0 four-platform native remote development and multi-Co
   - `internal/coord` — Minimal SQLite (`devices` + `pairing_tokens`), Ed25519 request signing, direct RFC 5389 UDP STUN (No-TURN), in-memory `/ws/signal`, zero-content blind push, dual-authenticated `/api/v1/admin/*`, and local Unix Socket CLI.
   - `internal/netroute` — Non-intrusive LAN / Tailscale (`100.64.0.0/10`, MagicDNS) / ZeroTier (`zt*`) / IPv6 discovery without interfering with host `tailscaled` or `zerotier-one`.
   - `internal/p2p` — Persistent Ed25519 + rotatable ECDSA P-256 certificate pinning, `pion/webrtc/v4` pure-P2P engine (strict No-TURN Fail-Closed), SCTP channel multiplexing (`dc_control`, `dc_pty_*`, `dc_port_*`), and `prover-coord` signaling connector.
-  - `internal/pty` — Cross-platform Unix PTY + Windows ConPTY (`go-pty`) with 2 MiB ring buffer replay and custom SSH PTY bridging.
+  - `internal/pty` — Cross-platform Unix PTY + Windows ConPTY (`go-pty`) with 8 MiB ring buffer replay and custom SSH PTY bridging.
   - `internal/git` — Parallel Git worktrees, `prover.yaml` `sharedDirectories` (Symlink / Windows Junction) excluded from hidden checkpoints (`refs/prover/checkpoints/<thread>/<turn>`), file watcher, diff/stage/unstage/commit/push.
   - `internal/ssh` — `~/.ssh/config`, `known_hosts`, `ProxyJump`, multiplexing, raw SSH PTY, port forwarding, and Auto-Bootstrap.
   - `internal/agent` — Claude Code, Codex CLI, generic ACP (stdio JSON-RPC + MCP), built-in 5-tool sandboxed `api` Go agent loop (`read_file`, `edit_file`, `list_dir`, `grep_search`, `run_shell`), host-local `0600` named API Profiles, 3-tier permission gate, 429 quota detection, and portable handoff.

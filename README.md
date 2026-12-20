@@ -1,39 +1,53 @@
 # PrismRover (`prover`)
 
-Four-platform (**Windows / macOS / Linux / Android**) native remote development and multi-Coding Agent orchestration workbench with **strict control-plane/data-plane separation** and **zero-relay direct / pure-P2P networking**.
+PrismRover is a local-first development workbench for Windows, macOS and Linux, with a companion Android client. The desktop package includes a Rust automation engine, a persistent Go session service and the CLI. Local work needs no PrismRover account, coordination service or AI provider.
 
-## Highlights
+## Getting started
 
-- **Zero Business Data Over Servers (Fail-Closed No-TURN)**: Code, Git diffs, PTY streams, SSH traffic, agent conversations, and approval cards travel exclusively over direct **LAN / Tailscale / ZeroTier** TLS-pinned links or **WebRTC DataChannel pure P2P** (`pion/webrtc/v4`).
-- **Optional Zero-Log Coordination Node (`prover-coord`)**: Handles only Citadel (or generic OIDC) authentication, minimal device public-key directory, direct UDP STUN (`:3478`), in-memory Trickle ICE signaling, and zero-content mobile wakeup pushes (`approval_waiting`). No standalone public Admin HTML UI; managed via PrismRover's embedded Settings drawer or local VPS Unix socket CLI.
-- **Parallel Git Worktrees & Hidden Checkpoints**: Instant isolated worktrees with `prover.yaml` `sharedDirectories` (Symlink on Unix, Junction on Windows), per-turn hidden Git checkpoints (`refs/prover/checkpoints/*`) that exclude shared dependency directories, unified/split Diff with **batch inline review comments back to the agent**, and full stage/unstage/AI-draft-commit/push workflow.
-- **Multi-Agent Control Plane (BYO Everything)**: First-class support for **Claude Code**, **Codex CLI**, generic **ACP / MCP**, and a built-in **5-tool sandboxed Go `api` engine** backed by host-local (`0600`) named API Profiles (`openai_compat`, `anthropic`, `gemini`) with CLI env passthrough, **Chat UI / Raw CLI** lossless switching, 3-tier permission gates (`Supervised` / `Auto-Edit` / `Full Access`), and **HTTP 429 quota detection with one-click Handoff**.
-- **Four-Platform Tauri v2 Native App (`apps/native`)**: Shared React 19 UI (`apps/web`) + Rust `rustls` SHA-256 certificate pinning, OS-scoped Ed25519/ECDSA identity vault, desktop tray & global shortcut, and mobile-first Android approval banner + virtual terminal key bar.
+1. Launch the desktop application and open a local repository. Use the editor, Git review and terminals directly. Install Git for repository operations. Configure an assistant only when needed.
+2. To continue on another device, enable remote access in Settings and create a short-lived invitation. Import it on the other device, then approve the device on the host.
+3. Grant view or development access. A developer explicitly takes control of each terminal before typing. The host can downgrade or revoke access during a session.
+4. Keep the engine running when leaving the desktop to preserve live work. The host must stay awake and reachable.
 
-## Quick Start
+Direct connections use pinned TLS. Optional coordination supports WebRTC signaling and STUN. When direct routes fail, clients retry without relaying workspace content through the coordination server. See the [implementation and verification record (中文)](docs/implementation-acceptance.md) for coverage and limits.
+
+Desktop Rust engine upgrades preserve terminal and agent sessions. Updating the session service itself waits for an idle managed host. [引擎升级与验证](docs/engine-upgrades.md)
+
+Open **Automation** on the desktop to test a local HTTP preview in a fresh Chromium profile. On Linux, **Computer Use** targets a single accessible application window. The built-in API agent needs a separate thread grant and approval for each interaction. [授权范围与验收步骤](docs/engine-upgrades.md#browser-use-和-computer-use)
+
+## Files and browser
+
+Open **Files** to search the worktree and open documents in tabs. Edit source, Markdown, HTML, images, CSV, TSV and XLSX, read PDFs or play supported media. Save a workspace copy or download the file. **Browser** opens local development pages and embeddable HTTPS sites. [格式支持与保存规则](docs/workspace-documents.md)
+
+## Agents
+
+Open **Settings → Agents** to discover Claude Code, Codex, OpenCode, Antigravity and Pi on the active host. Add custom ACP, interactive CLI or Pi RPC commands on the host. Android uses the paired host’s catalog. Choose **Model** below the prompt to search host options or enter a model ID. Switch after a turn finishes to keep the same conversation and worktree. [助手配置、权限与验证说明](docs/agents.md)
+
+## Appearance
+
+Open **Settings → Appearance** to preview the original Rover style or six PrismDesign presets, import a workshop `prism.json`, and opt in to appearance sync with a paired host. [外观、备份与个人设备同步](docs/appearance.md)
+
+## Development
+
+Run from the repository root with the [build prerequisites](docs/build-guide.md).
 
 ```bash
-# 1. Run Go unit & race tests (CGO_ENABLED=0)
+npm run design:check
+npm ci
+npm ci --prefix apps/native
+node scripts/check-versions.mjs
+npm run protocol:check
+npm --prefix apps/web run test
+make build-web
 make test
 make test-race
-
-# 2. Build prover, proverd, and prover-coord for current OS/arch
 make build
-
-# 3. Start host daemon directly on LAN / Tailscale / ZeroTier (zero coord needed)
-./bin/prover up --bind auto --tls --direct-only
-
-# 4. Or bind host to your prover-coord node (Citadel OAuth2 PKCE / PAT / 5-min pairing token)
-./bin/prover login --coord https://coord.example.com --pairing-token ptk_...
-./bin/prover up --bind auto --tls --coord https://coord.example.com
-
-# 5. Preview UI locally with built-in 4-node Mock Demo
-cd apps/web && npm install && npm run dev
-
-# 6. Run Rust native tests & cross-compile all release binaries
-cd apps/native/src-tauri && cargo test
-./scripts/build-all.sh
+(cd apps/engine && cargo test --locked)
+(cd apps/native/src-tauri && cargo test --locked)
+npm --prefix apps/native run build
 ```
+
+The desktop build packages both Go tools and `rover-engine` from `apps/engine`. For development, make the locally built `bin/proverd` available on PATH before running `npm --prefix apps/native run dev`. The standalone web development server lacks the native transport.
 
 ## Documentation
 

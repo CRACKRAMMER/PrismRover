@@ -18,7 +18,7 @@
   - **零业务中转红线**：严禁通过公网服务器中转业务数据（强制禁用 TURN / Relay，采用 Fail-Closed 策略）。
   - **无独立公网后台**：严禁在 `prover-coord` 上暴露独立公网 Admin 登录网页，统一由客户端内嵌管理抽屉 + VPS 本地 Unix Socket CLI 管理。
   - **轻量 SSH 边界**：内置 SSH 仅承担远程主机通道、临时终端与远端 `proverd` 自动引导（Tauri Rust 层使四端含 Android 均可直接发起轻量 SSH）；**不做**双栏图形 SFTP 管理器、**不做**多端私钥云同步、**不做**服务器硬件监控大盘。
-  - **Agent v1 聚焦**：第一版仅完整做实 `claude_code`、`codex`、`api` 三类 Provider，保留通用 `AgentAdapter` 接口与注册表以备扩展，**不为**未选定 CLI 编写空壳文件或 `TODO` 占位。
+  - **Agent 自动发现**由当前主机负责，支持 CLI、ACP、Pi RPC、内置 API 及本机自定义程序，见[助手接入说明](docs/agents.md)。
 
 ---
 
@@ -52,10 +52,10 @@
     │   │       ├── coord/         # 设备公钥表、Ed25519 鉴权、Trickle ICE 信令、STUN、盲推送与限流
     │   │       ├── netroute/      # 多网卡发现与兼容层（LAN / Tailscale / ZeroTier / IPv6 / 可选 tsnet）
     │   │       ├── p2p/           # pion/webrtc/v4 纯 P2P 引擎、持久化 ECDSA P-256 指纹钉扎、No-TURN、DataChannel 路由
-    │   │       ├── pty/           # 跨平台 PTY（Unix PTY + Windows ConPTY）+ 2MB Ring Buffer 保活
+    │   │       ├── pty/           # 跨平台 PTY（Unix PTY + Windows ConPTY）+ 8 MiB Ring Buffer 保活
     │   │       ├── ssh/           # 轻量 SSH 通道（~/.ssh/config、连接复用、端口转发、远端自动引导）
     │   │       ├── git/           # Worktree、prover.yaml 依赖共享、File Watcher、Diff、审阅批注与隐藏 Checkpoint
-    │   │       ├── agent/         # AgentAdapter 注册表（v1: claude_code / codex / api）、双视图、审批、Handoff
+    │   │       ├── agent/         # 主机助手注册表（CLI / ACP / Pi RPC / API）、双视图、审批、Handoff
     │   │       └── store/         # 纯 Go SQLite（modernc.org/sqlite）事件溯源与状态持久化
     │   ├── web/                   # React 19 + TypeScript + Vite + Tailwind + Zustand + xterm.js（Tauri v2 UI 渲染层）
     │   └── native/                # Tauri v2 四端原生应用（Win / macOS / Linux / Android，含 Rust 传输/安全存储/SSH/托盘桥接）
@@ -125,7 +125,7 @@
   - **初始化钩子**：按顺序执行 `setupCommands`，并将执行日志实时流式推送给前端展示。
 - **实时文件监听与轻量远端文件操作**：
   - 为每个活跃 Worktree 挂载防抖动文件监听器（File Watcher），工作区产生文件增删改时主动向客户端推送轻量变更通知，即时刷新文件树与 Diff 统计。
-  - 提供安全的 Worktree 沙箱内文件读写接口（`fs.listTree`、`fs.readFile`、`fs.writeFile`），严格校验路径逃逸（禁止越权访问 Worktree 根目录外文件），支持前端快速微调代码并实时落盘至远端宿主机。
+  - 提供安全的 Worktree 沙箱内文件读写接口（`fs.listTree`、`fs.readFile`、`fs.writeFile`、仅新建的 `fs.createFile`），严格校验路径逃逸（禁止越权访问 Worktree 根目录外文件），支持前端快速微调代码并实时落盘至远端宿主机。
 - **完整代码审阅、行内批注与 Git 提交闭环**：
   - 提供结构化变更接口：支持未暂存（Unstaged）/ 已暂存（Staged）/ 相对基础分支（Branch Diff）/ 单轮检查点（Turn Diff）四种 Diff 对比模式，返回精确的文件状态（Added/Modified/Deleted/Renamed）与按行拆分的 Hunk 数据。
   - **行内审阅批注回传（Inline Review-to-Agent）**：接收前端针对任意文件、指定行号或代码行区间提交的批注数组，由后端组装为高信噪比的结构化上下文块（包含文件路径、行号范围、原始前后文代码片段与审阅意见），直接注入当前线程的 Agent 队列触发精准修复。
@@ -148,11 +148,11 @@
 
 ### 5.3 跨平台持久化 PTY 终端引擎（`internal/pty`）
 - **统一跨平台抽象**：封装 `PTYSession` 接口，Linux/macOS 对接原生 Unix PTY，Windows 对接 ConPTY（零 CGO），统一支持进程环境变量注入、初始工作目录锁定与信号传递（`SIGINT`/`SIGTERM`/`SIGWINCH`）。
-- **断线保活与环形缓冲**：每个 PTY 会话由 `proverd` 独立托管生命周期（客户端合盖、刷新网页或手机切后台均不终止进程），内置 **2MB 环形缓冲区（Ring Buffer）** 并为输出块分配单调递增序号 `Seq`；客户端重连时携带 `lastSeq` 即可秒级回放历史屏幕内容并无缝接管输入。
+- **断线保活与环形缓冲**：每个 PTY 会话由 `proverd` 独立托管生命周期（客户端合盖、刷新网页或手机切后台均不终止进程），内置 **默认 8 MiB 环形缓冲区（Ring Buffer）** 并为输出块分配单调递增序号 `Seq`；客户端重连时携带 `lastSeq` 即可秒级回放历史屏幕内容并无缝接管输入。
 - **多端并发附着与尺寸协商**：支持桌面与手机同时观察同一个终端会话，自动协商终端行列尺寸（`cols x rows`）并同步窗口变更事件。
 
 ### 5.4 多 Coding Agent 调度与控制引擎（`internal/agent` + `internal/store`）
-保留通用 `AgentAdapter` 接口与可扩展 Provider 注册表，**第一版锁定并做实三大核心 Provider**：
+助手运行时按主机注册和发现，工作树创建、会话创建与交接复用主机返回的能力列表。
 
 1. **`claude_code`（Claude Code CLI 适配）**：
    - 以受控子进程模式启动并解析原生结构化流式 JSON 输出，准确抽取思考过程、任务计划、工具调用参数与执行结果；
@@ -166,7 +166,11 @@
    - **内置 5 原子沙箱工具循环**：在 Go 内部实现流式推理与多步 Tool-Calling 循环，仅暴露 5 个高内聚工具：`read_file`、`edit_file`、`list_dir`、`grep_search`、`run_shell`。所有文件操作严格锁定在当前 Worktree 沙箱内，敏感修改与 Shell 执行统一经过权限护栏，每轮结束自动生成隐藏 Checkpoint。
    - **API Key 安全红线与环境变量透传**：所有 `api_key` 仅存于宿主机本地（支持 `${ENV_VAR}` 引用或 `0600` 权限受保护文件），**严禁上传或途经 `prover-coord`**，返回给前端列表一律脱敏掩码；支持可选将指定 API Profile 的 `base_url`/`api_key` 以环境变量方式透传注入 `claude_code` 或 `codex` 进程。
 
-**跨 Provider 统一核心能力**：
+4. **ACP** 通过标准输入输出接入 OpenCode 和 Antigravity，支持会话、工具事件、权限请求、MCP 与动态指令。
+5. **Pi RPC** 使用持续运行的 JSONL 子进程，处理流式回复、取消、命令以及工具开始和结束事件。
+6. **自定义助手** 由本机连接维护，允许注册 ACP、交互式 CLI 与 Pi RPC 程序。配对设备读取脱敏摘要。工具权限由实际协议能力决定，Pi 和通用 CLI 由助手自身控制。
+
+**跨 Provider 统一核心能力**
 - **Chat UI / Raw CLI 无损双视图切换**：同一 Agent 线程可随时在「结构化事件流控制面」与「原始交互式终端（Raw CLI）」之间切换，底层进程与上下文不中断；`api` 模式下切至 Raw CLI 时展示实时原始 SSE/工具调用 JSON 轨迹，并支持一键切入当前 Worktree Shell。
 - **精确状态机与全端广播**：实时判定并同步每个线程的精确状态——`working`（推理或工具执行中）、`blocked`（等待人工权限审批或交互输入）、`idle`（本轮完成空闲）、`error`（异常中断）、`quota_exhausted`（触发限流或额度耗尽）。
 - **三级权限拦截护栏**：
@@ -174,7 +178,7 @@
   - `Auto-Edit`（自动放行 Worktree 内文件编辑，执行 Shell 命令需审批）；
   - `Full Access`（Worktree 内全自动放行）。
   - 命中拦截时执行循环严格挂起，向所有在线客户端推高优先级审批请求（含命令/Diff 预览），并向 `prover-coord` 发一条零内容盲推送唤醒移动端；支持 `allow_once`（本次允许）、`allow_always`（当前线程同类永久放行）与 `deny`（拒绝并附修改理由回灌模型）。
-- **三方双向 Quota Handoff（便携交接）**：打通 `Claude Code <-> Codex CLI <-> Native API` 在同一 Git Worktree 下的原地无缝切换。当用户手动切换或系统检测到 `429 / Quota Exceeded` 时，自动生成包含“原始任务目标 + 当前分支 Git Diff 摘要 + 按 Token 预算裁剪的关键历史步骤”的交接包，由目标 Provider 接续执行。
+- **Quota Handoff（便携交接）**支持在同一 Git Worktree 的已注册助手之间切换。当用户手动切换或系统检测到 `429 / Quota Exceeded` 时，自动生成包含“原始任务目标 + 当前分支 Git Diff 摘要 + 按 Token 预算裁剪的关键历史步骤”的交接包，由目标 Provider 接续执行。
 - **事件溯源持久化（SQLite）**：所有仓库、Worktree、线程元数据、结构化事件（带单调递增 `eventId`）、审批策略与 Checkpoint 原子落盘至宿主机本地 SQLite，支持任意客户端断线后携带 `lastEventId` 增量追平。
 
 ### 5.5 人类与 Agent 共用的自驱动 CLI（`cmd/prover`）
@@ -190,7 +194,9 @@
 
 ## 6. 四端原生客户端 UX/UI 详细设计规范（`apps/web` + `apps/native`）
 
-前端坚持 **极简暗色工程美学、低视觉噪音、高信息密度、键盘优先（桌面）与审批优先（移动）** 四大原则，一套 React 19 渲染层经由 Tauri v2 同时构建 **Windows、macOS、Linux 与 Android** 四端原生应用（开发期保留 `vite dev` + `MockRoverTransport` 便于快速迭代 UI）。
+前端坚持 **极简暗色工程美学、低视觉噪音、高信息密度、键盘优先（桌面）与审批优先（移动）** 四大原则，一套 React 19 渲染层经由 Tauri v2 同时构建 **Windows、macOS、Linux 与 Android** 四端原生应用（开发期使用 `vite dev`，隔离测试由测试脚本提供模拟传输）。
+
+当前发版范围与验证记录见[发布前审查](docs/release-review-2026-12-20.md)。工作区支持原有外观和 PrismDesign 多套外观。以下固定色值用于原有暗色外观，其他主题遵循工坊配置与语义变量。
 
 ### 6.1 视觉系统与 Design Tokens
 - **暗色中性层级（Dark-First）**：
@@ -210,9 +216,7 @@
   - 所有主机域名、IPv6/Tailscale/ZeroTier 地址、RTT 延迟、仓库路径、分支名、Shell 命令、Diff 代码、JSON 参数与 Token 计数强制使用等宽字体（`JetBrains Mono / monospace`）并启用 `font-variant-numeric: tabular-nums` 防止数字跳动。
 
 ### 6.2 传输抽象与平台解耦层
-- **双传输模式（`src/transport/RoverTransport`）**：顶部或设置抽屉支持一键切换：
-  1. **`MockRoverTransport`（默认兜底演示）**：内置完整交互状态机与高真实度场景数据，无后端时亦可完整演示节点切换、审批流放行、Quota Handoff、Diff 行内批注回传、Checkpoint 回滚、终端模拟输入及协调节点管理。
-  2. **`LiveRoverTransport`（Tauri Rust 原生直连与纯 P2P）**：由 `apps/native` Rust 层直接实现两级多路径择优（LAN/Tailscale/ZeroTier 直连 TLS 指纹校验 WSS + `prover-coord` WebRTC DataChannel 纯 P2P）、指数退避重连、`lastEventId` 增量追平、轻量 SSH 直连与 No-TURN 网络诊断。
+- **传输模式**。原生端由 `LiveRoverTransport` 调用 Rust 连接池，浏览器开发与预览由 `WsRoverTransport` 连接测试服务。按所选主机绑定 RPC、实时事件、文件和终端，重连按事件编号增量追赶。模拟数据只在隔离测试中使用。
 - **平台抽象层（`src/platform/`）**：统一封装剪贴板、系统通知、平台原生安全密钥存储（Keychain / Credential Manager / Secret Service / Android Keystore）、系统托盘与外部链接打开，开发期在 `vite dev` 下优雅回退。
 
 ### 6.3 桌面端与宽屏布局规范（宽度 >= 768px）
@@ -238,7 +242,7 @@
 
 #### C. 中央主控制画布（Main Control Canvas）
 1. **线程控制顶栏（44px）**：
-   - 左侧：当前分支名与 Worktree 相对路径（点击复制）、当前 **Provider / 模型下拉选择器**（分为「本地 CLI：Claude Code / Codex」与「宿主机 API Profiles」两组，支持随时触发 Handoff 切换并提示保留当前工作区上下文）。
+   - 左侧：当前分支名与 Worktree 相对路径（点击复制）、当前 **Provider / 模型下拉选择器**（按主机发现的助手动态生成，支持随时触发 Handoff 切换并提示保留当前工作区上下文）。
    - 右侧：**`Chat UI` / `Raw CLI` 分段切换开关**（无缝切换结构化控制流与原生 PTY 终端/日志流）+ **三级权限护栏分段选择器**（`Supervised` / `Auto-Edit` / `Full Access`）。
 2. **结构化 Agent 事件时间流（Chat UI 模式核心体验）**：
    严禁将所有交互渲染成平铺聊天文本气泡，必须拆分为高可读性结构化工程卡片：
@@ -261,10 +265,10 @@
    - **行内审阅批注交互**：悬停或点击任意代码行号出现 `+` 按钮，点击后在代码行下方内联展开批注输入框，输入修改意见后可选择「加入待发送审阅批注（批量）」或「立即发送给 Agent 修复」，将精确文件路径、行号范围与上下文代码直接回灌至中央线程。
    - 底部固定 Git 提交条：一键 Stage All / Hunk Stage、Commit Message 输入框（带「AI 起草提交信息」闪电按钮）、`Commit` 与 `Push` 操作按钮。
 2. **多标签持久化 PTY 终端（Terminals）**：
-   - 支持同 Worktree 多终端标签页、跨主机外部 SSH 终端标签页，以及终端内水平/垂直分屏。
-   - 顶部紧凑状态栏展示 `proverd Attached · 2MB 保活` 标识、终端内搜索（`Cmd/Ctrl + F`）、清屏、重连与关闭按钮。
-3. **轻量文件浏览器与快速编辑（Files）**：
-   - 展示当前 Worktree 实时目录树（跟随远端 File Watcher 自动刷新），点击文件打开语法高亮代码视图，支持直接手动微调并 `Cmd/Ctrl + S` 同步落盘至远端宿主机。
+   - 使用 PrismDesign Terminal 承载 xterm.js。工作台管理多终端标签、移动输入、断线恢复与显式接管。输出有缺口时显示字节数，观看者可以选择复制，不能发送命令。
+3. **文件与浏览器标签**。
+   - 从工作树目录树或设备选择文件，主画布按类型加载独立组件。编辑器支持源码、Markdown、HTML、表格和图片，PDF 与媒体只读。浏览器与文件共享标签栏，小屏使用当前标签名下拉列表。
+   - 原件写入必须带读取版本。仅新建使用独占创建，冲突不自动重试。图片、HTML 和 XLSX 优先另存，覆盖需要确认。见[完整格式边界](docs/workspace-documents.md)。
 4. **远程端口转发与实时预览（Preview）**：
    - 列出当前 Worktree 自动发现与手动添加的转发端口，支持一键新增/停止转发；内嵌预览框带地址栏、刷新、桌面/移动端视口比例切换与外部浏览器打开按钮。
 
@@ -273,7 +277,7 @@
 - 常用热键：`Cmd/Ctrl + B`（折叠左栏）、`Cmd/Ctrl + J`（聚焦/展开终端）、`Cmd/Ctrl + \`（右侧分屏切换）、审批卡片激活时支持 `Enter` / `Esc` 快速响应。
 
 #### F. 内嵌设置与管理抽屉（零独立公网后台）
-在应用内以宽模态/抽屉形式提供三大配置面板：
+在应用内设置面板提供主机助手检测、添加、修改和移除，以及以下配置。
 1. **Citadel 认证与协调节点（Coord）**：显示 Citadel 登录用户身份与退出/重登按钮、`prover-coord` 地址与连接健康度、实时网络探测诊断卡片（展示本机 STUN 结果、IPv6 可用性、检测到的 Tailscale/ZeroTier 网卡）、一键生成 5 分钟一次性设备配对码与扫码二维码、所有已绑定设备列表（别名、角色、最后活跃时间、DTLS/Ed25519 指纹摘要）及一键吊销丢失设备按钮。
 2. **宿主机 API Profiles 管理**：针对当前在线宿主机管理直连 API Profiles（协议、Base URL、脱敏 API Key、模型名、上下文上限、CLI 环境变量透传开关），提供实时连通性与延迟测试按钮，所有凭据仅直连宿主机落盘。
 3. **SSH 主机与远端引擎管理**：展示解析自 `~/.ssh/config` 与手动添加的 SSH Target，支持查看远端 `proverd` 安装状态、版本号及一键执行引导部署/热升级/停止。
@@ -299,7 +303,7 @@
 
 - **Coord 控制与管理协议**：`coord.auth.citadel`、`coord.device.register`、`coord.device.list`、`coord.device.revoke`、`coord.token.create`、`coord.signal.offer|answer|ice`、`coord.notify.blind`
 - **节点、网络与 SSH**：`node.info`、`node.telemetry`、`ssh.listTargets`、`ssh.upsertTarget`、`ssh.connect`、`ssh.bootstrap`、`ssh.manageRemote`、`port.list`、`port.forward`、`port.unforward`
-- **仓库、文件系统与 Git**：`repo.list`、`repo.add`、`worktree.create|list|remove`、`fs.listTree|readFile|writeFile`、`git.status|diff|stage|unstage|draftCommit|commit|push`、`checkpoint.list|diff|rollback`
+- **仓库、文件系统与 Git**：`repo.list`、`repo.add`、`worktree.create|list|remove`、`fs.listTree|searchFiles|readFile|createFile|writeFile`、`git.status|diff|stage|unstage|draftCommit|commit|push`、`checkpoint.list|diff|rollback`
 - **持久化终端**：`pty.create|attach|input|resize|kill` + 推送 `pty.output`、`pty.exit`
 - **Agent 与 API Profile**：`provider.listProfiles`、`provider.upsertProfile`、`provider.deleteProfile`、`provider.testProfile`、`thread.create|list|prompt|cancel`、`thread.setViewMode`、`thread.setPolicy`、`thread.handoff`、`review.sendInlineComments`、`permission.resolve` + 推送 `thread.event`、`permission.requested`
 
@@ -309,6 +313,8 @@
 
 - **执行模式铁律**：默认强制使用 **单 Agent 顺序执行（严禁未经许可自动开启 `/swarm`）**，禁止推倒重写已完成阶段，禁止留存核心逻辑的 `TODO` 或伪代码；每阶段必须通过对应编译与单元测试验收后再推进下一阶段。
 - **阶段推进计划**：
+  P0–P5 实施与四端验收状态见 [实施记录](docs/implementation-acceptance.md)。以下里程碑保留原始规划状态。
+
   1. **[DONE] Milestone 1**：Monorepo 基础骨架、`packages/protocol/schema.ts` 初始定义与基础服务底座。
   2. **[DONE] Milestone 2**：宿主机基础引擎落地（跨平台持久化 PTY + 2MB 环缓 + 裸 SSH PTY 桥接、轻量 SSH 通道与自动引导/端口转发、Git Worktree 依赖共享/文件监听/Diff/Commit/隐藏 Checkpoint、多 Agent 引擎与 429 检测/便携 Handoff）。
   3. **[IN PROGRESS] Milestone 2.5a（宿主机 Agent / Profiles / Checkpoint 补齐与协议规范统一）**：取消 `embed.FS` Web/PWA 托管、统一 `SPEC.md` 规范命名（零历史别名债）、落地命名 API Profiles（`0600` 本地存储 + 掩码 + CLI 透传）、内置 `api` 5 原子沙箱工具循环（`read_file`/`edit_file`/`list_dir`/`grep_search`/`run_shell`）与 Checkpoint 排除 `sharedDirectories`。验收：`go test ./... && go build ./...`。

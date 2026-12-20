@@ -1,0 +1,107 @@
+"""Test the installed debug APK on a clean, dedicated Android emulator.
+
+Run ANDROID_SERIAL=emulator-XXXX python3 scripts/android-back-test.py.
+The first-run screen must be available. Does not create or connect to a host.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+serial = os.environ["ANDROID_SERIAL"]
+if not re.fullmatch(r"emulator-\d+", serial):
+    raise SystemExit("Set ANDROID_SERIAL to the dedicated test emulator")
+app = "com.crackrammer.prismrover"
+
+
+def shell(*args):
+    return subprocess.check_output(["adb", "-s", serial, "shell", *args], text=True, timeout=30)
+
+
+def current():
+    return any(app in line and "mCurrentFocus" in line
+               for line in shell("dumpsys", "window").splitlines())
+
+
+def wait_for(predicate, label):
+    for _ in range(20):
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.35)
+    raise RuntimeError("Timed out waiting for " + label)
+
+
+def nodes():
+    path = f"/sdcard/prismrover-ui-{os.getpid()}.xml"
+    try:
+        if "dumped to" not in shell("uiautomator", "dump", path):
+            return []
+        xml = shell("cat", path)
+    finally:
+        shell("rm", "-f", path)
+    return [node.attrib for node in ET.fromstring(xml).iter("node") if node.get("package") == app]
+
+
+def capture(label):
+    if dest := os.getenv("ANDROID_TEST_OUTPUT"):
+        png = subprocess.check_output(["adb", "-s", serial, "exec-out", "screencap", "-p"], timeout=20)
+        Path(dest, label + ".png").write_bytes(png)
+
+
+def find(labels):
+    return next((node for node in nodes() if any(
+        text in (node["text"] + node["content-desc"]) for text in labels)), None)
+
+
+def tap(node):
+    left, top, right, bottom = map(int, re.findall(r"-?\d+", node["bounds"]))
+    shell("input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+
+
+def ime_visible():
+    return "mInputShown=true" in shell("dumpsys", "input_method")
+
+
+def dialog():
+    return find(["添加计算节点", "Add Compute Node", "DevBox-A100"])
+
+
+def landing():
+    return find(["连接远程主机", "Connect Remote Host", "LAN / Tailscale"])
+
+
+if __name__ == "__main__":
+    if shell("getprop", "ro.kernel.qemu").strip() != "1":
+        raise SystemExit("Expected emulator")
+    print("Android", shell("getprop", "ro.build.version.release").strip(),
+          shell("getprop", "ro.product.cpu.abi").strip(), flush=True)
+    shell("am", "start", "-W", "-n", app + "/.MainActivity")
+    wait_for(current, "app foreground")
+    for i, key in enumerate(["BACK", "ESCAPE", "BACK"]):
+        tap(wait_for(landing, "connect action"))
+        wait_for(dialog, "connection dialog")
+        if i == 0 and not ime_visible():
+            field = wait_for(lambda: next((node for node in nodes()
+                              if node["class"] == "android.widget.EditText"), None), "name field")
+            tap(field)
+            wait_for(ime_visible, "soft keyboard (enable show_ime_with_hard_keyboard)")
+        if ime_visible():
+            shell("input", "keyevent", "KEYCODE_BACK")
+            wait_for(lambda: not ime_visible(), "IME dismissed")
+            wait_for(dialog, "dialog retained after IME dismissal")
+            print("IME Back retained dialog", flush=True)
+        if i == 0:
+            capture("connection-dialog")
+        shell("input", "keyevent", "KEYCODE_" + key)
+        wait_for(lambda: current() and not dialog() and landing(), key + " closes only the dialog")
+        if i == 0:
+            capture("after-back")
+        print(key, "closed dialog and kept app in foreground", flush=True)
+    shell("input", "keyevent", "KEYCODE_BACK")
+    wait_for(lambda: not current(), "normal system fallback")
+    if not shell("pidof", app).strip():
+        raise RuntimeError("App exited unexpectedly")
+    print("No dialog: Back reached system fallback")
