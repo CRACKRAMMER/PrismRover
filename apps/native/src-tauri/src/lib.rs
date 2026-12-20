@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod appimage;
+#[cfg(target_os = "linux")]
+mod file_portal;
 mod atomic_file;
 pub mod commands;
 mod documents;
@@ -70,6 +72,10 @@ pub fn run() {
     builder
         .setup(|app| {
             use tauri::Manager;
+            #[cfg(target_os = "linux")]
+            if let Some(main) = app.get_webview_window("main") {
+                file_portal::install(main)?;
+            }
             // Mobile identities must survive cache eviction. Keep the existing
             // desktop location for upgrades and never fall back to a shared tmp.
             #[cfg(mobile)]
