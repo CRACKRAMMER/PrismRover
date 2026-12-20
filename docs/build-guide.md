@@ -42,6 +42,8 @@ The build produces `prover`, `proverd` and `prover-coord` for Linux amd64/arm64,
 
 ## 3. Native packages
 
+Keep local installers and a single `SHA256SUMS.txt` directly in `releases/`. After verifying a Linux x64 build (AppImage and deb) or a signed universal APK, run `npm run release:collect -- linux android` from the repository root. Omit any platform you did not build. This replaces matching filenames and retains the other platforms. For verified Windows and macOS downloads, copy the `PrismRover-*.exe` and `PrismRover-*.dmg` files directly into `releases/` and run `npm run release:collect` without arguments to refresh checksums. Keep logs and screenshots outside this directory.
+
 The web, desktop and Android builds write to separate directories under `apps/web` (`dist`, `dist-desktop` and `dist-android`). The native builds also use separate Vite caches. Run one build per target at a time. Keep the desktop configuration flag when calling Tauri directly so it embeds the matching assets and sidecars.
 
 Run in the repository root after both npm installs. Use a native runner for each desktop OS. The desktop build invokes `apps/native/sidecars.mjs` for the current architecture. Use `nsis` on Windows or `dmg` on macOS in place of the Linux bundle list.

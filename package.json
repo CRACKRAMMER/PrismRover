@@ -8,6 +8,7 @@
     "apps/web"
   ],
   "scripts": {
+    "release:collect": "node scripts/collect-release.mjs",
     "protocol:check": "npm --workspace=@prism-rover/protocol run typecheck",
     "daemon:test": "cd apps/daemon && go test -v -race ./...",
     "daemon:build": "cd apps/daemon && CGO_ENABLED=0 go build -o ../../bin/prover ./cmd/prover && CGO_ENABLED=0 go build -o ../../bin/proverd ./cmd/proverd",
