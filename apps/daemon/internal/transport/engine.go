@@ -28,7 +28,9 @@ type Engine struct {
 	current, backup, next generation
 	owner                 *ClientConn
 	kind, thread          string
-	paused                bool
+	paused, sensitive     bool
+	expires               time.Time
+	updates               uint64
 	pending               *approval
 	seq, grant, requests  uint64
 	revoked               chan struct{}
@@ -74,6 +76,8 @@ func (e *Engine) clear() {
 		e.revoked = nil
 	}
 	e.owner, e.kind, e.thread, e.paused = nil, "", "", false
+	e.expires = time.Time{}
+	e.sensitive = false
 	e.promote()
 }
 func (e *Engine) disconnected(c *ClientConn) {
@@ -186,6 +190,22 @@ func (e *Engine) watch(c *ClientConn, done chan struct{}) {
 		e.clear()
 	}
 }
+
+const automationGrantLifetime = 15 * time.Minute
+
+// Called with mu held, including before every read and after approval waits.
+func (e *Engine) expireGrant() {
+	if !e.expires.IsZero() && !time.Now().Before(e.expires) {
+		e.revoke()
+	}
+}
+func (e *Engine) revoke() {
+	e.grant++
+	e.thread = ""
+	e.expires = time.Time{}
+	e.reject()
+}
+
 func (e *Engine) run(_ context.Context, c *ClientConn, raw json.RawMessage) (any, error) {
 	if err := localOnly(c); err != nil {
 		return nil, err
@@ -202,6 +222,7 @@ func (e *Engine) run(_ context.Context, c *ClientConn, raw json.RawMessage) (any
 	if e.owner != nil && c != e.owner {
 		return nil, errors.New("another desktop owns this session")
 	}
+	e.expireGrant()
 	switch op {
 	case "windows", "capabilities", "login":
 		return e.invoke(a)
@@ -217,12 +238,16 @@ func (e *Engine) run(_ context.Context, c *ClientConn, raw json.RawMessage) (any
 			e.clear()
 			return nil, err
 		}
-		e.paused = out["sensitive"] == true
+		e.sensitive = out["sensitive"] == true
+		e.paused = e.sensitive
+		if e.thread != "" {
+			e.expires = time.Now().Add(automationGrantLifetime)
+		}
 		e.grant++
 		e.revoked = make(chan struct{})
 		go e.watch(c, e.revoked)
 		return out, nil
-	case "status", "stop", "pause", "resume", "approve", "deny", "inspect", "fill", "click", "scroll", "assert":
+	case "status", "revoke", "stop", "pause", "resume", "approve", "deny", "inspect", "fill", "click", "scroll", "assert":
 		if e.owner == nil {
 			if op == "stop" {
 				return map[string]bool{"stopped": true}, nil
@@ -240,14 +265,27 @@ func (e *Engine) run(_ context.Context, c *ClientConn, raw json.RawMessage) (any
 		e.pending = nil
 		return map[string]bool{"ok": true}, nil
 	}
+	if op == "revoke" {
+		e.revoke()
+		return map[string]bool{"revoked": true}, nil
+	}
 	if op == "stop" || op == "pause" {
+		e.grant++
 		e.paused = true
 		e.reject()
 	}
 	if op == "status" {
-		return map[string]any{"pending": e.pending, "paused": e.paused}, nil
+		return map[string]any{"pending": e.pending, "paused": e.paused, "sensitive": e.sensitive, "revision": e.updates, "authorized": e.thread != "", "remainingSec": max(0, int(time.Until(e.expires).Seconds()))}, nil
+	}
+	if op == "fill" || op == "click" || op == "scroll" {
+		// Manual edits invalidate a pending request based on the previous page.
+		e.grant++
+		e.reject()
 	}
 	out, err := e.invoke(a)
+	if err == nil && op != "pause" {
+		e.sensitive = out["sensitive"] == true
+	}
 	if op == "resume" && err == nil {
 		e.paused = false
 	}
@@ -262,6 +300,7 @@ func (e *Engine) run(_ context.Context, c *ClientConn, raw json.RawMessage) (any
 
 func (e *Engine) Tool(ctx context.Context, thread, tool string, args map[string]any) (string, error) {
 	e.mu.Lock()
+	e.expireGrant()
 	c := e.owner
 	grant := e.grant
 	op, _ := args["op"].(string)
@@ -272,6 +311,12 @@ func (e *Engine) Tool(ctx context.Context, thread, tool string, args map[string]
 	switch op {
 	case "inspect", "assert":
 	case "click", "fill", "scroll":
+		target, _ := args["target"].(string)
+		text, _ := args["text"].(string)
+		if (op == "scroll" && (e.kind != "browser" || (text != "up" && text != "down"))) || (op != "scroll" && target == "") || (op == "fill" && text == "") {
+			e.mu.Unlock()
+			return "", errors.New("inspect controls first and specify a valid action")
+		}
 		e.requests++
 		p := &approval{e.requests, args, make(chan bool, 1)}
 		e.pending = p
@@ -299,6 +344,7 @@ func (e *Engine) Tool(ctx context.Context, thread, tool string, args map[string]
 	defer e.serial.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.expireGrant()
 	if ctx.Err() != nil || grant != e.grant || c != e.owner || e.paused || thread != e.thread || tool != e.kind+"_use" {
 		return "", errors.New("access revoked")
 	}
@@ -308,16 +354,21 @@ func (e *Engine) Tool(ctx context.Context, thread, tool string, args map[string]
 	default:
 	}
 	out, err := e.invoke(args)
+	e.updates++
+	e.expireGrant()
 	if err != nil {
 		return "", err
 	}
 	if out["sensitive"] == true {
+		e.sensitive = true
+		e.reject()
 		e.paused = true
 		return "", errors.New("sensitive input, paused")
 	}
 	if e.owner != c || grant != e.grant {
 		return "", errors.New("access revoked")
 	}
+	delete(out, "logs")
 	delete(out, "image")
 	delete(out, "audit")
 	data, err := json.Marshal(out)

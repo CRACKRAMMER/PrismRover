@@ -206,7 +206,11 @@ try {
     await assert.rejects(run("approve", { id: action.id }));
     await until(async () => calls.length === 3);
     const response = JSON.parse(calls[2].messages.at(-1).content);
-    assert(!response.image && response.items.length);
+    assert(!response.image && !response.logs && response.items.length);
+    assert.equal(response.items.find(i => i.fill).rect.length,4);
+    assert((await run("status")).authorized);
+    await run("revoke");
+    assert.equal((await run("status")).authorized,false);
     console.log(
       "PASS API tool inspect, explicit approval, single use, image stays local",
     );
@@ -291,11 +295,18 @@ try {
     const target = list.items.find((i) => i.label === "Rover fixture");
     assert(target, "AT-SPI test window missing");
     const w = await run("start", { kind: "computer", target: target.id });
+    await run("pause");
+    assert.equal((await run("status")).paused,true);
+    await run("resume");
+    assert.equal((await run("status")).paused,false);
     const button = w.items.find((i) => i.label === "Confirm fixture");
     assert(button, JSON.stringify(w));
-    await run("click", { target: button.id });
+    const after = await run("click", { target: button.id });
+    assert(after.items.some(i => i.label === "Confirmed"));
+    await assert.rejects(run("click", { target: button.id }));
     await run("stop");
-    console.log("PASS AT-SPI single-window click");
+    await assert.rejects(run("inspect"));
+    console.log("PASS AT-SPI single-window pause, resume, click, stale control rejection and stop");
   }
 } finally {
   for (const s of sockets) s.close();

@@ -49,6 +49,8 @@ type codexFrame struct {
 	Error  *struct{ Message string }
 	Params struct {
 		ThreadID, TurnID, ItemID, Delta, Command, Reason string
+		Tool, Namespace                                  string
+		Arguments                                        json.RawMessage
 		Turn                                             struct {
 			ID, Status string
 			Error      *struct{ Message string }
@@ -118,7 +120,13 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 		}
 	}
 	r.ws.SetReadLimit(32 << 20)
-	if err = r.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "prismrover", "version": "0.2.0"}}, nil); err != nil {
+	init := map[string]any{"clientInfo": map[string]string{"name": "prismrover", "version": "0.2.0"}}
+	h, ok := r.host.(*threadHost)
+	dynamic := ok && h.mgr.opts.Automation != nil
+	if dynamic {
+		init["capabilities"] = map[string]bool{"experimentalApi": true}
+	}
+	if err = r.call(ctx, "initialize", init, nil); err != nil {
 		return err
 	}
 	if err = r.write(ctx, map[string]any{"method": "initialized"}); err != nil {
@@ -152,6 +160,14 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 			return err
 		}
 		delete(params, "threadId")
+	}
+	if dynamic {
+		var tools []map[string]any
+		for _, name := range []string{"browser_use", "computer_use"} {
+			spec := automationSpec(name)
+			tools = append(tools, map[string]any{"type": "function", "name": name, "description": spec.Description, "inputSchema": spec.Parameters})
+		}
+		params["dynamicTools"] = tools
 	}
 	if err = r.call(ctx, "thread/start", params, &started); err != nil {
 		return err
@@ -268,6 +284,17 @@ func (r *codexServer) call(ctx context.Context, method string, params, out any) 
 func (r *codexServer) authorize(ctx context.Context, f codexFrame) error {
 	reply := map[string]any{"id": f.ID}
 	switch f.Method {
+	case "item/tool/call":
+		r.mu.Lock()
+		valid := r.turn != "" && r.turn == f.Params.TurnID && !r.interrupted && r.thread != "" && r.thread == f.Params.ThreadID
+		r.mu.Unlock()
+		result := apiToolOutcome{Output: "Automation unavailable for this turn"}
+		var args map[string]any
+		name := f.Params.Tool
+		if valid && ctx.Err() == nil && f.Params.Namespace == "" && (name == "browser_use" || name == "computer_use") && len(f.Params.Arguments) <= 8192 && json.Unmarshal(f.Params.Arguments, &args) == nil {
+			result = runAutomationTool(ctx, r.host, name, args)
+		}
+		reply["result"] = map[string]any{"success": result.OK, "contentItems": []map[string]string{{"type": "inputText", "text": result.Output}}}
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 		decision := "decline"
 		r.mu.Lock()

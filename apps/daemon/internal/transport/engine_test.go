@@ -33,7 +33,7 @@ func TestEngineScopedAutomation(t *testing.T) {
 				var req struct{ Params struct{ ID uint64 } }
 				_ = json.Unmarshal(raw, &req)
 				e.mu.Lock()
-				e.reply <- response{ID: req.Params.ID, Result: map[string]any{"text": "ok", "image": "should stay local"}}
+				e.reply <- response{ID: req.Params.ID, Result: map[string]any{"text": "ok", "image": "should stay local", "logs": "private logs"}}
 				e.mu.Unlock()
 			}
 		}
@@ -77,5 +77,25 @@ func TestEngineScopedAutomation(t *testing.T) {
 	}
 	if _, err := e.Tool(context.Background(), "mine", "browser_use", map[string]any{"op": "inspect"}); err == nil {
 		t.Fatal("read during pause")
+	}
+}
+
+func TestAutomationRevokeAndExpiry(t *testing.T) {
+	client := &ClientConn{local: true, done: make(chan struct{})}
+	for _, op := range []string{"revoke", "status"} {
+		p := &approval{ID: 1, decision: make(chan bool, 1)}
+		e := Engine{owner: client, kind: "browser", thread: "allowed", pending: p}
+		if op == "status" {
+			e.expires = time.Now().Add(-time.Second)
+		}
+		if _, err := e.run(context.Background(), client, json.RawMessage(`{"op":"`+op+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if e.pending != nil || e.thread != "" || e.owner != client || len(p.decision) != 1 || <-p.decision {
+			t.Fatal("pending grant survived revocation")
+		}
+		if _, err := e.Tool(context.Background(), "allowed", "browser_use", map[string]any{"op": "inspect"}); err == nil {
+			t.Fatal("revoked tool could inspect")
+		}
 	}
 }

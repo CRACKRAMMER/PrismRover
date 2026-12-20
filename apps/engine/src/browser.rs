@@ -292,7 +292,7 @@ impl Browser {
         )?;
         let expression = format!(
             "({})({},{})",
-            include_str!("preview.js"),
+            include_str!("preview.js").trim_end().trim_end_matches(';'),
             a,
             json!(self.origin)
         );

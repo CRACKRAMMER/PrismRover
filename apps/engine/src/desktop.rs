@@ -154,7 +154,7 @@ impl Window {
                 if click || fill {
                     let id = serde_json::to_string(&(&n.1, &role, &label))?;
                     if action.is_some_and(|a| a["target"] == id) {
-                        selected = Some((n.clone(), fill));
+                        selected = Some((n.clone(), fill, role.clone(), label.clone()));
                     }
                     items.push(
                         json!({"id":id,"label":if label.is_empty(){role}else{label},"fill":fill}),
@@ -166,10 +166,15 @@ impl Window {
             queue.extend(nodes);
         }
         if let Some(a) = action {
-            let (n, fill) = selected.context("Control unavailable. Refresh first")?;
+            let (n, fill, role, label) = selected.context("Control unavailable. Refresh first")?;
             let p = proxy(&self.conn, &n, ACCESS)?;
             ensure!(
-                visible(flags(&p)?) && title(&root)? == self.label,
+                visible(flags(&p)?)
+                    && flags(&p)? & ENABLED != 0
+                    && title(&p)? == label
+                    && p.call::<_, _, String>("GetRoleName", &())? == role
+                    && visible(flags(&root)?)
+                    && title(&root)? == self.label,
                 "window changed"
             );
             let ok: bool = match field(a, "op")? {

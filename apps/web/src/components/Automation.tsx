@@ -158,7 +158,18 @@ function Session() {
   const [url, setUrl] = useState("http://127.0.0.1:" + (port || 3000));
   const [windows, setWindows] = useState<Snap["items"]>([]),
     [windowId, pick] = useState("");
+  const windowsHost = useStore(
+    (s) => s.nodes.find((n) => n.id === s.activeNodeId)?.os === "windows",
+  );
   const [share, grant] = useState("");
+  const [seconds, setSeconds] = useState<number>();
+  const [caps, setCaps] = useState<Snap>();
+  const previousUpdate = useRef<number | undefined>(undefined);
+  const [expanded, expand] = useState(false);
+  const sharedTitle = useStore(
+    (s) => s.threads.find((t) => t.id === share)?.title,
+  );
+  const available = kind === "browser" ? caps?.browser : caps?.computer;
   const [live, setLive] = useState(false),
     [paused, pause] = useState(false),
     [busy, wait] = useState(false);
@@ -171,6 +182,35 @@ function Session() {
   const call = (req: Request) =>
     transport.call("automation.run", req, { timeoutMs: 30000 });
   const browser = kind === "browser";
+  useEffect(() => {
+    let stale = false;
+    void call({ op: "capabilities" })
+      .then((r) => {
+        if (!stale) setCaps(r);
+      })
+      .catch((e) => {
+        if (!stale) fail(String(e));
+      });
+    return () => {
+      stale = true;
+    };
+  }, [transport]);
+  useEffect(() => {
+    if (!active.current && port) setUrl("http://127.0.0.1:" + port);
+  }, [port]);
+  useEffect(() => {
+    if (!live && !active.current && share !== thread?.id) grant("");
+  }, [thread?.id, live]);
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (expanded) expand(false);
+      else if (!mini && live) usePanel.setState({ mini: true });
+      else if (!live && !busy) usePanel.setState({ open: false });
+    };
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [expanded, mini, live, busy]);
   useEffect(
     () => () => {
       if (active.current)
@@ -189,8 +229,28 @@ function Session() {
         const state = await call({ op: "status" });
         if (ended) return;
         ask(state.pending);
-        if (state.pending) usePanel.setState({ mini: false });
+        if (state.pending) {
+          usePanel.setState({ mini: false });
+          expand(false);
+        }
         pause(!!state.paused);
+        setSeconds(state.remainingSec);
+        if (state.authorized === false) grant("");
+        if (state.sensitive) {
+          show({ sensitive: true });
+          select("");
+          input("");
+          expand(false);
+          usePanel.setState({ mini: false });
+        } else if (
+          state.revision !== undefined &&
+          previousUpdate.current !== state.revision
+        ) {
+          const next = await call({ op: "inspect" });
+          if (ended) return;
+          show(next);
+          previousUpdate.current = state.revision;
+        }
       } catch (e) {
         if (!ended) {
           fail(String(e));
@@ -218,7 +278,12 @@ function Session() {
     wait(true);
     fail("");
     try {
-      if (op === "start") active.current = true;
+      if (op === "start") {
+        active.current = true;
+        previousUpdate.current = undefined;
+        grant(extra.threadId ?? "");
+        setSeconds(undefined);
+      }
       const r = await call({ op, ...extra });
       if (rev !== revision.current) return;
       if (op === "windows") {
@@ -228,7 +293,13 @@ function Session() {
           fail(t("没有可用的无障碍窗口", "No accessible windows found"));
         return;
       }
+      if (op === "revoke") {
+        grant("");
+        ask(undefined);
+        return;
+      }
       if (op === "stop") {
+        expand(false);
         active.current = false;
         setLive(false);
         ask(undefined);
@@ -240,7 +311,7 @@ function Session() {
       }
       if (op === "approve" || op === "deny") {
         ask(undefined);
-        if (op === "approve") {
+        if (op === "approve" && previousUpdate.current === undefined) {
           await new Promise((r) => setTimeout(r, 300));
           if (rev !== revision.current) return;
           const next = await call({ op: "inspect" });
@@ -253,7 +324,10 @@ function Session() {
         ask(undefined);
         return;
       }
-      if (op === "start") setLive(true);
+      if (op === "start") {
+        setLive(true);
+        setSeconds(extra.threadId ? 900 : undefined);
+      }
       if (op === "start" || op === "resume" || r.sensitive)
         pause(!!r.sensitive);
       show(r);
@@ -274,7 +348,9 @@ function Session() {
   };
   return (
     <aside
-      className={"auto-panel" + (mini ? " minimized" : "")}
+      className={
+        "auto-panel" + (mini ? " minimized" : expanded ? " expanded" : "")
+      }
       aria-label={t("自动化", "Automation")}
     >
       <header>
@@ -312,7 +388,7 @@ function Session() {
         <div className="auto-body">
           {!live ? (
             <>
-              <div className="auto-row">
+              <div className="auto-row auto-modes">
                 {(["browser", "computer"] as const).map((k) => (
                   <Action
                     key={k}
@@ -334,6 +410,19 @@ function Session() {
                   </Action>
                 ))}
               </div>
+              {available === false && (
+                <p role="alert">
+                  {browser
+                    ? t(
+                        "主机未检测到 Chromium 或 Chrome",
+                        "Install Chromium or Chrome on the host",
+                      )
+                    : t(
+                        "此主机不支持窗口控制，当前仅支持 Linux AT-SPI",
+                        "Window control requires Linux AT-SPI",
+                      )}
+                </p>
+              )}
               {browser ? (
                 <>
                   <p>
@@ -356,7 +445,10 @@ function Session() {
                       "Visible accessibility controls in one Linux window. Avoid private content.",
                     )}
                   </p>
-                  <Action disabled={busy} onClick={() => run("windows")}>
+                  <Action
+                    disabled={busy || available === false}
+                    onClick={() => run("windows")}
+                  >
                     <RefreshCw size={14} />
                     {t("查找可见窗口", "Find visible windows")}
                   </Action>
@@ -376,30 +468,41 @@ function Session() {
                   </Choice>
                 </>
               )}
-              {thread?.provider === "api" ? (
-                <label className="flex items-start gap-2">
+              {thread &&
+              (thread.provider === "api" ||
+                (!windowsHost && thread.provider === "codex")) ? (
+                <label className="auto-grant flex items-start gap-2">
                   <input
                     type="checkbox"
                     checked={share === thread.id}
                     onChange={(e) => grant(e.target.checked ? thread.id : "")}
                   />
                   {t(
-                    "允许当前 API 助手读取页面文字与控件，操作需逐次批准",
-                    "Share text and controls with this API thread. Approve each action.",
+                    "限时 15 分钟，允许此会话读取文字和控件。操作需逐次批准",
+                    "Share text and controls with this chat for 15 minutes. Approve each action.",
                   )}{" "}
                   · {thread.title}
+                  {thread.provider === "codex" &&
+                    t(
+                      "（需支持动态工具的新 Codex 会话）",
+                      " (requires a new Codex chat with dynamic tools)",
+                    )}
                 </label>
               ) : (
                 <p>
                   {t(
-                    "手动操作模式。打开 API 助手对话后可单独授权。",
-                    "Manual mode. Open an API thread to grant agent access.",
+                    "手动操作模式。打开 Codex 或 API 对话后可单独授权。",
+                    "Manual mode. Open a Codex or API chat to grant access.",
                   )}
                 </p>
               )}
               <Action
                 className="primary"
-                disabled={busy || (!browser && !windowId)}
+                disabled={
+                  busy ||
+                  available === false ||
+                  (browser ? !url.trim() : !windowId)
+                }
                 onClick={() =>
                   run("start", {
                     kind,
@@ -422,10 +525,26 @@ function Session() {
                 {paused
                   ? t("助手已暂停 · 手动接管", "Agent paused · Manual control")
                   : share
-                    ? t("已授权当前会话", "Thread authorized")
+                    ? t("会话已授权", "Authorized")
                     : t("手动操作", "Manual control")}{" "}
-                · {snap.title}
+                ·{" "}
+                {snap.title ||
+                  (browser
+                    ? url
+                    : windows?.find((w) => w.id === windowId)?.label)}
               </p>
+              {share && (
+                <div className="auto-grant auto-owner">
+                  <span>
+                    {sharedTitle || t("已授权会话", "Authorized chat")}{" "}
+                    {seconds !== undefined &&
+                      " · " + Math.ceil(seconds / 60) + t(" 分钟", " min")}
+                  </span>
+                  <Action disabled={busy} onClick={() => run("revoke")}>
+                    {t("撤销授权", "Revoke")}
+                  </Action>
+                </div>
+              )}
               {pending && (
                 <section className="approval">
                   <strong>
@@ -441,7 +560,11 @@ function Session() {
                     </Action>
                     <Action
                       className="primary"
-                      disabled={busy || paused}
+                      disabled={
+                        busy ||
+                        paused ||
+                        (!!pending.action.target && !pendingItem)
+                      }
                       onClick={() => run("approve", { id: pending.id })}
                     >
                       {t("仅允许这一次", "Allow once")}
@@ -459,10 +582,48 @@ function Session() {
               ) : (
                 <>
                   {snap.image ? (
-                    <img
-                      alt={t("当前页面", "Current page")}
-                      src={"data:image/jpeg;base64," + snap.image}
-                    />
+                    <>
+                      <div className="auto-shot">
+                        <img
+                          alt={t("当前页面", "Current page")}
+                          src={"data:image/jpeg;base64," + snap.image}
+                        />
+                        {snap.items?.map((i) => {
+                          if (!i.rect) return null;
+                          const [x, y, w, h] = i.rect;
+                          return (
+                            <button
+                              key={i.id}
+                              type="button"
+                              title={i.label}
+                              aria-label={t("选择 ", "Select ") + i.label}
+                              aria-pressed={target === i.id}
+                              data-request={pending?.action.target === i.id}
+                              onClick={() => select(i.id)}
+                              style={{
+                                left: x * 100 + "%",
+                                top: y * 100 + "%",
+                                width: w * 100 + "%",
+                                height: h * 100 + "%",
+                              }}
+                            />
+                          );
+                        })}
+                      </div>
+                      <div className="auto-caption">
+                        <span>
+                          {t(
+                            "点选区域后确认操作",
+                            "Select a control, then confirm",
+                          )}
+                        </span>
+                        <Action onClick={() => expand(!expanded)}>
+                          {expanded
+                            ? t("收起", "Collapse")
+                            : t("放大", "Expand")}
+                        </Action>
+                      </div>
+                    </>
                   ) : (
                     <pre>{snap.text}</pre>
                   )}
@@ -492,7 +653,9 @@ function Session() {
                   />
                   <div className="auto-row">
                     <Action
-                      disabled={busy || !item || (item.fill && !text)}
+                      disabled={
+                        busy || !!pending || !item || (item.fill && !text)
+                      }
                       onClick={() =>
                         run(item?.fill ? "fill" : "click", {
                           target,
@@ -512,7 +675,12 @@ function Session() {
                       ["up", "down"].map((d) => (
                         <Action
                           key={d}
-                          disabled={busy}
+                          disabled={busy || !!pending}
+                          aria-label={
+                            d === "up"
+                              ? t("向上滚动", "Scroll up")
+                              : t("向下滚动", "Scroll down")
+                          }
                           onClick={() => run("scroll", { text: d })}
                         >
                           {d === "up" ? "↑" : "↓"}

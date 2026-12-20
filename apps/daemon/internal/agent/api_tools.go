@@ -249,24 +249,7 @@ func (st *sandboxTools) Execute(ctx context.Context, call apiToolCall) apiToolOu
 	var out apiToolOutcome
 	switch call.Name {
 	case "browser_use", "computer_use":
-		out.Output = "Host automation unavailable"
-		if h, ok := st.host.(*threadHost); ok && h.mgr.opts.Automation != nil {
-			h.ts.mu.Lock()
-			id := h.ts.thread.ID
-			plan := h.ts.currentMode == "plan"
-			h.ts.mu.Unlock()
-			if plan && args["op"] != "inspect" && args["op"] != "assert" {
-				out.Output = "Read-only plan"
-				break
-			}
-			result, err := h.mgr.opts.Automation(ctx, id, call.Name, args)
-			if err != nil {
-				out.Output = err.Error()
-			} else {
-				out.OK = true
-				out.Output = result
-			}
-		}
+		out = runAutomationTool(ctx, st.host, call.Name, args)
 	case toolReadFile:
 		out = st.execReadFile(args)
 	case toolEditFile:
@@ -725,4 +708,27 @@ func boolArg(m map[string]any, k string) bool {
 	}
 	b, _ := v.(bool)
 	return b
+}
+
+// Both runtimes share the same plan-mode restriction and host grant.
+func runAutomationTool(ctx context.Context, host runtimeHost, name string, args map[string]any) (out apiToolOutcome) {
+	out.Output = "Host automation unavailable"
+	if h, ok := host.(*threadHost); ok && h.mgr.opts.Automation != nil {
+		h.ts.mu.Lock()
+		id := h.ts.thread.ID
+		plan := h.ts.currentMode == "plan"
+		h.ts.mu.Unlock()
+		if plan && args["op"] != "inspect" && args["op"] != "assert" {
+			out.Output = "Read-only plan"
+			return out
+		}
+		result, err := h.mgr.opts.Automation(ctx, id, name, args)
+		if err != nil {
+			out.Output = err.Error()
+		} else {
+			out.OK = true
+			out.Output = result
+		}
+	}
+	return out
 }

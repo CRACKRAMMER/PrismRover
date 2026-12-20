@@ -50,6 +50,15 @@ func TestInstalledCodexChat(t *testing.T) {
 	m, _, _, _, wt := newTestHarness(t, nil, nil)
 	m.opts.Worktrees.(*fakeWorktreeResolver).info["wt_1"].ProjectConfig.MCPServers = nil
 	var turns atomic.Int32
+	var verifiedBranch, askedTool, sawResult atomic.Bool
+	var owner atomic.Value
+	m.opts.Automation = func(ctx context.Context, id, tool string, args map[string]any) (string, error) {
+		if tool != "browser_use" || args["op"] != "inspect" {
+			t.Error("wrong dynamic tool")
+		}
+		owner.Store(id)
+		return "private fixture snapshot", nil
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != "POST" || req.URL.Path != "/v1/responses" {
 			http.NotFound(w, req)
@@ -61,6 +70,28 @@ func TestInstalledCodexChat(t *testing.T) {
 		}
 		if !strings.Contains(string(data), "Generate a short") {
 			turns.Add(1)
+			body := string(data)
+			if strings.Contains(body, "Fixture question branched") {
+				if !strings.Contains(body, "Fixture question 1") || !strings.Contains(body, "Actual reply from fixture.") || strings.Contains(body, "Fixture question 2") || strings.Contains(body, "Fixture question 3") {
+					t.Error("branch did not isolate the chosen prefix")
+				}
+				verifiedBranch.Store(true)
+				if !strings.Contains(body, `"browser_use"`) {
+					t.Error("Codex tools missing")
+				}
+				if askedTool.CompareAndSwap(false, true) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"resp_call"}}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_fixture","name":"browser_use","call_id":"call_fixture","arguments":"{\"op\":\"inspect\"}"}}
+
+data: {"type":"response.completed","response":{"id":"resp_call"}}
+
+`)
+					return
+				}
+				sawResult.Store(strings.Contains(body, "private fixture snapshot"))
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		reply := "Actual reply from fixture.\n\nSecond line: 中文内容."
@@ -183,6 +214,21 @@ trust_level="trusted"
 
 	// Simulate a missing native recording in the isolated test home. Opening
 	// the terminal must never replay an old prompt or attach another thread.
+	src, err := m.GetThread(ctx, th.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var anchor string
+	for _, ev := range src.Events {
+		if ev.Turn == 1 && ev.Kind == "assistant_message" {
+			anchor = ev.ID
+			break
+		}
+	}
+	child, err := m.ForkThread(ctx, th.ID, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
 	prior := ts.runtime.(*codexServer)
 	options := m.opts
 	if err := m.Close(); err != nil {
@@ -214,5 +260,53 @@ trust_level="trusted"
 	waitForCompletion(t, ctx, ts)
 	if ts.thread.CodexThreadID == prior.thread || ts.thread.CodexThreadID == "" || turns.Load() <= before {
 		t.Fatal("missing fresh binding after sending in chat")
+	}
+	branch, _ := m.state(child.ID)
+	if _, err = m.SendPrompt(ctx, protocol.ThreadPromptParams{ThreadID: child.ID, Text: "Fixture question branched"}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCompletion(t, ctx, branch)
+	if !verifiedBranch.Load() || branch.thread.CodexThreadID == "" || branch.thread.CodexThreadID == prior.thread || branch.thread.CodexThreadID == ts.thread.CodexThreadID {
+		t.Fatal("branch did not start independently after restart")
+	}
+	if !sawResult.Load() || owner.Load() != child.ID {
+		t.Fatal("missing native tool response")
+	}
+	result, _ := m.GetThread(ctx, child.ID)
+	for _, e := range result.Events {
+		if strings.Contains(string(e.Payload), "private fixture snapshot") {
+			t.Fatal("tool contents persisted in chat")
+		}
+	}
+}
+
+func TestAutomationPlanReadOnly(t *testing.T) {
+	m, id := deskFixture(t)
+	ts, err := m.state(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &threadHost{mgr: m, ts: ts}
+	ts.mu.Lock()
+	ts.currentMode = "plan"
+	ts.mu.Unlock()
+	var calls int
+	m.opts.Automation = func(_ context.Context, thread, tool string, args map[string]any) (string, error) {
+		if thread != id || args["op"] != "inspect" && args["op"] != "assert" {
+			t.Fatal("unauthorized call")
+		}
+		calls++
+		return "ok", nil
+	}
+	for _, tool := range []string{"computer_use", "browser_use"} {
+		for _, op := range []string{"click", "fill", "scroll", "inspect", "assert"} {
+			out := runAutomationTool(context.Background(), h, tool, map[string]any{"op": op})
+			if out.OK != (op == "inspect" || op == "assert") {
+				t.Fatalf("incorrect plan permission for %s %s", tool, op)
+			}
+		}
+	}
+	if calls != 4 {
+		t.Fatal("missing inspection or assertion")
 	}
 }
