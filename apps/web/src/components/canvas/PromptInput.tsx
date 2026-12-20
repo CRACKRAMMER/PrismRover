@@ -34,7 +34,7 @@ import type {
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
 import { Action } from "../ui/Controls";
 import { useKeys, keyCombo } from "../modals/Shortcuts";
-import { useCommands } from "@/store/extensions";
+import { promptDraft, useCommands } from "@/store/extensions";
 import { ComposerActions, type Tool } from "./ComposerActions";
 import { WORKBENCH_COMMANDS } from "./workbenchCommands";
 import { SelectionToolbar } from "./SelectionToolbar";
@@ -302,6 +302,16 @@ export function PromptInput({
     replace([token(a.label, a.type, "", id)]);
   }
   function command(c: AgentCommandItem) {
+    const draft = promptDraft(c);
+    if (draft) {
+      const ed = editor.current;
+      if (!ed) return;
+      const { from, to } = range.current ?? ed.state.selection;
+      range.current = undefined;
+      show(undefined);
+      ed.chain().focus().insertContentAt({ from, to }, { type: "text", text: draft + " " }).run();
+      return;
+    }
     replace([
       token(
         c.serverName || c.name.replace(/^\//, ""),

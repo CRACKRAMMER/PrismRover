@@ -1,6 +1,6 @@
 import type { ComponentType } from "react";
 import type { Workspace } from "@prism-rover/protocol";
-export const apiVersion = "1.1.0";
+export const apiVersion = "1.2.0";
 export type Location =
   | "sidebar"
   | "activity"
@@ -25,6 +25,13 @@ export interface Manifest {
   activationEvents: string[];
   requires?: Record<string, string>;
   surfaces?: Surface[];
+  /** Product slash shortcuts insert an editable draft. They never execute a tool. */
+  prompts?: {
+    name: string;
+    description: string;
+    text: string;
+    providers: string[];
+  }[];
   commands?: { id: string; title: string; shortcut?: string }[];
 }
 export interface Frame {

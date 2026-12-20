@@ -67,6 +67,21 @@ export class ExtensionHost {
       if (this.catalog().some((k) => k.id === c.id))
         throw Error("Duplicate command " + c.id);
     }
+    const names = new Set<string>();
+    for (const p of m.prompts ?? []) {
+      if (
+        !/^[a-z][a-z0-9-]{0,47}$/.test(p.name) ||
+        p.name === "grill-me" ||
+        !p.description.trim() ||
+        !p.text.trim() ||
+        p.text.length > 2048 ||
+        !p.providers.length ||
+        names.has(p.name)
+      )
+        throw Error("Invalid or duplicate prompt " + p.name);
+      names.add(p.name);
+      for (const provider of p.providers) this.namespace(m.id, provider);
+    }
     this.entries.set(m.id, { ext });
     this.update();
   }
@@ -87,6 +102,15 @@ export class ExtensionHost {
   catalog() {
     return [...this.entries.values()].flatMap(
       (r) => r.ext.manifest.commands ?? [],
+    );
+  }
+  prompts(provider: string) {
+    return [...this.entries.values()].flatMap((r) =>
+      r.dispose
+        ? (r.ext.manifest.prompts ?? []).filter((p) =>
+            p.providers.includes(provider),
+          )
+        : [],
     );
   }
   diagnostics() {

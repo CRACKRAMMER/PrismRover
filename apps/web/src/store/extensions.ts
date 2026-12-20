@@ -1,9 +1,13 @@
+import { host as extensions } from "@/platform/runtime";
+import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { useMemo, useEffect, useState } from "react";
 import type { AgentCommandItem } from "@prism-rover/protocol";
 import { LocalDrafts } from "./persistent";
 import { useWorkbenchStore as store } from "./useWorkbenchStore";
 
+const prompts = new WeakMap<AgentCommandItem, string>();
+export const promptDraft = (item: AgentCommandItem) => prompts.get(item);
 const prefs = new LocalDrafts<{ hidden: string[]; pinned: string[] }>(
   "commands",
   (x) => Array.isArray(x.pinned) && Array.isArray(x.hidden),
@@ -47,17 +51,32 @@ export function useCommands(
     () => prefs.get(key) ?? { hidden: [], pinned: [] },
     [key, version],
   );
-  const commands = useMemo(
-    () =>
-      (fetch ? (data?.key === key ? data.commands : []) : live)
-        .filter((c) => c.provider === provider)
-        .sort(
-          (a, b) =>
-            Number(pinned.includes(commandId(b))) -
-            Number(pinned.includes(commandId(a))),
-        ),
-    [fetch, data, key, live, provider, pinned],
+  const revision = useSyncExternalStore(
+    extensions.subscribe,
+    extensions.snapshot,
   );
+  const commands = useMemo(() => {
+    const items = (
+      fetch ? (data?.key === key ? data.commands : []) : live
+    ).filter((c) => c.provider === provider);
+    for (const p of extensions.prompts(provider)) {
+      const name = "/" + p.name;
+      if (items.some((c) => c.name === name)) continue;
+      const item: AgentCommandItem = {
+        provider,
+        name,
+        description: p.description,
+        category: "skill",
+      };
+      prompts.set(item, p.text);
+      items.push(item);
+    }
+    return items.sort(
+      (a, b) =>
+        Number(pinned.includes(commandId(b))) -
+        Number(pinned.includes(commandId(a))),
+    );
+  }, [fetch, data, key, live, provider, pinned, revision]);
   const visible = useMemo(
     () => commands.filter((c) => !hidden.includes(commandId(c))),
     [commands, hidden],

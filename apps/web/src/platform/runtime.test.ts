@@ -36,7 +36,7 @@ it("rejects collisions, incompatible versions and partial activation", () => {
   expect(() =>
     host.register({
       ...test,
-      manifest: { ...test.manifest, engines: { rover: "^1.2.0" } },
+      manifest: { ...test.manifest, engines: { rover: "^2.0.0" } },
     }),
   ).toThrow();
   const dispose = vi.fn();
@@ -84,4 +84,35 @@ it("freezes an immutable queued context for its workspace and document", () => {
   expect(host.capture({ ...f, readOnly: true })).toBeUndefined();
   data.path = "a".repeat(17000);
   expect(() => host.capture(f)).toThrow();
+});
+
+it("only exposes active prompts to providers owned by the extension", () => {
+  const h = new ExtensionHost("desktop");
+  const p = {
+    name: "report",
+    description: "Report",
+    text: "Draft only",
+    providers: ["app.writer"],
+  };
+  const addon = {
+    ...test,
+    activate() {},
+    manifest: { ...test.manifest, requires: {}, prompts: [p] },
+  };
+  expect(() =>
+    h.register({
+      ...addon,
+      manifest: {
+        ...addon.manifest,
+        prompts: [{ ...p, providers: ["other.writer"] }],
+      },
+    }),
+  ).toThrow();
+  h.register(addon);
+  expect(h.prompts("app.writer")).toEqual([]);
+  h.activate("app");
+  expect(h.prompts("app.writer")).toEqual([p]);
+  expect(h.prompts("app.other")).toEqual([]);
+  h.dispose();
+  expect(h.prompts("app.writer")).toEqual([]);
 });
