@@ -68,7 +68,7 @@ impl NativeVault {
 
     #[cfg(desktop)]
     pub fn default_dir() -> Option<PathBuf> {
-        directories::ProjectDirs::from("com", "crackrammer", "PrismRover")
+        directories::ProjectDirs::from("com", "crackrammer", env!("PRODUCT_NAME"))
             .map(|proj| proj.data_local_dir().to_path_buf())
     }
 
@@ -158,11 +158,15 @@ impl NativeVault {
     fn rotate_cert_locked(&self) -> Result<CertMetadata, String> {
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| format!("generate ecdsa p256 key: {e}"))?;
-        let mut params = CertificateParams::new(vec!["prism-rover-client".to_string()])
-            .map_err(|e| format!("cert params: {e}"))?;
+        let mut params =
+            CertificateParams::new(vec![concat!(env!("PRODUCT_ID"), "-client").to_string()])
+                .map_err(|e| format!("cert params: {e}"))?;
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "PrismRover Native Client");
-        dn.push(DnType::OrganizationName, "PrismRover");
+        dn.push(
+            DnType::CommonName,
+            concat!(env!("PRODUCT_NAME"), " Native Client"),
+        );
+        dn.push(DnType::OrganizationName, env!("PRODUCT_NAME"));
         params.distinguished_name = dn;
         let expires_at = Utc::now() + Duration::days(365);
 

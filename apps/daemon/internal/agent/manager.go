@@ -446,7 +446,15 @@ func (m *Manager) createThread(ctx context.Context, params protocol.ThreadCreate
 		UpdatedAt:       now,
 	}
 
-	if fork != nil {
+	if params.History != nil {
+		if _, ok := platform.Current.Profile(providerName); !ok || fork != nil {
+			return protocol.Thread{}, invalidf("import requires a product profile")
+		}
+		th.Policy = PolicyAuto
+		if err := m.opts.Store.ImportConversation(ctx, &th, params.History); err != nil {
+			return protocol.Thread{}, err
+		}
+	} else if fork != nil {
 		if err := m.opts.Store.ForkConversation(ctx, &th, fork.threadID, fork.messageID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return protocol.Thread{}, invalidf("reply is not available in this conversation")
@@ -458,7 +466,7 @@ func (m *Manager) createThread(ctx context.Context, params protocol.ThreadCreate
 	}
 
 	ts := &threadState{
-		restored:   fork != nil,
+		restored:   fork != nil || params.History != nil,
 		thread:     th,
 		allowRules: make(map[string]bool),
 		hookToken:  newID("hk"),

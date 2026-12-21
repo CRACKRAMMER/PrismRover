@@ -29,6 +29,7 @@ type Product struct {
 	WorkspaceKinds                            []string
 }
 type Profile struct {
+	LocalActions                      bool
 	ID, Name, Instructions            string
 	Tools, Skills, Contexts           []string
 	InputPerMillion, OutputPerMillion float64

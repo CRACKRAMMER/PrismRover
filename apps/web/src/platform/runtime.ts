@@ -100,6 +100,15 @@ export function workbench(owner: string): Workbench {
       check();
       s.openBrowser(url);
     },
+    async importConversation(title,messages) {
+      check();
+      const parent=s.threads.find(t=>t.id===current.threadId);
+      if(current.readOnly || !current.workspace || !parent || !parent.provider.startsWith(owner+".") || store.getState().activeThreadId!==parent.id) throw Error("请先选择当前工作区的助手会话");
+      const {thread}=await s.transport.call("thread.create",{worktreeId:current.workspace.id,title,provider:parent.provider,profileId:parent.profileId,model:parent.model,policy:"auto",history:messages});
+      check();
+      await s.refreshAll();
+      if(store.getState().activeThreadId===parent.id)await store.getState().selectThread(thread.id);
+    },
     compose(text, file) {
       check();
       if (

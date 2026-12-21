@@ -2,8 +2,8 @@
 // Wayland compositors look up the GTK program name in the host XDG data dirs.
 use std::{fs, io, path::Path};
 
-const ID: &str = "prism-rover-native";
-const MARKER: &str = "X-PrismRover-AppImage=true";
+const ID: &str = concat!(env!("PRODUCT_ID"), "-native");
+const MARKER: &str = concat!("X-", env!("PRODUCT_MARKER"), "-AppImage=true");
 const ICON: &[u8] = include_bytes!("../icons/icon.png");
 
 pub fn register_icon() -> io::Result<()> {
@@ -53,7 +53,8 @@ fn register(data: &Path, image: &Path) -> io::Result<()> {
         crate::atomic_file::replace(&icon, ICON)?;
     }
     // Metadata only. Leave application menu entries to the user's AppImage manager.
-    let entry = format!("[Desktop Entry]\nType=Application\nName=PrismRover\nNoDisplay=true\nExec=\"{exec}\"\nIcon={ID}\nStartupWMClass={ID}\n{MARKER}\n");
+    let name = env!("PRODUCT_NAME");
+    let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nNoDisplay=true\nExec=\"{exec}\"\nIcon={ID}\nStartupWMClass={ID}\n{MARKER}\n");
     if previous != entry {
         fs::create_dir_all(&apps)?;
         crate::atomic_file::replace(&desktop, entry.as_bytes())?;

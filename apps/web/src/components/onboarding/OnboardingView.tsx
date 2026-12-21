@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import {features} from "@/platform/workspaces";
 import { Action, Field } from "@/components/ui/Controls";
 import { useState } from "react";
@@ -144,8 +145,8 @@ export function OnboardingView() {
         <h1>
           {supportsLocal
             ? zh
-              ? "欢迎使用 PrismRover"
-              : "Welcome to PrismRover"
+              ? `欢迎使用 ${brandName}`
+              : `Welcome to ${brandName}`
             : zh
               ? "连接开发主机"
               : "Connect a development host"}

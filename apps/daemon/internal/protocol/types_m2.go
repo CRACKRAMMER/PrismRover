@@ -416,15 +416,21 @@ type ProviderTestProfileResult struct {
 	Message     string `json:"message"`
 }
 
+type HistoryMessage struct {
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
 type ThreadCreateParams struct {
-	WorktreeID      string `json:"worktreeId"`
-	Title           string `json:"title,omitempty"`
-	Provider        string `json:"provider"`
-	ProfileID       string `json:"profileId,omitempty"`
-	Model           string `json:"model,omitempty"`
-	ReasoningEffort string `json:"reasoningEffort,omitempty"`
-	Policy          string `json:"policy,omitempty"`
-	ViewMode        string `json:"viewMode,omitempty"`
+	History         []HistoryMessage `json:"history,omitempty"`
+	WorktreeID      string           `json:"worktreeId"`
+	Title           string           `json:"title,omitempty"`
+	Provider        string           `json:"provider"`
+	ProfileID       string           `json:"profileId,omitempty"`
+	Model           string           `json:"model,omitempty"`
+	ReasoningEffort string           `json:"reasoningEffort,omitempty"`
+	Policy          string           `json:"policy,omitempty"`
+	ViewMode        string           `json:"viewMode,omitempty"`
 }
 
 type ThreadCreateResult struct {

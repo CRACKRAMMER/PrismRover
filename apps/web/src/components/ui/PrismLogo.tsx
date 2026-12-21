@@ -1,6 +1,8 @@
+import { product } from "../../platform/workspaces";
 import { useId } from "react";
 
 export function PrismLogo({ size = 24 }: { size?: number }) {
+  if(product.productId !== "prism-rover")return <img src="/brand.png" alt="" width={size} height={size} />;
   return (
     <svg
       width={size}

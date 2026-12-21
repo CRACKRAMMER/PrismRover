@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import { platform } from "@/platform";
 import type { AddNodeRequest } from "./types";
 import { inferLinkKind, type LiveRoverTransport } from "./live";
@@ -53,7 +54,7 @@ export async function redeem(text: string, name: string, coordToken = "") {
       method: "POST",
       path: "/api/v1/devices/register",
       body: {
-        alias: name || "PrismRover",
+        alias: name || brandName,
         role: "client",
         pairingToken: coordToken,
         ...identity,

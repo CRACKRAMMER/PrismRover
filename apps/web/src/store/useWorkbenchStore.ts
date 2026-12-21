@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import {capture} from "@/platform/runtime";
 import { hasGit,product } from "@/platform/workspaces";
 import {terminalTabs,forgetTerminal} from "./terminalTabs";
@@ -434,7 +435,7 @@ function attachTransportListeners(
         const nextPerms = [...s.permissions.filter((p) => p.id !== permission.id), permission];
         return { permissions: nextPerms };
       });
-      void platform.notify("PrismRover · 等待审批", `${permission.title}: ${permission.command ?? permission.filePath ?? ""}`);
+      void platform.notify(`${brandName} · 等待审批`, `${permission.title}: ${permission.command ?? permission.filePath ?? ""}`);
     }),
   );
 

@@ -5,16 +5,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/prism-rover/prover/apps/daemon/internal/agy"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
 
+var DefaultAppDirName = platform.Current.ProductID
+var envPrefix = strings.ToUpper(strings.ReplaceAll(DefaultAppDirName, "-", "_"))
+
 const (
-	DefaultAppDirName   = "prism-rover"
 	GlobalConfigFile    = "config.yaml"
 	ProjectConfigFile   = "prover.yaml"
 	RuntimeInfoFile     = "daemon.json"
@@ -59,7 +63,7 @@ type Config struct {
 
 // ConfigDir returns the directory for global configuration (~/.config/prism-rover).
 func ConfigDir() (string, error) {
-	if override := os.Getenv("PRISM_ROVER_CONFIG_DIR"); override != "" {
+	if override := os.Getenv(envPrefix + "_CONFIG_DIR"); override != "" {
 		return override, nil
 	}
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
@@ -74,7 +78,7 @@ func ConfigDir() (string, error) {
 
 // DefaultDataDir returns the directory for persistent runtime state (~/.local/share/prism-rover).
 func DefaultDataDir() (string, error) {
-	if override := os.Getenv("PRISM_ROVER_DATA_DIR"); override != "" {
+	if override := os.Getenv(envPrefix + "_DATA_DIR"); override != "" {
 		return override, nil
 	}
 	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {

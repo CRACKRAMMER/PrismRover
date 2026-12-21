@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import { handleBack } from "@crackrammer/prism-design-react";
 import { Action } from "@/components/ui/Controls";
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
@@ -18,7 +19,7 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("[PrismRover] Uncaught UI error:", error, info.componentStack);
+    console.error(`[${brandName}] Uncaught UI error:`, error, info.componentStack);
   }
 
   render() {
@@ -26,7 +27,7 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
       return (
         <div className="flex h-dvh w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
           <div className="w-full max-w-lg rounded-2xl border border-[var(--accent-rose)]/40 bg-[var(--bg-surface)] p-5 shadow-lg">
-            <h1 className="text-[14px] font-semibold text-[var(--accent-rose)]">PrismRover Render Error</h1>
+            <h1 className="text-[14px] font-semibold text-[var(--accent-rose)]">{brandName} Render Error</h1>
             <pre className="font-mono-num mt-2 max-h-60 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3 text-[11px] text-[var(--text-secondary)]">
               {this.state.error.message}
               {"\n"}

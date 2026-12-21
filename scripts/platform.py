@@ -4,7 +4,7 @@ import argparse, base64, hashlib, json, os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 PATHS = [
     "apps/web",
     "apps/daemon",
@@ -151,21 +151,9 @@ def product(profile):
         + "]\n"
     )
     icons = source / p.pop("icons")
-    shutil.copy(icons / "icon.png", web / "src/platform/brand.png")
-    logo = web / "src/components/ui/PrismLogo.tsx"
-    text = logo.read_text()
-    logo.write_text(
-        text[: text.index("  return (")]
-        + '  return <img src={new URL("../../platform/brand.png",import.meta.url).href} alt="" width={size} height={size}/>;\n'
-        + text[text.index("\n}") :]
-    )
-    for path in [
-        web / "index.html",
-        *list((web / "src").rglob("*.tsx")),
-        *list((web / "src").rglob("*.ts")),
-    ]:
-        if "PrismRover" in path.read_text():
-            change(path, ("PrismRover", name))
+    (web / "public").mkdir(exist_ok=True)
+    shutil.copy(icons / "icon.png", web / "public/brand.png")
+    change(web / "index.html", ("PrismRover", name))
     meta = {
         k: p[k]
         for k in (
@@ -228,62 +216,6 @@ def product(profile):
                 f'name = "{slug}-native"\nversion = "{version}"',
             ),
         )
-    key = slug.upper().replace("-", "_")
-    change(
-        daemon / "internal/config/config.go",
-        ('"prism-rover"', json.dumps(slug)),
-        ("PRISM_ROVER_CONFIG_DIR", key + "_CONFIG_DIR"),
-        ("PRISM_ROVER_DATA_DIR", key + "_DATA_DIR"),
-    )
-    for path in (tauri / "src").glob("*.rs"):
-        text = (
-            path.read_text()
-            .replace("PrismRover", name)
-            .replace("prism-rover", slug)
-            .replace("PRISM_ROVER_DATA_DIR", key + "_DATA_DIR")
-        )
-        if path.name == "local_env.rs":
-            if not p["features"]["codingAgents"] and not p["features"]["git"]:
-                start = text.index(
-                    "            let home = home_dir();",
-                    text.index("// Probe independently") - 100,
-                )
-                end = text.index("            if !daemon.", start)
-                text = (
-                    text[:start]
-                    + """
-            let home = home_dir();
-            let empty = || ToolProbe {
-                installed: false, configured: false, path: None,
-                version: None, auth_hint: None, install_cmd: None,
-            };
-            let (git, codex, claude) = (empty(), empty(), empty());
-            let additional_agents = Vec::new();
-            let detected_repos = Vec::new();
-            let daemon = self.status();
-            let mut recs = Vec::new();
-"""
-                    + text[end:]
-                )
-            start = text.index(
-                "    if let Some(home)", text.index("fn find_proverd_binary()")
-            )
-            end = text.index("\n}", start)
-            text = text[:start] + "    None" + text[end:]
-            text = (
-                text.replace('"proverd"', f'"{slug}-host"')
-                .replace('"proverd.exe"', f'"{slug}-host.exe"')
-                .replace('"rover-engine', f'"{slug}-engine')
-            )
-        if path.name == "appimage.rs":
-            text = text.replace("X-" + name, "X-" + slug)
-        path.write_text(text)
-    change(
-        native / "sidecars.mjs",
-        ('["proverd", "prover"]', '["proverd"]'),
-        ('name + "-" + target', f'"{slug}-host-" + target'),
-        ('output, "rover-engine-"', f'output, "{slug}-engine-"'),
-    )
     run("node", "scripts/check-design.mjs")
     for wd in [ROOT, native]:
         run(

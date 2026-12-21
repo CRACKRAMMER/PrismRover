@@ -1252,6 +1252,7 @@ export interface RpcMethodMap {
   "thread.fork": { params: {threadId:string;messageId:string}; result: {thread:Thread} };
   "thread.create": {
     params: {
+      history?: {role:"user"|"assistant"; text:string}[];
       worktreeId: string;
       title?: string;
       provider: AgentProvider;

@@ -1,5 +1,6 @@
 import type { Workspace, Worktree } from "@prism-rover/protocol";
 import product from "../../../../products/prism-rover/product.json";
+export const brandName: string = product.name;
 export const features = product.features;
 export { product };
 export function hasGit(w?: Worktree) {

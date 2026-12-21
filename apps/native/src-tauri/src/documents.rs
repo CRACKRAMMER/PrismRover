@@ -71,7 +71,7 @@ pub async fn browse_window(app: AppHandle, url: String) -> Result<(), String> {
         let label = format!("reader-{}", rand::random::<u64>());
         WebviewWindowBuilder::new(&app, label, WebviewUrl::External(location.clone()))
             .title(format!(
-                "{} · PrismRover",
+                concat!("{} · ", env!("PRODUCT_NAME")),
                 location.origin().ascii_serialization()
             ))
             .incognito(true)
@@ -81,7 +81,7 @@ pub async fn browse_window(app: AppHandle, url: String) -> Result<(), String> {
             .on_download(|_, _| false)
             .on_page_load(|window, payload| {
                 let _ = window.set_title(&format!(
-                    "{} · PrismRover",
+                    concat!("{} · ", env!("PRODUCT_NAME")),
                     payload.url().origin().ascii_serialization()
                 ));
             })
@@ -129,7 +129,12 @@ pub async fn present_document(app: AppHandle, key: String, title: String) -> Res
         )
         .title(title)
         .inner_size(1200.0, 800.0)
-        .on_navigation(|url| matches!(url.host_str(), Some("tauri.localhost" | "localhost" | "127.0.0.1")))
+        .on_navigation(|url| {
+            matches!(
+                url.host_str(),
+                Some("tauri.localhost" | "localhost" | "127.0.0.1")
+            )
+        })
         .build()
         .map(|_| ())
         .map_err(|err| err.to_string())

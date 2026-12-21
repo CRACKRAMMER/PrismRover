@@ -69,7 +69,11 @@ pub mod desktop {
             )
         };
         let items = TrayItems {
-            show: item("show", "PrismRover", include_bytes!("../icons/32x32.png"))?,
+            show: item(
+                "show",
+                env!("PRODUCT_NAME"),
+                include_bytes!("../icons/32x32.png"),
+            )?,
             running: item(
                 "running",
                 "运行中的任务",
@@ -97,7 +101,7 @@ pub mod desktop {
             )?,
             quit: item(
                 "quit",
-                "退出 PrismRover",
+                concat!("退出 ", env!("PRODUCT_NAME")),
                 include_bytes!("../icons/tray/quit.png"),
             )?,
         };
@@ -122,7 +126,7 @@ pub mod desktop {
         app.manage((menu.clone(), items));
         let mut builder = TrayIconBuilder::with_id(TRAY_ID)
             .menu(&menu)
-            .tooltip("PrismRover")
+            .tooltip(env!("PRODUCT_NAME"))
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "show" => toggle_main_window(app, true),
                 action @ ("running" | "pending" | "settings" | "schedules" | "host") => {
@@ -202,7 +206,7 @@ pub mod desktop {
         } else {
             lang("就绪", "Ready")
         };
-        let title = format!("PrismRover   ·   {state}");
+        let title = format!("{}   ·   {state}", env!("PRODUCT_NAME"));
         label(&items.show, &title)?;
         label(
             &items.running,
@@ -228,7 +232,13 @@ pub mod desktop {
         label(&items.host, lang("主机管理…", "Host settings…"))?;
         label(&items.schedules, lang("定时任务…", "Schedules…"))?;
         label(&items.settings, lang("设置…", "Settings…"))?;
-        label(&items.quit, lang("退出 PrismRover", "Quit PrismRover"))?;
+        label(
+            &items.quit,
+            lang(
+                concat!("退出 ", env!("PRODUCT_NAME")),
+                concat!("Quit ", env!("PRODUCT_NAME")),
+            ),
+        )?;
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
             let _ = tray.set_tooltip(Some(title));
         }

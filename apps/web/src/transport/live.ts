@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import type { PushEventName, RpcMethodName, RpcParams, RpcResult } from "@prism-rover/protocol";
 import { platform, type NativeRpcEventEnvelope } from "@/platform";
 import {
@@ -281,7 +282,7 @@ export class LiveRoverTransport implements RoverTransport {
         let cursor = this.cursors.get(info.id) ?? 0;
         const previous=cursor;
         const hello = await platform.native.rpcCall<RpcResult<"sync.hello">>(handle, "sync.hello", {
-          clientName: "PrismRover",
+          clientName: brandName,
           clientVersion: "0.2.0",
           lastEventId: cursor,
         });

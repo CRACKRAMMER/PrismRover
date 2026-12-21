@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import { useEffect, useRef, useState } from "react";
 import { CircleStop, Files, MonitorOff, TriangleAlert } from "lucide-react";
 import { platform } from "@/platform";
@@ -134,7 +135,7 @@ export function QuitDialog({
       title={
         confirm
           ? t("终止本机任务？", "Stop all local work?")
-          : t("退出 PrismRover", "Quit PrismRover")
+          : t(`退出 ${brandName}`, `Quit ${brandName}`)
       }
     >
       <div className="quit-summary" data-danger={confirm || undefined}>
@@ -163,7 +164,7 @@ export function QuitDialog({
                 : active
                   ? t(
                       "关闭界面后，任务和终端会继续运行。重新打开即可接管。",
-                      "Tasks and terminals will keep running. Reopen PrismRover to resume control.",
+                      `Tasks and terminals will keep running. Reopen ${brandName} to resume control.`,
                     )
                   : t(
                       "返回工作区保存更改，或直接退出。",

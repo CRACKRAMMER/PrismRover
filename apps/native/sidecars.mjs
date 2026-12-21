@@ -11,8 +11,11 @@ const flags = `-s -w -X ${pkg}.Version=${version} -X ${pkg}.DesktopBuild=${build
 const target = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)[1];
 const output = resolve("src-tauri/binaries");
 mkdirSync(output, { recursive: true });
-for (const name of ["proverd", "prover"]) {
-  const binary = resolve(output, name + "-" + target + (process.platform === "win32" ? ".exe" : ""));
+const {productId} = JSON.parse(readFileSync("../../products/prism-rover/product.json","utf8"));
+const base=productId==="prism-rover";
+for (const name of base ? ["proverd","prover"] : ["proverd"]) {
+  const file = base ? name : productId+"-host";
+  const binary = resolve(output, file + "-" + target + (process.platform === "win32" ? ".exe" : ""));
   execFileSync("go", ["build", "-trimpath", "-ldflags", flags, "-o", binary, "./cmd/" + name], {
     cwd: "../daemon",
     env: { ...process.env, CGO_ENABLED: "0" },
@@ -24,4 +27,4 @@ execFileSync("cargo", ["build", "--release", "--locked", "--manifest-path", "../
   stdio: "inherit",
 });
 const ext = process.platform === "win32" ? ".exe" : "";
-copyFileSync(resolve("../engine/target/release/rover-engine" + ext), resolve(output, "rover-engine-" + target + ext));
+copyFileSync(resolve("../engine/target/release/rover-engine" + ext), resolve(output, (base ? "rover-engine-" : productId+"-engine-") + target + ext));

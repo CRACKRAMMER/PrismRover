@@ -248,6 +248,8 @@ func (st *sandboxTools) Execute(ctx context.Context, call apiToolCall) apiToolOu
 		return apiToolOutcome{Output: "tool not available for this profile"}
 	}
 	switch call.Name {
+	case localActionName:
+		out = st.localAction(ctx, args)
 	case "browser_use", "computer_use":
 		out = runAutomationTool(ctx, st.host, call.Name, args)
 	case toolReadFile:

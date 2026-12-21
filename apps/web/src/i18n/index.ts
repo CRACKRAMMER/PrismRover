@@ -1,8 +1,9 @@
+import { brandName } from "@/platform/workspaces";
 export type Locale = "zh" | "en";
 
 const zh = {
   // Top bar & global
-  "app.name": "PrismRover",
+  "app.name": brandName,
   "top.toggleSidebar": "切换侧栏",
   "top.searchPlaceholder": "跳转节点、Worktree、Thread 或文件…",
   "top.pendingApprovals": "项待审批",
@@ -217,7 +218,7 @@ const zh = {
   "sidebar.settings": "设置",
   "sidebar.remoteOn": "远程已开",
   "sidebar.remoteOff": "仅本机",
-  "onboarding.title": "开始使用 PrismRover",
+  "onboarding.title": `开始使用 ${brandName}`,
   "onboarding.subtitle": "以本机为默认工作空间，直接驱动已安装的 Codex、Claude Code 或自定义 API 在独立 Git Worktree 中并行开发。",
   "onboarding.mobileSubtitle": "在手机上直连你的开发机，随时审批 Agent 操作、批注 Diff 与遥控终端（零中继纯直连）。",
   "onboarding.envTitle": "本机环境体检",
@@ -246,18 +247,18 @@ const zh = {
   "dock.skip": "跳过",
   "dock.recommended": "推荐",
   "dock.otherOption": "其他（自定义输入）",
-  "composer.workbenchTitle": "PrismRover 工作台指令",
+  "composer.workbenchTitle": `${brandName} 工作台指令`,
   "composer.agentTitle": "Agent 原生指令 · Skills · MCP",
   "composer.filesTitle": "工作区文件与上下文 (@)",
   "composer.noMatches": "无匹配项",
   "diag.title": "Zero-Relay 网络诊断 (Fail-Closed No-TURN)",
-  "diag.subtitle": "PrismRover 严格禁用 TURN 中继服务器，业务数据永不经第三方中转。",
+  "diag.subtitle": `${brandName} 严格禁用 TURN 中继服务器，业务数据永不经第三方中转。`,
 } as const;
 
 export type I18nKey = keyof typeof zh;
 
 const en: Record<I18nKey, string> = {
-  "app.name": "PrismRover",
+  "app.name": brandName,
   "top.toggleSidebar": "Toggle sidebar",
   "top.searchPlaceholder": "Jump to node, worktree, thread, or file…",
   "top.pendingApprovals": "pending",
@@ -461,7 +462,7 @@ const en: Record<I18nKey, string> = {
   "sidebar.settings": "Settings",
   "sidebar.remoteOn": "Remote On",
   "sidebar.remoteOff": "Local Only",
-  "onboarding.title": "Welcome to PrismRover",
+  "onboarding.title": `Welcome to ${brandName}`,
   "onboarding.subtitle": "Local-first multi-agent workspace driving your installed Codex, Claude Code, or custom API profiles in isolated Git worktrees.",
   "onboarding.mobileSubtitle": "Connect directly to your development host to approve agent actions, review diffs, and control persistent terminals with zero relays.",
   "onboarding.envTitle": "Local Environment Check",
@@ -490,12 +491,12 @@ const en: Record<I18nKey, string> = {
   "dock.skip": "Dismiss",
   "dock.recommended": "Recommended",
   "dock.otherOption": "Other (custom reply)",
-  "composer.workbenchTitle": "PrismRover Workbench Commands",
+  "composer.workbenchTitle": `${brandName} Workbench Commands`,
   "composer.agentTitle": "Agent Commands · Skills · MCP",
   "composer.filesTitle": "Workspace Files & Context (@)",
   "composer.noMatches": "No matching items",
   "diag.title": "Zero-Relay Network Diagnostics (Fail-Closed No-TURN)",
-  "diag.subtitle": "PrismRover strictly disables TURN relays so zero business traffic ever traverses relay servers.",
+  "diag.subtitle": `${brandName} strictly disables TURN relays so zero business traffic ever traverses relay servers.`,
 };
 
 const dict: Record<Locale, Record<I18nKey, string>> = { zh, en };

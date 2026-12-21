@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import { Dialog } from "@crackrammer/prism-design-react";
 import { PrismLogo } from "@/components/ui/PrismLogo";
 import { SidebarContent } from "@/components/layout/Sidebar";
@@ -18,7 +19,7 @@ export function MobileDrawer() {
       title={
         <span className="flex items-center gap-2">
           <PrismLogo size={16} />
-          PrismRover
+          {brandName}
         </span>
       }
     >

@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import {runCommand} from "@/platform/runtime";
 import {Outlet} from "@/platform/Outlet";
 import { allowed,activeGit,hasGit,features } from "@/platform/workspaces";
@@ -173,7 +174,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
       <header className="workspace-heading">
         <ExpandSidebar />
         <div title={tree?.path} className="truncate">
-          {repo?.name ?? "PrismRover"}
+          {repo?.name ?? brandName}
         </div>
         {tree && trees.length > 1 && (
           <label className="wb-branch mode-select">

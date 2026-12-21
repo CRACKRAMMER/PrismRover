@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import {Outlet} from "@/platform/Outlet";
 import { features,hasGit } from "@/platform/workspaces";
 import {SessionRow} from "../modals/SessionSettings";
@@ -113,7 +114,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
     <aside className="rover-side flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
       <div className="wb-brand">
         <PrismLogo size={26} />
-        PrismRover
+        {brandName}
         <div className="flex shrink-0 items-center gap-0.5">
           <Action
             type="button"

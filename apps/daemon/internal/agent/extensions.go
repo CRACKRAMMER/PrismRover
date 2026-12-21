@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/prism-rover/prover/apps/daemon/internal/platform"
@@ -59,6 +60,9 @@ func (st *sandboxTools) instructions() string {
 func (st *sandboxTools) specs() []apiToolSpec {
 	var out []apiToolSpec
 	if h, a, ok := st.profile(); ok {
+		if a.LocalActions {
+			out = append(out, localActionSpec())
+		}
 		for _, t := range h.mgr.extensions.List(a) {
 			out = append(out, apiToolSpec{t.Wire(), t.Description, t.Parameters})
 		}
@@ -85,12 +89,12 @@ func (st *sandboxTools) available(id string) bool {
 	return false
 }
 func (st *sandboxTools) extension(ctx context.Context, id string, args map[string]any) apiToolOutcome {
-	h, _, ok := st.profile()
+	h, profile, ok := st.profile()
 	if !ok {
 		return apiToolOutcome{Output: "unsupported tool"}
 	}
 	t, ok := h.mgr.extensions.Lookup(strings.ReplaceAll(id, "__", "."))
-	if !ok || !t.Agent {
+	if !ok || !t.Agent || !slices.Contains(profile.Tools, t.ID) {
 		return apiToolOutcome{Output: "tool unavailable"}
 	}
 	h.ts.mu.Lock()

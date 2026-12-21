@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import { agentAvailable } from "@/store/agentAvailability";
 import { useEffect, useState, type FormEvent } from "react";
 import { ArrowRightLeft, Check, Settings } from "lucide-react";
@@ -138,7 +139,7 @@ export function HandoffModal() {
             !selected.supportsPolicy && (
               <p className="text-[var(--accent-amber)]">
                 {zh
-                  ? "此助手自行管理工具权限，PrismRover 无法拦截所有操作。"
+                  ? `此助手自行管理工具权限，${brandName} 无法拦截所有操作。`
                   : "This agent manages its own permissions. Rover cannot intercept every operation."}
               </p>
             )

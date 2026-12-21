@@ -1,3 +1,4 @@
+import { brandName } from "@/platform/workspaces";
 import {Outlet,ExtensionEvents} from "@/platform/Outlet";
 import { allowed,activeGit } from "@/platform/workspaces";
 import { scopeOf, useDocuments } from "./store/documents";
@@ -267,7 +268,7 @@ export function App() {
             <div className="flex items-center gap-1.5">
               <PrismLogo size={23} />
               <span className="text-[13px] font-semibold tracking-tight">
-                PrismRover
+                {brandName}
               </span>
               {viewOnly && (
                 <span className="text-xs">{zh ? "· 只读" : "· Read only"}</span>

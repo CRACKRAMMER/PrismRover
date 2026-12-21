@@ -158,41 +158,56 @@ impl LocalDaemonController {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let home = home_dir();
-            // Probe independently so one unresponsive CLI cannot delay the rest.
-            let (git, codex, claude) = std::thread::scope(|scope| {
-                let git = scope.spawn(probe_git);
-                let codex = scope.spawn(|| probe_codex(home.as_deref()));
-                let claude = probe_claude(home.as_deref());
-                (git.join().unwrap(), codex.join().unwrap(), claude)
-            });
-            // Preflight only. The connected engine owns the actual launch catalog,
-            // including user-defined agents, options, versions and permissions.
-            let additional_agents: Vec<String> = [
-                ("opencode", "OpenCode"),
-                ("agy", "Antigravity"),
-                ("pi", "Pi"),
-            ]
-            .into_iter()
-            .filter(|(bin, _)| which_binary(bin).is_some())
-            .map(|(_, label)| label.to_owned())
-            .collect();
             let daemon = self.status();
-            let detected_repos = discover_local_git_repos(home.as_deref(), 12);
+            let (git, codex, claude, additional_agents, detected_repos, mut recs) =
+                if cfg!(product_devtools) {
+                    // Probe independently so one unresponsive CLI cannot delay the rest.
+                    let (git, codex, claude) = std::thread::scope(|scope| {
+                        let git = scope.spawn(probe_git);
+                        let codex = scope.spawn(|| probe_codex(home.as_deref()));
+                        let claude = probe_claude(home.as_deref());
+                        (git.join().unwrap(), codex.join().unwrap(), claude)
+                    });
+                    // Preflight only. The connected engine owns the actual launch catalog,
+                    // including user-defined agents, options, versions and permissions.
+                    let additional_agents: Vec<String> = [
+                        ("opencode", "OpenCode"),
+                        ("agy", "Antigravity"),
+                        ("pi", "Pi"),
+                    ]
+                    .into_iter()
+                    .filter(|(bin, _)| which_binary(bin).is_some())
+                    .map(|(_, label)| label.to_owned())
+                    .collect();
 
-            let mut recs = Vec::new();
-            if !git.installed {
-                recs.push("install_git".to_string());
-            }
-            if !codex.installed && !claude.installed && additional_agents.is_empty() {
-                recs.push("install_agent_cli_or_api".to_string());
-            } else {
-                if codex.installed && !codex.configured {
-                    recs.push("login_codex".to_string());
-                }
-                if claude.installed && !claude.configured {
-                    recs.push("login_claude".to_string());
-                }
-            }
+                    let detected_repos = discover_local_git_repos(home.as_deref(), 12);
+
+                    let mut recs = Vec::new();
+                    if !git.installed {
+                        recs.push("install_git".to_string());
+                    }
+                    if !codex.installed && !claude.installed && additional_agents.is_empty() {
+                        recs.push("install_agent_cli_or_api".to_string());
+                    } else {
+                        if codex.installed && !codex.configured {
+                            recs.push("login_codex".to_string());
+                        }
+                        if claude.installed && !claude.configured {
+                            recs.push("login_claude".to_string());
+                        }
+                    }
+                    (git, codex, claude, additional_agents, detected_repos, recs)
+                } else {
+                    let empty = || ToolProbe {
+                        installed: false,
+                        configured: false,
+                        path: None,
+                        version: None,
+                        auth_hint: None,
+                        install_cmd: None,
+                    };
+                    (empty(), empty(), empty(), vec![], vec![], vec![])
+                };
             if !daemon.binary_found && !daemon.running {
                 recs.push("install_proverd".to_string());
             }
@@ -309,19 +324,19 @@ impl LocalDaemonController {
         let Some(dir) = exe.parent() else {
             return Ok(());
         };
-        let bin = dir.join(if cfg!(windows) {
-            "proverd.exe"
-        } else {
-            "proverd"
-        });
+        let bin = dir.join(format!(
+            "{}{}",
+            env!("PRODUCT_HOST"),
+            std::env::consts::EXE_SUFFIX
+        ));
         if !bin.is_file() {
             return Ok(());
         }
-        let engine = dir.join(if cfg!(windows) {
-            "rover-engine.exe"
-        } else {
-            "rover-engine"
-        });
+        let engine = dir.join(format!(
+            "{}{}",
+            env!("PRODUCT_ENGINE"),
+            std::env::consts::EXE_SUFFIX
+        ));
         // The session host may be busy. Attach a newer engine independently.
         if engine.is_file() {
             let instance = rt.instance_id.clone();
@@ -528,6 +543,15 @@ fn which_binary(name: &str) -> Option<PathBuf> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn find_proverd_binary() -> Option<PathBuf> {
+    if env!("PRODUCT_ID") != "prism-rover" {
+        let exe = std::env::current_exe().ok()?;
+        let host = exe.with_file_name(format!(
+            "{}{}",
+            env!("PRODUCT_HOST"),
+            std::env::consts::EXE_SUFFIX
+        ));
+        return host.is_file().then_some(host);
+    }
     #[cfg(target_os = "windows")]
     let names = ["proverd.exe", "proverd-windows-amd64.exe"];
     #[cfg(not(target_os = "windows"))]
@@ -715,24 +739,30 @@ fn probe_claude(home: Option<&Path>) -> ToolProbe {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn daemon_json_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(dir) = std::env::var_os("PRISM_ROVER_DATA_DIR").filter(|p| !p.is_empty()) {
+    if let Some(dir) = std::env::var_os(env!("PRODUCT_DATA_ENV")).filter(|p| !p.is_empty()) {
         return vec![PathBuf::from(dir).join("daemon.json")];
     }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
-        return vec![PathBuf::from(xdg).join("prism-rover").join("daemon.json")];
+        return vec![PathBuf::from(xdg)
+            .join(env!("PRODUCT_ID"))
+            .join("daemon.json")];
     }
     if let Some(home) = home_dir() {
         paths.push(
             home.join(".local")
                 .join("share")
-                .join("prism-rover")
+                .join(env!("PRODUCT_ID"))
                 .join("daemon.json"),
         );
-        paths.push(home.join(".config").join("prism-rover").join("daemon.json"));
+        paths.push(
+            home.join(".config")
+                .join(env!("PRODUCT_ID"))
+                .join("daemon.json"),
+        );
         paths.push(
             home.join("Library")
                 .join("Application Support")
-                .join("prism-rover")
+                .join(env!("PRODUCT_ID"))
                 .join("daemon.json"),
         );
     }
