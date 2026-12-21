@@ -5,6 +5,10 @@ members = [
     "crates/rover-crypto",
     "crates/rover-store",
     "crates/rover-platform",
+    "crates/rover-pty",
+    "crates/rover-git",
+    "crates/rover-ssh",
+    "crates/rover-net",
     "apps/engine",
 ]
 exclude = [
@@ -20,23 +24,40 @@ rust-version = "1.92"
 
 [workspace.dependencies]
 anyhow = "1"
+axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+futures-util = "0.3"
 hex = "0.4"
+if-addrs = "0.13"
+notify = "7"
+portable-pty = "0.9"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["ring"] }
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+russh = "0.52"
+russh-sftp = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+webrtc = { version = "0.14", features = ["pem"] }
 
 rover-protocol = { path = "crates/rover-protocol" }
 rover-crypto = { path = "crates/rover-crypto" }
 rover-store = { path = "crates/rover-store" }
 rover-platform = { path = "crates/rover-platform" }
+rover-pty = { path = "crates/rover-pty" }
+rover-git = { path = "crates/rover-git" }
+rover-ssh = { path = "crates/rover-ssh" }
+rover-net = { path = "crates/rover-net" }

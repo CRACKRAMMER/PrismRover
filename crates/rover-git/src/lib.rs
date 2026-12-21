@@ -1,0 +1,25 @@
+//! Git worktree engine, unified/hunk/image diff & review loop, hidden per-turn
+//! checkpoints, worktree-confined filesystem + watcher, `prover.yaml`
+//! Verification Gates, and `.prover/memory/` Repo Memory.
+
+pub mod checkpoint;
+pub mod config;
+pub mod diff_parser;
+pub mod fs;
+pub mod manager;
+pub mod memory;
+pub mod verification;
+
+pub use checkpoint::RollbackPreview;
+pub use config::{
+    config_dir, default_data_dir, load_daemon_config, load_project_config, save_daemon_config,
+    CoordConfig, DaemonConfig, PolicyConfig, TelemetryBudgetConfig,
+};
+pub use diff_parser::{build_hunk_patch, is_image_path, language_for_path, parse_unified_diff};
+pub use fs::{FileEntry, FsReadFileResult, FsWriteFileResult};
+pub use manager::{
+    CommitOptions, CommitResult, CreateWorktreeOptions, DiffOptions, EventPublisher, GitError,
+    GitManager, GitResult, PushOptions, PushResult,
+};
+pub use memory::{load_repo_memories_from_disk, match_memories_for_paths, write_repo_memory_to_disk};
+pub use verification::{format_verification_failure_prompt, run_verification_gates};

@@ -1,0 +1,39 @@
+[package]
+name = "rover-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+bytes = "1"
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server-auto"] }
+if-addrs.workspace = true
+tower = { version = "0.5", features = ["util"] }
+rand.workspace = true
+reqwest.workspace = true
+rover-crypto.workspace = true
+rover-platform.workspace = true
+rover-protocol.workspace = true
+rover-pty.workspace = true
+rover-store.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+webrtc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

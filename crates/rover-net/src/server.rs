@@ -1,0 +1,911 @@
+//! Axum HTTP + WebSocket + Pinned-TLS JSON-RPC 2.0 server and `VirtualSession`
+//! (shared cleanly by both WebSocket and WebRTC P2P `dc_control`).
+
+use crate::access::{ClientConn, ClientRole, PtyControlRegistry, RoleLookup};
+use crate::engine_bridge::{CoreReplyPayload, EngineBridge};
+use crate::eventbus::EventBus;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
+use rover_platform::Product;
+use rover_protocol::{
+    NodeCapabilities, NodeInfo, NodeTelemetry, PtyExitNotification, PtyOutputNotification,
+    Request, Response, RpcError, SyncHelloParams, SyncHelloResult, SyncReplayParams,
+    SyncReplayResult, ERR_CODE_INVALID_REQUEST, ERR_CODE_METHOD_NOT_FOUND,
+    ERR_CODE_PERMISSION_DENIED, EVENT_PTY_EXIT, EVENT_PTY_OUTPUT, JSONRPC_VERSION,
+    PROTOCOL_VERSION,
+};
+use rover_pty::{CreateOptions, PtyManager};
+use rover_store::Store;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsAcceptor;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type MethodHandler =
+    Arc<dyn Fn(RpcContext, Value) -> BoxFuture<'static, Result<Value, RpcError>> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RpcContext {
+    pub conn: Arc<ClientConn>,
+    pub server: Arc<RpcServer>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub node_id: String,
+    pub node_name: String,
+    pub version: String,
+    pub commit: String,
+    pub mode: String,
+    pub listen_addr: String,
+    pub auth_token: String,
+    pub auth_disabled: bool,
+    pub dtls_fingerprint: String,
+    pub advertised_endpoints: Vec<String>,
+    pub p2p_enabled: bool,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            node_id: "node_local".to_string(),
+            node_name: "prism-node".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            commit: "rust-v2".to_string(),
+            mode: "local".to_string(),
+            listen_addr: "127.0.0.1:7420".to_string(),
+            auth_token: String::new(),
+            auth_disabled: false,
+            dtls_fingerprint: String::new(),
+            advertised_endpoints: Vec::new(),
+            p2p_enabled: false,
+        }
+    }
+}
+
+pub struct RpcServer {
+    pub store: Arc<Store>,
+    pub pty: Arc<PtyManager>,
+    pub bus: Arc<EventBus>,
+    pub engine: Arc<EngineBridge>,
+    pub product: Product,
+    pub pty_control: Arc<PtyControlRegistry>,
+    started_at: DateTime<Utc>,
+    options: RwLock<ServerOptions>,
+    handlers: RwLock<HashMap<String, MethodHandler>>,
+    conns: RwLock<HashMap<String, Arc<ClientConn>>>,
+}
+
+impl RpcServer {
+    pub fn new(
+        store: Arc<Store>,
+        pty: Arc<PtyManager>,
+        bus: Arc<EventBus>,
+        product: Product,
+        options: ServerOptions,
+    ) -> Arc<Self> {
+        let srv = Arc::new(Self {
+            store,
+            pty,
+            bus,
+            engine: EngineBridge::new(),
+            product,
+            pty_control: Arc::new(PtyControlRegistry::default()),
+            started_at: Utc::now(),
+            options: RwLock::new(options),
+            handlers: RwLock::new(HashMap::new()),
+            conns: RwLock::new(HashMap::new()),
+        });
+        srv.register_core_methods();
+        srv
+    }
+
+    pub fn update_network_meta(
+        &self,
+        dtls_fingerprint: String,
+        advertised_endpoints: Vec<String>,
+        p2p_enabled: bool,
+    ) {
+        let mut opts = self.options.write().expect("options lock poisoned");
+        opts.dtls_fingerprint = dtls_fingerprint;
+        opts.advertised_endpoints = advertised_endpoints;
+        opts.p2p_enabled = p2p_enabled;
+    }
+
+    pub fn register_method<F, Fut>(&self, method: impl Into<String>, handler: F)
+    where
+        F: Fn(RpcContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+    {
+        let wrapped: MethodHandler = Arc::new(move |ctx, params| Box::pin(handler(ctx, params)));
+        self.handlers
+            .write()
+            .expect("handlers lock poisoned")
+            .insert(method.into(), wrapped);
+    }
+
+    pub fn node_info(&self) -> NodeInfo {
+        let opts = self.options.read().expect("options lock poisoned");
+        let uptime_sec = Utc::now()
+            .signed_duration_since(self.started_at)
+            .num_seconds()
+            .max(0);
+        NodeInfo {
+            id: opts.node_id.clone(),
+            name: opts.node_name.clone(),
+            hostname: opts.node_name.clone(),
+            os: std::env::consts::OS.to_string(),
+            arch: normalize_arch(std::env::consts::ARCH),
+            version: opts.version.clone(),
+            commit: opts.commit.clone(),
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            mode: opts.mode.clone(),
+            listen_addr: opts.listen_addr.clone(),
+            tsnet_url: String::new(), // Embedded tsnet permanently dropped in Rust v2
+            dtls_fingerprint: opts.dtls_fingerprint.clone(),
+            advertised_endpoints: opts.advertised_endpoints.clone(),
+            started_at: self.started_at.to_rfc3339(),
+            uptime_sec,
+            capabilities: NodeCapabilities {
+                tsnet: false,
+                ssh: self.product.features.remote_access,
+                pty: self.product.features.terminal,
+                git_worktree: self.product.features.git && self.product.features.worktree,
+                acp: self.product.features.coding_agents,
+                p2p: opts.p2p_enabled,
+                api_profiles: true,
+            },
+        }
+    }
+
+    pub fn node_telemetry(&self) -> NodeTelemetry {
+        let opts = self.options.read().expect("options lock poisoned");
+        let (active_threads, blocked_threads) = self
+            .store
+            .count_threads_by_status()
+            .unwrap_or((0, 0));
+        let pending_permissions = self.store.count_pending_permissions().unwrap_or(0);
+        let worktree_count = self.store.count_worktrees().unwrap_or(0);
+        NodeTelemetry {
+            node_id: opts.node_id.clone(),
+            cpu_percent: 0.0,
+            memory_used_bytes: 0,
+            memory_total_bytes: 0,
+            goroutines: 0,
+            rtt_ms: 0,
+            active_ptys: self.pty.active_count(),
+            active_threads,
+            blocked_threads,
+            pending_permissions,
+            worktree_count,
+            collected_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    pub fn device_changed(&self, device_id: &str) {
+        let peers: Vec<Arc<ClientConn>> = self
+            .conns
+            .read()
+            .expect("conns lock poisoned")
+            .values()
+            .filter(|c| !c.paired_id().is_empty() && (device_id.is_empty() || c.paired_id() == device_id))
+            .cloned()
+            .collect();
+        for c in peers {
+            let role = c.effective_access();
+            if role != "control" {
+                self.pty_control.release_all_for(&c);
+            }
+            if role.is_empty() {
+                c.close();
+            } else {
+                let _ = c.notify("device.accessChanged", &json!({"access": role}));
+            }
+        }
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.conns.read().expect("conns lock poisoned").len()
+    }
+
+    pub fn router(self: &Arc<Self>, extra: Option<Router>) -> Router {
+        let mut r = Router::new()
+            .route("/healthz", get(handle_healthz))
+            .route("/api/info", get(handle_api_info))
+            .route("/ws", get(handle_ws_upgrade))
+            .with_state(self.clone());
+        if let Some(ext) = extra {
+            r = r.merge(ext);
+        }
+        r
+    }
+
+    /// Opens an in-process `VirtualSession` used by WebRTC P2P `dc_control`.
+    pub fn open_virtual_session(
+        self: &Arc<Self>,
+        local: bool,
+        role: ClientRole,
+    ) -> VirtualSession {
+        let id = format!("virt_{}", rand_hex(6));
+        let (conn, out_rx) = ClientConn::new(id.clone(), local, role);
+        self.conns
+            .write()
+            .expect("conns lock poisoned")
+            .insert(id, conn.clone());
+
+        // Forward EventBus broadcasts to this virtual connection.
+        let mut bus_rx = self.bus.subscribe();
+        let conn_for_bus = conn.clone();
+        let mut closed = conn.closed_signal();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = closed.changed() => {
+                        if *closed.borrow() { break; }
+                    }
+                    msg = bus_rx.recv() => {
+                        match msg {
+                            Ok(frame) => { let _ = conn_for_bus.send_raw(frame); }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        VirtualSession {
+            server: self.clone(),
+            conn,
+            out_rx,
+        }
+    }
+
+    pub async fn dispatch_text(self: &Arc<Self>, conn: &Arc<ClientConn>, text: &str) {
+        let req: Request = match serde_json::from_str(text) {
+            Ok(r) => r,
+            Err(_) => {
+                let resp = Response::err(
+                    Value::Null,
+                    RpcError::new(ERR_CODE_INVALID_REQUEST, "invalid JSON-RPC 2.0 request"),
+                );
+                let _ = conn.queue_json(&resp).await;
+                return;
+            }
+        };
+
+        let is_notification = req.id.is_none();
+        let req_id = req.id.unwrap_or(Value::Null);
+
+        if req.jsonrpc != JSONRPC_VERSION || req.method.is_empty() {
+            if !is_notification {
+                let resp = Response::err(
+                    req_id,
+                    RpcError::new(ERR_CODE_INVALID_REQUEST, "invalid jsonrpc or method"),
+                );
+                let _ = conn.queue_json(&resp).await;
+            }
+            return;
+        }
+
+        if !self.product.allows(&req.method) {
+            if !is_notification {
+                let resp = Response::err(
+                    req_id,
+                    RpcError::permission_denied(format!(
+                        "feature disabled by product profile: {}",
+                        req.method
+                    )),
+                );
+                let _ = conn.queue_json(&resp).await;
+            }
+            return;
+        }
+
+        if !conn.method_allowed(&req.method) {
+            if !is_notification {
+                let resp = Response::err(
+                    req_id,
+                    RpcError::new(ERR_CODE_PERMISSION_DENIED, "insufficient device permission"),
+                );
+                let _ = conn.queue_json(&resp).await;
+            }
+            return;
+        }
+
+        let handler = self
+            .handlers
+            .read()
+            .expect("handlers lock poisoned")
+            .get(&req.method)
+            .cloned();
+
+        let Some(handler) = handler else {
+            if !is_notification {
+                let resp = Response::err(
+                    req_id,
+                    RpcError::new(
+                        ERR_CODE_METHOD_NOT_FOUND,
+                        format!("method not found: {}", req.method),
+                    ),
+                );
+                let _ = conn.queue_json(&resp).await;
+            }
+            return;
+        };
+
+        let ctx = RpcContext {
+            conn: conn.clone(),
+            server: self.clone(),
+        };
+        let params = req.params.unwrap_or_else(|| json!({}));
+        let outcome = handler(ctx, params).await;
+        if !is_notification {
+            let resp = match outcome {
+                Ok(val) => Response::ok(req_id, val),
+                Err(err) => Response::err(req_id, err),
+            };
+            let _ = conn.queue_json(&resp).await;
+        }
+    }
+
+    fn cleanup_conn(&self, conn: &Arc<ClientConn>) {
+        self.conns
+            .write()
+            .expect("conns lock poisoned")
+            .remove(&conn.id);
+        self.pty_control.release_all_for(conn);
+        conn.close();
+    }
+
+    fn authenticate_token(&self, token: &str, is_local: bool) -> Option<ClientRole> {
+        let opts = self.options.read().expect("options lock poisoned");
+        if opts.auth_disabled && is_local {
+            return Some(ClientRole::LocalOwner);
+        }
+        if !opts.auth_token.is_empty() && constant_time_eq(token.as_bytes(), opts.auth_token.as_bytes()) {
+            return Some(ClientRole::LocalOwner);
+        }
+        drop(opts);
+
+        if token.is_empty() {
+            return None;
+        }
+        let digest = hex::encode(Sha256::digest(token.as_bytes()));
+        let devices = self.store.devices().ok()?;
+        let found = devices
+            .into_iter()
+            .find(|d| constant_time_eq(d.digest.as_bytes(), digest.as_bytes()))?;
+        let store = self.store.clone();
+        let dev_id = found.id.clone();
+        let dev_id_lookup = dev_id.clone();
+        let lookup: RoleLookup = Arc::new(move || {
+            store
+                .devices()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.id == dev_id_lookup))
+                .map(|d| d.access)
+                .unwrap_or_default()
+        });
+        Some(ClientRole::Paired {
+            device_id: dev_id,
+            role: lookup,
+        })
+    }
+
+    fn register_core_methods(self: &Arc<Self>) {
+        self.register_method("node.info", |ctx, _| async move {
+            serde_json::to_value(ctx.server.node_info()).map_err(|e| RpcError::internal(e.to_string()))
+        });
+
+        self.register_method("node.telemetry", |ctx, _| async move {
+            serde_json::to_value(ctx.server.node_telemetry())
+                .map_err(|e| RpcError::internal(e.to_string()))
+        });
+
+        self.register_method("device.access", |ctx, _| async move {
+            Ok(json!({"access": ctx.conn.effective_access()}))
+        });
+
+        self.register_method("sync.hello", |ctx, raw| async move {
+            let p: SyncHelloParams = serde_json::from_value(raw)
+                .unwrap_or(SyncHelloParams {
+                    client_name: String::new(),
+                    client_version: String::new(),
+                    last_event_id: 0,
+                });
+            let latest = ctx
+                .server
+                .store
+                .latest_event_id()
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let (missed, truncated) = if p.last_event_id > 0 {
+                ctx.server
+                    .store
+                    .list_events_after(p.last_event_id, 500)
+                    .map_err(|e| RpcError::internal(e.to_string()))?
+            } else {
+                (Vec::new(), false)
+            };
+            let res = SyncHelloResult {
+                node: ctx.server.node_info(),
+                latest_event_id: latest,
+                missed_events: missed,
+                truncated,
+            };
+            serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
+        });
+
+        self.register_method("sync.replay", |ctx, raw| async move {
+            let p: SyncReplayParams = serde_json::from_value(raw)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let latest = ctx
+                .server
+                .store
+                .latest_event_id()
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let (events, has_more) = ctx
+                .server
+                .store
+                .list_events_after(p.last_event_id, p.limit)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let res = SyncReplayResult {
+                events,
+                latest_event_id: latest,
+                has_more,
+            };
+            serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
+        });
+
+        // PTY methods
+        self.register_method("pty.list", |ctx, raw| async move {
+            let worktree_id = raw
+                .get("worktreeId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let list = ctx.server.pty.list(worktree_id);
+            Ok(json!({"sessions": list}))
+        });
+
+        self.register_method("pty.create", |ctx, raw| async move {
+            let opts = CreateOptions {
+                worktree_id: raw
+                    .get("worktreeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                target_id: raw
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local")
+                    .to_string(),
+                title: raw
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                shell: raw
+                    .get("shell")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                cwd: raw
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                cols: raw.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16,
+                rows: raw.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16,
+                ..Default::default()
+            };
+            let handle = ctx
+                .server
+                .pty
+                .create(opts)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let meta = handle.metadata();
+            let _ = ctx.server.store.save_pty_session(&meta);
+            Ok(json!({"session": meta}))
+        });
+
+        self.register_method("pty.attach", |ctx, raw| async move {
+            let sid = raw
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?
+                .to_string();
+            let since_seq = raw.get("sinceSeq").and_then(Value::as_u64).unwrap_or(0);
+            let handle = ctx
+                .server
+                .pty
+                .get(&sid)
+                .map_err(|e| RpcError::not_found(e.to_string()))?;
+            let (init_bytes, seq, dropped, mut rx, sub_id) =
+                handle.attach(Some(ctx.conn.id.clone()), since_seq);
+            let handle_for_detach = handle.clone();
+            let sub_for_detach = sub_id.clone();
+            ctx.conn.track_pty(
+                sid.clone(),
+                Box::new(move || {
+                    handle_for_detach.detach(&sub_for_detach);
+                }),
+            );
+            let controlling = ctx.server.pty_control.acquire(&ctx.conn, &sid, false);
+            let conn = ctx.conn.clone();
+            let sid_bg = sid.clone();
+            let handle_bg = handle.clone();
+            tokio::spawn(async move {
+                while let Some(chunk) = rx.recv().await {
+                    let notif = PtyOutputNotification {
+                        session_id: chunk.session_id,
+                        data_base64: STANDARD.encode(&chunk.data),
+                        seq: chunk.seq,
+                        dropped_bytes: chunk.dropped_bytes,
+                    };
+                    if !conn.notify(EVENT_PTY_OUTPUT, &notif) {
+                        break;
+                    }
+                }
+                let m = handle_bg.metadata();
+                if m.status == "exited" {
+                    let _ = conn.notify(
+                        EVENT_PTY_EXIT,
+                        &PtyExitNotification {
+                            session_id: sid_bg,
+                            exit_code: m.exit_code.unwrap_or(-1),
+                            signal: String::new(),
+                            exited_at: m.exited_at,
+                        },
+                    );
+                }
+            });
+
+            Ok(json!({
+                "session": handle.metadata(),
+                "historyBase64": STANDARD.encode(&init_bytes),
+                "seq": seq,
+                "droppedBytes": dropped,
+                "controlling": controlling,
+            }))
+        });
+
+        self.register_method("pty.detach", |ctx, raw| async move {
+            let sid = raw
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+            ctx.server.pty_control.release(&ctx.conn, sid);
+            let detached = ctx.conn.detach_pty(sid);
+            Ok(json!({"detached": detached}))
+        });
+
+        self.register_method("pty.takeControl", |ctx, raw| async move {
+            let sid = raw
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+            if !ctx.server.pty_control.acquire(&ctx.conn, sid, true) {
+                return Err(RpcError::permission_denied("attach before taking control"));
+            }
+            Ok(json!({"controlling": true}))
+        });
+
+        self.register_method("pty.input", |ctx, raw| async move {
+            let sid = raw
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+            let data = if let Some(b64) = raw.get("dataBase64").and_then(Value::as_str) {
+                STANDARD
+                    .decode(b64)
+                    .map_err(|e| RpcError::invalid_params(format!("invalid base64: {e}")))?
+            } else if let Some(txt) = raw.get("data").and_then(Value::as_str) {
+                txt.as_bytes().to_vec()
+            } else {
+                return Err(RpcError::invalid_params("data or dataBase64 is required"));
+            };
+            ctx.server
+                .pty
+                .write_input(sid, &data)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({"ok": true}))
+        });
+
+        self.register_method("pty.resize", |ctx, raw| async move {
+            let sid = raw
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+            let cols = raw.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+            let rows = raw.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16;
+            ctx.server
+                .pty
+                .resize(sid, cols, rows)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({"ok": true}))
+        });
+
+        self.register_method("pty.kill", |ctx, raw| async move {
+            let sid = raw
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+            ctx.server
+                .pty
+                .kill(sid)
+                .map_err(|e| RpcError::not_found(e.to_string()))?;
+            Ok(json!({"killed": true}))
+        });
+
+        // Dual-generation rover-engine bridge methods
+        self.register_method("core.register", |ctx, raw| async move {
+            let build = raw.get("build").and_then(Value::as_u64).unwrap_or(0);
+            let ok = ctx
+                .server
+                .engine
+                .register_generation(ctx.conn, build)
+                .await
+                .map_err(RpcError::permission_denied)?;
+            Ok(json!(ok))
+        });
+
+        self.register_method("core.reply", |ctx, raw| async move {
+            let payload: CoreReplyPayload = serde_json::from_value(raw)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let ok = ctx.server.engine.handle_reply(&ctx.conn, payload).await;
+            Ok(json!(ok))
+        });
+
+        self.register_method("automation.run", |ctx, raw| async move {
+            ctx.server
+                .engine
+                .run_automation(ctx.conn, raw)
+                .await
+                .map_err(RpcError::internal)
+        });
+
+        self.register_method("engine.status", |ctx, _| async move {
+            Ok(ctx.server.engine.status().await)
+        });
+    }
+}
+
+pub struct VirtualSession {
+    server: Arc<RpcServer>,
+    conn: Arc<ClientConn>,
+    out_rx: mpsc::Receiver<String>,
+}
+
+impl VirtualSession {
+    pub fn conn(&self) -> &Arc<ClientConn> {
+        &self.conn
+    }
+
+    pub async fn handle_incoming(&self, frame: &str) {
+        self.server.dispatch_text(&self.conn, frame).await;
+    }
+
+    pub async fn next_outgoing(&mut self) -> Option<String> {
+        self.out_rx.recv().await
+    }
+
+    pub fn close(self) {
+        self.server.cleanup_conn(&self.conn);
+    }
+}
+
+#[derive(Deserialize)]
+struct WsQuery {
+    token: Option<String>,
+}
+
+async fn handle_healthz() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+async fn handle_api_info(State(srv): State<Arc<RpcServer>>) -> Json<NodeInfo> {
+    Json(srv.node_info())
+}
+
+async fn handle_ws_upgrade(
+    State(srv): State<Arc<RpcServer>>,
+    headers: HeaderMap,
+    Query(q): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    let token = if !bearer.is_empty() {
+        bearer.to_string()
+    } else {
+        q.token.unwrap_or_default()
+    };
+
+    let host_hdr = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let is_local = host_hdr.starts_with("127.0.0.1")
+        || host_hdr.starts_with("localhost")
+        || host_hdr.starts_with("[::1]");
+
+    let Some(role) = srv.authenticate_token(&token, is_local) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let srv_clone = srv.clone();
+    ws.on_upgrade(move |socket| serve_ws_connection(srv_clone, socket, is_local, role))
+}
+
+async fn serve_ws_connection(
+    srv: Arc<RpcServer>,
+    socket: WebSocket,
+    is_local: bool,
+    role: ClientRole,
+) {
+    let id = format!("ws_{}", rand_hex(6));
+    let (conn, mut out_rx) = ClientConn::new(id.clone(), is_local, role);
+    srv.conns
+        .write()
+        .expect("conns lock poisoned")
+        .insert(id, conn.clone());
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut bus_rx = srv.bus.subscribe();
+    let mut closed = conn.closed_signal();
+
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = closed.changed() => {
+                    if *closed.borrow() { break; }
+                }
+                maybe_out = out_rx.recv() => {
+                    match maybe_out {
+                        Some(frame) => {
+                            if ws_tx.send(Message::Text(frame.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                bus_msg = bus_rx.recv() => {
+                    match bus_msg {
+                        Ok(frame) => {
+                            if ws_tx.send(Message::Text(frame.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Text(txt) => {
+                let srv_c = srv.clone();
+                let conn_c = conn.clone();
+                let frame = txt.to_string();
+                tokio::spawn(async move {
+                    srv_c.dispatch_text(&conn_c, &frame).await;
+                });
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    srv.cleanup_conn(&conn);
+    writer.abort();
+}
+
+/// Serves plain HTTP + WS (loopback only) with graceful shutdown.
+pub async fn serve_http(
+    listener: TcpListener,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+}
+
+/// Serves direct fingerprint-pinned HTTPS + WSS (LAN / Tailscale / ZeroTier)
+/// using `DeviceVault::server_tls_config()` and `tokio-rustls`.
+pub async fn serve_pinned_tls(
+    listener: TcpListener,
+    tls_cfg: Arc<rustls::ServerConfig>,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use tower::ServiceExt;
+
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            accepted = listener.accept() => {
+                let (tcp, _) = accepted?;
+                let acceptor = acceptor.clone();
+                let router = router.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let router = router.clone();
+                        async move {
+                            let axum_req = req.map(axum::body::Body::new);
+                            router.oneshot(axum_req).await
+                        }
+                    });
+                    let _ = Builder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(io, service)
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn normalize_arch(raw: &str) -> String {
+    match raw {
+        "x86_64" => "amd64".to_string(),
+        "aarch64" => "arm64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn rand_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}

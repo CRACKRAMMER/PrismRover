@@ -35,7 +35,17 @@ for (const file of ["package-lock.json", "apps/native/package-lock.json"]) {
   const rootToml = read("Cargo.toml");
   assert.equal(rootToml.match(/^version = "([^"]+)"/m)?.[1], release, "Cargo.toml");
   const rootLock = read("Cargo.lock");
-  for (const pkgName of ["rover-protocol", "rover-crypto", "rover-store", "rover-platform", "rover-engine"]) {
+  for (const pkgName of [
+    "rover-protocol",
+    "rover-crypto",
+    "rover-store",
+    "rover-platform",
+    "rover-pty",
+    "rover-git",
+    "rover-ssh",
+    "rover-net",
+    "rover-engine",
+  ]) {
     const entry = rootLock.split("[[package]]").find((pkg) => pkg.includes('name = "' + pkgName + '"'));
     assert.equal(entry?.match(/^version = "([^"]+)"/m)?.[1], release, `Cargo.lock (${pkgName})`);
   }

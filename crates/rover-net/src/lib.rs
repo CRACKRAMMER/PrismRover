@@ -1,0 +1,28 @@
+//! Multi-network routing, EventBus, Axum HTTP/WS/Pinned-TLS JSON-RPC 2.0 server,
+//! paired-device access control, dual-generation `rover-engine` bridge,
+//! Fail-Closed No-TURN WebRTC P2P host engine, and `prover-coord` client.
+
+pub mod access;
+pub mod coord_client;
+pub mod engine_bridge;
+pub mod eventbus;
+pub mod netroute;
+pub mod p2p;
+pub mod server;
+
+pub use access::{ClientConn, ClientRole, PtyControlRegistry};
+pub use coord_client::{BlindNotifyRequest, CoordClient, SignalEnvelope};
+pub use engine_bridge::EngineBridge;
+pub use eventbus::EventBus;
+pub use netroute::{
+    build_advertised_endpoints, classify_address, discover_routes, resolve_bind_addr,
+    DiscoveryResult, Route, RouteKind,
+};
+pub use p2p::{
+    validate_ice_servers, HostP2pEngine, P2pError, CHANNEL_CONTROL, CHANNEL_PORT_PREFIX,
+    CHANNEL_PTY_PREFIX,
+};
+pub use server::{
+    serve_http, serve_pinned_tls, MethodHandler, RpcContext, RpcServer, ServerOptions,
+    VirtualSession,
+};

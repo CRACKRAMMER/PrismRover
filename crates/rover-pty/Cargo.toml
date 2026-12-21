@@ -1,0 +1,17 @@
+[package]
+name = "rover-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+hex.workspace = true
+portable-pty.workspace = true
+rand.workspace = true
+rover-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
