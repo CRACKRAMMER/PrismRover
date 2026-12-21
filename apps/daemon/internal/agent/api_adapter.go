@@ -295,6 +295,16 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 			break
 		}
 
+		if step+1 == maxAPIToolSteps {
+			// There is no model step left to inspect results. Do not start
+			// additional operations or present intermediate text as success.
+			return TurnResult{
+				Failed: true, StopReason: "tool_limit",
+				FailReason:  fmt.Sprintf("Model reached the %d-step limit. Check completed actions before continuing.", maxAPIToolSteps),
+				InputTokens: totalIn, OutputTokens: totalOut, ContextTokens: lastContext, ContextWindow: capacity,
+			}, nil
+		}
+
 		// Execute requested sandbox tools sequentially and feed results back into conv.
 		for _, tc := range sr.ToolCalls {
 			if err := reqCtx.Err(); err != nil {
@@ -313,10 +323,13 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 
 			var inputMap map[string]any
 			_ = json.Unmarshal(tc.Arguments, &inputMap)
-			privateTool := strings.Contains(tc.Name, "__") || tc.Name == "browser_use" || tc.Name == "computer_use"
+			// Local commands and external paths belong only on the approval
+			// screen. Never mirror their raw arguments or tool output.
+			privateData := tc.Name == localActionName || strings.Contains(tc.Name, "__")
+			privateTool := privateData || tc.Name == "browser_use" || tc.Name == "computer_use"
 			preview := string(tc.Arguments)
 			if privateTool {
-				if strings.Contains(tc.Name, "__") {
+				if privateData {
 					inputMap = map[string]any{}
 				} else {
 					inputMap = map[string]any{"op": inputMap["op"]}
@@ -346,7 +359,7 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 			display := outcome.Output
 			if privateTool {
 				display = "Private automation result"
-				if strings.Contains(tc.Name, "__") {
+				if privateData {
 					display = "Private tool result"
 					if !outcome.OK {
 						display = "Tool request failed"
@@ -361,7 +374,7 @@ func (r *apiRuntime) Prompt(ctx context.Context, in PromptInput) (TurnResult, er
 				"output":     truncate(display, 8192),
 				"durationMs": outcome.Duration.Milliseconds(),
 			}
-			if outcome.FilePath != "" {
+			if outcome.FilePath != "" && tc.Name != localActionName {
 				resPayload["filePath"] = outcome.FilePath
 			}
 			r.host.EmitEvent("tool_result", resPayload)
@@ -469,11 +482,12 @@ func (r *apiRuntime) stepOpenAI(ctx context.Context, baseURL, apiKey, model stri
 	}
 
 	reqBody := map[string]any{
-		"model":      model,
-		"max_tokens": maxTokens,
-		"messages":   msgs,
-		"tools":      openAIToolDefs(r.tools.specs()),
-		"stream":     true,
+		"model":          model,
+		"max_tokens":     maxTokens,
+		"messages":       msgs,
+		"tools":          openAIToolDefs(r.tools.specs()),
+		"stream":         true,
+		"stream_options": map[string]bool{"include_usage": true},
 	}
 	if r.spec.ReasoningEffort != "" {
 		reqBody["reasoning_effort"] = r.spec.ReasoningEffort
@@ -582,6 +596,9 @@ func (r *apiRuntime) readOpenAISSE(body io.Reader, msgID string, mirror *termina
 			continue
 		}
 		var chunk struct {
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
 			Choices []struct {
 				Delta struct {
 					Content   string `json:"content"`
@@ -603,6 +620,9 @@ func (r *apiRuntime) readOpenAISSE(body io.Reader, msgID string, mirror *termina
 		}
 		if json.Unmarshal([]byte(payload), &chunk) != nil {
 			continue
+		}
+		if chunk.Error != nil {
+			return apiStepResponse{}, fmt.Errorf("model stream error: %s", truncate(chunk.Error.Message, 512))
 		}
 		if chunk.Usage != nil {
 			inTok = chunk.Usage.PromptTokens
@@ -641,6 +661,9 @@ func (r *apiRuntime) readOpenAISSE(body io.Reader, msgID string, mirror *termina
 	}
 	if err := scanner.Err(); err != nil {
 		return apiStepResponse{Text: full.String(), InputTokens: inTok, OutputTokens: outTok}, err
+	}
+	if !emittedDelta && len(tcByIdx) == 0 {
+		return apiStepResponse{}, fmt.Errorf("model stream ended without text or tool calls (%s)", stopReason)
 	}
 	if emittedDelta {
 		r.host.EmitEvent("assistant_delta", map[string]any{"messageId": msgID, "delta": "", "done": true})
