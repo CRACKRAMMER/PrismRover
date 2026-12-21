@@ -23,12 +23,22 @@ BI 使用 [Platform 1.3.0](platform-versioning.md) 的清单、工具和文本�
 
 - 主机 Go 测试通过，覆盖本机操作授权和历史导入。前端类型检查及 42 项测试通过。原生 Rust 库测试 18 项通过，1 项由测试配置忽略。
 - APK 包含 arm64-v8a 和 x86_64，使用 apksigner 验签并比对原签名证书，通过 zipalign -c -P 16 4。Linux deb 和 AppImage 生成成功。
-- 本次没有执行实体手机、agy 登录、Windows、macOS 或 BI 移动版测试。BI 使用固定工具请求验证业务流程，真实 Codex 结果仅对应 PrismRover。
+- 首次验收的 BI 请求由固定响应驱动，后续真实模型复测见下节。未执行实体手机、agy 登录、Windows、macOS 或 BI 移动版测试。
+
+## BI 真实模型复测与平台修复
+
+同日用本地 Ollama 的 qwen3:4b-instruct 复测 BI。最初查出总额 16，但主机记录的输入、输出、上下文全为 0。修复见 [04e065a](https://github.com/CRACKRAMMER/PrismRover/commit/04e065a74f932e92c8ce908324af01ab2a940986)。更新后的 SDK 归档从远端重建并核对通过，SHA-256 为 `0ec6d383c4877237edcf82d758a250c060b5bde7abc3157d52ce74f2a7bb9a36`。
+
+- 流式请求开启用量返回。首轮查表、汇总和回答合计消耗 7873 输入与 53 输出 token，最后一次请求的上下文为 2695 token。用量来自模型服务，取决于服务是否返回统计。
+- 仅在审批环节按需展示本机操作，普通工具事件和终端镜像隐藏参数与原始结果。用户主动输入、审批记录及模型在回复中引用的内容仍可能包含敏感信息。
+- 工具循环至多 20 次模型请求，触及上限时停止后续动作并提示检查已完成操作。空流和显式流错误不再报告成功。Go 新增回归并通过全量测试。
+- PrismRover 重新打包 Linux AppImage 和 deb，再次通过 KWin 的三个场景。Android 使用此前已验收的 APK，平台修复位于主机端。
+- 官方 Codex CLI 独立复核三行合成订单，结果为东区 7、西区 9、合计 16。BI 直接使用自己的模型配置，与 Codex 独立运行。详细验收结果见 BI Harness 仓库 platform/ACCEPTANCE.md。
 
 ## 本轮文件 SHA-256
 
 ```
 c4943d8695d6b23ee42562d890d70e5810500b93a418a118ae142a091a50a0ea  PrismRover-0.2.0-android-universal.apk
-0c1a5660726d07cbcafebe273e70abff5d11e868bdae6f175d3d81c26320262a  PrismRover-0.2.0-linux-amd64.deb
-55baceb02ed31c311256c1566a39f757c475d61d2c7ad8fc8bfc88b0545d244e  PrismRover-0.2.0-linux-x86_64.AppImage
+dcea89c89160dd32e550725b87681c3365075029ac3841a56d90ea7777ae5290  PrismRover-0.2.0-linux-amd64.deb
+a0b090caf4bf5ed18774df158475974df1d25cd7f1c04077ec306f1ebaf59856  PrismRover-0.2.0-linux-x86_64.AppImage
 ```
