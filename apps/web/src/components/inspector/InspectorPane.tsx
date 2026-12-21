@@ -13,6 +13,9 @@ import { FileBrowserEditor } from "./FileBrowserEditor";
 import { PtyPanel } from "./PtyPanel";
 import { PortPreviewPanel } from "./PortPreviewPanel";
 import { RoleHomePanel } from "./RoleHomePanel";
+import { RacingMatrixView } from "./RacingMatrixView";
+import { SessionDagPanel } from "./SessionDagPanel";
+import { RepoMemoryPanel } from "./RepoMemoryPanel";
 import { features } from "@/platform/workspaces";
 import { useV2Store } from "@/store/useV2Store";
 import {
@@ -202,9 +205,10 @@ export function InspectorPane() {
             {tab === "pty" && <PtyPanel folderId={extra} />}
             {tab === "ports" && <PortPreviewPanel />}
             {tab === "home" && <RoleHomePanel />}
-            {(tab === "dag" || tab === "memory" || tab === "racing" || tab === "connectors") && (
-              <RoleHomePanel />
-            )}
+            {tab === "dag" && <SessionDagPanel />}
+            {tab === "memory" && <RepoMemoryPanel />}
+            {tab === "racing" && <RacingMatrixView />}
+            {tab === "connectors" && <RoleHomePanel />}
           </div>
         </div>
       )}
