@@ -1,0 +1,23 @@
+[package]
+name = "prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "prover"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+futures-util.workspace = true
+rover-agent.workspace = true
+rover-git.workspace = true
+rover-protocol.workspace = true
+rover-ssh.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true

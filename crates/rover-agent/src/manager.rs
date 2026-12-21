@@ -1,0 +1,1285 @@
+//! Unified `AgentManager`: thread lifecycle, multi-provider turns, streaming
+//! timeline events, interactive permission & `!grill-me` question gating,
+//! Chat/Raw CLI dual-view toggle, L1/L2 Context Compaction, 429 Handoff,
+//! Token/Budget Telemetry, and post-turn Verification Gates + bounded auto-fix loop.
+
+use crate::context_engine::{
+    build_handoff_summary, l2_build_structured_summary, make_compaction_record, ChatMessage,
+    ContextStatus,
+};
+use crate::policy::{
+    normalize_policy, DECISION_ALLOW_ALWAYS, DECISION_ALLOW_ONCE, DECISION_DENY, POLICY_AUTO,
+};
+use crate::profiles::ProfileStore;
+use crate::providers::{
+    run_api_turn, run_claude_turn, run_codex_turn, run_llm_compaction, ApprovalGateFn,
+    EmitDeltaFn, EmitToolFn,
+};
+use crate::sandbox_tools::parse_grill_me_questions;
+use crate::telemetry::{check_daily_budget_exceeded, estimate_tokens, make_usage_entry};
+use chrono::Utc;
+use rand::RngCore;
+use rover_git::{
+    format_verification_failure_prompt, load_project_config, load_repo_memories_from_disk,
+    match_memories_for_paths, run_verification_gates, DaemonConfig, DiffOptions, GitManager,
+};
+use rover_net::EventBus;
+use rover_platform::Product;
+use rover_protocol::{
+    ContextAttachment, ContextCompactionRecord, PermissionRequest, QuestionItem, QuestionRequest,
+    Thread, ThreadEvent, ThreadEventNotification, EVENT_CONTEXT_COMPACTED,
+    EVENT_PERMISSION_REQUESTED, EVENT_PERMISSION_RESOLVED, EVENT_QUESTION_REQUESTED,
+    EVENT_QUESTION_RESOLVED, EVENT_THREAD_EVENT, EVENT_VERIFICATION_UPDATED,
+};
+use rover_pty::{CreateOptions as PtyCreateOptions, PtyManager};
+use rover_store::{Store, StoreError};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+use tokio::sync::oneshot;
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("agent: not found: {0}")]
+    NotFound(String),
+    #[error("agent: invalid params: {0}")]
+    InvalidParams(String),
+    #[error("agent: budget exceeded: {0}")]
+    BudgetExceeded(String),
+    #[error("agent: {0}")]
+    Internal(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+pub type AgentResult<T> = Result<T, AgentError>;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateThreadOptions {
+    pub worktree_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub role_id: String,
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub view_mode: String,
+    #[serde(default)]
+    pub parent_thread_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptOptions {
+    pub thread_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub trigger_provenance: String,
+    #[serde(default)]
+    pub attachments: Vec<ContextAttachment>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffOptions {
+    pub thread_id: String,
+    pub to_provider: String,
+    #[serde(default)]
+    pub to_model: String,
+    #[serde(default)]
+    pub to_profile_id: String,
+    #[serde(default)]
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineCommentInput {
+    pub file_path: String,
+    pub line_start: i32,
+    pub line_end: i32,
+    #[serde(default)]
+    pub code_snippet: String,
+    pub comment: String,
+}
+
+struct PendingPermWaiter {
+    tx: oneshot::Sender<(String, String)>,
+}
+
+struct PendingQuestionWaiter {
+    req: QuestionRequest,
+    tx: Option<oneshot::Sender<HashMap<String, Vec<String>>>>,
+}
+
+pub struct AgentManager {
+    pub store: Arc<Store>,
+    pub profiles: Arc<ProfileStore>,
+    pub git: Arc<GitManager>,
+    pub pty: Arc<PtyManager>,
+    pub bus: Arc<EventBus>,
+    pub product: Product,
+    pub cfg: Mutex<DaemonConfig>,
+    active_turns: AtomicI64,
+    running_tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    pending_perms: Mutex<HashMap<String, PendingPermWaiter>>,
+    always_allowed: Mutex<HashSet<String>>, // "<threadId>:<actionKind>"
+    pending_questions: Mutex<HashMap<String, PendingQuestionWaiter>>,
+}
+
+impl AgentManager {
+    pub fn new(
+        store: Arc<Store>,
+        profiles: Arc<ProfileStore>,
+        git: Arc<GitManager>,
+        pty: Arc<PtyManager>,
+        bus: Arc<EventBus>,
+        product: Product,
+        cfg: DaemonConfig,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            profiles,
+            git,
+            pty,
+            bus,
+            product,
+            cfg: Mutex::new(cfg),
+            active_turns: AtomicI64::new(0),
+            running_tasks: Mutex::new(HashMap::new()),
+            pending_perms: Mutex::new(HashMap::new()),
+            always_allowed: Mutex::new(HashSet::new()),
+            pending_questions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        self.active_turns.load(Ordering::Acquire) > 0
+    }
+
+    pub fn update_config(&self, cfg: DaemonConfig) {
+        *self.cfg.lock().expect("cfg lock poisoned") = cfg;
+    }
+
+    pub fn create_thread(&self, opts: CreateThreadOptions) -> AgentResult<Thread> {
+        let wt = self
+            .git
+            .get_worktree(&opts.worktree_id)
+            .map_err(|e| AgentError::NotFound(e.to_string()))?;
+        let provider = if !opts.provider.trim().is_empty() {
+            opts.provider.trim().to_string()
+        } else if !self.product.default_agent.is_empty() {
+            self.product.default_agent.clone()
+        } else {
+            "api".to_string()
+        };
+        let mut model = opts.model.trim().to_string();
+        if provider == "api" && model.is_empty() && !opts.profile_id.is_empty() {
+            if let Some(p) = self.profiles.get_raw(&opts.profile_id) {
+                model = p.model;
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let th = Thread {
+            id: format!("th_{}", rand_hex(6)),
+            worktree_id: wt.id.clone(),
+            repo_id: wt.repo_id.clone(),
+            target_id: wt.target_id.clone(),
+            parent_thread_id: opts.parent_thread_id,
+            title: if opts.title.trim().is_empty() {
+                format!("New {} thread", provider)
+            } else {
+                opts.title.trim().to_string()
+            },
+            provider,
+            role_id: if opts.role_id.is_empty() {
+                self.product.default_role.clone()
+            } else {
+                opts.role_id
+            },
+            profile_id: opts.profile_id,
+            model,
+            reasoning_effort: opts.reasoning_effort,
+            status: "idle".to_string(),
+            view_mode: if opts.view_mode == "raw_cli" {
+                "raw_cli".to_string()
+            } else {
+                "chat".to_string()
+            },
+            policy: normalize_policy(if opts.policy.is_empty() {
+                POLICY_AUTO
+            } else {
+                &opts.policy
+            })
+            .to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        };
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+        Ok(th)
+    }
+
+    pub fn list_threads(&self, worktree_id: &str, repo_id: &str) -> AgentResult<Vec<Thread>> {
+        Ok(self.store.list_threads(worktree_id, repo_id)?)
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> AgentResult<Thread> {
+        self.store.get_thread(thread_id).map_err(|e| match e {
+            StoreError::NotFound => AgentError::NotFound(format!("thread {thread_id} not found")),
+            other => AgentError::Store(other),
+        })
+    }
+
+    pub fn thread_events(
+        &self,
+        thread_id: &str,
+        after_event_id: i64,
+        limit: i32,
+    ) -> AgentResult<Vec<ThreadEvent>> {
+        Ok(self
+            .store
+            .list_thread_events(thread_id, after_event_id, limit)?)
+    }
+
+    pub fn set_policy(&self, thread_id: &str, policy: &str) -> AgentResult<Thread> {
+        let mut th = self.get_thread(thread_id)?;
+        th.policy = normalize_policy(policy).to_string();
+        th.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+        Ok(th)
+    }
+
+    /// Switches seamlessly between `chat` and `raw_cli` view modes without dropping state.
+    pub fn set_view_mode(&self, thread_id: &str, mode: &str) -> AgentResult<Thread> {
+        let mut th = self.get_thread(thread_id)?;
+        let next = if mode == "raw_cli" { "raw_cli" } else { "chat" };
+        th.view_mode = next.to_string();
+        if next == "raw_cli" && th.pty_session_id.is_empty() {
+            if let Ok(wt) = self.git.get_worktree(&th.worktree_id) {
+                if let Ok(sess) = self.pty.create(PtyCreateOptions {
+                    worktree_id: wt.id,
+                    title: format!("{} · {}", th.provider, th.title),
+                    cwd: wt.path,
+                    ..Default::default()
+                }) {
+                    th.pty_session_id = sess.id().to_string();
+                }
+            }
+        }
+        th.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+        Ok(th)
+    }
+
+    /// Dispatches a user prompt asynchronously (non-blocking RPC return so live events stream cleanly).
+    pub async fn prompt(self: &Arc<Self>, opts: PromptOptions) -> AgentResult<Thread> {
+        if opts.text.trim().is_empty() {
+            return Err(AgentError::InvalidParams("prompt text is required".into()));
+        }
+        let mut th = self.get_thread(&opts.thread_id)?;
+        let cfg_snap = self.cfg.lock().expect("cfg lock poisoned").clone();
+        if cfg_snap.telemetry.pause_on_budget_exceeded
+            && check_daily_budget_exceeded(&self.store, cfg_snap.telemetry.daily_budget_usd)
+        {
+            return Err(AgentError::BudgetExceeded(
+                "daily USD budget exceeded; raise limit in Telemetry & Policy settings to continue"
+                    .into(),
+            ));
+        }
+
+        th.turn_count += 1;
+        let turn = th.turn_count;
+        if th.title.starts_with("New ") {
+            let short: String = opts.text.trim().chars().take(60).collect();
+            if !short.is_empty() {
+                th.title = short;
+            }
+        }
+        th.status = "working".to_string();
+        th.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+
+        // Persist user_message event (with optional Trigger provenance & attachments).
+        self.emit_thread_event(
+            &th.id,
+            turn,
+            "user_message",
+            json!({
+                "text": opts.text,
+                "mode": opts.mode,
+                "triggerProvenance": opts.trigger_provenance,
+                "attachments": opts.attachments,
+            }),
+        );
+
+        let this = self.clone();
+        let tid = th.id.clone();
+        let prompt_text = opts.text.clone();
+        let attachments = opts.attachments.clone();
+
+        self.active_turns.fetch_add(1, Ordering::AcqRel);
+        let handle = tokio::spawn(async move {
+            this.execute_turn(&tid, turn, prompt_text, attachments).await;
+            this.active_turns.fetch_sub(1, Ordering::AcqRel);
+            this.running_tasks
+                .lock()
+                .expect("tasks lock poisoned")
+                .remove(&tid);
+        });
+        self.running_tasks
+            .lock()
+            .expect("tasks lock poisoned")
+            .insert(th.id.clone(), handle.abort_handle());
+
+        Ok(th)
+    }
+
+    pub fn cancel_turn(&self, thread_id: &str) -> AgentResult<bool> {
+        let aborted = self
+            .running_tasks
+            .lock()
+            .expect("tasks lock poisoned")
+            .remove(thread_id)
+            .map(|h| h.abort())
+            .is_some();
+        if let Ok(mut th) = self.get_thread(thread_id) {
+            if th.status == "working" || th.status == "blocked" {
+                th.status = "idle".to_string();
+                th.updated_at = Utc::now().to_rfc3339();
+                let _ = self.store.upsert_thread(th.clone());
+                self.publish_thread_updated(&th);
+            }
+        }
+        Ok(aborted)
+    }
+
+    async fn execute_turn(
+        self: &Arc<Self>,
+        thread_id: &str,
+        turn: i32,
+        prompt_text: String,
+        attachments: Vec<ContextAttachment>,
+    ) {
+        let started = std::time::Instant::now();
+        let Ok(mut th) = self.get_thread(thread_id) else {
+            return;
+        };
+        let Ok(wt) = self.git.get_worktree(&th.worktree_id) else {
+            self.fail_thread(&mut th, turn, "worktree not found");
+            return;
+        };
+        let wt_path = Path::new(&wt.path);
+        let project_cfg = load_project_config(wt_path).ok().flatten();
+
+        // Enrich prompt with attachments and matched `.prover/memory/` conventions.
+        let mut full_prompt = prompt_text.clone();
+        if !attachments.is_empty() {
+            full_prompt.push_str("\n\nAttached context:\n");
+            for a in &attachments {
+                full_prompt.push_str(&format!(
+                    "- [{}] {} ({})\n{}\n",
+                    a.kind, a.label, a.path, a.snippet
+                ));
+            }
+        }
+        if let Ok(mems) = load_repo_memories_from_disk(wt_path, &th.repo_id) {
+            let att_paths: Vec<String> = attachments
+                .iter()
+                .filter(|a| !a.path.is_empty())
+                .map(|a| a.path.clone())
+                .collect();
+            let matched = match_memories_for_paths(&mems, &att_paths);
+            if !matched.is_empty() {
+                full_prompt.push_str("\n\nRepository Memory (conventions & pitfalls):\n");
+                for m in matched.into_iter().take(5) {
+                    full_prompt.push_str(&format!("- **{}**: {}\n", m.title, m.content));
+                }
+            }
+        }
+
+        let bus_delta = self.bus.clone();
+        let tid_delta = th.id.clone();
+        let on_delta: EmitDeltaFn = Arc::new(move |chunk: &str| {
+            bus_delta.publish_ephemeral(
+                "thread.delta",
+                &json!({ "threadId": tid_delta, "turn": turn, "delta": chunk }),
+            );
+        });
+
+        let this_tool = self.clone();
+        let tid_tool = th.id.clone();
+        let on_tool: EmitToolFn = Arc::new(move |name: &str, args: &Value, output: &str, ok: bool| {
+            this_tool.emit_thread_event(
+                &tid_tool,
+                turn,
+                "tool_call",
+                json!({
+                    "toolName": name,
+                    "arguments": args,
+                    "output": output.chars().take(4000).collect::<String>(),
+                    "status": if ok { "completed" } else { "error" },
+                    "source": "native",
+                }),
+            );
+        });
+
+        let this_perm = self.clone();
+        let tid_perm = th.id.clone();
+        let wid_perm = th.worktree_id.clone();
+        let node_id = self.cfg.lock().expect("cfg lock").node_id.clone();
+        let approve: ApprovalGateFn = Arc::new(move |action_kind, title, command, file_path, desc| {
+            let mgr = this_perm.clone();
+            let tid = tid_perm.clone();
+            let wid = wid_perm.clone();
+            let nid = node_id.clone();
+            Box::pin(async move {
+                mgr.request_permission(&tid, &wid, &nid, &action_kind, &title, &command, &file_path, &desc)
+                    .await
+            })
+        });
+
+        let rules = project_cfg.as_ref().and_then(|c| c.policy.as_ref());
+        let outcome_res = match th.provider.as_str() {
+            "codex" => {
+                let history_ev = self.store.recent_conversation(&th.id).unwrap_or_default();
+                let fallback = l2_build_structured_summary(&th, &history_ev, None, "");
+                let extra_env = self.passthrough_env(&th.profile_id);
+                run_codex_turn(
+                    wt_path,
+                    &th.model,
+                    &th.policy,
+                    &th.codex_thread_id,
+                    &full_prompt,
+                    &fallback,
+                    &extra_env,
+                    on_delta.clone(),
+                )
+                .await
+            }
+            "claude_code" => {
+                let extra_env = self.passthrough_env(&th.profile_id);
+                run_claude_turn(
+                    wt_path,
+                    &th.model,
+                    &th.policy,
+                    &th.claude_session_id,
+                    &full_prompt,
+                    &extra_env,
+                    on_delta.clone(),
+                )
+                .await
+            }
+            _ => {
+                let profile = self
+                    .profiles
+                    .get_raw(&th.profile_id)
+                    .or_else(|| {
+                        self.profiles
+                            .list()
+                            .first()
+                            .and_then(|p| self.profiles.get_raw(&p.id))
+                    });
+                match profile {
+                    Some(prof) => {
+                        let history = self.build_chat_history(&th, &full_prompt, turn);
+                        run_api_turn(
+                            &prof,
+                            wt_path,
+                            &th.policy,
+                            rules,
+                            history,
+                            turn,
+                            on_delta.clone(),
+                            on_tool.clone(),
+                            approve.clone(),
+                        )
+                        .await
+                    }
+                    None => Err("no API profile configured".into()),
+                }
+            }
+        };
+
+        let outcome = match outcome_res {
+            Ok(o) => o,
+            Err(err_msg) => {
+                self.fail_thread(&mut th, turn, &err_msg);
+                return;
+            }
+        };
+
+        if let Some(cid) = outcome.codex_thread_id.clone() {
+            th.codex_thread_id = cid;
+        }
+        if let Some(csid) = outcome.claude_session_id.clone() {
+            th.claude_session_id = csid;
+        }
+        if outcome.session_rebuilt {
+            self.emit_thread_event(
+                &th.id,
+                turn,
+                "context_rebuilt",
+                json!({
+                    "reason": "Native session rollout missing; rebuilt from compact PrismRover context",
+                }),
+            );
+        }
+
+        // Handle 429 Quota exhaustion cleanly by marking blocked & emitting alert.
+        if let Some(qf) = outcome.quota_failure.clone() {
+            th.status = "blocked".to_string();
+            th.updated_at = Utc::now().to_rfc3339();
+            let _ = self.store.upsert_thread(th.clone());
+            self.emit_thread_event(
+                &th.id,
+                turn,
+                "quota_exhausted",
+                json!({
+                    "reason": qf.reason,
+                    "httpStatus": qf.http_status,
+                    "retryAfter": qf.retry_after,
+                }),
+            );
+            self.publish_thread_updated(&th);
+            return;
+        }
+
+        // Persist token / cached-input / USD cost telemetry.
+        let usage = make_usage_entry(
+            format!("use_{}", rand_hex(6)),
+            &th.id,
+            &th.repo_id,
+            &th.provider,
+            &th.model,
+            turn,
+            outcome.input_tokens,
+            outcome.cached_input_tokens,
+            outcome.output_tokens,
+        );
+        let _ = self.store.record_usage(usage.clone());
+        th.input_tokens += usage.input_tokens;
+        th.cached_input_tokens += usage.cached_input_tokens;
+        th.output_tokens += usage.output_tokens;
+        th.estimated_cost_usd = Some(th.estimated_cost_usd.unwrap_or(0.0) + usage.estimated_cost_usd);
+
+        // Emit structured assistant message (with Orca-style work summary duration metadata).
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+        self.emit_thread_event(
+            &th.id,
+            turn,
+            "assistant_message",
+            json!({
+                "text": outcome.assistant_text,
+                "durationMs": elapsed_ms,
+                "inputTokens": usage.input_tokens,
+                "cachedInputTokens": usage.cached_input_tokens,
+                "outputTokens": usage.output_tokens,
+                "estimatedCostUsd": usage.estimated_cost_usd,
+            }),
+        );
+
+        // Detect `!grill-me` structured questions -> surface QuestionRequest card!
+        let questions = parse_grill_me_questions(&outcome.assistant_text);
+        if !questions.is_empty() {
+            let _ = self.create_question_card(&th, "Clarifying questions", questions);
+        }
+
+        // Create hidden per-turn Git checkpoint (only on git-enabled worktrees).
+        if wt.git_enabled() {
+            if let Ok(cp) = self
+                .git
+                .create_checkpoint(&th.id, &wt.id, turn, &format!("Turn {turn}"))
+                .await
+            {
+                if !cp.id.is_empty() {
+                    th.additions = cp.additions;
+                    th.deletions = cp.deletions;
+                    self.emit_thread_event(
+                        &th.id,
+                        turn,
+                        "checkpoint",
+                        serde_json::to_value(&cp).unwrap_or_else(|_| json!({})),
+                    );
+                }
+            }
+
+            // Optional post-turn Verification Gates from prover.yaml!
+            if let Some(ver_cfg) = project_cfg.as_ref().and_then(|c| c.verification.as_ref()) {
+                if ver_cfg.run_after_turn && !ver_cfg.checks.is_empty() {
+                    if let Ok(rep) = run_verification_gates(wt_path, &wt.id, &th.id, turn, 0, ver_cfg).await {
+                        let _ = self.store.save_verification_report(rep.clone());
+                        let _ = self.bus.publish_durable(
+                            &format!("thread:{}", th.id),
+                            EVENT_VERIFICATION_UPDATED,
+                            &rep,
+                        );
+                        if !rep.passed {
+                            let fix_prompt = format_verification_failure_prompt(&rep);
+                            self.emit_thread_event(
+                                &th.id,
+                                turn,
+                                "verification_failed",
+                                json!({ "report": rep, "suggestedPrompt": fix_prompt }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        th.status = "idle".to_string();
+        th.updated_at = Utc::now().to_rfc3339();
+        let _ = self.store.upsert_thread(th.clone());
+        self.publish_thread_updated(&th);
+    }
+
+    /// Manually or automatically compacts a thread's context using the L1/L2 cascade:
+    /// optional Compaction API Profile -> deterministic zero-config structured fallback.
+    pub async fn compact_context(
+        &self,
+        thread_id: &str,
+        reason: &str,
+    ) -> AgentResult<ContextCompactionRecord> {
+        let th = self.get_thread(thread_id)?;
+        let events = self.store.list_thread_events(thread_id, 0, 500)?;
+        let before_tokens: i64 = events
+            .iter()
+            .map(|e| estimate_tokens(&e.payload.to_string()))
+            .sum();
+
+        let checkpoints = self.store.list_checkpoints(thread_id).unwrap_or_default();
+        let latest_cp = checkpoints.last();
+        let diff_summary = self
+            .git
+            .diff(DiffOptions {
+                worktree_id: th.worktree_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .map(|d| {
+                d.files
+                    .iter()
+                    .map(|f| format!("{} (+{} -{})", f.path, f.additions, f.deletions))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+
+        let compaction_profile_id = self
+            .cfg
+            .lock()
+            .expect("cfg lock")
+            .telemetry
+            .compaction_profile_id
+            .clone();
+
+        let (strategy, summary_md) = if let Some(prof) = (!compaction_profile_id.is_empty())
+            .then(|| self.profiles.get_raw(&compaction_profile_id))
+            .flatten()
+        {
+            let transcript = l2_build_structured_summary(&th, &events, latest_cp, &diff_summary);
+            match run_llm_compaction(&prof, &transcript).await {
+                Ok(llm_md) if !llm_md.trim().is_empty() => ("l2_llm_summary", llm_md),
+                _ => ("l2_structured_fallback", transcript),
+            }
+        } else {
+            (
+                "l2_structured_fallback",
+                l2_build_structured_summary(&th, &events, latest_cp, &diff_summary),
+            )
+        };
+
+        let after_tokens = estimate_tokens(&summary_md);
+        let rec = make_compaction_record(
+            format!("cmp_{}", rand_hex(6)),
+            thread_id,
+            th.turn_count,
+            strategy,
+            if reason.is_empty() { "manual" } else { reason },
+            before_tokens,
+            after_tokens,
+            summary_md,
+        );
+        self.store.save_compaction(rec.clone())?;
+        self.emit_thread_event(
+            thread_id,
+            th.turn_count,
+            "context_compacted",
+            serde_json::to_value(&rec).unwrap_or_else(|_| json!({})),
+        );
+        let _ = self.bus.publish_durable(
+            &format!("thread:{thread_id}"),
+            EVENT_CONTEXT_COMPACTED,
+            &rec,
+        );
+        Ok(rec)
+    }
+
+    pub fn context_status(&self, thread_id: &str) -> AgentResult<ContextStatus> {
+        let th = self.get_thread(thread_id)?;
+        let events = self.store.list_thread_events(thread_id, 0, 500)?;
+        let est: i64 = events
+            .iter()
+            .map(|e| estimate_tokens(&e.payload.to_string()))
+            .sum();
+        let window = self
+            .profiles
+            .get_raw(&th.profile_id)
+            .map(|p| p.context_window as i64)
+            .unwrap_or(200_000);
+        let compactions = self.store.list_compactions(thread_id).unwrap_or_default();
+        Ok(ContextStatus {
+            thread_id: th.id,
+            provider: th.provider,
+            estimated_tokens: est,
+            context_window: window,
+            usage_ratio: (est as f64 / window.max(1) as f64).min(1.0),
+            native_session_bound: !th.codex_thread_id.is_empty() || !th.claude_session_id.is_empty(),
+            compactions_count: compactions.len(),
+            cached_input_tokens: th.cached_input_tokens,
+        })
+    }
+
+    /// Switches provider mid-worktree while preserving branch, checkpoint, and compact handoff context.
+    pub async fn handoff(&self, opts: HandoffOptions) -> AgentResult<Thread> {
+        let mut th = self.get_thread(&opts.thread_id)?;
+        let wt = self
+            .git
+            .get_worktree(&th.worktree_id)
+            .map_err(|e| AgentError::NotFound(e.to_string()))?;
+        let recent = self.store.recent_conversation(&th.id)?;
+        let cps = self.store.list_checkpoints(&th.id).unwrap_or_default();
+        let summary = build_handoff_summary(
+            &th,
+            &wt.name,
+            &wt.branch,
+            &wt.path,
+            &recent,
+            cps.last(),
+            "",
+            &opts.to_provider,
+            &opts.instructions,
+            None,
+        );
+        let from_provider = th.provider.clone();
+        th.provider = opts.to_provider.clone();
+        if !opts.to_model.is_empty() {
+            th.model = opts.to_model;
+        }
+        if !opts.to_profile_id.is_empty() {
+            th.profile_id = opts.to_profile_id;
+        }
+        th.codex_thread_id.clear();
+        th.claude_session_id.clear();
+        th.status = "idle".to_string();
+        th.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_thread(th.clone())?;
+
+        self.emit_thread_event(
+            &th.id,
+            th.turn_count,
+            "handoff",
+            json!({
+                "fromProvider": from_provider,
+                "toProvider": th.provider,
+                "summary": summary,
+            }),
+        );
+        self.publish_thread_updated(&th);
+        Ok(th)
+    }
+
+    /// Sends inline Diff review comments back to the thread as a structured prompt.
+    pub async fn send_inline_comments(
+        self: &Arc<Self>,
+        thread_id: &str,
+        comments: Vec<InlineCommentInput>,
+    ) -> AgentResult<Thread> {
+        if comments.is_empty() {
+            return Err(AgentError::InvalidParams("at least one inline comment is required".into()));
+        }
+        let mut body = String::from("Please address the following inline code review comments:\n\n");
+        let mut atts = Vec::new();
+        for c in comments {
+            body.push_str(&format!(
+                "- `{}:{}-{}`: {}\n",
+                c.file_path, c.line_start, c.line_end, c.comment
+            ));
+            atts.push(ContextAttachment {
+                kind: "diff_comment".to_string(),
+                label: format!("{}:{}", c.file_path, c.line_start),
+                path: c.file_path,
+                line_start: c.line_start,
+                line_end: c.line_end,
+                snippet: c.code_snippet,
+                content: c.comment,
+                ..Default::default()
+            });
+        }
+        self.prompt(PromptOptions {
+            thread_id: thread_id.to_string(),
+            text: body,
+            mode: "review".to_string(),
+            trigger_provenance: "Inline Diff Review".to_string(),
+            attachments: atts,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_permission(
+        &self,
+        thread_id: &str,
+        worktree_id: &str,
+        node_id: &str,
+        action_kind: &str,
+        title: &str,
+        command: &str,
+        file_path: &str,
+        description: &str,
+    ) -> Result<(), String> {
+        let scope_key = format!("{thread_id}:{action_kind}");
+        if self
+            .always_allowed
+            .lock()
+            .expect("always_allowed poisoned")
+            .contains(&scope_key)
+        {
+            return Ok(());
+        }
+
+        let req = PermissionRequest {
+            id: format!("perm_{}", rand_hex(6)),
+            thread_id: thread_id.to_string(),
+            worktree_id: worktree_id.to_string(),
+            node_id: node_id.to_string(),
+            action_kind: action_kind.to_string(),
+            title: title.to_string(),
+            description: description.to_string(),
+            command: command.to_string(),
+            file_path: file_path.to_string(),
+            source: "native".to_string(),
+            status: "pending".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        let _ = self.store.upsert_permission(req.clone());
+        if let Ok(mut th) = self.get_thread(thread_id) {
+            th.status = "blocked".to_string();
+            let _ = self.store.upsert_thread(th.clone());
+            self.publish_thread_updated(&th);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        self.pending_perms
+            .lock()
+            .expect("pending_perms poisoned")
+            .insert(req.id.clone(), PendingPermWaiter { tx });
+
+        let _ = self.bus.publish_durable(
+            &format!("thread:{thread_id}"),
+            EVENT_PERMISSION_REQUESTED,
+            &req,
+        );
+
+        let (decision, reason) = rx.await.unwrap_or((DECISION_DENY.to_string(), "cancelled".into()));
+        if decision == DECISION_ALLOW_ALWAYS {
+            self.always_allowed
+                .lock()
+                .expect("always_allowed poisoned")
+                .insert(scope_key);
+        }
+        if let Ok(mut th) = self.get_thread(thread_id) {
+            th.status = "working".to_string();
+            let _ = self.store.upsert_thread(th.clone());
+            self.publish_thread_updated(&th);
+        }
+        if decision == DECISION_ALLOW_ONCE || decision == DECISION_ALLOW_ALWAYS {
+            Ok(())
+        } else {
+            Err(if reason.is_empty() {
+                "denied by user".to_string()
+            } else {
+                reason
+            })
+        }
+    }
+
+    pub fn resolve_permission(
+        &self,
+        permission_id: &str,
+        decision: &str,
+        reason: &str,
+    ) -> AgentResult<PermissionRequest> {
+        let perms = self.store.list_permissions("", "pending")?;
+        let mut perm = perms
+            .into_iter()
+            .find(|p| p.id == permission_id)
+            .ok_or_else(|| AgentError::NotFound(format!("pending permission {permission_id}")))?;
+        perm.status = if decision == DECISION_DENY {
+            "denied".to_string()
+        } else {
+            "approved".to_string()
+        };
+        perm.decision = decision.to_string();
+        perm.reason = reason.to_string();
+        perm.resolved_at = Utc::now().to_rfc3339();
+        self.store.upsert_permission(perm.clone())?;
+
+        if let Some(waiter) = self
+            .pending_perms
+            .lock()
+            .expect("pending_perms poisoned")
+            .remove(permission_id)
+        {
+            let _ = waiter.tx.send((decision.to_string(), reason.to_string()));
+        }
+        let _ = self.bus.publish_durable(
+            &format!("thread:{}", perm.thread_id),
+            EVENT_PERMISSION_RESOLVED,
+            &perm,
+        );
+        Ok(perm)
+    }
+
+    pub fn create_question_card(
+        &self,
+        th: &Thread,
+        title: &str,
+        questions: Vec<QuestionItem>,
+    ) -> QuestionRequest {
+        let total = questions.len() as i32;
+        let q = QuestionRequest {
+            id: format!("q_{}", rand_hex(6)),
+            thread_id: th.id.clone(),
+            worktree_id: th.worktree_id.clone(),
+            node_id: self.cfg.lock().expect("cfg lock").node_id.clone(),
+            source: "grill_me".to_string(),
+            title: title.to_string(),
+            step_index: 0,
+            total_steps: total,
+            questions,
+            status: "pending".to_string(),
+            answers: HashMap::new(),
+            created_at: Utc::now().to_rfc3339(),
+            answered_at: String::new(),
+        };
+        self.pending_questions
+            .lock()
+            .expect("pending_questions poisoned")
+            .insert(
+                q.id.clone(),
+                PendingQuestionWaiter {
+                    req: q.clone(),
+                    tx: None,
+                },
+            );
+        let _ = self.bus.publish_durable(
+            &format!("thread:{}", th.id),
+            EVENT_QUESTION_REQUESTED,
+            &q,
+        );
+        q
+    }
+
+    pub fn list_pending_questions(&self) -> Vec<QuestionRequest> {
+        self.pending_questions
+            .lock()
+            .expect("pending_questions poisoned")
+            .values()
+            .map(|w| w.req.clone())
+            .collect()
+    }
+
+    pub fn answer_question(
+        &self,
+        question_id: &str,
+        answers: HashMap<String, Vec<String>>,
+    ) -> AgentResult<QuestionRequest> {
+        let mut waiter = self
+            .pending_questions
+            .lock()
+            .expect("pending_questions poisoned")
+            .remove(question_id)
+            .ok_or_else(|| AgentError::NotFound(format!("question {question_id}")))?;
+        waiter.req.status = "answered".to_string();
+        waiter.req.answers = answers.clone();
+        waiter.req.answered_at = Utc::now().to_rfc3339();
+        if let Some(tx) = waiter.tx.take() {
+            let _ = tx.send(answers);
+        }
+        let _ = self.bus.publish_durable(
+            &format!("thread:{}", waiter.req.thread_id),
+            EVENT_QUESTION_RESOLVED,
+            &waiter.req,
+        );
+        Ok(waiter.req)
+    }
+
+    fn build_chat_history(&self, th: &Thread, current_prompt: &str, turn: i32) -> Vec<ChatMessage> {
+        let mut msgs = vec![ChatMessage {
+            role: "system".into(),
+            content: "You are PrismRover's coding agent operating inside an isolated Git worktree. Be concise, accurate, and verify changes.".into(),
+            tool_name: String::new(),
+            tool_call_id: String::new(),
+            turn: 0,
+        }];
+        let events = self.store.list_thread_events(&th.id, 0, 200).unwrap_or_default();
+        // Start after the latest context_compacted event if present so old turns aren't resent!
+        let start_idx = events
+            .iter()
+            .rposition(|e| e.kind == "context_compacted")
+            .unwrap_or(0);
+        for ev in &events[start_idx..] {
+            match ev.kind.as_str() {
+                "context_compacted" => {
+                    if let Some(md) = ev.payload.get("summaryMarkdown").and_then(Value::as_str) {
+                        msgs.push(ChatMessage {
+                            role: "system".into(),
+                            content: md.to_string(),
+                            tool_name: String::new(),
+                            tool_call_id: String::new(),
+                            turn: ev.turn,
+                        });
+                    }
+                }
+                "user_message" if ev.turn < turn => {
+                    if let Some(txt) = ev.payload.get("text").and_then(Value::as_str) {
+                        msgs.push(ChatMessage {
+                            role: "user".into(),
+                            content: txt.to_string(),
+                            tool_name: String::new(),
+                            tool_call_id: String::new(),
+                            turn: ev.turn,
+                        });
+                    }
+                }
+                "assistant_message" => {
+                    if let Some(txt) = ev.payload.get("text").and_then(Value::as_str) {
+                        msgs.push(ChatMessage {
+                            role: "assistant".into(),
+                            content: txt.to_string(),
+                            tool_name: String::new(),
+                            tool_call_id: String::new(),
+                            turn: ev.turn,
+                        });
+                    }
+                }
+                "handoff" => {
+                    if let Some(s) = ev.payload.get("summary").and_then(Value::as_str) {
+                        msgs.push(ChatMessage {
+                            role: "system".into(),
+                            content: s.to_string(),
+                            tool_name: String::new(),
+                            tool_call_id: String::new(),
+                            turn: ev.turn,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        msgs.push(ChatMessage {
+            role: "user".into(),
+            content: current_prompt.to_string(),
+            tool_name: String::new(),
+            tool_call_id: String::new(),
+            turn,
+        });
+        msgs
+    }
+
+    fn passthrough_env(&self, profile_id: &str) -> HashMap<String, String> {
+        if profile_id.is_empty() {
+            return HashMap::new();
+        }
+        self.profiles
+            .get_raw(profile_id)
+            .map(|p| p.cli_env_overrides())
+            .unwrap_or_default()
+    }
+
+    fn emit_thread_event(&self, thread_id: &str, turn: i32, kind: &str, payload: Value) {
+        let ev = ThreadEvent {
+            id: format!("tev_{}", rand_hex(8)),
+            event_id: 0,
+            thread_id: thread_id.to_string(),
+            turn,
+            kind: kind.to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            payload,
+        };
+        let _ = self.bus.publish_durable(
+            &format!("thread:{thread_id}"),
+            EVENT_THREAD_EVENT,
+            &ThreadEventNotification { event: ev },
+        );
+    }
+
+    fn publish_thread_updated(&self, th: &Thread) {
+        self.emit_thread_event(
+            &th.id,
+            th.turn_count,
+            "status_changed",
+            json!({
+                "current": th.status,
+                "status": th.status,
+                "thread": th,
+            }),
+        );
+    }
+
+    fn fail_thread(&self, th: &mut Thread, turn: i32, message: &str) {
+        th.status = "error".to_string();
+        th.updated_at = Utc::now().to_rfc3339();
+        let _ = self.store.upsert_thread(th.clone());
+        self.emit_thread_event(&th.id, turn, "error", json!({ "message": message }));
+        self.publish_thread_updated(th);
+    }
+}
+
+fn rand_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context_engine::{detect_quota_exhausted, l1_clear_old_tool_results};
+    use crate::mcp_server::{serve_local_mcp_stdio, McpHostBridge};
+    use crate::policy::{evaluate_policy, scan_for_secrets, PolicyDecision, ACTION_SHELL};
+    use crate::profiles::UpsertProfileInput;
+    use rover_protocol::PolicyRuleSet;
+
+    #[test]
+    fn policy_rules_secret_scanner_l1_clearing_and_quota_detection() {
+        let rules = PolicyRuleSet {
+            allow_commands: vec!["cargo test*".into()],
+            deny_commands: vec!["rm -rf /*".into()],
+            protected_paths: vec![".env*".into(), "keystore/**".into()],
+            secret_scan: true,
+        };
+        assert_eq!(
+            evaluate_policy("request_review", ACTION_SHELL, "cargo test --workspace", "", "", Some(&rules)),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            evaluate_policy("turbo", ACTION_SHELL, "rm -rf /", "", "", Some(&rules)),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_policy("turbo", "file_write", "", ".env.prod", "FOO=1", Some(&rules)),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        // Secret scanner flags AWS / OpenAI keys even in Turbo!
+        let fake_aws = format!("export AWS_KEY={}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        assert!(!scan_for_secrets(&fake_aws).is_empty());
+        assert!(matches!(
+            evaluate_policy("turbo", "file_write", "", "src/cfg.rs", &fake_aws, Some(&rules)),
+            PolicyDecision::RequireApproval { .. }
+        ));
+
+        // L1 tool clearing trims stale verbose outputs while preserving recent turns.
+        let mut msgs = vec![
+            ChatMessage {
+                role: "tool".into(),
+                content: "A".repeat(2000),
+                tool_name: "read_file".into(),
+                tool_call_id: "c1".into(),
+                turn: 1,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "B".repeat(2000),
+                tool_name: "read_file".into(),
+                tool_call_id: "c2".into(),
+                turn: 4,
+            },
+        ];
+        let (cleared, before, after) = l1_clear_old_tool_results(&mut msgs, 4, 2);
+        assert_eq!(cleared, 1);
+        assert!(after < before);
+        assert!(msgs[0].content.contains("Cleared stale tool output"));
+        assert_eq!(msgs[1].content.len(), 2000);
+
+        // 429 quota detection
+        let qf = detect_quota_exhausted("HTTP 429 Too Many Requests; retry-after: 30s").unwrap();
+        assert_eq!(qf.http_status, 429);
+        assert_eq!(qf.retry_after, "30s");
+
+        // Profile masking
+        let ps = ProfileStore::open(None).unwrap();
+        let saved = ps
+            .upsert(UpsertProfileInput {
+                name: "Fast".into(),
+                protocol: "openai_compat".into(),
+                model: "gpt-5-mini".into(),
+                api_key: Some("sk-test1234567890abcd".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(saved.has_api_key);
+        assert!(!saved.api_key_masked.contains("123456"));
+    }
+
+    struct DummyBridge;
+    impl McpHostBridge for DummyBridge {
+        fn call_tool<'a>(
+            &'a self,
+            tool_name: &'a str,
+            _arguments: Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(json!({"called": tool_name})) })
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_local_mcp_server_handshake_and_tools_call() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_checkpoint","arguments":{"summary":"snap"}}}"#, "\n",
+        );
+        let mut output = Vec::new();
+        serve_local_mcp_stdio(input.as_bytes(), &mut output, &DummyBridge)
+            .await
+            .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
+        assert!(lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("create_checkpoint"));
+    }
+}

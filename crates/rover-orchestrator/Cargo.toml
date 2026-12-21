@@ -1,0 +1,25 @@
+[package]
+name = "rover-orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version = "1.92"
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rover-agent.workspace = true
+rover-git.workspace = true
+rover-net.workspace = true
+rover-protocol.workspace = true
+rover-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,1018 @@
+//! Provider discovery, model/command catalog, Native API runner (OpenAI-compat,
+//! Anthropic, Gemini) with L1/L2 auto-compaction, Codex `app-server` native
+//! session/resume/compact adapter, Claude Code `stream-json` `--resume` adapter,
+//! and ACP stdio adapter.
+
+use crate::context_engine::{detect_quota_exhausted, l1_clear_old_tool_results, ChatMessage, QuotaFailure};
+use crate::policy::{
+    evaluate_policy, normalize_policy, PolicyDecision, ACTION_FILE_WRITE, ACTION_SHELL,
+    POLICY_AUTO, POLICY_TURBO,
+};
+use crate::profiles::{
+    ProfileStore, StoredApiProfile, API_PROTOCOL_ANTHROPIC, API_PROTOCOL_GEMINI,
+};
+use crate::sandbox_tools::{execute_sandbox_tool, sandbox_tool_definitions};
+use crate::telemetry::estimate_tokens;
+use rover_platform::Product;
+use rover_protocol::{AgentCommandItem, PolicyRuleSet};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "cli" | "acp" | "api"
+    pub command: String,
+    pub available: bool,
+    pub resolved_path: String,
+    pub supports_raw_cli: bool,
+    pub supports_native_compact: bool,
+    pub default_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TurnOutcome {
+    pub assistant_text: String,
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub output_tokens: i64,
+    pub codex_thread_id: Option<String>,
+    pub claude_session_id: Option<String>,
+    pub session_rebuilt: bool,
+    pub quota_failure: Option<QuotaFailure>,
+}
+
+pub type EmitDeltaFn = Arc<dyn Fn(&str) + Send + Sync>;
+pub type EmitToolFn = Arc<dyn Fn(&str, &Value, &str, bool) + Send + Sync>;
+pub type ApprovalGateFn = Arc<
+    dyn Fn(String, String, String, String, String)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<ProviderInfo> {
+    let mut out = Vec::new();
+    let specs: &[(&str, &str, &str, &str, bool, bool, &str)] = &[
+        ("claude_code", "Claude Code", "cli", "claude", true, true, "claude-sonnet-4-5"),
+        ("codex", "Codex CLI", "cli", "codex", true, true, "gpt-5-codex"),
+        ("opencode", "OpenCode", "acp", "opencode", true, false, ""),
+        ("pi", "Pi", "acp", "pi", false, false, ""),
+        ("gemini_cli", "Gemini CLI", "cli", "gemini", true, false, "gemini-2.5-pro"),
+    ];
+
+    if product.features.coding_agents {
+        for &(id, name, kind, bin, raw_cli, native_compact, def_model) in specs {
+            let resolved = find_in_path(bin).unwrap_or_default();
+            out.push(ProviderInfo {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind: kind.to_string(),
+                command: bin.to_string(),
+                available: !resolved.is_empty(),
+                resolved_path: resolved,
+                supports_raw_cli: raw_cli,
+                supports_native_compact: native_compact,
+                default_model: def_model.to_string(),
+            });
+        }
+    }
+
+    let api_profiles = profiles.list();
+    out.push(ProviderInfo {
+        id: "api".to_string(),
+        name: "API Profile".to_string(),
+        kind: "api".to_string(),
+        command: String::new(),
+        available: !api_profiles.is_empty(),
+        resolved_path: String::new(),
+        supports_raw_cli: false,
+        supports_native_compact: false,
+        default_model: api_profiles
+            .first()
+            .map(|p| p.model.clone())
+            .unwrap_or_default(),
+    });
+    out
+}
+
+pub fn list_provider_models(provider: &str, profiles: &ProfileStore) -> Vec<ModelInfo> {
+    match provider {
+        "api" => profiles
+            .list()
+            .into_iter()
+            .map(|p| ModelInfo {
+                id: p.model.clone(),
+                name: format!("{} ({})", p.name, p.model),
+                provider: "api".to_string(),
+                profile_id: p.id,
+                protocol: p.protocol,
+            })
+            .collect(),
+        "codex" => vec![
+            ModelInfo {
+                id: "gpt-5-codex".into(),
+                name: "GPT-5 Codex".into(),
+                provider: "codex".into(),
+                profile_id: String::new(),
+                protocol: String::new(),
+            },
+            ModelInfo {
+                id: "gpt-5.3-codex".into(),
+                name: "GPT-5.3 Codex".into(),
+                provider: "codex".into(),
+                profile_id: String::new(),
+                protocol: String::new(),
+            },
+            ModelInfo {
+                id: "o4-mini".into(),
+                name: "o4-mini".into(),
+                provider: "codex".into(),
+                profile_id: String::new(),
+                protocol: String::new(),
+            },
+        ],
+        "claude_code" => vec![
+            ModelInfo {
+                id: "claude-sonnet-4-5".into(),
+                name: "Claude Sonnet 4.5".into(),
+                provider: "claude_code".into(),
+                profile_id: String::new(),
+                protocol: String::new(),
+            },
+            ModelInfo {
+                id: "claude-opus-4-1".into(),
+                name: "Claude Opus 4.1".into(),
+                provider: "claude_code".into(),
+                profile_id: String::new(),
+                protocol: String::new(),
+            },
+            ModelInfo {
+                id: "claude-haiku-4-5".into(),
+                name: "Claude Haiku 4.5".into(),
+                provider: "claude_code".into(),
+                profile_id: String::new(),
+                protocol: String::new(),
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub fn list_agent_commands(worktree_path: &Path, provider: &str) -> Vec<AgentCommandItem> {
+    let mut cmds = vec![
+        AgentCommandItem {
+            name: "!grill-me".into(),
+            provider: "prismrover".into(),
+            category: "builtin".into(),
+            description: "Interactive requirements interview with structured option cards".into(),
+            source_path: String::new(),
+            server_name: String::new(),
+        },
+        AgentCommandItem {
+            name: "!compact".into(),
+            provider: "prismrover".into(),
+            category: "builtin".into(),
+            description: "Compact session context (native or L1/L2 cascade)".into(),
+            source_path: String::new(),
+            server_name: String::new(),
+        },
+        AgentCommandItem {
+            name: "!verify".into(),
+            provider: "prismrover".into(),
+            category: "builtin".into(),
+            description: "Run prover.yaml Verification Gates on the active worktree".into(),
+            source_path: String::new(),
+            server_name: String::new(),
+        },
+        AgentCommandItem {
+            name: "!handoff".into(),
+            provider: "prismrover".into(),
+            category: "builtin".into(),
+            description: "Transfer branch context and progress to another Agent provider".into(),
+            source_path: String::new(),
+            server_name: String::new(),
+        },
+        AgentCommandItem {
+            name: "!race".into(),
+            provider: "prismrover".into(),
+            category: "builtin".into(),
+            description: "Launch parallel multi-agent racing across isolated worktrees".into(),
+            source_path: String::new(),
+            server_name: String::new(),
+        },
+    ];
+
+    // Scan `.claude/commands/*.md` and `.codex/skills/*/SKILL.md`
+    let claude_cmds = worktree_path.join(".claude/commands");
+    if let Ok(rd) = std::fs::read_dir(&claude_cmds) {
+        for dent in rd.flatten() {
+            let p = dent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    cmds.push(AgentCommandItem {
+                        name: format!("/{stem}"),
+                        provider: if provider.is_empty() {
+                            "claude_code".into()
+                        } else {
+                            provider.to_string()
+                        },
+                        category: "command".into(),
+                        description: format!("Project command from .claude/commands/{stem}.md"),
+                        source_path: p.to_string_lossy().into_owned(),
+                        server_name: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    let codex_skills = worktree_path.join(".codex/skills");
+    if let Ok(rd) = std::fs::read_dir(&codex_skills) {
+        for dent in rd.flatten() {
+            let p = dent.path().join("SKILL.md");
+            if p.is_file() {
+                if let Some(name) = dent.file_name().to_str() {
+                    cmds.push(AgentCommandItem {
+                        name: format!("/{name}"),
+                        provider: "codex".into(),
+                        category: "skill".into(),
+                        description: format!("Skill from .codex/skills/{name}/SKILL.md"),
+                        source_path: p.to_string_lossy().into_owned(),
+                        server_name: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    cmds
+}
+
+/// Runs a full Native API turn (`openai_compat` / `anthropic` / `gemini`) with
+/// L1 Tool Result Clearing, 5-tool worktree loop, policy/secret-scanner gating,
+/// and cached-input token tracking.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_api_turn(
+    profile: &StoredApiProfile,
+    worktree_root: &Path,
+    policy: &str,
+    rules: Option<&PolicyRuleSet>,
+    mut history: Vec<ChatMessage>,
+    current_turn: i32,
+    on_delta: EmitDeltaFn,
+    on_tool: EmitToolFn,
+    approve: ApprovalGateFn,
+) -> Result<TurnOutcome, String> {
+    // Run L1 Tool Result Clearing automatically before calling the API if history is large.
+    let window = (profile.context_window.max(16_000)) as i64;
+    let est: i64 = history.iter().map(|m| estimate_tokens(&m.content)).sum();
+    if est > (window * 70) / 100 {
+        let _ = l1_clear_old_tool_results(&mut history, current_turn, 2);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let api_key = profile.resolved_api_key();
+
+    let mut total_in = 0i64;
+    let mut total_cached = 0i64;
+    let mut total_out = 0i64;
+    let mut final_text = String::new();
+
+    for _step in 0..12 {
+        let step_res = match profile.protocol.as_str() {
+            API_PROTOCOL_ANTHROPIC => {
+                call_anthropic(&client, profile, &api_key, &history).await
+            }
+            API_PROTOCOL_GEMINI => {
+                call_gemini(&client, profile, &api_key, &history).await
+            }
+            _ => call_openai_compat(&client, profile, &api_key, &history).await,
+        };
+
+        let resp = match step_res {
+            Ok(r) => r,
+            Err(err_msg) => {
+                if let Some(qf) = detect_quota_exhausted(&err_msg) {
+                    return Ok(TurnOutcome {
+                        quota_failure: Some(qf),
+                        input_tokens: total_in,
+                        cached_input_tokens: total_cached,
+                        output_tokens: total_out,
+                        ..Default::default()
+                    });
+                }
+                return Err(err_msg);
+            }
+        };
+
+        total_in += resp.input_tokens;
+        total_cached += resp.cached_input_tokens;
+        total_out += resp.output_tokens;
+
+        if !resp.text.is_empty() {
+            on_delta(&resp.text);
+            if !final_text.is_empty() {
+                final_text.push('\n');
+            }
+            final_text.push_str(&resp.text);
+        }
+
+        if resp.tool_calls.is_empty() {
+            break;
+        }
+
+        history.push(ChatMessage {
+            role: "assistant".into(),
+            content: resp.text,
+            tool_name: String::new(),
+            tool_call_id: String::new(),
+            turn: current_turn,
+        });
+
+        for tc in resp.tool_calls {
+            let action_kind = match tc.name.as_str() {
+                "run_shell" => ACTION_SHELL,
+                "edit_file" => ACTION_FILE_WRITE,
+                _ => "read",
+            };
+            let cmd_str = tc
+                .args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let path_str = tc
+                .args
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let content_preview = tc
+                .args
+                .get("content")
+                .or_else(|| tc.args.get("newText"))
+                .and_then(Value::as_str)
+                .unwrap_or(cmd_str);
+
+            let tool_output = if action_kind != "read" {
+                match evaluate_policy(policy, action_kind, cmd_str, path_str, content_preview, rules)
+                {
+                    PolicyDecision::Allow => {
+                        execute_sandbox_tool(worktree_root, &tc.name, &tc.args).await
+                    }
+                    PolicyDecision::Deny { reason } => Err(reason),
+                    PolicyDecision::RequireApproval { reason, risk_level } => {
+                        match approve(
+                            action_kind.to_string(),
+                            format!("Tool: {}", tc.name),
+                            cmd_str.to_string(),
+                            path_str.to_string(),
+                            format!("[{risk_level}] {reason}"),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                execute_sandbox_tool(worktree_root, &tc.name, &tc.args).await
+                            }
+                            Err(deny_reason) => Err(format!("Permission denied: {deny_reason}")),
+                        }
+                    }
+                }
+            } else {
+                execute_sandbox_tool(worktree_root, &tc.name, &tc.args).await
+            };
+
+            let (ok, text_out) = match tool_output {
+                Ok(s) => (true, s),
+                Err(e) => (false, format!("Error: {e}")),
+            };
+            on_tool(&tc.name, &tc.args, &text_out, ok);
+            history.push(ChatMessage {
+                role: "tool".into(),
+                content: text_out,
+                tool_name: tc.name,
+                tool_call_id: tc.id,
+                turn: current_turn,
+            });
+        }
+    }
+
+    Ok(TurnOutcome {
+        assistant_text: final_text,
+        input_tokens: total_in,
+        cached_input_tokens: total_cached,
+        output_tokens: total_out,
+        ..Default::default()
+    })
+}
+
+/// Calls a lightweight API Profile to produce an L2 semantic compaction summary.
+pub async fn run_llm_compaction(
+    profile: &StoredApiProfile,
+    transcript: &str,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let api_key = profile.resolved_api_key();
+    let msgs = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: "Summarize this coding session concisely in Markdown: Goal, Key Decisions, Modified Files, Pending Tasks, and Pitfalls. Keep under 400 words.".into(),
+            tool_name: String::new(),
+            tool_call_id: String::new(),
+            turn: 0,
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: transcript.chars().take(24_000).collect(),
+            tool_name: String::new(),
+            tool_call_id: String::new(),
+            turn: 1,
+        },
+    ];
+    let resp = match profile.protocol.as_str() {
+        API_PROTOCOL_ANTHROPIC => call_anthropic(&client, profile, &api_key, &msgs).await?,
+        API_PROTOCOL_GEMINI => call_gemini(&client, profile, &api_key, &msgs).await?,
+        _ => call_openai_compat(&client, profile, &api_key, &msgs).await?,
+    };
+    Ok(resp.text)
+}
+
+struct ApiStepToolCall {
+    id: String,
+    name: String,
+    args: Value,
+}
+
+struct ApiStepResponse {
+    text: String,
+    tool_calls: Vec<ApiStepToolCall>,
+    input_tokens: i64,
+    cached_input_tokens: i64,
+    output_tokens: i64,
+}
+
+async fn call_openai_compat(
+    client: &reqwest::Client,
+    profile: &StoredApiProfile,
+    api_key: &str,
+    history: &[ChatMessage],
+) -> Result<ApiStepResponse, String> {
+    let base = profile.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    };
+
+    let messages: Vec<Value> = history
+        .iter()
+        .map(|m| {
+            if m.role == "tool" {
+                json!({
+                    "role": "tool",
+                    "tool_call_id": if m.tool_call_id.is_empty() { "call_0" } else { &m.tool_call_id },
+                    "content": m.content,
+                })
+            } else {
+                json!({
+                    "role": m.role,
+                    "content": m.content,
+                })
+            }
+        })
+        .collect();
+
+    let body = json!({
+        "model": profile.model,
+        "messages": messages,
+        "max_tokens": profile.max_tokens.max(1024),
+        "tools": sandbox_tool_definitions(),
+    });
+
+    let mut req = client.post(&url).json(&body);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req.send().await.map_err(|e| format!("openai_compat request: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {}: {}", status.as_u16(), raw));
+    }
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("parse openai json: {e}"))?;
+    let msg = val.pointer("/choices/0/message").cloned().unwrap_or(Value::Null);
+    let text = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
+        for (i, tc) in arr.iter().enumerate() {
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{i}"));
+            let name = tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args_raw = tc
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let args = serde_json::from_str::<Value>(args_raw).unwrap_or_else(|_| json!({}));
+            if !name.is_empty() {
+                tool_calls.push(ApiStepToolCall { id, name, args });
+            }
+        }
+    }
+
+    let input_tokens = val
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| history.iter().map(|m| estimate_tokens(&m.content)).sum());
+    let cached_input_tokens = val
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let output_tokens = val
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| estimate_tokens(&text));
+
+    Ok(ApiStepResponse {
+        text,
+        tool_calls,
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+    })
+}
+
+async fn call_anthropic(
+    client: &reqwest::Client,
+    profile: &StoredApiProfile,
+    api_key: &str,
+    history: &[ChatMessage],
+) -> Result<ApiStepResponse, String> {
+    let base = profile.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/v1/messages") {
+        base.to_string()
+    } else {
+        format!("{base}/v1/messages")
+    };
+    let mut system_parts = Vec::new();
+    let mut messages = Vec::new();
+    for m in history {
+        if m.role == "system" {
+            system_parts.push(m.content.clone());
+        } else {
+            let role = if m.role == "assistant" { "assistant" } else { "user" };
+            messages.push(json!({"role": role, "content": m.content}));
+        }
+    }
+    let body = json!({
+        "model": profile.model,
+        "max_tokens": profile.max_tokens.max(1024),
+        "system": system_parts.join("\n\n"),
+        "messages": messages,
+    });
+    let resp = client
+        .post(&url)
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("anthropic request: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {}: {}", status.as_u16(), raw));
+    }
+    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        for block in arr {
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+    let input_tokens = val.pointer("/usage/input_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let cached_input_tokens = val
+        .pointer("/usage/cache_read_input_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let output_tokens = val.pointer("/usage/output_tokens").and_then(Value::as_i64).unwrap_or(0);
+    Ok(ApiStepResponse {
+        text,
+        tool_calls: Vec::new(),
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+    })
+}
+
+async fn call_gemini(
+    client: &reqwest::Client,
+    profile: &StoredApiProfile,
+    api_key: &str,
+    history: &[ChatMessage],
+) -> Result<ApiStepResponse, String> {
+    let base = profile.base_url.trim_end_matches('/');
+    let url = format!(
+        "{base}/v1beta/models/{}:generateContent?key={api_key}",
+        profile.model
+    );
+    let contents: Vec<Value> = history
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| {
+            json!({
+                "role": if m.role == "assistant" { "model" } else { "user" },
+                "parts": [{"text": m.content}]
+            })
+        })
+        .collect();
+    let body = json!({ "contents": contents });
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("gemini request: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {}: {}", status.as_u16(), raw));
+    }
+    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let text = val
+        .pointer("/candidates/0/content/parts/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let input_tokens = val
+        .pointer("/usageMetadata/promptTokenCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let cached_input_tokens = val
+        .pointer("/usageMetadata/cachedContentTokenCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let output_tokens = val
+        .pointer("/usageMetadata/candidatesTokenCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Ok(ApiStepResponse {
+        text,
+        tool_calls: Vec::new(),
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+    })
+}
+
+/// Runs a native Codex `app-server` turn over `stdio://`, supporting `thread/resume`
+/// (with explicit `session_rebuilt` flag if rollout was deleted), per-turn `turn/start`
+/// policy override, and streaming deltas.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_codex_turn(
+    cwd: &Path,
+    model: &str,
+    policy: &str,
+    existing_codex_thread_id: &str,
+    prompt_text: &str,
+    fallback_context: &str,
+    extra_env: &HashMap<String, String>,
+    on_delta: EmitDeltaFn,
+) -> Result<TurnOutcome, String> {
+    let bin = find_in_path("codex").ok_or_else(|| "codex CLI not found in PATH".to_string())?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["app-server", "--listen", "stdio://"])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn codex app-server: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("codex stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("codex stdout unavailable")?;
+    let mut reader = BufReader::new(stdout);
+
+    let (approval_policy, sandbox) = match normalize_policy(policy) {
+        POLICY_AUTO => ("on-request", "workspace-write"),
+        POLICY_TURBO => ("never", "danger-full-access"),
+        _ => ("untrusted", "workspace-write"),
+    };
+
+    // 1. initialize
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"prismrover","version":"0.2.0"}}}),
+    )
+    .await?;
+    let _ = read_rpc_reply(&mut reader, 1).await?;
+    send_json_line(&mut stdin, &json!({"jsonrpc":"2.0","method":"initialized"})).await?;
+
+    // 2. thread/resume (if bound) else thread/start
+    let mut session_rebuilt = false;
+    let mut thread_params = json!({
+        "cwd": cwd.to_string_lossy(),
+        "sandbox": sandbox,
+        "approvalPolicy": approval_policy,
+    });
+    if !model.is_empty() {
+        thread_params["model"] = json!(model);
+    }
+
+    let codex_tid = if !existing_codex_thread_id.is_empty() {
+        let mut res_p = thread_params.clone();
+        res_p["threadId"] = json!(existing_codex_thread_id);
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":2,"method":"thread/resume","params":res_p}),
+        )
+        .await?;
+        match read_rpc_reply(&mut reader, 2).await {
+            Ok(res) => res
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .unwrap_or(existing_codex_thread_id)
+                .to_string(),
+            Err(err) if err.contains("no rollout found") || err.contains("thread not found") => {
+                session_rebuilt = true;
+                send_json_line(
+                    &mut stdin,
+                    &json!({"jsonrpc":"2.0","id":3,"method":"thread/start","params":thread_params}),
+                )
+                .await?;
+                let started = read_rpc_reply(&mut reader, 3).await?;
+                started
+                    .pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            Err(err) => {
+                let _ = child.kill().await;
+                return Err(err);
+            }
+        }
+    } else {
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":thread_params}),
+        )
+        .await?;
+        let started = read_rpc_reply(&mut reader, 2).await?;
+        started
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // 3. turn/start (with compact rebuilt context if session was rebuilt)
+    let input_text = if session_rebuilt && !fallback_context.is_empty() {
+        format!("[Session context rebuilt after local rollout reset]\n{fallback_context}\n\nUser request:\n{prompt_text}")
+    } else {
+        prompt_text.to_string()
+    };
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "turn/start",
+            "params": {
+                "threadId": codex_tid,
+                "approvalPolicy": approval_policy,
+                "sandbox": sandbox,
+                "input": [{ "type": "text", "text": input_text }],
+            }
+        }),
+    )
+    .await?;
+
+    let mut outcome = TurnOutcome {
+        codex_thread_id: Some(codex_tid),
+        session_rebuilt,
+        ..Default::default()
+    };
+    let mut line = String::new();
+    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+        let trimmed = line.trim();
+        if let Ok(frame) = serde_json::from_str::<Value>(trimmed) {
+            let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+            if method == "item/agentMessage/delta" {
+                if let Some(delta) = frame.pointer("/params/delta").and_then(Value::as_str) {
+                    on_delta(delta);
+                    outcome.assistant_text.push_str(delta);
+                }
+            } else if method == "thread/tokenUsage/updated" {
+                if let Some(inp) = frame.pointer("/params/tokenUsage/last/inputTokens").and_then(Value::as_i64) {
+                    outcome.input_tokens = inp;
+                }
+                if let Some(out) = frame.pointer("/params/tokenUsage/last/outputTokens").and_then(Value::as_i64) {
+                    outcome.output_tokens = out;
+                }
+            } else if method == "turn/completed" {
+                if let Some(err_msg) = frame.pointer("/params/turn/error/message").and_then(Value::as_str) {
+                    if let Some(qf) = detect_quota_exhausted(err_msg) {
+                        outcome.quota_failure = Some(qf);
+                    }
+                }
+                break;
+            }
+        }
+        line.clear();
+    }
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    Ok(outcome)
+}
+
+/// Runs a native Claude Code turn via `claude -p --output-format stream-json --verbose`
+/// preserving `--resume <claude_session_id>` and reading cached input tokens!
+#[allow(clippy::too_many_arguments)]
+pub async fn run_claude_turn(
+    cwd: &Path,
+    model: &str,
+    policy: &str,
+    existing_claude_session_id: &str,
+    prompt_text: &str,
+    extra_env: &HashMap<String, String>,
+    on_delta: EmitDeltaFn,
+) -> Result<TurnOutcome, String> {
+    let bin = find_in_path("claude").ok_or_else(|| "claude CLI not found in PATH".to_string())?;
+    let mut args = vec![
+        "-p".to_string(),
+        prompt_text.to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+    ];
+    if !existing_claude_session_id.is_empty() {
+        args.push("--resume".to_string());
+        args.push(existing_claude_session_id.to_string());
+    }
+    if !model.is_empty() {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if normalize_policy(policy) == POLICY_TURBO {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+
+    let mut cmd = Command::new(bin);
+    cmd.args(&args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("spawn claude: {e}"))?;
+    let stdout = child.stdout.take().ok_or("claude stdout unavailable")?;
+    let mut reader = BufReader::new(stdout);
+    let mut outcome = TurnOutcome::default();
+    let mut line = String::new();
+    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+            if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
+                if !sid.is_empty() {
+                    outcome.claude_session_id = Some(sid.to_string());
+                }
+            }
+            match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                "assistant" => {
+                    if let Some(arr) = val.pointer("/message/content").and_then(Value::as_array) {
+                        for block in arr {
+                            if block.get("type").and_then(Value::as_str) == Some("text") {
+                                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                    on_delta(t);
+                                    outcome.assistant_text.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    if let Some(res_txt) = val.get("result").and_then(Value::as_str) {
+                        if outcome.assistant_text.is_empty() && !res_txt.is_empty() {
+                            on_delta(res_txt);
+                            outcome.assistant_text.push_str(res_txt);
+                        }
+                    }
+                    outcome.input_tokens = val
+                        .pointer("/usage/input_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(outcome.input_tokens);
+                    outcome.cached_input_tokens = val
+                        .pointer("/usage/cache_read_input_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(outcome.cached_input_tokens);
+                    outcome.output_tokens = val
+                        .pointer("/usage/output_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(outcome.output_tokens);
+                }
+                _ => {}
+            }
+        }
+        line.clear();
+    }
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if !status.success() && outcome.assistant_text.is_empty() {
+        return Err(format!("claude exited with status {}", status.code().unwrap_or(-1)));
+    }
+    Ok(outcome)
+}
+
+async fn send_json_line(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<(), String> {
+    let mut s = serde_json::to_string(val).map_err(|e| e.to_string())?;
+    s.push('\n');
+    stdin.write_all(s.as_bytes()).await.map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())
+}
+
+async fn read_rpc_reply(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    expected_id: u64,
+) -> Result<Value, String> {
+    let mut line = String::new();
+    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+            if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("rpc error");
+                    return Err(msg.to_string());
+                }
+                return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+        line.clear();
+    }
+    Err("process closed before replying".into())
+}
+
+pub fn find_in_path(bin: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand: PathBuf = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{bin}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}

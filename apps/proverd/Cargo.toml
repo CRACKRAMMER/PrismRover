@@ -1,0 +1,35 @@
+[package]
+name = "proverd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "proverd"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+rand.workspace = true
+rover-agent.workspace = true
+rover-crypto.workspace = true
+rover-git.workspace = true
+rover-net.workspace = true
+rover-orchestrator.workspace = true
+rover-platform.workspace = true
+rover-protocol.workspace = true
+rover-pty.workspace = true
+rover-ssh.workspace = true
+rover-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+webrtc.workspace = true

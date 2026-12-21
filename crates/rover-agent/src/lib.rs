@@ -1,0 +1,36 @@
+//! Multi-Agent Control Plane & Native Context Engine for PrismRover.
+//!
+//! Includes host-local `0600` API Profiles, declarative Policy Rules + Secret
+//! Scanner, Token/Cached-Input/Cost/Budget Telemetry, L1 Tool Result Clearing +
+//! L2 Semantic Compaction Cascade (with zero-config structured fallback),
+//! sandboxed worktree + Platform 1.4 Role tools, Codex `app-server` / Claude Code
+//! `stream-json` / ACP / Native API adapters, and the `prover mcp` local MCP Server.
+
+pub mod context_engine;
+pub mod manager;
+pub mod mcp_server;
+pub mod policy;
+pub mod profiles;
+pub mod providers;
+pub mod sandbox_tools;
+pub mod telemetry;
+
+pub use context_engine::{
+    build_handoff_summary, detect_quota_exhausted, l1_clear_old_tool_results,
+    l2_build_structured_summary, ChatMessage, ContextStatus, QuotaFailure,
+};
+pub use manager::{
+    AgentError, AgentManager, AgentResult, CreateThreadOptions, HandoffOptions, InlineCommentInput,
+    PromptOptions,
+};
+pub use mcp_server::{serve_local_mcp_stdio, McpHostBridge};
+pub use policy::{
+    evaluate_policy, is_gated, normalize_policy, scan_for_secrets, PolicyDecision, SecretHit,
+    ACTION_FILE_DELETE, ACTION_FILE_WRITE, ACTION_GIT_PUSH, ACTION_MCP_TOOL, ACTION_OTHER,
+    ACTION_SHELL, DECISION_ALLOW_ALWAYS, DECISION_ALLOW_ONCE, DECISION_DENY, POLICY_AUTO,
+    POLICY_REQUEST_REVIEW, POLICY_TURBO,
+};
+pub use profiles::{mask_api_key, resolve_api_key, ProfileStore, StoredApiProfile, UpsertProfileInput};
+pub use providers::{discover_providers, list_agent_commands, list_provider_models, ProviderInfo};
+pub use sandbox_tools::{execute_sandbox_tool, parse_grill_me_questions, sandbox_tool_definitions};
+pub use telemetry::{estimate_cost_usd, estimate_tokens};

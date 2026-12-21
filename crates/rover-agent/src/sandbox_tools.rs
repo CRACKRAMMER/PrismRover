@@ -1,0 +1,410 @@
+//! 5 atomic worktree-confined sandbox tools (`read_file`, `edit_file`, `list_dir`,
+//! `grep_search`, `run_shell`) + `!grill-me` structured question parser.
+
+use rover_crypto::atomic;
+use rover_protocol::{QuestionItem, QuestionOption};
+use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+
+pub fn sandbox_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a UTF-8 file inside the active worktree (optional line range).",
+                "parameters": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "startLine": { "type": "integer" },
+                        "endLine": { "type": "integer" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Create or edit a file inside the active worktree by replacing `oldText` with `newText` (or writing full `content`).",
+                "parameters": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "oldText": { "type": "string" },
+                        "newText": { "type": "string" },
+                        "content": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List files and subdirectories inside a directory of the active worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "grep_search",
+                "description": "Search for a literal or regex pattern across files inside the active worktree.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string" },
+                        "path": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_shell",
+                "description": "Execute a shell command inside the active worktree directory.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string" },
+                        "timeoutSec": { "type": "integer" }
+                    }
+                }
+            }
+        }),
+    ]
+}
+
+fn resolve_confined(root: &Path, rel: &str, allow_missing: bool) -> Result<PathBuf, String> {
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| format!("worktree root: {e}"))?;
+    let trimmed = rel.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(canonical_root);
+    }
+    let p = Path::new(&trimmed);
+    if p.is_absolute() {
+        return Err("absolute paths are forbidden inside sandbox".into());
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(s) => {
+                if s.eq_ignore_ascii_case(".git") {
+                    return Err(".git internals are forbidden".into());
+                }
+                clean.push(s);
+            }
+            Component::CurDir => {}
+            _ => return Err(format!("path escapes worktree: {rel:?}")),
+        }
+    }
+    let full = canonical_root.join(&clean);
+    if full.exists() {
+        let real = std::fs::canonicalize(&full).map_err(|e| e.to_string())?;
+        if !real.starts_with(&canonical_root) {
+            return Err(format!("symlink escapes worktree: {rel:?}"));
+        }
+        return Ok(real);
+    }
+    if !allow_missing {
+        return Err(format!("not found: {rel}"));
+    }
+    let mut anc = full.parent().unwrap_or(&canonical_root);
+    while !anc.exists() {
+        anc = anc.parent().unwrap_or(&canonical_root);
+    }
+    let real_anc = std::fs::canonicalize(anc).map_err(|e| e.to_string())?;
+    if !real_anc.starts_with(&canonical_root) {
+        return Err(format!("target escapes worktree: {rel:?}"));
+    }
+    Ok(full)
+}
+
+pub async fn execute_sandbox_tool(
+    worktree_root: &Path,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    match name {
+        "read_file" => {
+            let rel = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path is required".to_string())?;
+            let full = resolve_confined(worktree_root, rel, false)?;
+            let raw = std::fs::read_to_string(&full).map_err(|e| format!("read {rel}: {e}"))?;
+            let start = args.get("startLine").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+            let end = args.get("endLine").and_then(Value::as_u64).map(|v| v as usize);
+            let lines: Vec<&str> = raw.lines().collect();
+            let lo = (start - 1).min(lines.len());
+            let hi = end.unwrap_or(lines.len()).min(lines.len());
+            let slice = &lines[lo..hi.max(lo)];
+            let mut out = String::new();
+            for (idx, line) in slice.iter().enumerate() {
+                out.push_str(&format!("{}: {}\n", lo + idx + 1, line));
+                if out.len() > 32 * 1024 {
+                    out.push_str("...[truncated]\n");
+                    break;
+                }
+            }
+            Ok(out)
+        }
+        "edit_file" => {
+            let rel = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path is required".to_string())?;
+            let full = resolve_confined(worktree_root, rel, true)?;
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            if let Some(content) = args.get("content").and_then(Value::as_str) {
+                atomic::replace(&full, content.as_bytes()).map_err(|e| e.to_string())?;
+                return Ok(format!("wrote {} bytes to {rel}", content.len()));
+            }
+            let old_text = args
+                .get("oldText")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "oldText or content is required".to_string())?;
+            let new_text = args.get("newText").and_then(Value::as_str).unwrap_or("");
+            let existing = std::fs::read_to_string(&full).map_err(|e| e.to_string())?;
+            if !existing.contains(old_text) {
+                return Err(format!("oldText not found in {rel}"));
+            }
+            let updated = existing.replacen(old_text, new_text, 1);
+            atomic::replace(&full, updated.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(format!("edited {rel}"))
+        }
+        "list_dir" => {
+            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let full = resolve_confined(worktree_root, rel, false)?;
+            let mut entries = Vec::new();
+            for dent in std::fs::read_dir(&full).map_err(|e| e.to_string())? {
+                let Ok(dent) = dent else { continue };
+                let name = dent.file_name().to_string_lossy().into_owned();
+                if name == ".git" {
+                    continue;
+                }
+                let is_dir = dent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                entries.push(if is_dir { format!("{name}/") } else { name });
+            }
+            entries.sort();
+            Ok(entries.join("\n"))
+        }
+        "grep_search" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "query is required".to_string())?;
+            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let full = resolve_confined(worktree_root, rel, false)?;
+            let re = regex::Regex::new(query)
+                .unwrap_or_else(|_| regex::Regex::new(&regex::escape(query)).unwrap());
+            let mut hits = Vec::new();
+            let mut stack = vec![full];
+            while let Some(dir) = stack.pop() {
+                if dir.is_file() {
+                    scan_file_matches(worktree_root, &dir, &re, &mut hits);
+                    continue;
+                }
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for dent in rd.flatten() {
+                    let name = dent.file_name().to_string_lossy().into_owned();
+                    if matches!(name.as_str(), ".git" | "node_modules" | "target") {
+                        continue;
+                    }
+                    let p = dent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        scan_file_matches(worktree_root, &p, &re, &mut hits);
+                        if hits.len() >= 100 {
+                            return Ok(hits.join("\n"));
+                        }
+                    }
+                }
+            }
+            Ok(if hits.is_empty() {
+                "no matches".to_string()
+            } else {
+                hits.join("\n")
+            })
+        }
+        "run_shell" => {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "command is required".to_string())?;
+            let timeout_sec = args
+                .get("timeoutSec")
+                .and_then(Value::as_u64)
+                .unwrap_or(60)
+                .clamp(1, 300);
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = Command::new("cmd");
+                c.args(["/C", command]);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", command]);
+                c
+            };
+            cmd.current_dir(worktree_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let out = tokio::time::timeout(Duration::from_secs(timeout_sec), cmd.output())
+                .await
+                .map_err(|_| format!("command timed out after {timeout_sec}s"))?
+                .map_err(|e| format!("spawn shell: {e}"))?;
+            let code = out.status.code().unwrap_or(-1);
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&stderr);
+            }
+            if text.len() > 24 * 1024 {
+                text.truncate(24 * 1024);
+                text.push_str("\n...[truncated]");
+            }
+            Ok(format!("exit_code={code}\n{text}"))
+        }
+        other => Err(format!("unknown sandbox tool: {other}")),
+    }
+}
+
+fn scan_file_matches(root: &Path, file: &Path, re: &regex::Regex, hits: &mut Vec<String>) {
+    let Ok(meta) = std::fs::metadata(file) else {
+        return;
+    };
+    if meta.len() > 2 * 1024 * 1024 {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(file) else {
+        return;
+    };
+    let rel = file
+        .strip_prefix(root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/");
+    for (i, line) in raw.lines().enumerate() {
+        if re.is_match(line) {
+            hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            if hits.len() >= 100 {
+                return;
+            }
+        }
+    }
+}
+
+/// Extracts structured `!grill-me` / `prover-questions` fenced JSON question arrays from assistant text.
+pub fn parse_grill_me_questions(text: &str) -> Vec<QuestionItem> {
+    for fence in ["```prover-questions", "```grill-me-questions", "```questions"] {
+        if let Some(start) = text.find(fence) {
+            let rest = &text[start + fence.len()..];
+            let body = rest.trim_start_matches(['\r', '\n']);
+            if let Some(end) = body.find("```") {
+                let json_str = body[..end].trim();
+                if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+                    let arr = val
+                        .as_array()
+                        .or_else(|| val.get("questions").and_then(Value::as_array));
+                    if let Some(items) = arr {
+                        let parsed: Vec<QuestionItem> = items
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, q)| {
+                                let prompt = q.get("prompt").or_else(|| q.get("question")).and_then(Value::as_str)?;
+                                let opts: Vec<QuestionOption> = q
+                                    .get("options")
+                                    .and_then(Value::as_array)
+                                    .map(|oa| {
+                                        oa.iter()
+                                            .enumerate()
+                                            .filter_map(|(oi, o)| {
+                                                if let Some(s) = o.as_str() {
+                                                    return Some(QuestionOption {
+                                                        id: format!("opt_{oi}"),
+                                                        label: s.to_string(),
+                                                        description: String::new(),
+                                                        recommended: oi == 0,
+                                                    });
+                                                }
+                                                let label = o.get("label")?.as_str()?.to_string();
+                                                Some(QuestionOption {
+                                                    id: o
+                                                        .get("id")
+                                                        .and_then(Value::as_str)
+                                                        .map(str::to_string)
+                                                        .unwrap_or_else(|| format!("opt_{oi}")),
+                                                    label,
+                                                    description: o
+                                                        .get("description")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or_default()
+                                                        .to_string(),
+                                                    recommended: o
+                                                        .get("recommended")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(false),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                Some(QuestionItem {
+                                    id: q
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("q_{idx}")),
+                                    prompt: prompt.to_string(),
+                                    context: q
+                                        .get("context")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    multi_select: q
+                                        .get("multiSelect")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    options: opts,
+                                    allow_custom: q
+                                        .get("allowCustom")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true),
+                                })
+                            })
+                            .collect();
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}

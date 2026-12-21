@@ -44,7 +44,11 @@ for (const file of ["package-lock.json", "apps/native/package-lock.json"]) {
     "rover-git",
     "rover-ssh",
     "rover-net",
+    "rover-agent",
+    "rover-orchestrator",
     "rover-engine",
+    "proverd",
+    "prover",
   ]) {
     const entry = rootLock.split("[[package]]").find((pkg) => pkg.includes('name = "' + pkgName + '"'));
     assert.equal(entry?.match(/^version = "([^"]+)"/m)?.[1], release, `Cargo.lock (${pkgName})`);

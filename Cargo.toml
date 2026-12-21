@@ -9,7 +9,11 @@ members = [
     "crates/rover-git",
     "crates/rover-ssh",
     "crates/rover-net",
+    "crates/rover-agent",
+    "crates/rover-orchestrator",
     "apps/engine",
+    "apps/proverd",
+    "apps/prover",
 ]
 exclude = [
     "apps/native/src-tauri",
@@ -27,6 +31,7 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = "0.3"
 hex = "0.4"
@@ -61,3 +66,5 @@ rover-pty = { path = "crates/rover-pty" }
 rover-git = { path = "crates/rover-git" }
 rover-ssh = { path = "crates/rover-ssh" }
 rover-net = { path = "crates/rover-net" }
+rover-agent = { path = "crates/rover-agent" }
+rover-orchestrator = { path = "crates/rover-orchestrator" }
