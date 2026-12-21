@@ -17,6 +17,7 @@ releases/
 *.deb
 *.rpm
 apps/daemon/bin/
+/target/
 apps/native/src-tauri/target/
 apps/engine/target/
 apps/native/src-tauri/gen/android/
