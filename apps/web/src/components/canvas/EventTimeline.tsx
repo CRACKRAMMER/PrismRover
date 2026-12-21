@@ -537,8 +537,10 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               );
             }
 
-            case "checkpoint":
-              return ev.payload.checkpoint.filesChanged > 0 ? <TurnChanges key={ev.id} checkpoint={ev.payload.checkpoint} /> : null;
+            case "checkpoint": {
+              const cp = ev.payload?.checkpoint ?? (ev.payload as unknown as Checkpoint | undefined);
+              return cp && cp.filesChanged > 0 ? <TurnChanges key={ev.id} checkpoint={cp} /> : null;
+            }
 
             case "handoff":
               if(ev.payload.fromProvider===ev.payload.toProvider) return <p key={ev.id} className="wb-note text-center">{zh?"模型已切换至":"Model changed to"} {ev.payload.toModel||(zh?"默认":"default")}</p>;

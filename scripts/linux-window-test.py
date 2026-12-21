@@ -14,7 +14,7 @@ import time
 
 
 def run_isolated(app):
-    with tempfile.TemporaryDirectory(prefix="rover-window-") as home:
+    with tempfile.TemporaryDirectory(prefix="rover-window-", ignore_cleanup_errors=True) as home:
         root = Path(home)
         (root / "run").mkdir(mode=0o700)
         env = dict(HOME=home, PATH="/usr/bin:/bin", TMPDIR=home, LANG="C.UTF-8",

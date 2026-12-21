@@ -152,14 +152,19 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let git = h.git.clone();
-        server.register_method("worktree.list", move |_, raw| {
+        server.register_method("worktree.list", move |ctx, raw| {
             let git = git.clone();
             async move {
                 let repo_id = raw.get("repoId").and_then(Value::as_str).unwrap_or("");
                 let worktrees = git
                     .list_worktrees(repo_id)
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                Ok(json!({ "worktrees": worktrees }))
+                let folder_links = ctx
+                    .server
+                    .store
+                    .folder_links(repo_id)
+                    .unwrap_or_default();
+                Ok(json!({ "worktrees": worktrees, "folderLinks": folder_links }))
             }
         });
     }
@@ -275,6 +280,13 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let git = git.clone();
             async move {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
+                let patch = raw.get("patch").and_then(Value::as_str).unwrap_or("");
+                if !patch.trim().is_empty() {
+                    git.apply_patch_stage(wid, patch)
+                        .await
+                        .map_err(|e| RpcError::internal(e.to_string()))?;
+                    return Ok(json!({ "ok": true, "staged": true }));
+                }
                 let all = raw.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let paths: Vec<String> = raw
                     .get("paths")
@@ -283,7 +295,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 git.stage(wid, &paths, all)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                Ok(json!({ "ok": true }))
+                Ok(json!({ "ok": true, "staged": true }))
             }
         });
     }
@@ -293,6 +305,13 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let git = git.clone();
             async move {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
+                let patch = raw.get("patch").and_then(Value::as_str).unwrap_or("");
+                if !patch.trim().is_empty() {
+                    git.apply_patch_unstage(wid, patch)
+                        .await
+                        .map_err(|e| RpcError::internal(e.to_string()))?;
+                    return Ok(json!({ "ok": true, "unstaged": true }));
+                }
                 let all = raw.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let paths: Vec<String> = raw
                     .get("paths")
@@ -301,7 +320,25 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 git.unstage(wid, &paths, all)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                Ok(json!({ "ok": true }))
+                Ok(json!({ "ok": true, "unstaged": true }))
+            }
+        });
+    }
+    {
+        let git = h.git.clone();
+        server.register_method("git.discard", move |_, raw| {
+            let git = git.clone();
+            async move {
+                let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
+                let patch = raw.get("patch").and_then(Value::as_str).unwrap_or("");
+                let paths: Vec<String> = raw
+                    .get("paths")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                git.discard_changes(wid, &paths, patch)
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                Ok(json!({ "discarded": true }))
             }
         });
     }
@@ -561,7 +598,8 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .rollback_checkpoint(cid)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                Ok(json!({ "checkpoint": cp }))
+                let restored_turn = cp.turn;
+                Ok(json!({ "checkpoint": cp, "restoredTurn": restored_turn }))
             }
         });
     }
@@ -877,14 +915,38 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
-        server.register_method("thread.get", move |_, raw| {
+        server.register_method("thread.get", move |ctx, raw| {
             let agent = agent.clone();
             async move {
                 let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
                 let thread = agent
                     .get_thread(tid)
                     .map_err(|e| RpcError::not_found(e.to_string()))?;
-                Ok(json!({ "thread": thread }))
+                let events = agent
+                    .thread_events(tid, 0, 1000)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                let checkpoints = ctx
+                    .server
+                    .store
+                    .list_checkpoints(tid)
+                    .unwrap_or_default();
+                let pending_permissions = ctx
+                    .server
+                    .store
+                    .list_permissions(tid, "pending")
+                    .unwrap_or_default();
+                let pending_questions: Vec<_> = agent
+                    .list_pending_questions()
+                    .into_iter()
+                    .filter(|q| q.thread_id == tid)
+                    .collect();
+                Ok(json!({
+                    "thread": thread,
+                    "events": events,
+                    "checkpoints": checkpoints,
+                    "pendingPermissions": pending_permissions,
+                    "pendingQuestions": pending_questions,
+                }))
             }
         });
     }
@@ -914,7 +976,8 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .prompt(opts)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                Ok(json!({ "thread": thread }))
+                let turn = thread.turn_count;
+                Ok(json!({ "turn": turn, "accepted": true, "thread": thread }))
             }
         });
     }
@@ -1128,7 +1191,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let req: DeskEditRequest = serde_json::from_value(raw)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 let state = desk.edit(req).map_err(RpcError::invalid_params)?;
-                Ok(json!({ "desk": state }))
+                Ok(json!({ "ok": true, "desk": state }))
             }
         });
     }
@@ -1212,6 +1275,105 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
+        let git = h.git.clone();
+        server.register_method("review.exportAuditBundle", move |ctx, raw| {
+            let agent = agent.clone();
+            let git = git.clone();
+            async move {
+                let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let thread = agent
+                    .get_thread(tid)
+                    .map_err(|e| RpcError::not_found(e.to_string()))?;
+                let wid = raw
+                    .get("worktreeId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&thread.worktree_id);
+                let events = agent.thread_events(tid, 0, 500).unwrap_or_default();
+                let checkpoints = ctx.server.store.list_checkpoints(tid).unwrap_or_default();
+                let reports = ctx
+                    .server
+                    .store
+                    .list_verification_reports(tid)
+                    .unwrap_or_default();
+                let diff = git
+                    .diff(DiffOptions {
+                        worktree_id: wid.to_string(),
+                        ..Default::default()
+                    })
+                    .await
+                    .ok();
+                let mut md = format!(
+                    "# PrismRover Audit Bundle: {}\n\n- **Thread**: `{}`\n- **Provider / Model**: `{}` / `{}`\n- **Status**: `{}` | **Policy**: `{}`\n- **Tokens**: in={} (cached={}) out={} | **Est. Cost**: ${:.4}\n\n## Verification Reports ({})\n",
+                    thread.title,
+                    thread.id,
+                    thread.provider,
+                    thread.model,
+                    thread.status,
+                    thread.policy,
+                    thread.input_tokens,
+                    thread.cached_input_tokens,
+                    thread.output_tokens,
+                    thread.estimated_cost_usd.unwrap_or(0.0),
+                    reports.len(),
+                );
+                for rep in &reports {
+                    md.push_str(&format!(
+                        "- Turn {} (auto-fix round {}): **{}**\n",
+                        rep.turn,
+                        rep.auto_fix_round,
+                        if rep.passed { "PASSED" } else { "FAILED" }
+                    ));
+                    for c in &rep.checks {
+                        md.push_str(&format!(
+                            "  - `{}` (`{}`): {} ({}ms)\n",
+                            c.name,
+                            c.command,
+                            if c.passed { "PASS" } else { "FAIL" },
+                            c.duration_ms
+                        ));
+                    }
+                }
+                md.push_str(&format!("\n## Checkpoints ({})\n", checkpoints.len()));
+                for cp in &checkpoints {
+                    md.push_str(&format!(
+                        "- Turn {} `{}` (+{} -{}): {}\n",
+                        cp.turn, cp.git_ref, cp.additions, cp.deletions, cp.summary
+                    ));
+                }
+                md.push_str(&format!("\n## Timeline Events ({})\n", events.len()));
+                for ev in &events {
+                    let preview = serde_json::to_string(&ev.payload).unwrap_or_default();
+                    let short = if preview.len() > 240 {
+                        format!("{}...", &preview[..240])
+                    } else {
+                        preview
+                    };
+                    md.push_str(&format!("- [turn {}] `{}`: {}\n", ev.turn, ev.kind, short));
+                }
+                if let Some(d) = diff {
+                    md.push_str(&format!(
+                        "\n## Working Tree Diff ({} files, +{} -{})\n",
+                        d.files.len(),
+                        d.total_additions,
+                        d.total_deletions
+                    ));
+                    for f in &d.files {
+                        md.push_str(&format!("### `{}` (+{} -{})\n", f.path, f.additions, f.deletions));
+                        if !f.raw_patch.is_empty() {
+                            md.push_str("```diff\n");
+                            md.push_str(&f.raw_patch);
+                            md.push_str("\n```\n");
+                        }
+                    }
+                }
+                let file_name = format!("prismrover-audit-{}.md", thread.id);
+                Ok(json!({ "markdown": md, "fileName": file_name }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
         server.register_method("context.compact", move |_, raw| {
             let agent = agent.clone();
             async move {
@@ -1221,46 +1383,125 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .compact_context(tid, reason)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                Ok(json!({ "compaction": rec }))
+                Ok(json!({ "record": rec, "compaction": rec }))
             }
         });
     }
     {
         let agent = h.agent.clone();
-        server.register_method("telemetry.usage", move |ctx, raw| {
+        let make_usage = move |ctx: rover_net::RpcContext, raw: Value, agent: Arc<AgentManager>| async move {
+            let since = raw.get("since").and_then(Value::as_str).unwrap_or("");
+            let budget = agent.cfg.lock().expect("cfg").telemetry.daily_budget_usd;
+            let summary = ctx
+                .server
+                .store
+                .usage_summary(since, budget)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({
+                "totalInputTokens": summary.total_input_tokens,
+                "totalCachedInputTokens": summary.total_cached_input_tokens,
+                "totalOutputTokens": summary.total_output_tokens,
+                "cacheHitRate": summary.cache_hit_rate,
+                "totalEstimatedCostUsd": summary.total_cost_usd,
+                "dailyEstimatedCostUsd": summary.total_cost_usd,
+                "dailyBudgetUsd": summary.daily_budget_usd.unwrap_or(0.0),
+                "budgetExceeded": summary.budget_exceeded,
+                "entries": [],
+            }))
+        };
+        let a1 = agent.clone();
+        server.register_method("telemetry.usage", move |ctx, raw| make_usage(ctx, raw, a1.clone()));
+        server.register_method("usage.summary", move |ctx, raw| make_usage(ctx, raw, agent.clone()));
+    }
+    {
+        let agent = h.agent.clone();
+        let update_budget = move |raw: Value, agent: Arc<AgentManager>| async move {
+            let mut cfg = agent.cfg.lock().expect("cfg").clone();
+            if let Some(b) = raw.get("dailyBudgetUsd") {
+                cfg.telemetry.daily_budget_usd = b.as_f64().filter(|v| *v > 0.0);
+            }
+            if let Some(p) = raw.get("pauseOnBudgetExceeded").and_then(Value::as_bool) {
+                cfg.telemetry.pause_on_budget_exceeded = p;
+            }
+            if let Some(cid) = raw.get("compactionProfileId").and_then(Value::as_str) {
+                cfg.telemetry.compaction_profile_id = cid.to_string();
+            }
+            if let Some(jid) = raw.get("judgeProfileId").and_then(Value::as_str) {
+                cfg.telemetry.judge_profile_id = jid.to_string();
+            }
+            agent.update_config(cfg.clone());
+            let mut val = serde_json::to_value(&cfg.telemetry).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("saved".into(), json!(true));
+            }
+            Ok(val)
+        };
+        let a1 = agent.clone();
+        server.register_method("telemetry.updateBudget", move |_, raw| update_budget(raw, a1.clone()));
+        server.register_method("usage.setBudget", move |_, raw| update_budget(raw, agent.clone()));
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("policy.getRules", move |_, _| {
             let agent = agent.clone();
             async move {
-                let since = raw.get("since").and_then(Value::as_str).unwrap_or("");
-                let budget = agent.cfg.lock().expect("cfg").telemetry.daily_budget_usd;
-                let summary = ctx
-                    .server
-                    .store
-                    .usage_summary(since, budget)
-                    .map_err(|e| RpcError::internal(e.to_string()))?;
-                serde_json::to_value(summary).map_err(|e| RpcError::internal(e.to_string()))
+                let cfg = agent.cfg.lock().expect("cfg").clone();
+                Ok(json!({
+                    "rules": {
+                        "allowCommands": cfg.policy.allow_commands,
+                        "denyCommands": cfg.policy.deny_commands,
+                        "protectedPaths": cfg.policy.protected_paths,
+                        "secretScanEnabled": cfg.policy.secret_scan,
+                        "maxAutoFixRetries": 2,
+                        "dailyBudgetUsd": cfg.telemetry.daily_budget_usd.unwrap_or(0.0),
+                        "compactionProfileId": cfg.telemetry.compaction_profile_id,
+                        "judgeProfileId": cfg.telemetry.judge_profile_id,
+                    }
+                }))
             }
         });
     }
     {
         let agent = h.agent.clone();
-        server.register_method("telemetry.updateBudget", move |_, raw| {
+        server.register_method("policy.setRules", move |_, raw| {
             let agent = agent.clone();
             async move {
+                let rules = raw.get("rules").unwrap_or(&raw);
                 let mut cfg = agent.cfg.lock().expect("cfg").clone();
-                if let Some(b) = raw.get("dailyBudgetUsd") {
-                    cfg.telemetry.daily_budget_usd = b.as_f64();
+                if let Some(v) = rules.get("allowCommands").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()) {
+                    cfg.policy.allow_commands = v;
                 }
-                if let Some(p) = raw.get("pauseOnBudgetExceeded").and_then(Value::as_bool) {
-                    cfg.telemetry.pause_on_budget_exceeded = p;
+                if let Some(v) = rules.get("denyCommands").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()) {
+                    cfg.policy.deny_commands = v;
                 }
-                if let Some(cid) = raw.get("compactionProfileId").and_then(Value::as_str) {
-                    cfg.telemetry.compaction_profile_id = cid.to_string();
+                if let Some(v) = rules.get("protectedPaths").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()) {
+                    cfg.policy.protected_paths = v;
                 }
-                if let Some(jid) = raw.get("judgeProfileId").and_then(Value::as_str) {
-                    cfg.telemetry.judge_profile_id = jid.to_string();
+                if let Some(b) = rules.get("secretScanEnabled").and_then(Value::as_bool) {
+                    cfg.policy.secret_scan = b;
+                }
+                if let Some(b) = rules.get("dailyBudgetUsd").and_then(Value::as_f64) {
+                    cfg.telemetry.daily_budget_usd = if b > 0.0 { Some(b) } else { None };
+                }
+                if let Some(s) = rules.get("compactionProfileId").and_then(Value::as_str) {
+                    cfg.telemetry.compaction_profile_id = s.to_string();
+                }
+                if let Some(s) = rules.get("judgeProfileId").and_then(Value::as_str) {
+                    cfg.telemetry.judge_profile_id = s.to_string();
                 }
                 agent.update_config(cfg.clone());
-                serde_json::to_value(cfg.telemetry).map_err(|e| RpcError::internal(e.to_string()))
+                Ok(json!({
+                    "rules": {
+                        "allowCommands": cfg.policy.allow_commands,
+                        "denyCommands": cfg.policy.deny_commands,
+                        "protectedPaths": cfg.policy.protected_paths,
+                        "secretScanEnabled": cfg.policy.secret_scan,
+                        "maxAutoFixRetries": rules.get("maxAutoFixRetries").and_then(Value::as_u64).unwrap_or(2),
+                        "dailyBudgetUsd": cfg.telemetry.daily_budget_usd.unwrap_or(0.0),
+                        "compactionProfileId": cfg.telemetry.compaction_profile_id,
+                        "judgeProfileId": cfg.telemetry.judge_profile_id,
+                    }
+                }))
             }
         });
     }
@@ -1351,14 +1592,20 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let racing = h.racing.clone();
-        server.register_method("racing.list", move |_, raw| {
-            let racing = racing.clone();
-            async move {
-                let rid = raw.get("repoId").and_then(Value::as_str).unwrap_or("");
-                let sessions = racing.list(rid).map_err(RpcError::internal)?;
-                Ok(json!({ "sessions": sessions }))
-            }
-        });
+        let list_fn = move |raw: Value, racing: Arc<RacingOrchestrator>| async move {
+            let rid = raw.get("repoId").and_then(Value::as_str).unwrap_or("");
+            let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
+            let sessions = racing.list(rid).map_err(RpcError::internal)?;
+            let single = if !id.is_empty() {
+                sessions.iter().find(|s| s.id == id).cloned()
+            } else {
+                sessions.first().cloned()
+            };
+            Ok(json!({ "sessions": sessions, "session": single }))
+        };
+        let r1 = racing.clone();
+        server.register_method("racing.list", move |_, raw| list_fn(raw, r1.clone()));
+        server.register_method("racing.get", move |_, raw| list_fn(raw, racing.clone()));
     }
 
     // Session DAG
@@ -1367,6 +1614,71 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
             let dag = build_session_dag(&ctx.server.store, tid).map_err(RpcError::internal)?;
             serde_json::to_value(dag).map_err(|e| RpcError::internal(e.to_string()))
+        });
+    }
+    {
+        server.register_method("dag.tree", move |ctx, raw| async move {
+            let repo_id = raw.get("repoId").and_then(Value::as_str).unwrap_or("");
+            let threads = ctx
+                .server
+                .store
+                .list_threads("", repo_id)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let stored_edges = ctx
+                .server
+                .store
+                .list_dag_edges("")
+                .unwrap_or_default();
+            let mut edges: Vec<Value> = stored_edges
+                .iter()
+                .map(|e| {
+                    json!({
+                        "id": e.id,
+                        "parentThreadId": e.parent_thread_id,
+                        "childThreadId": e.child_thread_id,
+                        "relation": if e.label.is_empty() { "fork" } else { e.label.as_str() },
+                        "createdAt": e.created_at,
+                    })
+                })
+                .collect();
+            let mut nodes = Vec::new();
+            for th in &threads {
+                nodes.push(json!({
+                    "id": th.id,
+                    "kind": "thread",
+                    "threadId": th.id,
+                    "label": th.title,
+                    "status": th.status,
+                    "provider": th.provider,
+                    "additions": th.additions,
+                    "deletions": th.deletions,
+                    "createdAt": th.created_at,
+                }));
+                if !th.parent_thread_id.is_empty()
+                    && !stored_edges.iter().any(|e| e.parent_thread_id == th.parent_thread_id && e.child_thread_id == th.id)
+                {
+                    edges.push(json!({
+                        "id": format!("edge_{}_{}", th.parent_thread_id, th.id),
+                        "parentThreadId": th.parent_thread_id,
+                        "childThreadId": th.id,
+                        "relation": "sub_worker",
+                        "createdAt": th.created_at,
+                    }));
+                }
+                for cp in ctx.server.store.list_checkpoints(&th.id).unwrap_or_default() {
+                    nodes.push(json!({
+                        "id": cp.id,
+                        "kind": "checkpoint",
+                        "threadId": th.id,
+                        "turn": cp.turn,
+                        "label": if cp.summary.is_empty() { format!("Turn {}", cp.turn) } else { cp.summary },
+                        "additions": cp.additions,
+                        "deletions": cp.deletions,
+                        "createdAt": cp.created_at,
+                    }));
+                }
+            }
+            Ok(json!({ "nodes": nodes, "edges": edges }))
         });
     }
 
@@ -1424,18 +1736,24 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
 
     // Bot/Role Tasks & Event-Driven Automations
     {
-        server.register_method("task.list", move |ctx, raw| async move {
-            let owner = raw.get("ownerId").and_then(Value::as_str).unwrap_or("");
+        let list_tasks = move |ctx: rover_net::RpcContext, raw: Value| async move {
+            let owner = raw
+                .get("ownerId")
+                .or_else(|| raw.get("roleId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let tasks = ctx
                 .server
                 .store
                 .list_orchestrator_tasks(owner)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(json!({ "tasks": tasks }))
-        });
+        };
+        server.register_method("task.list", list_tasks);
+        server.register_method("orchestrator.listTasks", list_tasks);
     }
     {
-        server.register_method("task.upsert", move |ctx, raw| async move {
+        let upsert_task = move |ctx: rover_net::RpcContext, raw: Value| async move {
             let task: OrchestratorTask = serde_json::from_value(
                 raw.get("task").cloned().unwrap_or(raw),
             )
@@ -1445,7 +1763,9 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 .upsert_orchestrator_task(task.clone())
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(json!({ "task": task }))
-        });
+        };
+        server.register_method("task.upsert", upsert_task);
+        server.register_method("orchestrator.upsertTask", upsert_task);
     }
     {
         server.register_method("automation.listTriggers", move |ctx, raw| async move {

@@ -1071,6 +1071,73 @@ impl GitManager {
         Ok(())
     }
 
+    /// Stage a raw unified diff patch directly into the Git index.
+    pub async fn apply_patch_stage(&self, worktree_id: &str, patch: &str) -> GitResult<()> {
+        let wt = self.git_worktree(worktree_id)?;
+        let lock = self.worktree_lock(&wt.id);
+        let _guard = lock.lock().await;
+        self.run_git(
+            Path::new(&wt.path),
+            &["apply", "--cached", "--unidiff-zero", "-"],
+            Some(patch.as_bytes()),
+            &[],
+            Duration::from_secs(30),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Unstage a raw unified diff patch out of the Git index.
+    pub async fn apply_patch_unstage(&self, worktree_id: &str, patch: &str) -> GitResult<()> {
+        let wt = self.git_worktree(worktree_id)?;
+        let lock = self.worktree_lock(&wt.id);
+        let _guard = lock.lock().await;
+        self.run_git(
+            Path::new(&wt.path),
+            &["apply", "--cached", "--reverse", "--unidiff-zero", "-"],
+            Some(patch.as_bytes()),
+            &[],
+            Duration::from_secs(30),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Discard a raw unified diff patch or a list of working-tree paths.
+    pub async fn discard_changes(
+        &self,
+        worktree_id: &str,
+        paths: &[String],
+        patch: &str,
+    ) -> GitResult<()> {
+        let wt = self.git_worktree(worktree_id)?;
+        let lock = self.worktree_lock(&wt.id);
+        let _guard = lock.lock().await;
+        if !patch.trim().is_empty() {
+            self.run_git(
+                Path::new(&wt.path),
+                &["apply", "--reverse", "--unidiff-zero", "-"],
+                Some(patch.as_bytes()),
+                &[],
+                Duration::from_secs(30),
+            )
+            .await?;
+            return Ok(());
+        }
+        if paths.is_empty() {
+            return Err(GitError::InvalidParams(
+                "either patch or paths is required for git.discard".into(),
+            ));
+        }
+        let mut args = vec!["checkout", "--"];
+        for p in paths {
+            args.push(p.as_str());
+        }
+        self.run_git(Path::new(&wt.path), &args, None, &[], Duration::from_secs(30))
+            .await?;
+        Ok(())
+    }
+
     pub async fn commit(&self, opts: CommitOptions) -> GitResult<CommitResult> {
         let msg = opts.message.trim();
         if msg.is_empty() {

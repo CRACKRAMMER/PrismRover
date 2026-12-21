@@ -430,16 +430,39 @@ impl AgentManager {
         let this_tool = self.clone();
         let tid_tool = th.id.clone();
         let on_tool: EmitToolFn = Arc::new(move |name: &str, args: &Value, output: &str, ok: bool| {
+            let call_id = format!("call_{}", rand_hex(6));
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let summary = if !cmd.is_empty() {
+                cmd.to_string()
+            } else if !path.is_empty() {
+                path.to_string()
+            } else {
+                name.to_string()
+            };
             this_tool.emit_thread_event(
                 &tid_tool,
                 turn,
                 "tool_call",
                 json!({
+                    "callId": call_id,
                     "toolName": name,
-                    "arguments": args,
-                    "output": output.chars().take(4000).collect::<String>(),
-                    "status": if ok { "completed" } else { "error" },
                     "source": "native",
+                    "summary": summary,
+                    "command": cmd,
+                    "filePath": path,
+                    "arguments": args,
+                }),
+            );
+            this_tool.emit_thread_event(
+                &tid_tool,
+                turn,
+                "tool_result",
+                json!({
+                    "callId": call_id,
+                    "ok": ok,
+                    "output": output.chars().take(4000).collect::<String>(),
+                    "durationMs": 0,
                 }),
             );
         });
@@ -554,11 +577,13 @@ impl AgentManager {
             self.emit_thread_event(
                 &th.id,
                 turn,
-                "quota_exhausted",
+                "error",
                 json!({
-                    "reason": qf.reason,
+                    "message": qf.reason,
+                    "quotaExhausted": true,
                     "httpStatus": qf.http_status,
                     "retryAfter": qf.retry_after,
+                    "provider": th.provider,
                 }),
             );
             self.publish_thread_updated(&th);
@@ -619,7 +644,7 @@ impl AgentManager {
                         &th.id,
                         turn,
                         "checkpoint",
-                        serde_json::to_value(&cp).unwrap_or_else(|_| json!({})),
+                        json!({ "checkpoint": cp }),
                     );
                 }
             }

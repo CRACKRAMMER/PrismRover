@@ -16,6 +16,7 @@ import { RoleHomePanel } from "./RoleHomePanel";
 import { RacingMatrixView } from "./RacingMatrixView";
 import { SessionDagPanel } from "./SessionDagPanel";
 import { RepoMemoryPanel } from "./RepoMemoryPanel";
+import { ConnectorsPanel } from "./ConnectorsPanel";
 import { features } from "@/platform/workspaces";
 import { useV2Store } from "@/store/useV2Store";
 import {
@@ -208,7 +209,7 @@ export function InspectorPane() {
             {tab === "dag" && <SessionDagPanel />}
             {tab === "memory" && <RepoMemoryPanel />}
             {tab === "racing" && <RacingMatrixView />}
-            {tab === "connectors" && <RoleHomePanel />}
+            {tab === "connectors" && <ConnectorsPanel />}
           </div>
         </div>
       )}
