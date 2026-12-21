@@ -186,10 +186,10 @@ function InlineCommentBox({
   );
 }
 
-export function DiffReviewer() {
+export function DiffReviewer({folderId}:{folderId?:string}={}) {
   const t = useT();
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
-  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
+  const activeWorktreeId = useWorkbenchStore((s) => folderId??s.activeWorktreeId);
+  const activeThreadId = useWorkbenchStore((s) => folderId?null:s.activeThreadId);
   const gitDiffMap = useWorkbenchStore((s) => s.gitDiff);
   const gitStatusMap = useWorkbenchStore((s) => s.gitStatus);
   const checkpointDiffView = useWorkbenchStore((s) => s.checkpointDiffView);

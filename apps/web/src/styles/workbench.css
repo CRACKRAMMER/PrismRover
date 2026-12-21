@@ -1952,3 +1952,47 @@ button.agent-choice:focus-visible {
     display: none;
   }
 }
+
+.rover-choice {display:inline-flex;min-width:0;max-width:100%;align-items:center}
+.rover-choice [data-selection-trigger] {display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:0;text-align:start;font-size:13px;min-height:34px}
+.rover-choice [data-selection-trigger] svg {flex:none}
+.roots-form, .roots-form fieldset, .root-fields label {display:grid;min-width:0;gap:12px}
+.roots-form fieldset {border:0;padding:0;margin:0}
+.roots-form {font-size:13px}
+.roots-form p,.roots-form small,.root-meta span {font-size:12px;color:var(--text-secondary);overflow-wrap:anywhere;line-height:1.55}
+.roots-form [role=alert]{color:var(--accent-rose)}
+.roots-form pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow:auto;margin:8px 0;background:var(--bg-canvas);padding:10px;border-radius:8px}
+.root-meta,.roots-form footer,.root-row {display:flex;align-items:center;min-width:0;gap:8px}
+.root-meta span {margin-inline-start:auto}
+.root-fields {display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px}
+.root-fields label {gap:6px}
+.root-fields input {min-width:0;width:100%}
+.roots-form footer {justify-content:flex-end;padding-top:5px}
+.roots-form footer button {display:inline-flex;gap:6px;align-items:center;padding:8px 14px;border-radius:9px}
+.root-row {padding:8px 0;border-bottom:1px solid var(--border-subtle);text-align:left;width:100%}
+.root-row > span {flex:1;min-width:0;display:grid;gap:3px}
+.root-row small,.root-row b {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.root-row button {padding:6px}
+.roots-form .folder-list {max-height:34vh;overflow:auto}
+@media(max-width:480px){.root-fields{grid-template-columns:1fr}}
+
+.rover-root .prism-modal:has(.roots-form) {
+  max-width: min(490px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+}
+.rover-root .roots-form input:not([type=checkbox]) {
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+.rover-root .roots-form input:focus-visible {border-color: var(--accent-violet)}
+.roots-form footer {position:sticky;bottom:-16px;background:var(--bg-surface);padding-block:8px;margin-block:-8px}
+.roots-form summary {cursor:pointer}
+.rover-root .file-list button.folder-heading {background:var(--bg-hover);margin-block:4px;padding:6px 8px}
+.folder-heading b {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-height:610px) {
+  .roots-form,.roots-form fieldset,.root-fields {gap:8px}
+  .roots-form pre {max-height:62px}
+}

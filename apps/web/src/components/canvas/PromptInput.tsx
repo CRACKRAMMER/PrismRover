@@ -122,7 +122,7 @@ export function PromptInput({
   const { visible } = useCommands(provider, worktree, threadId, !threadId,roleId);
   const [search, show] = useState<Search>(),
     [idx, pick] = useState(0),
-    [paths, list] = useState<{ path: string }[]>([]);
+    [paths, list] = useState<{ path: string;folderId?:string;label?:string }[]>([]);
   const [preview, inspect] = useState<ContextAttachment>();
   const [mounted, setMounted] = useState<Editor>();
   const editor = useRef<Editor | null>(null),
@@ -378,7 +378,7 @@ export function PromptInput({
   }
   const folders = Array.from(
     new Set(
-      paths.flatMap(({ path }) =>
+      paths.filter(f=>!f.folderId).flatMap(({ path }) =>
         path
           .split("/")
           .slice(0, -1)
@@ -458,11 +458,11 @@ export function PromptInput({
                 run: () => attach({ type: "file", path, label: path }),
               })),
               ...paths.map((f) => ({
-                label: f.path,
+                label: f.label??f.path,
                 hint: "",
                 Icon: FileText,
                 run: () =>
-                  attach({ type: "file", path: f.path, label: f.path }),
+                  attach({ type: "file", path: f.path, sourceId:f.folderId, label:f.label??f.path }),
               })),
             ];
   function tool(item: Tool | AgentCommandItem) {

@@ -1,3 +1,6 @@
+import { useFolders } from "../modals/Folders";
+import { folderName } from "@/store/folders";
+import type { Worktree } from "@prism-rover/protocol";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ChevronDown,
@@ -17,24 +20,109 @@ import type { FileEntry } from "@prism-rover/protocol";
 // The explorer and documents share a tab rail. Keep the folder path on return.
 const expandedFolders = new Map<string, Set<string>>();
 export function FileBrowserEditor() {
-  const scope = useStore(scopeOf);
+  const zh = useStore((s) => s.locale === "zh");
+  const t = (a: string, b: string) => (zh ? a : b);
+  const [query, type] = useState(""),
+    [epoch, retry] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const main = useStore((s) =>
+    s.worktrees.find((w) => w.id === s.activeWorktreeId),
+  );
+  const extra = useFolders();
+  const roots = main ? [main, ...extra] : [];
+  return (
+    <section className="file-explorer">
+      <div className="doc-bar">
+        <label>
+          <Search size={14} />
+          <Field
+            placeholder={t("搜索工作树文件", "Find a file")}
+            value={query}
+            onChange={(e) => type(e.target.value)}
+          />
+        </label>
+        <Action
+          title={t("刷新", "Refresh")}
+          onClick={() => retry((n) => n + 1)}
+        >
+          <RefreshCw size={15} />
+        </Action>
+      </div>
+      <div className="file-list">
+        {roots.map((root) => (
+          <FolderTree
+            key={root.id}
+            root={root}
+            grouped={roots.length > 1}
+            query={query}
+            epoch={epoch}
+          />
+        ))}
+        {!roots.length && (
+          <p className="doc-note">{t("请先选择工作树", "Choose a worktree")}</p>
+        )}
+      </div>
+      <div className="doc-bar">
+        <input
+          type="file"
+          hidden
+          ref={input}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (!f) return;
+            if (f.size > fileLimit)
+              useStore
+                .getState()
+                .showToast(
+                  t("文件超过 10 MiB 限制", "File exceeds 10 MiB"),
+                  "error",
+                );
+            else useStore.getState().openLocalFile(f);
+          }}
+        />
+        <Action onClick={() => input.current?.click()}>
+          <FolderOpen size={16} />
+          {t("从设备打开", "Open from device")}
+        </Action>
+      </div>
+    </section>
+  );
+}
+
+function FolderTree({
+  root,
+  grouped,
+  query,
+  epoch,
+}: {
+  root: Worktree;
+  grouped: boolean;
+  query: string;
+  epoch: number;
+}) {
+  const linked = useStore((s) => s.activeWorktreeId !== root.id);
+  const [opened, expand] = useState(!linked);
+  const expandedRoot = opened || !grouped;
+  const scope = useStore(scopeOf) + ":" + root.id;
+  const t = (a: string, b: string) => (zh ? a : b);
   const zh = useStore((s) => s.locale === "zh"),
     transport = useStore((s) => s.transport);
-  const tree = useStore((s) => s.activeWorktreeId),
+  const tree = root.id,
     active = useDocuments((s) => s.active);
-  const open = useStore((s) => s.openFileInEditor);
+  const open = (path: string) =>
+    useStore
+      .getState()
+      .openFileInEditor(path, undefined, linked ? tree : undefined);
   const [dirs, setDirs] = useState<Record<string, FileEntry[]>>({}),
     [expanded, toggle] = useState<Set<string>>(
       () => expandedFolders.get(scope) ?? new Set(),
     );
-  const [query, type] = useState(""),
-    [hits, setHits] = useState<{ path: string; size?: number }[]>([]);
+  const [hits, setHits] = useState<{ path: string; size?: number }[]>([]);
   const [error, fail] = useState(""),
-    [epoch, retry] = useState(0);
-  const input = useRef<HTMLInputElement>(null);
-  const t = (a: string, b: string) => (zh ? a : b);
+    [version, retry] = useState(0);
   useEffect(() => {
-    if (!tree) return;
+    if (!tree || (!expandedRoot && !query.trim())) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     const off = transport.on("fs.changed", (ev) => {
@@ -76,7 +164,7 @@ export function FileBrowserEditor() {
       clearTimeout(timer);
       clearTimeout(request);
     };
-  }, [tree, transport, query, epoch, expanded]);
+  }, [tree, transport, query, epoch, expanded, expandedRoot, version]);
   function entries(dir: string, depth = 0): ReactNode {
     return dirs[dir]?.map((e) => {
       const isOpen = expanded.has(e.path),
@@ -88,7 +176,12 @@ export function FileBrowserEditor() {
             aria-expanded={e.isDir ? isOpen : undefined}
             aria-current={
               active ===
-              JSON.stringify([useStore.getState().activeNodeId, tree, e.path])
+              JSON.stringify([
+                useStore.getState().activeNodeId,
+                useStore.getState().activeWorktreeId,
+                e.path,
+                ...(linked ? [tree] : []),
+              ])
             }
             onClick={() => {
               if (!e.isDir) return open(e.path);
@@ -119,66 +212,51 @@ export function FileBrowserEditor() {
     });
   }
   return (
-    <section className="file-explorer">
-      <div className="doc-bar">
-        <label>
-          <Search size={14} />
-          <Field
-            placeholder={t("搜索工作树文件", "Find a file")}
-            value={query}
-            onChange={(e) => type(e.target.value)}
-          />
-        </label>
+    <>
+      {grouped && (
         <Action
-          title={t("刷新", "Refresh")}
-          onClick={() => retry((n) => n + 1)}
+          className="folder-heading"
+          aria-expanded={expandedRoot}
+          onClick={() => expand(!expandedRoot)}
+          title={root.path}
         >
-          <RefreshCw size={15} />
-        </Action>
-      </div>
-      {error && <p className="doc-warning">{error}</p>}
-      <div className="file-list">
-        {query.trim() ? (
-          hits.length ? (
-            hits.map((f) => (
-              <Action key={f.path} title={f.path} onClick={() => open(f.path)}>
-                <FileIcon path={f.path} />
-                <span>{f.path}</span>
-              </Action>
-            ))
+          {expandedRoot ? (
+            <ChevronDown size={14} />
           ) : (
-            <p className="doc-note">{t("无匹配文件", "No matches")}</p>
-          )
-        ) : tree ? (
-          entries("")
-        ) : (
-          <p className="doc-note">{t("请先选择工作树", "Choose a worktree")}</p>
-        )}
-      </div>
-      <div className="doc-bar">
-        <input
-          type="file"
-          hidden
-          ref={input}
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            e.target.value = "";
-            if (!f) return;
-            if (f.size > fileLimit)
-              useStore
-                .getState()
-                .showToast(
-                  t("文件超过 10 MiB 限制", "File exceeds 10 MiB"),
-                  "error",
-                );
-            else useStore.getState().openLocalFile(f);
-          }}
-        />
-        <Action onClick={() => input.current?.click()}>
-          <FolderOpen size={16} />
-          {t("从设备打开", "Open from device")}
+            <ChevronRight size={14} />
+          )}
+          <FolderOpen size={15} />
+          <b>{folderName(root)}</b>
+          {!linked && <small>{t("主目录", "Main")}</small>}
         </Action>
-      </div>
-    </section>
+      )}
+      {(expandedRoot || query.trim()) && (
+        <>
+          {error && <p className="doc-warning">{error}</p>}
+          {query.trim() ? (
+            hits.length ? (
+              hits.map((f) => (
+                <Action
+                  key={f.path}
+                  title={f.path}
+                  onClick={() => open(f.path)}
+                >
+                  <FileIcon path={f.path} />
+                  <span>{f.path}</span>
+                </Action>
+              ))
+            ) : (
+              <p className="doc-note">{t("无匹配文件", "No matches")}</p>
+            )
+          ) : tree ? (
+            entries("")
+          ) : (
+            <p className="doc-note">
+              {t("请先选择工作树", "Choose a worktree")}
+            </p>
+          )}
+        </>
+      )}
+    </>
   );
 }

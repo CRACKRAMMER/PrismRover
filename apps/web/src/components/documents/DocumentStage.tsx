@@ -1,3 +1,4 @@
+import {useFolders} from "../modals/Folders";
 import {discardExtension} from "@/platform/runtime";
 import {ExtensionDocument} from "@/platform/Outlet";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -77,7 +78,8 @@ export function DocumentStage({
   const scope = useStore(scopeOf),
     zh = useStore((s) => s.locale === "zh");
   const { tabs, active, focus, close } = useDocuments();
-  const list = tabs.filter((t) => t.scope === scope);
+  const folders=useFolders();
+  const list = tabs.filter((t) => t.scope === scope && (!t.folderId||folders.some(w=>w.id===t.folderId)));
   const current = list.find((t) => t.id === active);
   const [full, enlarge] = useState(false),
     [closing, confirm] = useState<DocumentTab>();
@@ -151,7 +153,7 @@ export function DocumentStage({
         )}
         <div ref={bar} className="document-tabs" data-pd-no-swipe="">
           {list.map((tab) => {
-            const label = tabLabel(tab) || t("新标签页", "New tab");
+            const label = (tab.folderId ? folders.find(w=>w.id===tab.folderId)?.name+" / " : "")+(tabLabel(tab) || t("新标签页", "New tab"));
             return (
               <div key={tab.id} aria-current={tab === current}>
                 <Action title={tab.path || label} onClick={() => focus(tab.id)}>

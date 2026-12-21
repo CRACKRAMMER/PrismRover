@@ -274,7 +274,8 @@ type RepoAddParams struct {
 }
 
 type RepoAddResult struct {
-	Repository Repository `json:"repository"`
+	SelectedPath string     `json:"selectedPath,omitempty"`
+	Repository   Repository `json:"repository"`
 }
 
 type RepoListResult struct {
@@ -320,8 +321,14 @@ type WorktreeListParams struct {
 	RepoID string `json:"repoId,omitempty"`
 }
 
+type FolderLink struct {
+	RepoID   string `json:"repoId"`
+	ThreadID string `json:"threadId,omitempty"`
+	TargetID string `json:"targetId"`
+}
 type WorktreeListResult struct {
-	Worktrees []Worktree `json:"worktrees"`
+	FolderLinks []FolderLink `json:"folderLinks,omitempty"`
+	Worktrees   []Worktree   `json:"worktrees"`
 }
 
 type Checkpoint struct {

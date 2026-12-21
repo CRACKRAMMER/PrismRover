@@ -25,6 +25,7 @@ import (
 // Each Rover session owns a private Codex app-server. The terminal is a second
 // client of the same thread. Never interpret terminal redraws as chat messages.
 type codexServer struct {
+	hadFolders            bool
 	host                  runtimeHost
 	cfg                   ProviderConfig
 	spec                  runtimeSpec
@@ -415,12 +416,18 @@ func (r *codexServer) Prompt(ctx context.Context, in PromptInput) (res TurnResul
 		return res, ctx.Err()
 	}
 	params := map[string]any{"threadId": r.thread, "input": []map[string]any{{"type": "text", "text": in.Text, "text_elements": []any{}}}}
+	if NormalizePolicy(r.spec.Policy) != PolicyTurbo && r.spec.RoleID == "" && (len(in.Folders) > 0 || r.hadFolders) {
+		params["sandboxPolicy"] = map[string]any{"type": "workspaceWrite", "writableRoots": append([]string{}, in.Folders...)}
+	}
 	if s := r.spec.ReasoningEffort; s != "" {
 		params["effort"] = s
 	}
 	var start struct{ Turn struct{ ID string } }
 	begin, finish := context.WithTimeout(context.Background(), 20*time.Second)
 	err = r.call(begin, "turn/start", params, &start)
+	if err == nil {
+		r.hadFolders = len(in.Folders) > 0
+	}
 	finish()
 	if err != nil || start.Turn.ID == "" {
 		if err == nil {

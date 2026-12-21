@@ -234,6 +234,7 @@ export interface SharedDirectoryLink {
   kind: "symlink" | "junction";
 }
 
+export interface FolderLink { repoId: string; threadId?: string; targetId: string }
 export interface Worktree {
   kind?: WorkspaceKind;
   capabilities?: string[];
@@ -965,7 +966,7 @@ export interface RpcMethodMap {
       path: string;
       name?: string;
     };
-    result: { repository: Repository };
+    result: { repository: Repository; selectedPath?: string };
   };
   "repo.remove": {
     params: { id: string };
@@ -987,7 +988,11 @@ export interface RpcMethodMap {
   };
   "worktree.list": {
     params: { repoId?: string } | undefined;
-    result: { worktrees: Worktree[] };
+    result: { worktrees: Worktree[]; folderLinks?: FolderLink[] };
+  };
+  "worktree.linkFolder": {
+    params: FolderLink & { remove?: boolean };
+    result: Record<string, never>;
   };
   "worktree.remove": {
     params: {
@@ -1425,6 +1430,7 @@ export type RpcResult<M extends RpcMethodName> = RpcMethodMap[M]["result"];
 // ============================================================================
 
 export interface PushEventMap {
+  "folders.changed": Record<string,never>;
   "desk.changed":{version?:number};
   "agent.commandsChanged": { threadId: string };
   "agent.providersChanged": { changed: boolean };

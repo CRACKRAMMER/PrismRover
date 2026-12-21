@@ -1,3 +1,4 @@
+import { FolderManager } from "@/components/modals/Folders";
 import { brandName } from "@/platform/workspaces";
 import {Outlet,ExtensionEvents} from "@/platform/Outlet";
 import { allowed,activeGit } from "@/platform/workspaces";
@@ -364,6 +365,7 @@ export function App() {
       {/* Native <dialog> Modals */}
       <AddNodeModal />
       <NewWorktreeModal key={host} />
+      <FolderManager />
       <HandoffModal />
       <ExtensionEvents/><Outlet at="status"/>
       <CommandPaletteModal />

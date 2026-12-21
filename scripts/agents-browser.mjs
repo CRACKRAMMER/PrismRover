@@ -535,25 +535,14 @@ try {
         await page.locator(".side-tree button").first().click();
         await page.getByLabel("Choose agent").waitFor();
         await page.locator(".wb-extras").getByText("New Worktree").click();
-        await dialog
-          .getByPlaceholder("wt/fix-pty-ringbuffer")
-          .fill("feature/model-test");
-        await dialog
-          .locator("select")
-          .filter({ has: page.locator('option[value="api"]') })
-          .selectOption("api");
-        await dialog.locator(".model-field").click();
-        await dialog
-          .locator(".model-row")
-          .filter({ hasText: "rover-test-a" })
-          .click();
+        await dialog.getByPlaceholder("feature/search").fill("feature/model-test");
+        assert.equal(await dialog.locator("select,.model-field").count(),0);
         await click("Create");
         await dialog.waitFor({ state: "hidden" });
-        const parallel = (await call("thread.list")).threads.find(
-          (t) => t.worktreeId !== current.worktreeId,
-        );
-        assert.equal(parallel?.model, "rover-test-a");
-        assert.equal(parallel?.profileId, initial.profileId);
+        const created=(await call("worktree.list")).worktrees.find(w=>w.branch==="feature/model-test");
+        assert(created);
+        assert(!(await call("thread.list")).threads.some(t=>t.worktreeId===created.id));
+        const {thread:parallel}=await call("thread.create",{worktreeId:created.id,provider:"api",profileId:initial.profileId,model:"rover-test-a",policy:"auto"});
         const edit = (action, params = {}) =>
           call("desk.edit", { threadId: parallel.id, action, ...params });
         await edit("rename", { text: "Scheduled review" });
@@ -688,6 +677,121 @@ try {
   assert.equal(sentMessages.length,count+1);
   assert.match(sentMessages.at(-1),/left .*User.*Assistant.*right/);
   console.log("PASS conversation reference across two Git projects");
+  const linkedRoot = (await call("worktree.list")).worktrees.find(
+    (w) => w.path === path,
+  );
+  assert(linkedRoot);
+  await writeFile(join(path, "README.md"), "linked-version");
+  const foldersPage = await browser.newPage({
+    viewport: { width: 1366, height: 820 },
+  });
+  foldersPage.setDefaultTimeout(5000);
+  foldersPage.on("pageerror", (e) => errors.push(e.message));
+  await foldersPage.addInitScript(({ localHttpUrl, authToken }) => {
+    localStorage.setItem("prismrover.locale", "en");
+    localStorage.setItem("prismrover.secure.live_primary_url", localHttpUrl);
+    localStorage.setItem("prismrover.secure.token.primary", authToken);
+  }, runtime);
+  await foldersPage.goto(
+    server.resolvedUrls.local[0] +
+      "?token=" +
+      encodeURIComponent(runtime.authToken),
+  );
+  const projectRow = foldersPage
+    .locator(".side-tree")
+    .filter({ hasText: "consumer" });
+  const sessionRow = projectRow.locator("..").locator(".session-row").first();
+  const openPicker = async (session) => {
+    if (session) {
+      await sessionRow.hover();
+      await sessionRow.getByTitle("Session actions").click();
+      await foldersPage.getByText("Session folders…", { exact: true }).click();
+    } else {
+      await projectRow.hover();
+      await projectRow.getByTitle("Project options").click();
+      await foldersPage.getByText("Project folders…", { exact: true }).click();
+    }
+    await foldersPage.locator(".roots-form").waitFor();
+  };
+  const closePicker = async () => {
+    await foldersPage
+      .locator(".roots-form button:disabled")
+      .first()
+      .waitFor({ state: "detached" });
+    await foldersPage.keyboard.press("Escape");
+    await foldersPage.locator(".roots-form").waitFor({ state: "detached" });
+  };
+  const candidate = foldersPage
+    .locator(".folder-list")
+    .getByTitle(path, { exact: true });
+  const unlink = foldersPage.getByTitle("Unlink", { exact: true });
+  await sessionRow.locator(".side-thread").click();
+  await openPicker(false);
+  await candidate.click();
+  await unlink.waitFor();
+  await closePicker();
+  await openPicker(true);
+  await foldersPage.getByText("Inherited", { exact: true }).waitFor();
+  assert.equal(await unlink.count(), 0);
+  await closePicker();
+  await openPicker(false);
+  await unlink.click();
+  await candidate.waitFor();
+  await closePicker();
+  await openPicker(true);
+  await candidate.click();
+  await unlink.waitFor();
+  await closePicker();
+  const linked = (await call("worktree.list")).folderLinks;
+  assert(
+    linked.some((l) => l.threadId === thread.id && l.targetId === linkedRoot.id),
+  );
+  const rail = foldersPage.locator(".document-rail");
+  if (!(await rail.isVisible()))
+    await foldersPage
+      .locator(".chat-canvas")
+      .getByTitle("Files", { exact: true })
+      .click();
+  await rail.getByTitle("Files", { exact: true }).click();
+  await foldersPage
+    .locator(".folder-heading")
+    .getByText("repo", { exact: true })
+    .click();
+  await foldersPage.locator(".file-list").getByText("README.md",{exact:true}).nth(1).click();
+  await foldersPage
+    .locator(".doc-body")
+    .getByText("linked-version", { exact: true })
+    .first()
+    .waitFor();
+  const request = {
+    threadId: thread.id,
+    text: "read [[ref:linked]]",
+    attachments: [
+      {
+        type: "file",
+        refId: "linked",
+        label: "repo/README.md",
+        path: "README.md",
+        sourceId: linkedRoot.id,
+      },
+    ],
+  };
+  const before = sentMessages.length;
+  await call("thread.prompt", request);
+  for (let i = 0; i < 60 && sentMessages.length === before; i++) await delay(100);
+  assert(sentMessages.at(-1).includes(join(path, "README.md")));
+  await openPicker(true);
+  await unlink.click();
+  await candidate.waitFor();
+  await closePicker();
+  await assert.rejects(
+    call("thread.prompt", request),
+    /linked folder unavailable/,
+  );
+  await foldersPage.close();
+  console.log(
+    "PASS project and session folder UI, linked file prompts and unlink",
+  );
   assert.deepEqual(errors, []);
 } finally {
   api.close();

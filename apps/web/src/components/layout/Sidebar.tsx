@@ -1,3 +1,4 @@
+import { FolderAction } from "../modals/Folders";
 import { brandName } from "@/platform/workspaces";
 import {Outlet} from "@/platform/Outlet";
 import { features,hasGit } from "@/platform/workspaces";
@@ -566,6 +567,7 @@ function ProjectMenu({
                     {zh ? "复制工作区路径" : "Copy workspace path"}
                   </Action>
                 )}
+                {!viewOnly && <FolderAction repoId={repoId} close={()=>setMenu(null)} />}
                 {!viewOnly && target && features.worktree && hasGit(target) && (
                   <Action
                     className="model-row"

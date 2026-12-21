@@ -19,6 +19,14 @@ Desktop Rust engine upgrades preserve terminal and agent sessions. Updating the 
 
 Open **Automation** on the desktop to test a local HTTP preview in a fresh Chromium profile. On Linux, **Computer Use** targets a single accessible application window. The built-in API agent needs a separate thread grant and approval for each interaction. [授权范围与验收步骤](docs/engine-upgrades.md#browser-use-和-computer-use)
 
+## Worktrees and folders
+
+**New Worktree** checks out an existing branch or creates one from the base branch. Review any setup commands before opting in. The new worktree opens without a session. The first message starts a chat with the current assistant and model defaults.
+
+Use **Project options → Project folders** to share a directory across a project's worktrees and sessions. Use **Session actions → Session folders** for one conversation. Inherited folders are managed at project level. You can link an existing folder on the host or register a new one from the desktop. Registration also adds it to the host's project list.
+
+The file tree and `@` search include linked folders. Git and Terminal let you choose a working folder. The host passes direct links to supported agents at the start of each turn. Existing approvals and agent restrictions still apply. Unlinking leaves files and running tasks intact. It does not erase earlier chat context or stop terminals.
+
 ## Files and browser
 
 Open **Files** to search the worktree and open documents in tabs. Edit source, Markdown, HTML, images, CSV, TSV and XLSX, read PDFs or play supported media. Save a workspace copy or download the file. **Browser** opens local development pages and embeddable HTTPS sites. [格式支持与保存规则](docs/workspace-documents.md)

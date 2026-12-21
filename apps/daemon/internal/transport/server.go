@@ -1177,7 +1177,10 @@ func (s *Server) registerMilestone2Methods() {
 			if err != nil {
 				return nil, err
 			}
-			return protocol.RepoAddResult{Repository: repo}, nil
+			// A linked checkout registers its main repository. Keep the exact
+			// selected root so a folder link never silently points to main.
+			selected, _ := filepath.EvalSymlinks(p.Path)
+			return protocol.RepoAddResult{Repository: repo, SelectedPath: selected}, nil
 		})
 
 		s.router.Register(protocol.MethodRepoRemove, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
@@ -1197,6 +1200,22 @@ func (s *Server) registerMilestone2Methods() {
 			return protocol.RepoRemoveResult{Removed: removed}, nil
 		})
 
+		s.router.Register("worktree.linkFolder", func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
+			var p struct {
+				protocol.FolderLink
+				Remove bool `json:"remove"`
+			}
+			if err := DecodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+			if err := s.store.ChangeFolder(ctx, p.FolderLink, p.Remove); err != nil {
+				return nil, protocol.NewRPCError(protocol.ErrCodeInvalidParams, err.Error())
+			}
+			if s.bus != nil {
+				s.bus.PublishEphemeral("folders.changed", struct{}{})
+			}
+			return struct{}{}, nil
+		})
 		s.router.Register(protocol.MethodWorktreeCreate, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {
 			var p protocol.WorktreeCreateParams
 			if err := DecodeParams(raw, &p); err != nil {
@@ -1222,7 +1241,11 @@ func (s *Server) registerMilestone2Methods() {
 			if wts == nil {
 				wts = []protocol.Worktree{}
 			}
-			return protocol.WorktreeListResult{Worktrees: wts}, nil
+			links, err := s.store.FolderLinks(ctx, p.RepoID)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.WorktreeListResult{Worktrees: wts, FolderLinks: links}, nil
 		})
 
 		s.router.Register(protocol.MethodWorktreeRemove, func(ctx context.Context, _ *ClientConn, raw json.RawMessage) (any, error) {

@@ -1,3 +1,4 @@
+import { FolderAction } from "./Folders";
 import { useState, useEffect, useRef, type ReactNode } from "react";
 import {
   Archive,
@@ -103,6 +104,7 @@ export function SessionRow({
             >
               {name}
             </Action>
+            <FolderAction repoId={thread.repoId} threadId={id} close={()=>show(null)} />
             {waiting > 0 && (
               <Action
                 className="model-row"
@@ -440,7 +442,6 @@ export function Schedules() {
           {zh ? "来源会话" : "Source session"}
           <Choice
             value={draft.threadId}
-            required
             onChange={(e) => set({ ...draft, threadId: e.target.value })}
           >
             {!canSave && (

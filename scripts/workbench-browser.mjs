@@ -582,28 +582,28 @@ try {
   await update({ newWorktreeOpen: true });
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
-  assert.equal(await dialog.locator("select").first().inputValue(), "second");
-  assert.equal(
-    await dialog.locator("input[type=text]").first().inputValue(),
-    "develop",
-  );
+  const repoChoice = dialog.getByRole("button",{name:"Repository"});
+  await repoChoice.getByText("Second").waitFor();
+  assert.equal(await dialog.getByLabel("Base Branch").inputValue(),"develop");
+  assert.equal(await dialog.locator("select").count(),0);
+  assert.equal(await dialog.locator(".model-field").count(),0);
+  await dialog.locator("summary").click();
   assert(!(await dialog.getByRole("checkbox").isChecked()));
-  await dialog.locator("select").first().selectOption("first");
-  assert.equal(
-    await dialog.locator("input[type=text]").first().inputValue(),
-    "main",
-  );
-  await dialog.getByPlaceholder("wt/fix-pty-ringbuffer").fill("feature/review");
-  await dialog.locator("select").last().selectOption("api");
+  if (process.env.OUT) await dialog.screenshot({path:process.env.OUT+"/worktree.png"});
+  await repoChoice.click();
+  await page.getByRole("option",{name:"First"}).click();
+  assert.equal(await dialog.getByLabel("Base Branch").inputValue(),"main");
+  await dialog.getByPlaceholder("feature/search").fill("feature/review");
+  const beforeCreate=(await calls()).length;
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
-  const tail = (await calls()).slice(-4);
+  const tail = (await calls()).slice(beforeCreate);
   assert.equal(tail[0][0], "worktree.create");
   assert.equal(tail[0][1].runSetupCommands, false);
-  assert.equal(tail[1][0], "thread.create");
-  assert.deepEqual(tail[2], ["select", "new-tree", true]);
-  assert.equal(tail[3][0], "error");
-  assert.match(tail[3][1], /Agent offline/);
+  assert.equal(tail[0][1].repoId,"first");
+  assert(!tail.some(([method])=>method==="thread.create"));
+  assert.deepEqual(tail[1], ["select", "new-tree", true]);
+  assert.equal(tail[2][0],"success");
   await page.setViewportSize({ width: 1040, height: 700 });
   await page.getByText("Quit fixture").click();
   await dialog.getByText("Stop work…").waitFor();

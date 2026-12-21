@@ -171,8 +171,9 @@ type apiToolOutcome struct {
 
 // sandboxTools enforces worktree containment and 3-tier permission gating for the 5 native API tools.
 type sandboxTools struct {
-	root string
-	host runtimeHost
+	attached bool
+	root     string
+	host     runtimeHost
 }
 
 func newSandboxTools(worktreeRoot string, host runtimeHost) (*sandboxTools, error) {
@@ -246,6 +247,32 @@ func (st *sandboxTools) Execute(ctx context.Context, call apiToolCall) apiToolOu
 	var out apiToolOutcome
 	if !st.available(call.Name) {
 		return apiToolOutcome{Output: "tool not available for this profile"}
+	}
+	// Dispatch only the four path-based tools. Never change the shell cwd
+	// or the root of a tool instance shared by subsequent calls.
+	if h, ok := st.host.(*threadHost); ok && (call.Name == toolReadFile || call.Name == toolEditFile || call.Name == toolListDir || call.Name == toolGrepSearch) {
+		path := stringArg(args, "path")
+		if filepath.IsAbs(path) {
+			h.ts.mu.Lock()
+			roots := h.ts.folders
+			h.ts.mu.Unlock()
+			for _, root := range roots {
+				rel, e := filepath.Rel(root, path)
+				if e != nil || !filepath.IsLocal(rel) {
+					continue
+				}
+				real, e := filepath.EvalSymlinks(root)
+				if e != nil || real != root {
+					continue
+				}
+				scoped := *st
+				scoped.root = root
+				scoped.attached = true
+				st = &scoped
+				args["path"] = rel
+				break
+			}
+		}
 	}
 	switch call.Name {
 	case localActionName:
@@ -330,6 +357,15 @@ func (st *sandboxTools) execEditFile(ctx context.Context, args map[string]any) a
 	if err != nil {
 		return apiToolOutcome{OK: false, Output: err.Error(), FilePath: pathArg}
 	}
+	root, err := os.OpenRoot(st.root)
+	if err != nil {
+		return apiToolOutcome{Output: err.Error(), FilePath: pathArg}
+	}
+	defer root.Close()
+	local := filepath.FromSlash(rel)
+	if st.attached {
+		rel = full
+	}
 
 	oldStr, hasOld := stringArgPresent(args, "old_string")
 	newStr, _ := stringArgPresent(args, "new_string")
@@ -339,7 +375,7 @@ func (st *sandboxTools) execEditFile(ctx context.Context, args map[string]any) a
 	var diffPreview string
 
 	if hasOld && oldStr != "" {
-		existingBytes, rerr := os.ReadFile(full)
+		existingBytes, rerr := root.ReadFile(local)
 		if rerr != nil {
 			return apiToolOutcome{OK: false, Output: fmt.Sprintf("read %s for edit: %v", rel, rerr), FilePath: rel}
 		}
@@ -380,10 +416,10 @@ func (st *sandboxTools) execEditFile(ctx context.Context, args map[string]any) a
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 		return apiToolOutcome{OK: false, Output: fmt.Sprintf("mkdir parent for %s: %v", rel, err), FilePath: rel}
 	}
-	if err := os.WriteFile(full, []byte(nextContent), 0o644); err != nil {
+	if err := root.WriteFile(local, []byte(nextContent), 0o644); err != nil {
 		return apiToolOutcome{OK: false, Output: fmt.Sprintf("write %s: %v", rel, err), FilePath: rel}
 	}
 	return apiToolOutcome{
@@ -540,6 +576,9 @@ func (st *sandboxTools) execGrepSearch(args map[string]any) apiToolOutcome {
 				if d.Name() == ".git" || d.Name() == "node_modules" {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
 				return nil
 			}
 			return scanFile(p)

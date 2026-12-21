@@ -87,7 +87,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
   const { path, id } = tab;
   const zh = useStore((s) => s.locale === "zh"),
     transport = useStore((s) => s.transport),
-    tree = useStore((s) => s.activeWorktreeId);
+    tree = useStore((s) => tab.folderId ?? s.activeWorktreeId);
   const viewOnly = useStore((s) => s.access === "view");
   const [file, setFile] = useState<Source>(),
     [content, setContent] = useState(""),
@@ -484,7 +484,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
       if (/^https?:\/\//i.test(href))
         useStore.getState().openBrowser(address(href));
       else if (!tab.local)
-        useStore.getState().openFileInEditor(resolveReference(path, href));
+        useStore.getState().openFileInEditor(resolveReference(path, href),undefined,tab.folderId);
       else throw Error();
     } catch {
       fail(t("无法打开此链接。", "Cannot open this link."));

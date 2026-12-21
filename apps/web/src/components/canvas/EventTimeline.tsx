@@ -578,7 +578,7 @@ function MessageText({text,attachments}:{text:string;attachments?:ContextAttachm
         const file = attachments?.find(a=>a.refId===attrs.refId);
         if (file) return <Action key={i} type="button" data-rover-ref={file.type} title={file.label}
           onClick={()=>{
-            if(file.type==="file"&&file.path)useWorkbenchStore.getState().openFileInEditor(file.path);
+            if(file.type==="file"&&file.path)useWorkbenchStore.getState().openFileInEditor(file.path,undefined,file.sourceId);
             else show(v=>v===file.refId?undefined:file.refId)
           }}>{file.label}</Action>;
       }

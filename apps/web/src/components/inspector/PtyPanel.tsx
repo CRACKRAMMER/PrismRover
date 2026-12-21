@@ -83,11 +83,11 @@ function VirtualKeyBar({
   );
 }
 
-export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolean }) {
+export function PtyPanel({ folderId, showVirtualKeys = false }: { folderId?:string;showVirtualKeys?: boolean }) {
   const t = useT();
   const zh = useWorkbenchStore(s=>s.locale==="zh");
   const viewOnly = useWorkbenchStore(s=>s.access==="view");
-  const worktreeId = useWorkbenchStore(s=>s.activeWorktreeId);
+  const worktreeId = useWorkbenchStore(s=>folderId??s.activeWorktreeId);
   const ptySessions = useWorkbenchStore((s) => s.ptySessions).filter(p=>!p.worktreeId||p.worktreeId===worktreeId);
   const activePtyId = useWorkbenchStore((s) => s.activePtyId);
   const setActivePtyId = useWorkbenchStore((s) => s.setActivePtyId);
@@ -161,7 +161,7 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
 
           <Action
             type="button"
-            hidden={viewOnly} disabled={viewOnly} onClick={() => void createPty().catch(e=>showToast(String(e),"error"))}
+            hidden={viewOnly} disabled={viewOnly} onClick={() => void createPty({worktreeId:worktreeId??undefined}).catch(e=>showToast(String(e),"error"))}
             className="prism-focus inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Plus className="h-3 w-3" />
@@ -184,7 +184,7 @@ export function PtyPanel({ showVirtualKeys = false }: { showVirtualKeys?: boolea
             <p>{t("pty.empty")}</p>
             <Action
               type="button"
-              hidden={viewOnly} disabled={viewOnly} onClick={() => void createPty().catch(e=>showToast(String(e),"error"))}
+              hidden={viewOnly} disabled={viewOnly} onClick={() => void createPty({worktreeId:worktreeId??undefined}).catch(e=>showToast(String(e),"error"))}
               className="prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11.5px] font-semibold text-[var(--btn-primary-fg)]"
             >
               <Plus className="h-3.5 w-3.5" />

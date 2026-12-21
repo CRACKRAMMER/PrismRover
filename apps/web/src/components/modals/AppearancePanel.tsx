@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Select, Checkbox } from "@crackrammer/prism-design-react";
+import { Choice as Select } from "../ui/Controls";
+import { Button, Checkbox } from "@crackrammer/prism-design-react";
 import { Check, RotateCcw } from "lucide-react";
 import type { RpcResult } from "@prism-rover/protocol";
 import { platform } from "@/platform";

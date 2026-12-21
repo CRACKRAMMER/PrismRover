@@ -256,6 +256,14 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, turn
 	{version: 5, name: "codex_thread_binding", sql: `ALTER TABLE threads ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT '';`},
 	{version: 6, name: "workspace_kind", sql: `ALTER TABLE repositories ADD COLUMN kind TEXT NOT NULL DEFAULT 'git';`},
 	{version: 7, name: "thread_role", sql: `ALTER TABLE threads ADD COLUMN role_id TEXT NOT NULL DEFAULT '';`},
+	{version: 8, name: "folder_links", sql: `
+ CREATE TABLE folder_links (
+ repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+ thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+ target_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE
+ );
+ CREATE UNIQUE INDEX folder_link_scope ON folder_links(repo_id,ifnull(thread_id,''),target_id);
+ `},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

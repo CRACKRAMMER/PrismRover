@@ -26,10 +26,11 @@ type Runtime interface {
 
 // PromptInput is a fully composed turn delivered to a Runtime.
 type PromptInput struct {
-	Images []protocol.ContextAttachment
-	Turn   int
-	Text   string
-	Mode   string
+	Folders []string
+	Images  []protocol.ContextAttachment
+	Turn    int
+	Text    string
+	Mode    string
 }
 
 // TurnResult summarises a completed turn.

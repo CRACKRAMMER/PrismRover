@@ -14,7 +14,6 @@ import { useState } from "react";
 import {
   ArrowUp,
   LoaderCircle,
-  ChevronDown,
   FileCode2,
   GitBranch,
   GitCompare,
@@ -182,10 +181,8 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           {repo?.name ?? brandName}
         </div>
         {tree && trees.length > 1 && (
-          <label className="wb-branch mode-select">
+          <label className="root-meta">
             <GitBranch size={14} />
-            <span className="truncate">{tree.branch}</span>
-            <ChevronDown size={14} />
             <Choice
               value={tree.id}
               aria-label={zh ? "切换工作树" : "Switch worktree"}

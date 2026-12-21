@@ -26,6 +26,7 @@ export type DocumentTab = {
   scope: string;
   path: string;
   kind: "file" | "browser" | "plan" | "port";
+  folderId?: string;
   threadId?: string;
   turn?: number;
   portId?: string;

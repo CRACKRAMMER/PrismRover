@@ -1,3 +1,4 @@
+import {linkedFolders,folderName} from "./folders";
 import { brandName } from "@/platform/workspaces";
 import {capture} from "@/platform/runtime";
 import { hasGit,product } from "@/platform/workspaces";
@@ -107,6 +108,8 @@ interface WorkbenchState {
   archivedProjects:Repository[];
   removedProjects:Repository[];
   changeProject:(id:string,state?:ProjectState)=>Promise<void>;
+  folderLinks: import("@prism-rover/protocol").FolderLink[];
+  folderTargets: Worktree[];
   worktrees: Worktree[];
   threads: Thread[];
   activeWorktreeId: string | null;
@@ -194,7 +197,7 @@ interface WorkbenchState {
   setInspectorTab: (tab: InspectorTab) => void;
   setDiffViewMode: (m: DiffViewMode) => void;
   setSelectedDiffFile: (path: string | null) => void;
-  openFileInEditor: (path: string, line?: number) => void;
+  openFileInEditor: (path: string, line?: number, folderId?:string) => void;
   setActivePtyId: (id: string | null) => void;
   setActivePortId: (id: string | null) => void;
   setMobileTab: (tab: MobileTab) => void;
@@ -247,7 +250,7 @@ interface WorkbenchState {
   grillDraft: {threadId:string} | null;
   answerQuestion: (questionId: string, answers: Record<string, string[]>, cancelled?: boolean) => Promise<void>;
   refreshAgentCommands: () => Promise<void>;
-  searchWorktreeFiles: (query: string) => Promise<Array<{ path: string; size?: number }>>;
+  searchWorktreeFiles: (query: string) => Promise<Array<{ path: string; size?: number; folderId?:string;label?:string }>>;
   cancelTurn: () => Promise<void>;
   resolvePermission: (permissionId: string, decision: PermissionDecision, reason?: string) => Promise<void>;
   setThreadViewMode: (threadId: string, viewMode: ThreadViewMode) => Promise<void>;
@@ -277,16 +280,11 @@ interface WorkbenchState {
   // Nodes / Worktrees / Threads / PTY / Ports
   addNode: (req: AddNodeRequest) => Promise<string[]>;
   removeNode: (nodeId: string) => Promise<void>;
-  createWorktreeAndThread: (opts: {
+  createWorktree: (opts: {
     repoId: string;
     branch: string;
     baseBranch: string;
     targetId: string;
-    provider?: AgentProvider;
-    model?: string;
-    profileId?: string;
-    reasoningEffort?: string;
-    policy: PermissionPolicy;
     runSetupCommands: boolean;
   }) => Promise<void>;
   forkThread: (threadId:string, messageId:string)=>Promise<void>;
@@ -312,6 +310,7 @@ function attachTransportListeners(
   set: (partial: Partial<WorkbenchState> | ((s: WorkbenchState) => Partial<WorkbenchState>)) => void,
 ) {
   clearSubs();
+  unsubs.push(transport.on("folders.changed",(_,meta)=>{if(meta.nodeId===get().activeNodeId)void get().refreshAll()}));
   unsubs.push(transport.on("desk.changed",(_,meta)=>{if(meta.nodeId===get().activeNodeId)void get().refreshDesk()}));
   unsubs.push(transport.on("agent.commandsChanged", ({threadId}, meta) => {
     if (meta.nodeId === get().activeNodeId && threadId === get().activeThreadId) void get().refreshAgentCommands();
@@ -521,7 +520,7 @@ function sessionList(all:Thread[],desk?:Desk){
 function emptyHost(): Partial<WorkbenchState> {
   return {
     ...emptyCatalog,
-    repos: [], archivedProjects:[], removedProjects:[], worktrees: [], threads: [], activeThreadId: null, activeWorktreeId: null,
+    folderLinks:[],folderTargets:[],repos: [], archivedProjects:[], removedProjects:[], worktrees: [], threads: [], activeThreadId: null, activeWorktreeId: null,
     threadEvents: {}, streamingDeltas: {}, checkpoints: {}, permissions: [], questions: [],
     desk:undefined,hiddenThreads:[],grillDraft:null,editRequest:undefined, agentCommands: [], gitStatus: {}, gitDiff: {}, checkpointDiffView: null,
     ptySessions: [], activePtyId: null, portForwards: [], activePortId: null,
@@ -550,7 +549,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   access: "control",
   activeNodeId: null,
   repos: [], archivedProjects:[], removedProjects:[],
-  worktrees: [],
+  worktrees: [], folderLinks:[], folderTargets:[],
   threads: [],
   activeWorktreeId: null,
   activeThreadId: null,
@@ -849,6 +848,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set({
         nodes,
         activeNodeId,
+        folderLinks:wtRes.folderLinks ?? [], folderTargets:wtRes.worktrees,
         desk:thRes.desk,hiddenThreads:visible.hiddenThreads,repos,archivedProjects,removedProjects,
         ...(!selected && previous ? {checkpointDiffView:null,selectedDiffFile:null,inspectorOpen:false} : {}),
         worktrees,
@@ -878,7 +878,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   refreshWorktreeGit: async (worktreeId) => {
-    if(!hasGit(get().worktrees.find(w=>w.id===worktreeId))) return;
+    if(!hasGit(get().worktrees.find(w=>w.id===worktreeId) ?? get().folderTargets.find(w=>w.id===worktreeId))) return;
     const { transport, diffScope } = get();
     try {
       const stagedFilter = diffScope === "staged" ? true : diffScope === "unstaged" ? false : undefined;
@@ -1020,10 +1020,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   setDiffViewMode: (diffViewMode) => set({ diffViewMode }),
   setSelectedDiffFile: (selectedDiffFile) => set({ selectedDiffFile }),
-  openFileInEditor:(path,line)=>{
+  openFileInEditor:(path,line,folderId)=>{
     const s=get();
     if(!s.activeWorktreeId)return;
-    useDocuments.getState().open({id:JSON.stringify([s.activeNodeId,s.activeWorktreeId,path]),scope:scopeOf(s),kind:"file",path,line});
+    if(folderId&&!linkedFolders(s).some(w=>w.id===folderId))return;
+    useDocuments.getState().open({id:JSON.stringify([s.activeNodeId,s.activeWorktreeId,path,...(folderId?[folderId]:[])]),scope:scopeOf(s),kind:"file",path,line,folderId});
     set({mobileTab:"chat",inspectorOpen:desktopWorkspace()});
   },
   openPlan:(turn,title)=>{
@@ -1220,12 +1221,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { transport, activeWorktreeId } = get();
     if (!activeWorktreeId || transport.getState().phase !== "open") return [];
     try {
-      const res = await transport.call("fs.searchFiles", {
-        worktreeId: activeWorktreeId,
-        query,
-        limit: 40,
+      const folders = linkedFolders(get());
+      const requests = [activeWorktreeId,...folders.map(w=>w.id)].map(async (worktreeId,i)=>{
+        const result=await transport.call("fs.searchFiles",{worktreeId,query,limit:40}).catch(()=>null);
+        const w=folders[i-1];
+        return (result?.files??[]).map(f=>w?{...f,folderId:w.id,label:folderName(w)+"/"+f.path}:f);
       });
-      return res.files ?? [];
+      const groups=await Promise.all(requests);
+      return Array.from({length:40},(_,i)=>groups.flatMap(g=>g.slice(i,i+1))).flat().slice(0,80);
     } catch {
       return [];
     }
@@ -1485,10 +1488,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  createWorktreeAndThread: async ({ repoId, branch, baseBranch, targetId, provider, model, profileId, reasoningEffort, policy, runSetupCommands }) => {
+  createWorktree: async ({ repoId, branch, baseBranch, targetId, runSetupCommands }) => {
     const { transport, access } = get();
     if (access === "view") return;
-    const { worktree } = await transport.call("worktree.create", {
+    const { worktree, setupLogs } = await transport.call("worktree.create", {
       repoId,
       branch,
       baseBranch,
@@ -1496,38 +1499,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       runSetupCommands: runSetupCommands === true,
     });
     if (get().transport !== transport) return;
-    // The worktree already exists. Never ask the user to create it again just
-    // because the optional thread failed or permissions changed mid-request.
-    let threadId: string | undefined;
-    let problem: string | undefined;
-    if (provider && get().access === "control") {
-      try {
-        const { thread } = await transport.call("thread.create", {
-          worktreeId: worktree.id, provider, model, profileId, reasoningEffort, policy, title: branch,
-        });
-        if (get().transport !== transport) return;
-        threadId = thread.id;
-        remember(get().activeNodeId, repoId, provider, model, profileId, reasoningEffort);
-      } catch (error) {
-        if (get().transport !== transport) return;
-        problem = error instanceof Error ? error.message : String(error);
-      }
-    }
     try {
       await get().refreshAll();
       if (get().transport !== transport) return;
-      if (threadId) await get().selectThread(threadId);
-      else await get().selectWorktree(worktree.id, true);
-    } catch (error) {
-      problem ??= error instanceof Error ? error.message : String(error);
+      await get().selectWorktree(worktree.id, true);
+    } finally {
+      if (get().transport === transport) set({ newWorktreeOpen: false });
     }
     if (get().transport !== transport) return;
-    set({newWorktreeOpen: false});
-    const created = get().locale === "zh" ? "已创建工作树" : "Worktree created";
-    get().showToast(
-      problem ? `${created} ${branch} · ${problem}` : `${created} ${branch}`,
-      problem ? "error" : "success",
-    );
+    const zh = get().locale === "zh";
+    const failed = setupLogs?.some(line => line.startsWith("[setup failed]"));
+    get().showToast(failed
+      ? (zh ? "工作树已创建，初始化脚本失败" : "Worktree created, setup failed")
+      : (zh ? "已创建工作树 " : "Worktree created ") + branch, failed ? "error" : "success");
   },
 
   forkThread: async (threadId,messageId) => {
