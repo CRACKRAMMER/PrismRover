@@ -203,7 +203,9 @@ export function App() {
       !useWorkbenchStore.getState().inspectorOpen
     )
       return;
-    if (inspectorTab !== "pty") setMobileDiffSub(inspectorTab);
+    if (inspectorTab === "diff" || inspectorTab === "files" || inspectorTab === "ports") {
+      setMobileDiffSub(inspectorTab);
+    }
     useWorkbenchStore
       .getState()
       .setMobileTab(inspectorTab === "pty" ? "pty" : "diff");

@@ -60,7 +60,16 @@ import {
 
 export type LayoutMode = "split" | "focus" | "inspector";
 const desktopWorkspace = () => window.matchMedia("(min-width: 768px)").matches;
-export type InspectorTab = "diff" | "files" | "pty" | "ports";
+export type InspectorTab =
+  | "diff"
+  | "files"
+  | "pty"
+  | "ports"
+  | "home"
+  | "connectors"
+  | "dag"
+  | "memory"
+  | "racing";
 export type MobileTab = "chat" | "diff" | "pty";
 export type DiffViewMode = "unified" | "split";
 export type DiffScope = "unstaged" | "staged" | "base";
@@ -473,6 +482,42 @@ function attachTransportListeners(
       set((s) => ({
         questions: s.questions.map((q) => (q.id === question.id ? question : q)),
       }));
+    }),
+  );
+
+  unsubs.push(
+    transport.on("needsYou.updated", ({ items }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
+      void import("./useV2Store").then(({ useV2Store }) =>
+        useV2Store.getState().applyNeedsYou(items),
+      );
+    }),
+  );
+
+  unsubs.push(
+    transport.on("verification.updated", (report, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
+      void import("./useV2Store").then(({ useV2Store }) =>
+        useV2Store.getState().applyVerificationReport(report),
+      );
+    }),
+  );
+
+  unsubs.push(
+    transport.on("racing.updated", (session, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
+      void import("./useV2Store").then(({ useV2Store }) =>
+        useV2Store.getState().applyRacingSession(session),
+      );
+    }),
+  );
+
+  unsubs.push(
+    transport.on("port.discovered", ({ ports }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
+      void import("./useV2Store").then(({ useV2Store }) =>
+        useV2Store.getState().applyDiscoveredPorts(ports),
+      );
     }),
   );
 

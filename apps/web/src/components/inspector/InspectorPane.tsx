@@ -5,13 +5,16 @@ import { folderName } from "@/store/folders";
 import { Choice } from "../ui/Controls";
 import { allowed, activeGit } from "@/platform/workspaces";
 import { Action } from "@/components/ui/Controls";
-import { Files, GitCompare, Network, Terminal } from "lucide-react";
+import { BookOpen, Files, GitCompare, GitFork, Home, Network, Plug, Terminal, Trophy } from "lucide-react";
 import { DocumentStage } from "../documents/DocumentStage";
 import { scopeOf, useDocuments } from "@/store/documents";
 import { DiffReviewer } from "./DiffReviewer";
 import { FileBrowserEditor } from "./FileBrowserEditor";
 import { PtyPanel } from "./PtyPanel";
 import { PortPreviewPanel } from "./PortPreviewPanel";
+import { RoleHomePanel } from "./RoleHomePanel";
+import { features } from "@/platform/workspaces";
+import { useV2Store } from "@/store/useV2Store";
 import {
   useT,
   useWorkbenchStore,
@@ -69,11 +72,37 @@ function ToolTabs() {
       return n + pending.size;
     }, 0),
   );
-  const tools: [InspectorTab, string, typeof Files, number?][] = [
-    ["files", t("inspector.files"), Files],
-    ["diff", t("inspector.diff"), GitCompare, changes],
-    ["pty", t("inspector.pty"), Terminal, running],
-  ];
+  const activeThread = useWorkbenchStore((s) =>
+    s.threads.find((th) => th.id === s.activeThreadId),
+  );
+  const roleMode = !features.codingAgents || !!activeThread?.roleId;
+  const pendingCount = useWorkbenchStore(
+    (s) =>
+      s.permissions.filter((p) => p.status === "pending").length +
+      s.questions.filter((q) => q.status === "pending").length,
+  );
+  const needsExtra = useV2Store(
+    (s) =>
+      s.needsYou.filter((i) => i.kind === "quota_429" || i.kind === "verification_failed")
+        .length,
+  );
+  const homeCount = pendingCount + needsExtra;
+  const tools: [InspectorTab, string, typeof Files, number?][] = roleMode
+    ? [
+        ["home", zh ? "总览" : "Home", Home, homeCount],
+        ["files", t("inspector.files"), Files],
+        ["connectors", zh ? "连接器" : "Connectors", Plug],
+      ]
+    : [
+        ["files", t("inspector.files"), Files],
+        ["diff", t("inspector.diff"), GitCompare, changes],
+        ["pty", t("inspector.pty"), Terminal, running],
+        ["home", zh ? "总览" : "Home", Home, homeCount],
+        ["dag", "DAG", GitFork],
+        ["memory", zh ? "记忆" : "Memory", BookOpen],
+        ["racing", zh ? "竞速" : "Race", Trophy],
+        ["connectors", zh ? "PR/工单" : "Connectors", Plug],
+      ];
   if (ports || (!doc && tab === "ports"))
     tools.push(["ports", t("inspector.ports"), Network, ports]);
   return (
@@ -172,6 +201,10 @@ export function InspectorPane() {
             {tab === "files" && <FileBrowserEditor key={scope} />}
             {tab === "pty" && <PtyPanel folderId={extra} />}
             {tab === "ports" && <PortPreviewPanel />}
+            {tab === "home" && <RoleHomePanel />}
+            {(tab === "dag" || tab === "memory" || tab === "racing" || tab === "connectors") && (
+              <RoleHomePanel />
+            )}
           </div>
         </div>
       )}

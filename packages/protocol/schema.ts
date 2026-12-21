@@ -1,7 +1,7 @@
 /**
  * PrismRover (`prover` / `proverd`) WebSocket JSON-RPC 2.0 Protocol Contract.
  *
- * Single Source of Truth shared between the Go daemon (`apps/daemon/internal/protocol`)
+ * Single Source of Truth shared between the Rust v2 daemon (`crates/rover-protocol`, `apps/proverd`)
  * and the TypeScript/React/Tauri clients (`apps/web`, `apps/native`).
  */
 
@@ -313,6 +313,11 @@ export interface GitFileDiff {
   language?: string;
   hunks: GitDiffHunk[];
   rawPatch?: string;
+  imageDiff?: {
+    mimeType: string;
+    oldBase64?: string;
+    newBase64?: string;
+  };
 }
 
 export interface GitDiffResult {
@@ -560,8 +565,227 @@ export interface Thread {
   deletions: number;
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  estimatedCostUsd?: number;
+  parentThreadId?: string;
+  forkedFromEventId?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+// ============================================================================
+// 3.5 Rust v2 & Orca-Fusion Domain Models
+// ============================================================================
+
+export interface ContextCompactionRecord {
+  id: string;
+  threadId: string;
+  turn: number;
+  strategy: string;
+  reason: string;
+  beforeTokens: number;
+  afterTokens: number;
+  summaryMarkdown: string;
+  createdAt: string;
+}
+
+export interface UsageEntry {
+  id: string;
+  threadId: string;
+  repoId: string;
+  provider: string;
+  model: string;
+  turn: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  createdAt: string;
+}
+
+export interface UsageSummary {
+  totalInputTokens: number;
+  totalCachedInputTokens: number;
+  totalOutputTokens: number;
+  cacheHitRate: number;
+  totalEstimatedCostUsd: number;
+  dailyEstimatedCostUsd: number;
+  dailyBudgetUsd: number;
+  budgetExceeded: boolean;
+  entries: UsageEntry[];
+}
+
+export interface PolicyRules {
+  allowCommands: string[];
+  denyCommands: string[];
+  protectedPaths: string[];
+  secretScanEnabled: boolean;
+  maxAutoFixRetries: number;
+  dailyBudgetUsd: number;
+  compactionProfileId?: string;
+  judgeProfileId?: string;
+}
+
+export interface VerificationCheckResult {
+  name: string;
+  command: string;
+  passed: boolean;
+  exitCode: number;
+  durationMs: number;
+  output: string;
+}
+
+export interface VerificationReport {
+  id: string;
+  worktreeId: string;
+  threadId: string;
+  turn: number;
+  attempt: number;
+  passed: boolean;
+  checks: VerificationCheckResult[];
+  createdAt: string;
+}
+
+export interface NeedsYouItem {
+  id: string;
+  kind: "permission" | "question" | "quota_429" | "verification_failed" | "task";
+  threadId: string;
+  worktreeId?: string;
+  repoId?: string;
+  title: string;
+  detail: string;
+  severity: "high" | "warning" | "info";
+  createdAt: string;
+}
+
+export interface OrchestratorTask {
+  id: string;
+  roleId?: string;
+  threadId?: string;
+  worktreeId?: string;
+  status: "needs_you" | "in_progress" | "planned" | "closed";
+  title: string;
+  summary?: string;
+  sourceRef?: string;
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RacingCandidate {
+  threadId: string;
+  worktreeId: string;
+  provider: string;
+  model: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  verificationPassed?: boolean;
+  estimatedCostUsd?: number;
+  judgeScore?: number;
+  judgeNotes?: string;
+}
+
+export interface RacingSession {
+  id: string;
+  repoId: string;
+  baseBranch: string;
+  prompt: string;
+  status: "running" | "judged" | "adopted" | "cancelled";
+  winnerThreadId?: string;
+  judgeSummary?: string;
+  candidates: RacingCandidate[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DagNode {
+  id: string;
+  kind: "thread" | "checkpoint";
+  threadId: string;
+  turn?: number;
+  label: string;
+  status?: string;
+  provider?: string;
+  additions?: number;
+  deletions?: number;
+  createdAt: string;
+}
+
+export interface DagEdge {
+  id: string;
+  parentThreadId: string;
+  parentEventId?: string;
+  childThreadId: string;
+  relation: "fork" | "sub_worker" | "racing" | "checkpoint";
+  createdAt: string;
+}
+
+export interface DagTree {
+  nodes: DagNode[];
+  edges: DagEdge[];
+}
+
+export interface RepoMemoryEntry {
+  id: string;
+  repoId: string;
+  fileName: string;
+  title: string;
+  globs: string[];
+  content: string;
+  pinned: boolean;
+  updatedAt: string;
+}
+
+export interface AutomationTrigger {
+  id: string;
+  repoId?: string;
+  worktreeId?: string;
+  roleId?: string;
+  name: string;
+  kind: "cron" | "git_hook" | "file_watch" | "webhook" | "ci_failure";
+  spec: string;
+  prompt: string;
+  provider: string;
+  enabled: boolean;
+  lastRunAt?: string;
+  lastStatus?: string;
+  createdAt: string;
+}
+
+export interface ExternalIssue {
+  id: string;
+  provider: "github" | "gitlab" | "linear";
+  number: string;
+  title: string;
+  state: string;
+  url: string;
+  labels: string[];
+  author?: string;
+  body?: string;
+}
+
+export interface DiscoveredPort {
+  port: number;
+  protocol: string;
+  pid?: number;
+  process?: string;
+  url: string;
+  source: string;
+}
+
+export interface DesignPickResult {
+  url: string;
+  selector: string;
+  tagName: string;
+  outerHtml: string;
+  computedCss: Record<string, string>;
+  textPreview?: string;
+  screenshotBase64?: string;
+  width?: number;
+  height?: number;
+  consoleLogs?: string[];
+  networkErrors?: Array<{ kind: string; status?: number; url?: string; errorText?: string }>;
 }
 
 export interface CoordDevice {
@@ -613,6 +837,9 @@ export type ThreadEventKind =
   | "checkpoint"
   | "status_changed"
   | "handoff"
+  | "context_compacted"
+  | "context_rebuilt"
+  | "verification_failed"
   | "error"
   | "system";
 
@@ -621,6 +848,7 @@ export interface ThreadEventPayloadMap {
     text: string;
     grillMe?: boolean;
     mode?: "plan" | "execute";
+    triggerProvenance?: string;
     attachments?: ContextAttachment[];
   };
   assistant_message: {
@@ -629,8 +857,11 @@ export interface ThreadEventPayloadMap {
     imported?: boolean;
     isPlan?: boolean;
     model?: string;
-    estimatedCostUSD?:number;
+    durationMs?: number;
+    estimatedCostUSD?: number;
+    estimatedCostUsd?: number;
     inputTokens?: number;
+    cachedInputTokens?: number;
     outputTokens?: number;
     contextTokens?: number;
     contextWindow?: number;
@@ -696,6 +927,17 @@ export interface ThreadEventPayloadMap {
     toReasoningEffort?: string;
     toProfileId?: string;
     summary: string;
+  };
+  context_compacted: ContextCompactionRecord;
+  context_rebuilt: {
+    reason: string;
+    provider: string;
+    beforeTokens?: number;
+    afterTokens?: number;
+  };
+  verification_failed: {
+    report: VerificationReport;
+    suggestedPrompt?: string;
   };
   error: {
     code?: string;
@@ -1012,6 +1254,7 @@ export interface RpcMethodMap {
       staged?: boolean;
       path?: string;
       baseRef?: string;
+      ignoreWhitespace?: boolean;
     };
     result: GitDiffResult;
   };
@@ -1030,6 +1273,7 @@ export interface RpcMethodMap {
       worktreeId: string;
       paths?: string[];
       all?: boolean;
+      patch?: string;
     };
     result: GitStatusResult;
   };
@@ -1419,6 +1663,133 @@ export interface RpcMethodMap {
     };
     result: { permission: PermissionRequest };
   };
+  // Rust v2 & Orca-Fusion RPC Methods
+  "git.discard": {
+    params: { worktreeId: string; paths?: string[]; patch?: string };
+    result: { discarded: boolean };
+  };
+  "review.exportAuditBundle": {
+    params: { threadId: string; worktreeId?: string };
+    result: { markdown: string; fileName: string };
+  };
+  "context.compact": {
+    params: { threadId: string; reason?: string };
+    result: { record: ContextCompactionRecord };
+  };
+  "context.status": {
+    params: { threadId: string };
+    result: {
+      threadId: string;
+      provider: string;
+      estimatedTokens: number;
+      contextWindow: number;
+      usageRatio: number;
+      nativeSessionBound: boolean;
+      compactionsCount: number;
+      cachedInputTokens: number;
+    };
+  };
+  "usage.summary": {
+    params: { repoId?: string } | undefined;
+    result: UsageSummary;
+  };
+  "usage.setBudget": {
+    params: { dailyBudgetUsd: number; compactionProfileId?: string; judgeProfileId?: string };
+    result: { saved: boolean };
+  };
+  "policy.getRules": {
+    params: undefined;
+    result: { rules: PolicyRules };
+  };
+  "policy.setRules": {
+    params: { rules: PolicyRules };
+    result: { rules: PolicyRules };
+  };
+  "verification.run": {
+    params: { worktreeId: string; threadId?: string; turn?: number; attempt?: number };
+    result: { report: VerificationReport };
+  };
+  "needsYou.list": {
+    params: undefined;
+    result: { items: NeedsYouItem[] };
+  };
+  "orchestrator.listTasks": {
+    params: { roleId?: string } | undefined;
+    result: { tasks: OrchestratorTask[] };
+  };
+  "orchestrator.upsertTask": {
+    params: { task: OrchestratorTask };
+    result: { task: OrchestratorTask };
+  };
+  "racing.start": {
+    params: {
+      repoId: string;
+      baseBranch: string;
+      prompt: string;
+      candidates: Array<{ provider: string; model?: string; profileId?: string }>;
+    };
+    result: { session: RacingSession };
+  };
+  "racing.get": {
+    params: { id?: string } | undefined;
+    result: { session?: RacingSession; sessions?: RacingSession[] };
+  };
+  "racing.judge": {
+    params: { sessionId: string };
+    result: { session: RacingSession };
+  };
+  "racing.adopt": {
+    params: { sessionId: string; winnerThreadId: string; cleanupLosers?: boolean };
+    result: { session: RacingSession };
+  };
+  "dag.tree": {
+    params: { repoId?: string } | undefined;
+    result: DagTree;
+  };
+  "memory.list": {
+    params: { repoId: string };
+    result: { memories: RepoMemoryEntry[] };
+  };
+  "memory.upsert": {
+    params: { memory: RepoMemoryEntry };
+    result: { memory: RepoMemoryEntry };
+  };
+  "memory.delete": {
+    params: { repoId: string; id: string };
+    result: { deleted: boolean };
+  };
+  "automation.listTriggers": {
+    params: { repoId?: string } | undefined;
+    result: { triggers: AutomationTrigger[] };
+  };
+  "automation.upsertTrigger": {
+    params: { trigger: AutomationTrigger };
+    result: { trigger: AutomationTrigger };
+  };
+  "automation.deleteTrigger": {
+    params: { id: string };
+    result: { deleted: boolean };
+  };
+  "connectors.listIssues": {
+    params: { provider: "github" | "gitlab" | "linear"; repoId?: string; limit?: number };
+    result: { issues: ExternalIssue[] };
+  };
+  "connectors.createPr": {
+    params: { provider: "github" | "gitlab"; worktreeId: string; title: string; body: string; base?: string; draft?: boolean };
+    result: { url: string };
+  };
+  "connectors.pullPrComments": {
+    params: { worktreeId: string; prNumber: string };
+    result: { comments: Array<{ path?: string; line?: number; author: string; body: string }> };
+  };
+  "port.discover": {
+    params: undefined;
+    result: { ports: DiscoveredPort[] };
+  };
+  "wol.wake": {
+    params: { mac: string; broadcastAddr?: string; hostToProbe?: string; port?: number };
+    result: { sent: boolean; reachable?: boolean };
+  };
 }
 
 export type RpcMethodName = keyof RpcMethodMap;
@@ -1474,6 +1845,13 @@ export interface PushEventMap {
     paths: string[];
     timestamp: string;
   };
+  "context.compacted": ContextCompactionRecord;
+  "context.rebuilt": { threadId: string; reason: string };
+  "usage.updated": UsageEntry;
+  "needsYou.updated": { items: NeedsYouItem[] };
+  "verification.updated": VerificationReport;
+  "racing.updated": RacingSession;
+  "port.discovered": { ports: DiscoveredPort[] };
 }
 
 export type PushEventName = keyof PushEventMap;
@@ -1558,6 +1936,34 @@ export const RpcMethods = {
   ReviewSendInlineComments: "review.sendInlineComments",
   PermissionList: "permission.list",
   PermissionResolve: "permission.resolve",
+  GitDiscard: "git.discard",
+  ReviewExportAuditBundle: "review.exportAuditBundle",
+  ContextCompact: "context.compact",
+  ContextStatus: "context.status",
+  UsageSummary: "usage.summary",
+  UsageSetBudget: "usage.setBudget",
+  PolicyGetRules: "policy.getRules",
+  PolicySetRules: "policy.setRules",
+  VerificationRun: "verification.run",
+  NeedsYouList: "needsYou.list",
+  OrchestratorListTasks: "orchestrator.listTasks",
+  OrchestratorUpsertTask: "orchestrator.upsertTask",
+  RacingStart: "racing.start",
+  RacingGet: "racing.get",
+  RacingJudge: "racing.judge",
+  RacingAdopt: "racing.adopt",
+  DagTree: "dag.tree",
+  MemoryList: "memory.list",
+  MemoryUpsert: "memory.upsert",
+  MemoryDelete: "memory.delete",
+  AutomationListTriggers: "automation.listTriggers",
+  AutomationUpsertTrigger: "automation.upsertTrigger",
+  AutomationDeleteTrigger: "automation.deleteTrigger",
+  ConnectorsListIssues: "connectors.listIssues",
+  ConnectorsCreatePr: "connectors.createPr",
+  ConnectorsPullPrComments: "connectors.pullPrComments",
+  PortDiscover: "port.discover",
+  WolWake: "wol.wake",
 } as const satisfies Record<string, RpcMethodName>;
 
 export const PushEvents = {
@@ -1571,6 +1977,13 @@ export const PushEvents = {
   NodeAlert: "node.alert",
   NodeTelemetry: "node.telemetry",
   FsChanged: "fs.changed",
+  ContextCompacted: "context.compacted",
+  ContextRebuilt: "context.rebuilt",
+  UsageUpdated: "usage.updated",
+  NeedsYouUpdated: "needsYou.updated",
+  VerificationUpdated: "verification.updated",
+  RacingUpdated: "racing.updated",
+  PortDiscovered: "port.discovered",
 } as const satisfies Record<string, PushEventName>;
 
 export function isJsonRpcResponse(

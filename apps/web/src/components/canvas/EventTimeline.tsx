@@ -18,12 +18,15 @@ import {
   Clock,
   FileCode2,
   FileDiff,
+  Layers,
   ShieldAlert,
   Sparkles,
   Terminal,
   Wrench,
   XCircle,
+  Zap,
 } from "lucide-react";
+import { Tag } from "@crackrammer/prism-design-react";
 import type {
   Checkpoint,
   GitDiffResult,
@@ -329,6 +332,36 @@ export function EventTimeline({ thread }: { thread: Thread }) {
   }, [events]);
 
   const plans=useMemo(()=>conversationPlans(events),[events]);
+  const turnCheckpoints = useMemo(() => {
+    const map = new Map<number, Checkpoint>();
+    for (const e of events) {
+      if (e.kind === "checkpoint") map.set(e.turn, e.payload.checkpoint);
+    }
+    return map;
+  }, [events]);
+
+  const turnDurations = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const e of events) {
+      if (e.kind === "assistant_message" && e.payload.durationMs) {
+        map.set(e.turn, e.payload.durationMs);
+      } else if (e.kind === "tool_result" && e.payload.durationMs) {
+        map.set(e.turn, (map.get(e.turn) ?? 0) + e.payload.durationMs);
+      } else if (e.kind === "reasoning" && e.payload.durationMs) {
+        map.set(e.turn, (map.get(e.turn) ?? 0) + e.payload.durationMs);
+      }
+    }
+    return map;
+  }, [events]);
+
+  const formatWorked = (ms: number) => {
+    if (!ms || ms < 1000) return ms > 0 ? `${ms}ms` : "";
+    const secs = Math.round(ms / 1000);
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return m > 0 ? `${m}m ${s}s` : `${s}s`;
+  };
+
   const activity=useMemo(()=>{
     const groups=new Map<number,ThreadEvent<"tool_call"|"reasoning">[]>();
     for(const e of events){
@@ -383,6 +416,12 @@ export function EventTimeline({ thread }: { thread: Thread }) {
             case "user_message":
               return (
                 <div key={ev.id} className="sent-prompt flex flex-col items-end">
+                  {ev.payload.triggerProvenance && (
+                    <div className="mb-1 flex w-full items-center gap-1.5 px-1 text-[11px] text-[var(--text-muted)]">
+                      <Zap className="h-3 w-3 text-[var(--accent-sky)]" />
+                      <span className="truncate">{ev.payload.triggerProvenance}</span>
+                    </div>
+                  )}
                   <div className="max-w-[85%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[13.5px] text-[var(--text-primary)]">
                     {ev.payload.attachments && ev.payload.attachments.some(a=>!a.refId) && (
                       <div className="mb-1.5 flex flex-wrap gap-1.5">
@@ -421,10 +460,22 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               const failed=tools.some(e=>toolResults.get(e.payload.callId)?.payload.ok===false);
               const group=expansion("turn:"+ev.turn);
               const compact=items.length>1&&!live;
+              const cp = turnCheckpoints.get(ev.turn);
+              const workedStr = formatWorked(turnDurations.get(ev.turn) ?? 0);
               return <section className="chat-process" key={ev.id}>
                 {compact&&<Action className="process-summary" type="button" aria-expanded={group.open} onClick={group.toggle}>
-                  <ListChecks size={16}/>{zh?"执行过程":"Activity"}
-                  {tools.length>0&&<span>{zh?tools.length+" 次工具调用":tools.length+" tool calls"}</span>}
+                  <ListChecks size={15}/>
+                  <span>
+                    {workedStr
+                      ? (zh ? `已运行 ${workedStr}` : `Worked for ${workedStr}`)
+                      : (zh ? "执行过程" : "Activity")}
+                  </span>
+                  {tools.length>0&&<span className="font-mono-num">· {zh?tools.length+" 次工具":tools.length+" tools"}</span>}
+                  {cp && cp.filesChanged > 0 && (
+                    <span className="font-mono-num">
+                      · {zh ? `${cp.filesChanged} 个文件` : `${cp.filesChanged} files`} · <span className="text-[var(--accent-emerald)]">+{cp.additions}</span> <span className="text-[var(--accent-rose)]">−{cp.deletions}</span>
+                    </span>
+                  )}
                   {failed&&<AlertCircle size={14} className="text-[var(--accent-rose)]"/>}
                   {group.open?<ChevronDown size={14}/>:<ChevronRight size={14}/>}
                 </Action>}
@@ -504,6 +555,86 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                   {ev.payload.summary && (
                     <span className="truncate text-[11.5px] text-[var(--text-secondary)]">· {ev.payload.summary}</span>
                   )}
+                </div>
+              );
+
+            case "context_compacted": {
+              const exp = expansion("cmp:" + ev.id);
+              return (
+                <div
+                  key={ev.id}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Action
+                      type="button"
+                      aria-expanded={exp.open}
+                      onClick={exp.toggle}
+                      className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]"
+                    >
+                      <Layers className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
+                      <span>{zh ? "上下文已压缩" : "Context compacted"}</span>
+                      <Tag color="primary">{ev.payload.strategy}</Tag>
+                      {exp.open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                    </Action>
+                    <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                      {ev.payload.beforeTokens} → {ev.payload.afterTokens} tokens
+                    </span>
+                  </div>
+                  {exp.open && ev.payload.summaryMarkdown && (
+                    <pre className="font-mono-num mt-2 max-h-48 overflow-auto rounded-lg bg-[var(--bg-code)] p-2 text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
+                      {ev.payload.summaryMarkdown}
+                    </pre>
+                  )}
+                </div>
+              );
+            }
+
+            case "context_rebuilt":
+              return (
+                <div
+                  key={ev.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--accent-amber)]/35 bg-[var(--accent-amber)]/8 px-3 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Layers className="h-3.5 w-3.5 text-[var(--accent-amber)]" />
+                    <span>{zh ? "原生上下文已重建" : "Native context rebuilt"}</span>
+                    <span className="text-[var(--text-muted)]">· {ev.payload.reason}</span>
+                  </span>
+                </div>
+              );
+
+            case "verification_failed":
+              return (
+                <div
+                  key={ev.id}
+                  className="rounded-xl border border-[var(--accent-rose)]/40 bg-[var(--accent-rose)]/8 px-3.5 py-2.5 text-[12px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-semibold text-[var(--accent-rose)]">
+                      <AlertCircle className="h-4 w-4 shrink-0" />
+                      <span>{zh ? "验证门禁未通过" : "Verification gates failed"}</span>
+                    </span>
+                    {ev.payload.suggestedPrompt && (
+                      <Action
+                        type="button"
+                        onClick={() => void useWorkbenchStore.getState().sendPrompt(ev.payload.suggestedPrompt!, "execute")}
+                        className="rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)]"
+                      >
+                        {zh ? "一键让 Agent 修复" : "Auto-Fix with Agent"}
+                      </Action>
+                    )}
+                  </div>
+                  <div className="mt-1.5 space-y-1">
+                    {ev.payload.report.checks.map((c, idx) => (
+                      <div key={idx} className="font-mono-num flex items-center justify-between text-[11px]">
+                        <span className={c.passed ? "text-[var(--accent-emerald)]" : "text-[var(--accent-rose)]"}>
+                          {c.passed ? "✓" : "✗"} {c.name}
+                        </span>
+                        <span className="text-[var(--text-muted)]">{c.durationMs}ms</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               );
 
