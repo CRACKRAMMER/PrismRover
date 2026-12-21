@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import {
+  Bug,
+  Camera,
+  Crosshair,
   Globe,
   Monitor,
   Pause,
   Play,
   RefreshCw,
   ScanLine,
+  Send,
   Square,
   X,
   Minus,
 } from "lucide-react";
+import { useV2Store } from "@/store/useV2Store";
 import type {
   AutomationSnapshot as Snap,
   RpcParams,
@@ -178,6 +183,114 @@ function Session() {
   const [target, select] = useState(""),
     [text, input] = useState(""),
     [error, fail] = useState("");
+  const [designMode, setDesignMode] = useState(false);
+  const lastPick = useV2Store((s) => s.lastDesignPick);
+  const setLastPick = useV2Store((s) => s.setLastDesignPick);
+  const beforeSnap = useV2Store((s) => s.beforeSnapshotBase64);
+  const afterSnap = useV2Store((s) => s.afterSnapshotBase64);
+  const setBeforeSnap = useV2Store((s) => s.setBeforeSnapshot);
+  const setAfterSnap = useV2Store((s) => s.setAfterSnapshot);
+
+  const handleDesignPickAt = async (e: React.MouseEvent<HTMLImageElement>) => {
+    if (!designMode || !browser) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const rx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ry = (e.clientY - rect.top) / Math.max(1, rect.height);
+    wait(true);
+    fail("");
+    try {
+      const res = (await transport.call(
+        "automation.run",
+        { op: "design_pick", x: rx, y: ry } as unknown as Request,
+        { timeoutMs: 30000 },
+      )) as unknown as import("@prism-rover/protocol").DesignPickResult;
+      if (res && res.selector) {
+        setLastPick(res);
+      }
+    } catch (err) {
+      fail(String(err));
+    } finally {
+      wait(false);
+    }
+  };
+
+  const captureVisualSnapshot = async (slot: "before" | "after") => {
+    wait(true);
+    fail("");
+    try {
+      const res = (await transport.call(
+        "automation.run",
+        { op: "visual_snapshot" } as unknown as Request,
+        { timeoutMs: 30000 },
+      )) as unknown as { imageBase64?: string };
+      if (res?.imageBase64) {
+        if (slot === "before") setBeforeSnap(res.imageBase64);
+        else setAfterSnap(res.imageBase64);
+      }
+    } catch (err) {
+      fail(String(err));
+    } finally {
+      wait(false);
+    }
+  };
+
+  const sendDesignPickToAgent = async () => {
+    if (!lastPick || !thread) return;
+    const prompt = [
+      `[Browser Design Mode Element Pick]`,
+      `URL: ${lastPick.url}`,
+      `Selector: \`${lastPick.selector}\` (<${lastPick.tagName}>)`,
+      `Computed CSS: \`\`\`json\n${JSON.stringify(lastPick.computedCss, null, 2)}\n\`\`\``,
+      `Outer HTML:\n\`\`\`html\n${lastPick.outerHtml}\n\`\`\``,
+      text.trim() ? `Requested UI change: ${text.trim()}` : "Please inspect and refine this UI element.",
+    ].join("\n\n");
+    await useStore.getState().sendPrompt(prompt, "execute", lastPick.screenshotBase64
+      ? [{
+          type: "image",
+          label: lastPick.selector,
+          mime: "image/png",
+          content: lastPick.screenshotBase64,
+        }]
+      : []);
+    setLastPick(null);
+    input("");
+  };
+
+  const sendConsoleErrorsToAgent = async () => {
+    if (!thread) return;
+    wait(true);
+    try {
+      const res = (await transport.call(
+        "automation.run",
+        { op: "console_logs" } as unknown as Request,
+        { timeoutMs: 15000 },
+      )) as unknown as {
+        consoleLogs?: string[];
+        networkErrors?: Array<{ kind: string; status?: number; url?: string; errorText?: string }>;
+      };
+      const logs = res.consoleLogs ?? snap.logs ?? [];
+      const netErrs = res.networkErrors ?? [];
+      if (!logs.length && !netErrs.length) {
+        useStore.getState().showToast(t("当前页面无控制台或网络报错", "No console or network errors captured"), "info");
+        return;
+      }
+      const prompt = [
+        `[Browser Console & Network Error Report · ${url}]`,
+        logs.length ? `Console Errors:\n${logs.map((l) => `- ${l}`).join("\n")}` : "",
+        netErrs.length
+          ? `Network Errors:\n${netErrs.map((n) => `- [${n.status ?? n.kind}] ${n.url ?? n.errorText ?? ""}`).join("\n")}`
+          : "",
+        "Please diagnose and fix the root cause in this worktree.",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      await useStore.getState().sendPrompt(prompt, "execute");
+    } catch (err) {
+      fail(String(err));
+    } finally {
+      wait(false);
+    }
+  };
   const active = useRef(false);
   const call = (req: Request) =>
     transport.call("automation.run", req, { timeoutMs: 30000 });
@@ -587,8 +700,10 @@ function Session() {
                         <img
                           alt={t("当前页面", "Current page")}
                           src={"data:image/jpeg;base64," + snap.image}
+                          onClick={(e) => void handleDesignPickAt(e)}
+                          style={{ cursor: designMode ? "crosshair" : "default" }}
                         />
-                        {snap.items?.map((i) => {
+                        {!designMode && snap.items?.map((i) => {
                           if (!i.rect) return null;
                           const [x, y, w, h] = i.rect;
                           return (
@@ -612,17 +727,96 @@ function Session() {
                       </div>
                       <div className="auto-caption">
                         <span>
-                          {t(
-                            "点选区域后确认操作",
-                            "Select a control, then confirm",
-                          )}
+                          {designMode
+                            ? t("设计模式：点击任意元素提取 DOM/CSS 与裁剪截图", "Design Mode: click any element to inspect DOM/CSS")
+                            : t("点选区域后确认操作", "Select a control, then confirm")}
                         </span>
-                        <Action onClick={() => expand(!expanded)}>
-                          {expanded
-                            ? t("收起", "Collapse")
-                            : t("放大", "Expand")}
-                        </Action>
+                        <div className="flex items-center gap-1">
+                          {browser && (
+                            <>
+                              <Action
+                                type="button"
+                                aria-pressed={designMode}
+                                onClick={() => setDesignMode((v) => !v)}
+                                title={t("元素吸管 / 设计模式", "Design Mode element picker")}
+                              >
+                                <Crosshair size={13} />
+                                {t("设计模式", "Design")}
+                              </Action>
+                              <Action
+                                type="button"
+                                disabled={busy || !thread}
+                                onClick={() => void sendConsoleErrorsToAgent()}
+                                title={t("抓取 Console/Network 报错并发送给 Agent", "Send console & network errors to Agent")}
+                              >
+                                <Bug size={13} />
+                                {t("报错", "Errors")}
+                              </Action>
+                              <Action
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void captureVisualSnapshot(beforeSnap ? "after" : "before")}
+                                title={t("截取视觉对比快照", "Capture Before/After snapshot")}
+                              >
+                                <Camera size={13} />
+                                {beforeSnap ? "After" : "Before"}
+                              </Action>
+                            </>
+                          )}
+                          <Action onClick={() => expand(!expanded)}>
+                            {expanded
+                              ? t("收起", "Collapse")
+                              : t("放大", "Expand")}
+                          </Action>
+                        </div>
                       </div>
+                      {lastPick && (
+                        <div className="mt-1.5 space-y-1.5 rounded-lg border border-[var(--accent-sky)]/40 bg-[var(--bg-surface)] p-2 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <code className="font-mono-num truncate text-[var(--accent-sky)]">
+                              {lastPick.selector}
+                            </code>
+                            <div className="flex items-center gap-1">
+                              {thread && (
+                                <Action
+                                  type="button"
+                                  className="primary"
+                                  onClick={() => void sendDesignPickToAgent()}
+                                >
+                                  <Send size={12} />
+                                  {t("发给 Agent 精修", "Send to Agent")}
+                                </Action>
+                              )}
+                              <Action type="button" onClick={() => setLastPick(null)}>
+                                <X size={12} />
+                              </Action>
+                            </div>
+                          </div>
+                          {lastPick.screenshotBase64 && (
+                            <img
+                              alt={lastPick.selector}
+                              className="max-h-24 rounded border border-[var(--border-subtle)] object-contain"
+                              src={"data:image/png;base64," + lastPick.screenshotBase64}
+                            />
+                          )}
+                        </div>
+                      )}
+                      {(beforeSnap || afterSnap) && (
+                        <div className="mt-1.5 grid grid-cols-2 gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[10.5px]">
+                          {beforeSnap && (
+                            <div>
+                              <div className="mb-0.5 text-[var(--text-muted)]">Before</div>
+                              <img alt="Before" className="max-h-24 w-full rounded object-contain" src={"data:image/png;base64," + beforeSnap} />
+                            </div>
+                          )}
+                          {afterSnap && (
+                            <div>
+                              <div className="mb-0.5 text-[var(--accent-emerald)]">After</div>
+                              <img alt="After" className="max-h-24 w-full rounded object-contain" src={"data:image/png;base64," + afterSnap} />
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </>
                   ) : (
                     <pre>{snap.text}</pre>

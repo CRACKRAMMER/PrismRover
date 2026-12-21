@@ -4,19 +4,39 @@ import { useMemo, useState } from "react";
 import {
   Check,
   Columns2,
+  Download,
   GitCommit,
   MessageSquarePlus,
   Minus,
   History,
+  Play,
   Plus,
+  RotateCcw,
   Rows3,
   Send,
   Sparkles,
   Upload,
   X,
 } from "lucide-react";
-import type { GitDiffLine, GitFileDiff } from "@prism-rover/protocol";
+import type { GitDiffHunk, GitDiffLine, GitFileDiff } from "@prism-rover/protocol";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { useV2Store } from "@/store/useV2Store";
+
+function buildSingleHunkPatch(file: GitFileDiff, hunk: GitDiffHunk): string {
+  const oldPath = file.oldPath || file.path;
+  const header = [
+    `--- a/${oldPath}`,
+    `+++ b/${file.path}`,
+    hunk.header,
+  ];
+  const body = hunk.lines
+    .filter((l) => l.type !== "hunk")
+    .map((l) => {
+      const prefix = l.type === "add" ? "+" : l.type === "del" ? "-" : " ";
+      return prefix + l.content;
+    });
+  return [...header, ...body, ""].join("\n");
+}
 
 function RestoreFiles({ threadId, checkpointId, turn }: {
   threadId: string; checkpointId: string; turn: number;
@@ -218,6 +238,33 @@ export function DiffReviewer({folderId}:{folderId?:string}={}) {
   const readOnly = useWorkbenchStore(s=>s.access==="view");
   const [review,setReview] = useState<{snapshot:typeof gitStatusMap[string];push:boolean;message:string}>();
   const [committing, setCommitting] = useState(false);
+  const [imgSplit, setImgSplit] = useState(50);
+
+  const ignoreWhitespace = useV2Store((s) => s.diffIgnoreWhitespace);
+  const setIgnoreWhitespace = useV2Store((s) => s.setDiffIgnoreWhitespace);
+  const stageHunk = useV2Store((s) => s.stageHunk);
+  const unstageHunk = useV2Store((s) => s.unstageHunk);
+  const discardHunk = useV2Store((s) => s.discardHunk);
+  const runVerification = useV2Store((s) => s.runVerification);
+  const exportAuditBundle = useV2Store((s) => s.exportAuditBundle);
+  const verifying = useV2Store((s) => !!s.loading.verification);
+
+  const handleExportAudit = async () => {
+    if (!activeThreadId) return;
+    const bundle = await exportAuditBundle(activeThreadId, activeWorktreeId ?? undefined);
+    if (!bundle) return;
+    const blob = new Blob([bundle.markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = bundle.fileName || "prismrover-audit.md";
+    a.click();
+    URL.revokeObjectURL(url);
+    useWorkbenchStore.getState().showToast(
+      zh ? `已导出审计包 ${bundle.fileName}` : `Exported audit bundle ${bundle.fileName}`,
+      "success",
+    );
+  };
 
   const liveDiff = activeWorktreeId ? gitDiffMap[activeWorktreeId] : undefined;
   const status = activeWorktreeId ? gitStatusMap[activeWorktreeId] : undefined;
@@ -380,33 +427,73 @@ export function DiffReviewer({folderId}:{folderId?:string}={}) {
           )}
         </div>
 
-        <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[10.5px]">
-          <Action
-            type="button"
-            aria-pressed={diffViewMode === "unified"}
-            onClick={() => setDiffViewMode("unified")}
-            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
-              diffViewMode === "unified"
-                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Rows3 className="h-3 w-3" />
-            <span>{t("inspector.unified")}</span>
-          </Action>
-          <Action
-            type="button"
-            aria-pressed={diffViewMode === "split"}
-            onClick={() => setDiffViewMode("split")}
-            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
-              diffViewMode === "split"
-                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Columns2 className="h-3 w-3" />
-            <span>{t("inspector.split")}</span>
-          </Action>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {!checkpointDiffView && (
+            <Action
+              type="button"
+              aria-pressed={ignoreWhitespace}
+              title={zh ? "忽略空白差异 (-w)" : "Ignore whitespace (-w)"}
+              onClick={() => setIgnoreWhitespace(!ignoreWhitespace)}
+              className={`font-mono-num rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${
+                ignoreWhitespace
+                  ? "border-[var(--accent-sky)]/50 bg-[var(--accent-sky)]/12 text-[var(--accent-sky)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              -w
+            </Action>
+          )}
+          {!checkpointDiffView && activeWorktreeId && !readOnly && (
+            <Action
+              type="button"
+              disabled={verifying}
+              title={zh ? "运行 prover.yaml 验证门禁" : "Run Verification Gates"}
+              onClick={() => void runVerification(activeWorktreeId, activeThreadId ?? undefined)}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              <Play className="h-3 w-3 text-[var(--accent-emerald)]" />
+              <span>{zh ? "验证" : "Gates"}</span>
+            </Action>
+          )}
+          {activeThreadId && (
+            <Action
+              type="button"
+              title={zh ? "导出审阅与审计包 (Markdown)" : "Export Audit Bundle (Markdown)"}
+              onClick={() => void handleExportAudit()}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Download className="h-3 w-3" />
+              <span>{zh ? "审计" : "Audit"}</span>
+            </Action>
+          )}
+          <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[10.5px]">
+            <Action
+              type="button"
+              aria-pressed={diffViewMode === "unified"}
+              onClick={() => setDiffViewMode("unified")}
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                diffViewMode === "unified"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Rows3 className="h-3 w-3" />
+              <span>{t("inspector.unified")}</span>
+            </Action>
+            <Action
+              type="button"
+              aria-pressed={diffViewMode === "split"}
+              onClick={() => setDiffViewMode("split")}
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                diffViewMode === "split"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Columns2 className="h-3 w-3" />
+              <span>{t("inspector.split")}</span>
+            </Action>
+          </div>
         </div>
       </div>
 
@@ -478,13 +565,93 @@ export function DiffReviewer({folderId}:{folderId?:string}={}) {
             </div>
           )}
 
-          {/* Diff Code Body */}
+          {/* Diff Code Body (plus Image Diff swipe/side-by-side viewer) */}
           {activeFile && (
             <div className="flex-1 overflow-auto font-mono-num text-[11.5px] leading-[1.5]">
+              {activeFile.imageDiff && (
+                <div className="space-y-3 border-b border-[var(--border-subtle)] p-3">
+                  <div className="flex items-center justify-between text-[11.5px]">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {zh ? "图片视觉对比 (Before / After)" : "Visual Image Diff (Before / After)"}
+                    </span>
+                    <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+                      <span>{imgSplit}%</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={imgSplit}
+                        onChange={(e) => setImgSplit(Number(e.target.value))}
+                      />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {activeFile.imageDiff.oldBase64 && (
+                      <div className="rounded-lg border border-[var(--accent-rose)]/35 bg-[var(--bg-surface)] p-2">
+                        <div className="mb-1 text-[10.5px] text-[var(--accent-rose)]">Before</div>
+                        <img
+                          alt="Before"
+                          className="max-h-64 w-full object-contain"
+                          src={`data:${activeFile.imageDiff.mimeType};base64,${activeFile.imageDiff.oldBase64}`}
+                        />
+                      </div>
+                    )}
+                    {activeFile.imageDiff.newBase64 && (
+                      <div className="rounded-lg border border-[var(--accent-emerald)]/35 bg-[var(--bg-surface)] p-2">
+                        <div className="mb-1 text-[10.5px] text-[var(--accent-emerald)]">After</div>
+                        <img
+                          alt="After"
+                          className="max-h-64 w-full object-contain"
+                          src={`data:${activeFile.imageDiff.mimeType};base64,${activeFile.imageDiff.newBase64}`}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
               {activeFile.hunks.map((hunk, hIdx) => (
                 <div key={hIdx} className="border-b border-[var(--border-subtle)]">
-                  <div className="bg-[var(--bg-elevated)] px-3 py-1 text-[10.5px] text-[var(--accent-sky)]">
-                    {hunk.header}
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-elevated)] px-3 py-1 text-[10.5px] text-[var(--accent-sky)]">
+                    <span className="truncate">{hunk.header}</span>
+                    {!checkpointDiffView && activeWorktreeId && !readOnly && (
+                      <div className="flex shrink-0 items-center gap-1">
+                        {diffScope === "staged" ? (
+                          <Action
+                            type="button"
+                            onClick={() =>
+                              void unstageHunk(activeWorktreeId, buildSingleHunkPatch(activeFile, hunk))
+                            }
+                            className="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-px text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            <Minus className="h-2.5 w-2.5" />
+                            <span>{zh ? "取消暂存块" : "Unstage hunk"}</span>
+                          </Action>
+                        ) : (
+                          <>
+                            <Action
+                              type="button"
+                              onClick={() =>
+                                void stageHunk(activeWorktreeId, buildSingleHunkPatch(activeFile, hunk))
+                              }
+                              className="inline-flex items-center gap-0.5 rounded border border-[var(--accent-emerald)]/40 bg-[var(--accent-emerald)]/10 px-1.5 py-px text-[10px] text-[var(--accent-emerald)] hover:bg-[var(--accent-emerald)]/20"
+                            >
+                              <Plus className="h-2.5 w-2.5" />
+                              <span>{zh ? "暂存此块" : "Stage hunk"}</span>
+                            </Action>
+                            <Action
+                              type="button"
+                              onClick={() =>
+                                void discardHunk(activeWorktreeId, buildSingleHunkPatch(activeFile, hunk))
+                              }
+                              className="inline-flex items-center gap-0.5 rounded border border-[var(--accent-rose)]/40 bg-[var(--accent-rose)]/10 px-1.5 py-px text-[10px] text-[var(--accent-rose)] hover:bg-[var(--accent-rose)]/20"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              <span>{zh ? "丢弃" : "Discard"}</span>
+                            </Action>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {diffViewMode === "unified" ? (

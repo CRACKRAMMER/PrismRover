@@ -1,6 +1,7 @@
-import { Action } from "@/components/ui/Controls";
-import { useCallback, useRef, useState } from "react";
-import { ClipboardPaste, Plus, Terminal, X } from "lucide-react";
+import { Action, Field } from "@/components/ui/Controls";
+import { Splitter } from "@crackrammer/prism-design-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ClipboardPaste, Columns2, Plus, Rows2, Search, Terminal, X } from "lucide-react";
 import { TerminalView, type TerminalHandle } from "@/components/pty/LazyTerminal";
 import { platform } from "@/platform";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
@@ -100,7 +101,53 @@ export function PtyPanel({ folderId, showVirtualKeys = false }: { folderId?:stri
     handleRef.current = h;
   }, []);
 
+  const [splitDir, setSplitDir] = useState<"none" | "horizontal" | "vertical">("none");
+  const [secondaryPtyId, setSecondaryPtyId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const containerRef = useRef<HTMLDivElement>(null);
+
   const activeSession = ptySessions.find((p) => p.id === activePtyId) ?? ptySessions[0];
+  const secondarySession =
+    splitDir !== "none"
+      ? ptySessions.find((p) => p.id === secondaryPtyId && p.id !== activeSession?.id) ??
+        ptySessions.find((p) => p.id !== activeSession?.id) ??
+        null
+      : null;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        if (containerRef.current?.contains(document.activeElement)) {
+          e.preventDefault();
+          setSearchOpen(true);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const handleSplit = async (dir: "horizontal" | "vertical") => {
+    if (splitDir === dir) {
+      setSplitDir("none");
+      return;
+    }
+    const other = ptySessions.find((p) => p.id !== activeSession?.id);
+    if (other) {
+      setSecondaryPtyId(other.id);
+      setSplitDir(dir);
+      return;
+    }
+    if (viewOnly) return;
+    try {
+      const created = await createPty({ worktreeId: worktreeId ?? undefined });
+      setSecondaryPtyId(created.id);
+      setSplitDir(dir);
+    } catch (e) {
+      showToast(String(e), "error");
+    }
+  };
 
   const handleKey = (seq: string) => {
     handleRef.current?.sendInput(seq);
@@ -118,7 +165,7 @@ export function PtyPanel({ folderId, showVirtualKeys = false }: { folderId?:stri
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div ref={containerRef} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Tab Bar */}
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 py-1">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
@@ -169,16 +216,98 @@ export function PtyPanel({ folderId, showVirtualKeys = false }: { folderId?:stri
           </Action>
         </div>
 
-        {activeSession?.status==="running" && <span className="font-mono-num hidden shrink-0 items-center gap-1.5 rounded border border-[var(--accent-emerald)]/30 bg-[var(--accent-emerald)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-emerald)] sm:inline-flex">
-          <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-emerald)]" />
-          {t("pty.attachedBadge")}
-        </span>}
+        <div className="flex shrink-0 items-center gap-1">
+          {!viewOnly && activeSession && (
+            <>
+              <Action
+                type="button"
+                title={zh ? "左右分屏终端" : "Split terminal horizontally"}
+                aria-pressed={splitDir === "horizontal"}
+                onClick={() => void handleSplit("horizontal")}
+                className={`flex h-6 w-6 items-center justify-center rounded border ${
+                  splitDir === "horizontal"
+                    ? "border-[var(--accent-sky)] bg-[var(--accent-sky)]/15 text-[var(--accent-sky)]"
+                    : "border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Columns2 className="h-3.5 w-3.5" />
+              </Action>
+              <Action
+                type="button"
+                title={zh ? "上下分屏终端" : "Split terminal vertically"}
+                aria-pressed={splitDir === "vertical"}
+                onClick={() => void handleSplit("vertical")}
+                className={`flex h-6 w-6 items-center justify-center rounded border ${
+                  splitDir === "vertical"
+                    ? "border-[var(--accent-sky)] bg-[var(--accent-sky)]/15 text-[var(--accent-sky)]"
+                    : "border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Rows2 className="h-3.5 w-3.5" />
+              </Action>
+            </>
+          )}
+          <Action
+            type="button"
+            title={zh ? "搜索终端输出 (Ctrl/Cmd+F)" : "Search scrollback (Ctrl/Cmd+F)"}
+            aria-pressed={searchOpen}
+            onClick={() => setSearchOpen((v) => !v)}
+            className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Search className="h-3.5 w-3.5" />
+          </Action>
+          {activeSession?.status==="running" && <span className="font-mono-num hidden shrink-0 items-center gap-1.5 rounded border border-[var(--accent-emerald)]/30 bg-[var(--accent-emerald)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-emerald)] sm:inline-flex">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-emerald)]" />
+            {t("pty.attachedBadge")}
+          </span>}
+        </div>
       </div>
 
-      {/* Terminal viewport */}
+      {searchOpen && (
+        <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px]">
+          <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+          <Field
+            autoFocus
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setSearchOpen(false);
+              if (e.key === "Enter" && searchQuery.trim()) {
+                (window as unknown as { find?: (q: string) => boolean }).find?.(searchQuery.trim());
+              }
+            }}
+            placeholder={zh ? "搜索终端历史输出 (Enter 跳转)…" : "Search terminal scrollback (Enter)…"}
+            className="min-w-0 flex-1 text-[11.5px]"
+          />
+          <Action
+            type="button"
+            onClick={() => setSearchOpen(false)}
+            className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </Action>
+        </div>
+      )}
+
+      {/* Terminal viewport (Single or PrismDesign Splitter Dual-Pane) */}
       <div className="min-h-0 flex-1">
         {activeSession ? (
-          <TerminalView key={activeSession.id} sessionId={activeSession.id} onHandle={onHandle} />
+          splitDir !== "none" && secondarySession ? (
+            <Splitter
+              orientation={splitDir}
+              defaultValue={50}
+              className="h-full w-full"
+            >
+              <div className="h-full min-h-0 min-w-0 overflow-hidden">
+                <TerminalView key={activeSession.id} sessionId={activeSession.id} onHandle={onHandle} />
+              </div>
+              <div className="relative h-full min-h-0 min-w-0 overflow-hidden border-l border-[var(--border-subtle)]">
+                <TerminalView key={secondarySession.id} sessionId={secondarySession.id} />
+              </div>
+            </Splitter>
+          ) : (
+            <TerminalView key={activeSession.id} sessionId={activeSession.id} onHandle={onHandle} />
+          )
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
             <p>{t("pty.empty")}</p>

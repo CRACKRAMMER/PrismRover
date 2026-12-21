@@ -1,9 +1,10 @@
 import { AutomationButton } from "../Automation";
 import { Action, Field } from "@/components/ui/Controls";
-import { useState, type FormEvent } from "react";
-import { ExternalLink, Globe, Plus, Trash2 } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import { ExternalLink, Globe, Plus, Radar, RefreshCw, Trash2 } from "lucide-react";
 import { platform } from "@/platform";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { useV2Store } from "@/store/useV2Store";
 
 export function PortPreviewPanel() {
   const t = useT();
@@ -20,6 +21,13 @@ export function PortPreviewPanel() {
   const [remotePort, setRemotePort] = useState("3000");
   const [localPort, setLocalPort] = useState("");
   const [label, setLabel] = useState("");
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const discoveredPorts = useV2Store((s) => s.discoveredPorts);
+  const discoverPorts = useV2Store((s) => s.discoverPorts);
+
+  useEffect(() => {
+    void discoverPorts();
+  }, [discoverPorts, activeNodeId]);
 
   const portForwards = forwards.filter(
     (p) =>
@@ -122,6 +130,53 @@ export function PortPreviewPanel() {
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 p-1.5">
+        {/* Auto-Discovered Dev Server Ports */}
+        {discoveredPorts.length > 0 && (
+          <div className="mb-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
+              <span className="flex items-center gap-1.5">
+                <Radar className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
+                <span>{zh ? "自动发现的 Dev Server 端口" : "Auto-Discovered Dev Ports"}</span>
+              </span>
+              <Action
+                type="button"
+                title={zh ? "重新探测" : "Re-scan"}
+                onClick={() => void discoverPorts()}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </Action>
+            </div>
+            <div className="space-y-1">
+              {discoveredPorts.map((dp) => (
+                <div
+                  key={dp.port}
+                  className="flex items-center justify-between gap-2 rounded-md px-1.5 py-1 text-[11.5px] hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="font-mono-num truncate text-[var(--text-primary)]">
+                    :{dp.port} {dp.process ? `(${dp.process})` : ""} · {dp.url}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Action
+                      type="button"
+                      onClick={() =>
+                        void forwardPort({
+                          targetId: activeNodeId ?? nodes[0]?.id ?? "local",
+                          worktreeId: activeWorktreeId ?? undefined,
+                          remotePort: dp.port,
+                          label: dp.process || `Dev :${dp.port}`,
+                        })
+                      }
+                      className="rounded border border-[var(--accent-sky)]/40 bg-[var(--accent-sky)]/10 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-sky)]"
+                    >
+                      {zh ? "转发预览" : "Forward"}
+                    </Action>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         {portForwards.length === 0 ? (
           <div className="p-3 text-center text-[11.5px] text-[var(--text-muted)]">
             {t("ports.empty")}

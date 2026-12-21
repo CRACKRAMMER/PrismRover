@@ -10,6 +10,7 @@ import {useOutbox,chooseDelivery} from "@/store/outbox";
 import {Extensions} from "./Extensions";
 import { EngineCard } from "../Automation";
 import { AgentSettings } from "./AgentSettings";
+import { TelemetryPolicyTab } from "./TelemetryPolicyTab";
 import { Checkbox, Dialog } from "@crackrammer/prism-design-react";
 import { Action, Field, Choice } from "@/components/ui/Controls";
 import { AppearancePanel } from "./AppearancePanel";
@@ -287,6 +288,7 @@ export function SettingsManagementModal() {
       { id: "agents", label: zh ? "助手" : "Agents", icon: Bot },
       {id:"extensions",label:zh?"技能与 MCP":"Skills & MCP",icon:Blocks},
       { id: "profiles", label: t("settings.tab.profiles"), icon: KeyRound },
+      { id: "guardrails", label: zh ? "成本与安全护栏" : "Budget & Guardrails", icon: ShieldCheck },
       ...(!platform.isMobileOS
         ? [
             {
@@ -1087,6 +1089,7 @@ export function SettingsManagementModal() {
                 </div>
               )}
 
+              {tab === "guardrails" && <TelemetryPolicyTab />}
               {/* Tab 3: SSH Targets & Remote proverd Lifecycle */}
               {tab === "ssh" && (
                 <div className="space-y-3">

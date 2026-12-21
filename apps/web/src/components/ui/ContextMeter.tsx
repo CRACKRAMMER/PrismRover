@@ -1,7 +1,9 @@
 import { useId, useState } from "react";
 import { createPortal } from "react-dom";
+import { Layers } from "lucide-react";
 import type { Thread } from "@prism-rover/protocol";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { useV2Store } from "@/store/useV2Store";
 import { Action } from "./Controls";
 import { useAnchoredMenu } from "./useAnchoredMenu";
 
@@ -24,6 +26,9 @@ export function ContextMeter({
   const [menu, show] = useState<{ anchor: HTMLElement; page: string } | null>(
     null,
   );
+  const compactThread = useV2Store((s) => s.compactThread);
+  const compacting = useV2Store((s) => !!s.loading.compact);
+  const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const popup = useAnchoredMenu(menu, () => show(null));
   const id = useId();
   const t = (a: string, b: string) => (zh ? a : b);
@@ -118,7 +123,46 @@ export function ContextMeter({
                 <dd>
                   {format(thread.inputTokens)} / {format(thread.outputTokens)}
                 </dd>
+                {!!thread.cachedInputTokens && (
+                  <>
+                    <dt>{t("缓存命中输入", "Cached input")}</dt>
+                    <dd>
+                      {format(thread.cachedInputTokens)} (
+                      {Math.round(
+                        (100 * thread.cachedInputTokens) /
+                          Math.max(1, thread.inputTokens),
+                      )}
+                      %)
+                    </dd>
+                  </>
+                )}
+                {thread.estimatedCostUsd != null && thread.estimatedCostUsd > 0 && (
+                  <>
+                    <dt>{t("估算成本", "Est. cost")}</dt>
+                    <dd>${thread.estimatedCostUsd.toFixed(4)}</dd>
+                  </>
+                )}
               </dl>
+            )}
+            {thread && !viewOnly && (
+              <div className="mt-2 border-t border-[var(--border-subtle)] pt-2">
+                <Action
+                  type="button"
+                  disabled={compacting}
+                  onClick={() => {
+                    show(null);
+                    void compactThread(thread.id, "manual");
+                  }}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  <Layers className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
+                  <span>
+                    {compacting
+                      ? t("正在压缩上下文…", "Compacting…")
+                      : t("立即压缩上下文", "Compact context")}
+                  </span>
+                </Action>
+              </div>
             )}
           </div>,
           menu.anchor.closest(".rover-root") ?? document.body,

@@ -73,7 +73,7 @@ export type InspectorTab =
 export type MobileTab = "chat" | "diff" | "pty";
 export type DiffViewMode = "unified" | "split";
 export type DiffScope = "unstaged" | "staged" | "base";
-export type SettingsTab = "models" | "sessions"|"schedules"|"shortcuts"| "extensions" | "host" | "agents" | "appearance" | "general" | "profiles" | "coord" | "ssh";
+export type SettingsTab = "models" | "sessions"|"schedules"|"shortcuts"| "extensions" | "host" | "agents" | "appearance" | "general" | "profiles" | "guardrails" | "coord" | "ssh";
 
 export interface ToastMessage {
   id: number;
