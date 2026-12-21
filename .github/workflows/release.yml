@@ -21,18 +21,13 @@ permissions:
   contents: read
 
 jobs:
-  go-binaries:
+  rust-binaries:
     if: ${{ !inputs.windows_macos_only }}
-    name: Go Cross-Compile (prover / proverd / prover-coord)
+    name: Rust Binaries (prover / proverd / prover-coord / rover-engine)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: apps/daemon/go.mod
-          cache-dependency-path: apps/daemon/go.sum
-
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -40,21 +35,18 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
       - run: node --test scripts/package-digests.test.mjs
-      - name: Verify Go tests (CGO_ENABLED=0)
-        working-directory: apps/daemon
+      - name: Verify Rust workspace tests and clippy
         run: |
-          CGO_ENABLED=0 go vet ./...
-          CGO_ENABLED=0 go test -count=1 ./...
-
-      - name: Cross-compile Go binaries
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build Rust release binaries
         env:
           VERSION: ${{ inputs.version }}
         run: ./scripts/build-all.sh --skip-web
-
       - run: cd bin/dist && sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: prismrover-go-binaries-${{ inputs.version }}
+          name: prismrover-rust-binaries-${{ inputs.version }}
           path: bin/dist/
 
   desktop:
@@ -77,10 +69,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: apps/daemon/go.mod
-          cache-dependency-path: apps/daemon/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux desktop libraries
         if: runner.os == 'Linux'
@@ -94,20 +82,10 @@ jobs:
       - run: npm run protocol:check
       - run: npm --prefix apps/web run test
       - run: npm --prefix apps/web run build
-      - run: cargo test --locked
-        working-directory: apps/engine
+      - run: cargo test --workspace --locked
       - run: cargo test --locked
         working-directory: apps/native/src-tauri
-      - name: Verify Rust and Go direct channels
-        if: runner.os == 'Linux'
-        working-directory: apps/daemon
-        env:
-          PRISM_TEST_NATIVE: "1"
-        run: go test -count=1 -run TestNativeInterop ./internal/p2p
-      - name: Test platform terminal and persistence
-        working-directory: apps/daemon
-        run: go test -count=1 -timeout=120s ./internal/pty ./internal/store
-      - name: Package with matching Go tools
+      - name: Package with matching Rust sidecars
         working-directory: apps/native
         run: npm run build -- --bundles ${{ env.FORMATS }}
       - name: Check packaged engine and CLI in isolation

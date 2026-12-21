@@ -129,7 +129,16 @@ impl Engine {
         let res = self.dispatch(op, a);
         if matches!(
             op,
-            "start" | "stop" | "pause" | "resume" | "click" | "fill" | "scroll" | "assert"
+            "start"
+                | "stop"
+                | "pause"
+                | "resume"
+                | "click"
+                | "fill"
+                | "scroll"
+                | "assert"
+                | "design_pick"
+                | "visual_snapshot"
         ) {
             let entry = json!({"time":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),"kind":kind,"op":op,"ok":res.as_ref().is_ok_and(|r|r["sensitive"]!=true && r["passed"]!=false)});
             if self.audit.len() >= 30 {
@@ -182,7 +191,15 @@ impl Engine {
                 return Ok(json!({"stopped":true}));
             }
             "pause" => return Ok(json!({"paused":true})),
-            "inspect" | "resume" | "assert" | "fill" | "click" | "scroll" => {}
+            "inspect"
+            | "resume"
+            | "assert"
+            | "fill"
+            | "click"
+            | "scroll"
+            | "design_pick"
+            | "console_logs"
+            | "visual_snapshot" => {}
             _ => bail!("unsupported operation"),
         }
         let result = match self.target.as_mut().context("no session")? {

@@ -1,0 +1,29 @@
+[package]
+name = "rover-coord-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismRover zero-log control-plane coordination engine (Citadel/OIDC auth, RFC 5389 Binding-only STUN, Trickle ICE WSS, Unix admin)"
+
+[dependencies]
+rover-crypto = { path = "../rover-crypto" }
+rover-protocol = { path = "../rover-protocol" }
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

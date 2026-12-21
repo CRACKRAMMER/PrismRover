@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-const DESK_META_KEY: &str = "rover.desk.v1";
+const DESK_META_KEY: &str = "workbench.sessions.v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +19,14 @@ pub struct ScheduleExecution {
     pub result: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thread_id: String,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,19 +52,47 @@ pub struct DeskSchedule {
     pub enabled: bool,
     #[serde(default)]
     pub running: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub history: Vec<ScheduleExecution>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeskState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub jobs: Vec<DeskSchedule>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub sessions: HashMap<String, Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub folders: Vec<Value>,
+    #[serde(default)]
+    pub retention: i32,
+    #[serde(default)]
+    pub power: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub awake: bool,
+    #[serde(default)]
+    pub power_failed: bool,
+}
+
+/// Wire-compatible persisted format shared with Go `workbench.sessions.v1`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedDeskData {
+    #[serde(default, deserialize_with = "null_as_default")]
+    sessions: HashMap<String, Value>,
+    #[serde(default)]
+    retention: i32,
+    #[serde(default)]
+    jobs: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
+    power: String,
+    #[serde(default)]
+    version: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    folders: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -83,7 +119,30 @@ impl OrchestratorDesk {
         let state = store
             .get_meta(DESK_META_KEY)
             .ok()
-            .and_then(|raw| serde_json::from_str::<DeskState>(&raw).ok())
+            .and_then(|raw| serde_json::from_str::<PersistedDeskData>(&raw).ok())
+            .map(|p| {
+                let jobs: Vec<DeskSchedule> = match p.jobs {
+                    Value::Array(arr) => arr
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .collect(),
+                    Value::Object(map) => map
+                        .into_values()
+                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                DeskState {
+                    jobs,
+                    sessions: p.sessions,
+                    folders: p.folders,
+                    retention: p.retention,
+                    power: p.power,
+                    version: p.version,
+                    awake: false,
+                    power_failed: false,
+                }
+            })
             .unwrap_or_default();
         Self {
             store,
@@ -190,7 +249,22 @@ impl OrchestratorDesk {
             other => return Err(format!("unknown desk action: {other}")),
         }
 
-        let encoded = serde_json::to_string(&*st).map_err(|e| e.to_string())?;
+        st.version += 1;
+        let mut jobs_map = serde_json::Map::new();
+        for j in &st.jobs {
+            if let Ok(v) = serde_json::to_value(j) {
+                jobs_map.insert(j.id.clone(), v);
+            }
+        }
+        let persisted = PersistedDeskData {
+            sessions: st.sessions.clone(),
+            retention: st.retention,
+            jobs: Value::Object(jobs_map),
+            power: st.power.clone(),
+            version: st.version,
+            folders: st.folders.clone(),
+        };
+        let encoded = serde_json::to_string(&persisted).map_err(|e| e.to_string())?;
         self.store
             .save_desk(DESK_META_KEY, &encoded, &purge_thread)
             .map_err(|e| e.to_string())?;

@@ -1,0 +1,19 @@
+[package]
+name = "prover-coord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismRover zero-log control-plane coordination node (STUN + WSS signaling + Citadel/OIDC auth)"
+
+[[bin]]
+name = "prover-coord"
+path = "src/main.rs"
+
+[dependencies]
+rover-coord-core = { path = "../../crates/rover-coord-core" }
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true

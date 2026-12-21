@@ -118,6 +118,7 @@ pub struct Browser {
     id: u64,
     origin: String,
     logs: Vec<String>,
+    network_errors: Vec<Value>,
 }
 impl Drop for Browser {
     fn drop(&mut self) {
@@ -189,6 +190,7 @@ impl Browser {
             session: None,
             origin,
             logs: vec![],
+            network_errors: vec![],
         };
         b.call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))?;
         let info = b.call("Target.getTargets", json!({}))?;
@@ -205,6 +207,7 @@ impl Browser {
             "Page.enable",
             "Runtime.enable",
             "Log.enable",
+            "Network.enable",
             "Fetch.enable",
         ] {
             b.call(method, json!({}))?;
@@ -270,6 +273,37 @@ impl Browser {
                 Some("Log.entryAdded") if p["entry"]["level"] == "error" => {
                     p["entry"]["text"].as_str()
                 }
+                Some("Network.responseReceived") => {
+                    let status = p["response"]["status"].as_u64().unwrap_or(200);
+                    let url = p["response"]["url"].as_str().unwrap_or_default();
+                    if status >= 400 && !crate::sensitive(url) {
+                        if self.network_errors.len() >= 24 {
+                            self.network_errors.remove(0);
+                        }
+                        self.network_errors.push(json!({
+                            "kind": "http_error",
+                            "status": status,
+                            "statusText": p["response"]["statusText"].as_str().unwrap_or_default(),
+                            "url": url.chars().take(300).collect::<String>(),
+                            "mimeType": p["response"]["mimeType"].as_str().unwrap_or_default(),
+                        }));
+                    }
+                    None
+                }
+                Some("Network.loadingFailed") => {
+                    let err_text = p["errorText"].as_str().unwrap_or("request failed");
+                    if !crate::sensitive(err_text) {
+                        if self.network_errors.len() >= 24 {
+                            self.network_errors.remove(0);
+                        }
+                        self.network_errors.push(json!({
+                            "kind": "network_failed",
+                            "errorText": err_text.chars().take(300).collect::<String>(),
+                            "requestId": p["requestId"].as_str().unwrap_or_default(),
+                        }));
+                    }
+                    None
+                }
                 Some("Page.javascriptDialogOpening") => {
                     self.send("Page.handleJavaScriptDialog", json!({"accept":false}))?;
                     Some("Dialog dismissed")
@@ -305,6 +339,55 @@ impl Browser {
         Ok(v.clone())
     }
     pub fn perform(&mut self, op: &str, a: &Value) -> Result<Value> {
+        if op == "console_logs" {
+            let _ = self.pump();
+            return Ok(json!({
+                "consoleLogs": self.logs,
+                "networkErrors": self.network_errors,
+            }));
+        }
+        if op == "visual_snapshot" {
+            let check = self.evaluate(&json!({"op":"inspect"}))?;
+            if check["sensitive"] == true {
+                return Ok(check);
+            }
+            let shot = self.call(
+                "Page.captureScreenshot",
+                json!({"format":"png","captureBeyondViewport":false}),
+            )?;
+            return Ok(json!({
+                "url": self.origin,
+                "title": check["title"],
+                "imageBase64": shot["data"],
+                "format": "png",
+                "consoleLogs": self.logs,
+                "networkErrors": self.network_errors,
+            }));
+        }
+        if op == "design_pick" {
+            let v = self.evaluate(a)?;
+            if v["sensitive"] == true {
+                return Ok(v);
+            }
+            let mut picked = v["picked"].clone();
+            let bx = picked["boundingBox"]["x"].as_f64().unwrap_or(0.0);
+            let by = picked["boundingBox"]["y"].as_f64().unwrap_or(0.0);
+            let bw = picked["boundingBox"]["width"].as_f64().unwrap_or(320.0).max(1.0);
+            let bh = picked["boundingBox"]["height"].as_f64().unwrap_or(180.0).max(1.0);
+            let shot = self.call(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "png",
+                    "clip": { "x": bx, "y": by, "width": bw, "height": bh, "scale": 1 }
+                }),
+            )?;
+            picked["screenshotBase64"] = shot["data"].clone();
+            picked["width"] = json!(bw as i32);
+            picked["height"] = json!(bh as i32);
+            picked["consoleLogs"] = json!(self.logs);
+            picked["networkErrors"] = json!(self.network_errors);
+            return Ok(picked);
+        }
         if matches!(op, "fill" | "click" | "scroll") {
             if op == "fill" {
                 field(a, "text")?;
@@ -339,6 +422,7 @@ impl Browser {
             out = check;
             out["image"] = shot["data"].clone();
             out["logs"] = json!(self.logs);
+            out["networkErrors"] = json!(self.network_errors);
         }
         Ok(out)
     }

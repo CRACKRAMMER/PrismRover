@@ -11,9 +11,11 @@ members = [
     "crates/rover-net",
     "crates/rover-agent",
     "crates/rover-orchestrator",
+    "crates/rover-coord-core",
     "apps/engine",
     "apps/proverd",
     "apps/prover",
+    "apps/prover-coord",
 ]
 exclude = [
     "apps/native/src-tauri",
@@ -42,6 +44,7 @@ rand = "0.8"
 rcgen = { version = "0.13", features = ["ring"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 russh = "0.52"
 russh-sftp = "2"

@@ -1,27 +1,25 @@
-.PHONY: help test test-race build build-daemon build-web build-all clean run-up
+.PHONY: help test lint build build-daemon build-web build-all clean run-up
 
 BIN_DIR := bin
-DAEMON_DIR := apps/daemon
 WEB_DIR := apps/web
 VERSION ?= 0.2.0
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
-LDFLAGS := -s -w -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Version=$(VERSION) -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Commit=$(COMMIT)
 
 help:
-	@echo "PrismRover (prover) Build Targets:"
-	@echo "  make test         - Run Go unit & integration tests (CGO_ENABLED=0)"
-	@echo "  make test-race    - Run Go tests with race detector"
-	@echo "  make build        - Build prover and proverd for current OS/arch (CGO_ENABLED=0)"
+	@echo "PrismRover (prover) Rust v2 Build Targets:"
+	@echo "  make test         - Run Rust workspace unit & integration tests"
+	@echo "  make lint         - Run cargo clippy --workspace --all-targets -D warnings"
+	@echo "  make build        - Build prover, proverd, prover-coord, and rover-engine (release)"
 	@echo "  make build-web    - Build React/Vite UI bundle for Tauri v2"
-	@echo "  make build-all    - Cross-compile prover & proverd for linux/darwin/windows"
+	@echo "  make build-all    - Build UI + Rust release binaries into bin/dist"
 	@echo "  make run-up       - Run prover up locally on 127.0.0.1:7420"
 	@echo "  make clean        - Remove compiled binaries"
 
 test:
-	cd $(DAEMON_DIR) && CGO_ENABLED=0 go test -v ./...
+	cargo test --workspace --locked
 
-test-race:
-	cd $(DAEMON_DIR) && go test -race ./...
+lint:
+	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 build: build-daemon
 
@@ -30,15 +28,17 @@ build-web:
 
 build-daemon:
 	@mkdir -p $(BIN_DIR)
-	cd $(DAEMON_DIR) && CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/prover ./cmd/prover
-	cd $(DAEMON_DIR) && CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/proverd ./cmd/proverd
-	cd $(DAEMON_DIR) && CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o ../../$(BIN_DIR)/prover-coord ./cmd/prover-coord
+	PROVER_COMMIT="$(COMMIT)" cargo build --release --locked --workspace --bins
+	cp target/release/prover $(BIN_DIR)/prover
+	cp target/release/proverd $(BIN_DIR)/proverd
+	cp target/release/prover-coord $(BIN_DIR)/prover-coord
+	cp target/release/rover-engine $(BIN_DIR)/rover-engine
 
 build-all:
 	@VERSION="$(VERSION)" DIST_DIR="$(abspath $(BIN_DIR))/dist" bash scripts/build-all.sh --skip-web
 
 run-up:
-	cd $(DAEMON_DIR) && CGO_ENABLED=0 go run ./cmd/prover up
+	cargo run --locked -p prover -- up
 
 clean:
 	rm -rf $(BIN_DIR)

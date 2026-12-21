@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 
-const EMBEDDED_PRODUCT_JSON: &str = include_str!("../../../products/prism-rover/product.json");
+const EMBEDDED_PRODUCT_JSON: &str = include_str!("../product.json");
 
 static TOOL_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$").unwrap());

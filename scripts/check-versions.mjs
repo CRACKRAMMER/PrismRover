@@ -46,9 +46,11 @@ for (const file of ["package-lock.json", "apps/native/package-lock.json"]) {
     "rover-net",
     "rover-agent",
     "rover-orchestrator",
+    "rover-coord-core",
     "rover-engine",
     "proverd",
     "prover",
+    "prover-coord",
   ]) {
     const entry = rootLock.split("[[package]]").find((pkg) => pkg.includes('name = "' + pkgName + '"'));
     assert.equal(entry?.match(/^version = "([^"]+)"/m)?.[1], release, `Cargo.lock (${pkgName})`);
@@ -63,11 +65,4 @@ assert.equal(
   protocol,
   "crates/rover-protocol/src/methods.rs",
 );
-if (existsSync("apps/daemon/internal/protocol/methods.go")) {
-  assert.equal(
-    read("apps/daemon/internal/protocol/methods.go").match(/ProtocolVersion\s+= "([^"]+)"/)?.[1],
-    protocol,
-    "apps/daemon/internal/protocol/methods.go",
-  );
-}
 console.log("PrismRover", release, "RPC", protocol);

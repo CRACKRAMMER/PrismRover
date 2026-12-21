@@ -6,8 +6,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "1.5.0"
 PATHS = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
     "apps/web",
-    "apps/daemon",
+    "apps/proverd",
+    "apps/prover",
+    "apps/prover-coord",
     "apps/native",
     "apps/engine",
     "packages",
@@ -38,7 +43,7 @@ def sha(path):
 def pack(path):
     run("node", "scripts/check-design.mjs")
     ui = json.loads((ROOT / "products/prism-rover/product.json").read_text())
-    host = json.loads((ROOT / "apps/daemon/internal/platform/product.json").read_text())
+    host = json.loads((ROOT / "crates/rover-platform/product.json").read_text())
     for field in ("productId", "features", "defaultAgent", "defaultWorkspace"):
         if ui.get(field) != host.get(field):
             raise ValueError("Product mismatch: " + field)
@@ -94,7 +99,7 @@ def product(profile):
         raise ValueError("Invalid name or platform version")
     native = ROOT / "apps/native"
     tauri = native / "src-tauri"
-    daemon = ROOT / "apps/daemon"
+    platform_crate = ROOT / "crates/rover-platform"
     web = ROOT / "apps/web"
     target = (
         subprocess.check_output(["rustc", "-vV"], text=True)
@@ -204,7 +209,7 @@ def product(profile):
         external.append(base)
     bundle["bundle"]["externalBin"] = ["binaries/" + b for b in external]
     save(tauri / "desktop.conf.json", bundle)
-    save(daemon / "internal/platform/product.json", p)
+    save(platform_crate / "product.json", p)
     conf = json.loads((tauri / "tauri.conf.json").read_text())
     if view_scripts:
         security = conf["app"]["security"]

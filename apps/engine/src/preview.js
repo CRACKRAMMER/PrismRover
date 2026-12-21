@@ -84,6 +84,79 @@
         : undefined;
     return { id: state.ids.get(el).id, label, fill, rect };
   });
+  if (a.op === "design_pick") {
+    let targetEl = null;
+    if (typeof a.selector === "string" && a.selector.trim()) {
+      try {
+        targetEl = document.querySelector(a.selector.trim());
+      } catch {
+        return { error: "Invalid CSS selector" };
+      }
+    } else if (typeof a.x === "number" && typeof a.y === "number") {
+      const px = Math.max(0, Math.min(innerWidth - 1, a.x <= 1 ? a.x * innerWidth : a.x));
+      const py = Math.max(0, Math.min(innerHeight - 1, a.y <= 1 ? a.y * innerHeight : a.y));
+      targetEl = document.elementFromPoint(px, py);
+    }
+    if (!targetEl) return { error: "No element found at target position" };
+    const cssPath = (node) => {
+      const parts = [];
+      let cur = node;
+      while (cur && cur.nodeType === 1 && parts.length < 6) {
+        let seg = cur.tagName.toLowerCase();
+        if (cur.id) {
+          seg += "#" + CSS.escape(cur.id);
+          parts.unshift(seg);
+          break;
+        }
+        const cls = Array.from(cur.classList || []).slice(0, 2);
+        if (cls.length) seg += "." + cls.map((c) => CSS.escape(c)).join(".");
+        parts.unshift(seg);
+        cur = cur.parentElement;
+      }
+      return parts.join(" > ");
+    };
+    const cs = getComputedStyle(targetEl);
+    const props = [
+      "display",
+      "position",
+      "width",
+      "height",
+      "margin",
+      "padding",
+      "color",
+      "backgroundColor",
+      "fontSize",
+      "fontWeight",
+      "fontFamily",
+      "borderRadius",
+      "border",
+      "gap",
+      "flexDirection",
+      "justifyContent",
+      "alignItems",
+      "zIndex",
+    ];
+    const computedCss = {};
+    for (const p of props) computedCss[p] = cs[p];
+    const rect = targetEl.getBoundingClientRect();
+    return {
+      picked: {
+        url: location.href,
+        selector: cssPath(targetEl),
+        tagName: targetEl.tagName.toLowerCase(),
+        outerHtml: (targetEl.outerHTML || "").slice(0, 4000),
+        computedCss,
+        textPreview: (targetEl.innerText || "").trim().slice(0, 400),
+        boundingBox: {
+          x: Math.max(0, rect.left),
+          y: Math.max(0, rect.top),
+          width: Math.max(1, Math.min(innerWidth, rect.width)),
+          height: Math.max(1, Math.min(innerHeight, rect.height)),
+        },
+        viewport: { width: innerWidth, height: innerHeight },
+      },
+    };
+  }
   if (a.op === "scroll") window.scrollBy(0, a.text === "up" ? -500 : 500);
   if (a.op === "click" || a.op === "fill") {
     const index = items.findIndex((i) => i.id === a.target),

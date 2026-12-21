@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${DIST_DIR:-${ROOT_DIR}/bin/dist}"
 VERSION="${VERSION:-0.2.0}"
 COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "dev")"
-LDFLAGS="-s -w -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Version=${VERSION} -X github.com/prism-rover/prover/apps/daemon/internal/daemon.Commit=${COMMIT}"
+ROVER_BUILD="${ROVER_BUILD:-$(date +%s)000}"
 
 BUILD_NATIVE=0
 BUILD_ANDROID=0
@@ -20,8 +20,8 @@ for arg in "$@"; do
       cat <<EOF
 Usage: scripts/build-all.sh [OPTIONS]
 
-Builds PrismRover UI bundle and cross-compiles zero-CGO Go binaries
-(prover, proverd, prover-coord) for Linux, macOS, and Windows.
+Builds PrismRover UI bundle and compiles Rust v2 binaries
+(prover, proverd, prover-coord, rover-engine) for the current host target.
 
 Options:
   --native     Also package the Tauri v2 desktop bundle for the current OS
@@ -48,30 +48,22 @@ if [[ "${SKIP_WEB}" -eq 0 ]]; then
   (cd "${ROOT_DIR}/apps/web" && npm run build)
 fi
 
-echo "==> Cross-compiling Go binaries (CGO_ENABLED=0, version=${VERSION}, commit=${COMMIT})..."
-TARGETS=(
-  "linux amd64"
-  "linux arm64"
-  "darwin amd64"
-  "darwin arm64"
-  "windows amd64"
+HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+EXT=""
+if [[ "${HOST_TRIPLE}" == *"windows"* ]]; then EXT=".exe"; fi
+
+echo "==> Building Rust v2 workspace binaries (${HOST_TRIPLE}, version=${VERSION}, commit=${COMMIT})..."
+(
+  cd "${ROOT_DIR}"
+  PROVER_COMMIT="${COMMIT}" ROVER_BUILD="${ROVER_BUILD}" \
+    cargo build --release --locked --workspace --bins
 )
 
 artifacts=()
-for pair in "${TARGETS[@]}"; do
-  read -r os arch <<< "${pair}"
-  ext=""
-  if [[ "${os}" == "windows" ]]; then ext=".exe"; fi
-  for tool in prover proverd prover-coord; do
-    artifacts+=("${tool}-${os}-${arch}${ext}")
-  done
-  echo "  -> ${os}/${arch}"
-  (
-    cd "${ROOT_DIR}/apps/daemon"
-    CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -ldflags "${LDFLAGS}" -o "${DIST_DIR}/prover-${os}-${arch}${ext}" ./cmd/prover
-    CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -ldflags "${LDFLAGS}" -o "${DIST_DIR}/proverd-${os}-${arch}${ext}" ./cmd/proverd
-    CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -ldflags "${LDFLAGS}" -o "${DIST_DIR}/prover-coord-${os}-${arch}${ext}" ./cmd/prover-coord
-  )
+for tool in prover proverd prover-coord rover-engine; do
+  dst="${tool}-${HOST_TRIPLE}${EXT}"
+  cp "${ROOT_DIR}/target/release/${tool}${EXT}" "${DIST_DIR}/${dst}"
+  artifacts+=("${dst}")
 done
 
 echo "==> Generating SHA256SUMS.txt..."
