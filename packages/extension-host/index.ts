@@ -27,7 +27,7 @@ export class ExtensionHost {
     string,
     (api: Workbench) => void | Promise<void>
   >();
-  private providers = new Map<string, (frame: Frame) => State | undefined>();
+  private providers = new Map<string, (frame: Frame, references: readonly State[]) => State | undefined>();
   private views = new Map<string, View>();
   private listeners = new Set<() => void>();
   private version = 0;
@@ -226,11 +226,20 @@ export class ExtensionHost {
       }
     });
   }
-  capture(frame: Frame) {
+  capture(frame: Frame, references: readonly { workspaceId: string; key: string; value: State }[] = []) {
+    const grouped = new Map<string, State[]>();
+    for (const ref of references) {
+      if (!frame.workspace || frame.readOnly || ref.workspaceId !== frame.workspace.id ||
+          !this.providers.has(ref.key)) throw Error("Reference unavailable in this workspace");
+      const items = grouped.get(ref.key) ?? [];
+      items.push(ref.value);
+      grouped.set(ref.key, items);
+    }
     if (!frame.workspace || frame.readOnly || !this.providers.size) return;
     const values: Record<string, State> = {};
     for (const [key, provider] of this.providers) {
-      const data = provider(frame);
+      const data = provider(frame, grouped.get(key) ?? []);
+      if (!data && grouped.has(key)) throw Error("Reference unavailable");
       if (data) values[key] = data;
     }
     if (!Object.keys(values).length) return;

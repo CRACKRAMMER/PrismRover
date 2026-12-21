@@ -116,3 +116,23 @@ it("only exposes active prompts to providers owned by the extension", () => {
   h.dispose();
   expect(h.prompts("app.writer")).toEqual([]);
 });
+
+it("captures only inline references still present, in draft order", () => {
+  const host = new ExtensionHost("desktop");
+  host.register({
+    ...example,
+    activate(ctx) {
+      ctx.context.register("demo.item", (_, items) => items.length ? { items } : undefined);
+    },
+  });
+  host.fire("onStartup");
+  const frame = { workspace: { id: "w" }, threadId: "t" } as Frame;
+  const ref = (id: string) => ({ workspaceId: "w", key: "demo.item", value: { id } });
+  const refs = [ref("b"), ref("a")];
+  const snap = host.capture(frame, refs);
+  refs[0].value.id = "changed";
+  expect(snap?.values["demo.item"]).toEqual({ items: [{ id: "b" }, { id: "a" }] });
+  expect(host.capture(frame, [])).toBeUndefined();
+  expect(() => host.capture(frame, [{ ...ref("a"), workspaceId: "other" }])).toThrow();
+  expect(() => host.capture(frame, [{ ...ref("a"), key: "unknown.item" }])).toThrow();
+});

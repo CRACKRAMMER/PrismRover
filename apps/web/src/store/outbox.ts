@@ -20,7 +20,7 @@ export async function editDesk(edit: DeskEdit) {
   if (s.access !== "control") return false;
   try {
     if(edit.prompt) {
-     const context=capture(s.activeWorktreeId??undefined,edit.prompt.threadId)
+     const context=capture(s.activeWorktreeId??undefined,edit.prompt.threadId,edit.prompt.attachments)
      if(context)edit={...edit,action:edit.action==="steer"?"queue":edit.action,prompt:{...edit.prompt,context}}
     }
     await s.transport.call("desk.edit", edit);

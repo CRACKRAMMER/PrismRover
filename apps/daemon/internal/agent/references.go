@@ -209,6 +209,17 @@ func (m *Manager) validateRefs(ctx context.Context, th protocol.Thread, p protoc
 			return invalidf("missing source conversation")
 		}
 		switch a.Type {
+		case "extension":
+			ref := a.Extension
+			if ref == nil || a.RefID == "" || ref.WorkspaceID != th.WorktreeID ||
+				p.Context == nil || len(p.Context.Values[ref.Key]) == 0 ||
+				len(ref.Value) == 0 || ref.Value[0] != '{' || len(ref.Value) > 16384 {
+				return invalidf("invalid inline reference")
+			}
+			total += len(ref.Value)
+			if total > 720000 {
+				return invalidf("attachments too large")
+			}
 		case "grant", "project":
 			if a.Type == "grant" && (th.Provider != "api" || a.SourceThread != "" || a.RefID == "" || a.Snippet != "") {
 				return invalidf("live references require the native API agent and a file")

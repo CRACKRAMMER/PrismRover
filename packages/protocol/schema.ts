@@ -495,7 +495,8 @@ export interface ContextAttachment {
   sourceEvent?:string;
   sourceEvents?:string[];
 
-  type: "file" | "terminal" | "diff_comment" | "mcp" | "project" | "external" | "grant" | "image";
+  extension?: { workspaceId: string; key: string; value: Record<string, unknown> };
+  type: "extension" | "file" | "terminal" | "diff_comment" | "mcp" | "project" | "external" | "grant" | "image";
   label: string;
   path?: string;
   lineStart?: number;

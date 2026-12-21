@@ -1,6 +1,6 @@
 import type { ComponentType } from "react";
 import type { Workspace } from "@prism-rover/protocol";
-export const apiVersion = "1.4.0";
+export const apiVersion = "1.5.0";
 export type Location =
   | "sidebar"
   | "activity"
@@ -58,6 +58,8 @@ export interface Workbench extends Frame {
   command(id: string): Promise<void>;
   call<T = unknown>(id: string, args?: State, signal?: AbortSignal): Promise<T>;
   importConversation?(title: string, messages: {role:"user"|"assistant";text:string}[]): Promise<void>;
+  /** Insert an editable inline reference at the active caret. Never submits the draft. */
+  reference?(key: string, label: string, value: State): void;
   compose(text: string, file?: File): void;
   present(
     title: string,
@@ -99,7 +101,7 @@ export interface ExtensionContext {
   context: {
     register(
       id: string,
-      snapshot: (frame: Frame) => State | undefined,
+      snapshot: (frame: Frame, references: readonly State[]) => State | undefined,
     ): Disposable;
   };
   cleanup(fn: Disposable): void;

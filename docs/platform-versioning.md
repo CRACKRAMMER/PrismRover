@@ -1,10 +1,10 @@
 # 平台版本与归档
 
-当前 Platform 和 Extension API 为 1.4.0，最低 API 为 1.0.0。主机 RPC 沿用 1.0.0，现有工作区和消息只增补可选字段。新客户端不能向未支持的主机发送专业对象。服务独立协商 rpc1 或 MCP 2025-06-18。产品版本不跟随平台版本号。
+当前 Platform 和 Extension API 为 1.5.0，最低 API 为 1.0.0。主机 RPC 沿用 1.0.0，现有工作区和消息只增补可选字段。新客户端不能向未支持的主机发送专业对象。服务独立协商 rpc1 或 MCP 2025-06-18。产品版本不跟随平台版本号。
 
 ```sh
-python3 scripts/platform.py pack /tmp/rover-platform-1.4.0.zip
-(cd /tmp && sha256sum -c rover-platform-1.4.0.sha256)
+python3 scripts/platform.py pack /tmp/rover-platform-1.5.0.zip
+(cd /tmp && sha256sum -c rover-platform-1.5.0.sha256)
 ```
 
 在干净的 Git 检出内执行。pack 使用白名单目录里的已追踪工作树文件，按文件名排序，固定 ZIP 时间、系统与权限。归档包含工作台、公开 TypeScript 类型源码、协议、平台服务源码、原生构建模板、示例、锁文件和带许可证的 PrismDesign 1.1.0 原始包。归档排除工作记录、未追踪文件和本机安装包。原生服务按目标平台从锁定源码构建，随安装包交付，不在通用 SDK 中捆绑当前机器的二进制。
@@ -24,3 +24,5 @@ python3 scripts/platform.py pack /tmp/rover-platform-1.4.0.zip
 agent.listProviders 中的 roleAccess 表示产品工具适配能力。isolated 使用角色工具清单，full 仅允许已开启完全访问的可写角色选择，unsupported 不可选择。主机在创建、切换和启动时重新检查。第三方 ACP 程序可能有自己的工具或网络权限，不能用于只读角色。工具授权不构成操作系统级沙箱。
 
 Codex 使用官方 app-server 的临时隔离线程和动态工具。原生 API、Codex、Claude Code、Pi 和 ACP 共用主机校验、审批和结果事件。工作台只向当前运行时提供临时工具通道。执行需要活动回合，取消、切换或关闭会撤销执行能力。没有原生会话时只从工作台已保存的最近对话恢复，不重放工具调用。产品工具交由产品方维护。
+
+1.5.0 增加可选的 `Workbench.reference(key, label, value)`。扩展可以在当前光标处插入行内对象。上下文提供器的第二个参数按正文顺序接收本次消息仍保留的快照。扩展自行定义多选行为，避免默认写入最后一个选中项。发送、排队和重新编辑沿用工作区与 16 KiB 上限。旧主机不支持此入口。

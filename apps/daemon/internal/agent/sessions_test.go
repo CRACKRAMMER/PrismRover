@@ -2,12 +2,14 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prism-rover/prover/apps/daemon/internal/platform"
 	"github.com/prism-rover/prover/apps/daemon/internal/protocol"
 )
 
@@ -444,5 +446,29 @@ func TestConversationReferenceSnapshot(t *testing.T) {
 	}
 	if verify(ref) == nil {
 		t.Fatal("accepted trashed source")
+	}
+}
+
+func TestInlineExtensionReference(t *testing.T) {
+	m := &Manager{}
+	ref := &protocol.InlineReference{WorkspaceID: "w", Key: "demo.item", Value: json.RawMessage(`{"id":"widget"}`)}
+	a := protocol.ContextAttachment{Type: "extension", Label: "Revenue", RefID: "a", Extension: ref}
+	p := protocol.ThreadPromptParams{Text: "before [[ref:a]] after", Attachments: []protocol.ContextAttachment{a}, Context: &platform.Snapshot{WorkspaceID: "w", Values: map[string]json.RawMessage{ref.Key: ref.Value}}}
+	validate := func() error { return m.validateRefs(context.Background(), protocol.Thread{WorktreeID: "w"}, p) }
+	if err := validate(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := orderedRefs(p.Text, p.Attachments)
+	if !strings.HasPrefix(got, "before [") || !strings.Contains(got, "Revenue") || !strings.HasSuffix(got, "] after") {
+		t.Fatal(got)
+	}
+	ref.WorkspaceID = "other"
+	if validate() == nil {
+		t.Fatal("cross-workspace reference accepted")
+	}
+	ref.WorkspaceID = "w"
+	p.Context = nil
+	if validate() == nil {
+		t.Fatal("reference accepted without provider context")
 	}
 }

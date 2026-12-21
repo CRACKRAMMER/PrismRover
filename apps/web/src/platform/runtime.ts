@@ -1,3 +1,4 @@
+import type { ContextAttachment } from "@prism-rover/protocol";
 import { ExtensionHost } from "@prism-rover/extension-host";
 import type { Frame, Workbench } from "@prism-rover/extension-api";
 import { platform } from "./index";
@@ -43,12 +44,17 @@ export function frame(): Frame {
     language: s.locale,
   };
 }
-export function capture(workspaceId?: string, threadId?: string) {
+export function capture(workspaceId?: string, threadId?: string, attachments: ContextAttachment[] = []) {
   const f = frame();
+  const references = attachments.filter(a => a.type === "extension").map(a => {
+    if (!a.extension || !workspaceId || f.workspace?.id !== workspaceId)
+      throw Error("Reference unavailable in this workspace");
+    return a.extension;
+  });
   if (f.workspace?.id !== workspaceId || !workspaceId) return;
   if (threadId && f.threadId !== threadId)
     throw Error("Active conversation changed");
-  return host.capture({ ...f, threadId });
+  return host.capture({ ...f, threadId }, references);
 }
 const settings = new LocalDrafts<Record<string, unknown>>(
   "extensions",
@@ -108,6 +114,20 @@ export function workbench(owner: string): Workbench {
       check();
       await s.refreshAll();
       if(store.getState().activeThreadId===parent.id)await store.getState().selectThread(thread.id);
+    },
+    reference(key, label, value) {
+      check();
+      if (current.readOnly || !current.workspace || !key.startsWith(owner + ".") ||
+          store.getState().activeThreadId !== s.activeThreadId)
+        throw Error("Conversation changed or reference unavailable");
+      const attachment: ContextAttachment = {
+        type: "extension", label,
+        extension: { key, workspaceId: current.workspace.id, value: structuredClone(value) },
+      };
+      const event = new CustomEvent("rover-compose", {
+        cancelable: true, detail: { attachment },
+      });
+      if (window.dispatchEvent(event)) throw Error("No active composer");
     },
     compose(text, file) {
       check();

@@ -500,8 +500,15 @@ export function PromptInput({
     function compose(event:Event) {
       const ed=editor.current;
       if(event.defaultPrevented || !ed || disabled || !root.current?.getClientRects().length) return;
-      const {text,file}=(event as CustomEvent<{text:string,file?:File}>).detail;
+      const {text,file,attachment}=(event as CustomEvent<{
+        text?: string; file?: File; attachment?: ContextAttachment;
+      }>).detail;
       event.preventDefault();
+      if (attachment) {
+        range.current = undefined;
+        attach(attachment);
+        return;
+      }
       if(text)ed.chain().focus("end").insertContent({type:"text",text:(ed.isEmpty?"":" ") +text}).run();
       if(file)refs.current([file]);
     }

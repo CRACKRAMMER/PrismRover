@@ -1175,7 +1175,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { transport, activeThreadId } = get();
     if (!activeThreadId || !text.trim()) return false;
     try {
-      const { accepted } = await transport.call("thread.prompt", { threadId: activeThreadId, text: text.trim(), mode, attachments, grillMe, context:capture(get().activeWorktreeId??undefined,activeThreadId) }, agentStartOptions);
+      const { accepted } = await transport.call("thread.prompt", { threadId: activeThreadId, text: text.trim(), mode, attachments, grillMe, context:capture(get().activeWorktreeId??undefined,activeThreadId,attachments) }, agentStartOptions);
       return accepted;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
@@ -1553,7 +1553,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
     try {
-      const frozen=first?capture(worktreeId):undefined;
+      const frozen=first?capture(worktreeId,undefined,first.attachments):undefined;
       const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, roleId:first?.roleId, policy: first?.policy ?? "auto", title:first && promptTitle(first) });
       if (get().transport !== transport) return;
       remember(get().activeNodeId,get().worktrees.find(w=>w.id===worktreeId)?.repoId,provider,model,profileId,reasoningEffort);
