@@ -1,3 +1,4 @@
+import {product} from "./workspaces";
 import { useState, useEffect } from "react";
 import type { RpcMethodMap } from "@prism-rover/protocol";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
@@ -8,6 +9,7 @@ export function ExtensionAccess() {
   const transport = store((s) => s.transport),
     worktreeId = store((s) => s.activeWorktreeId),
     threadId = store((s) => s.activeThreadId);
+  const active=store(s=>s.threads.find(t=>t.id===threadId));
   const zh = store((s) => s.locale === "zh");
   const [rows, set] = useState<Access["result"]>([]);
   const errors = [
@@ -28,6 +30,8 @@ export function ExtensionAccess() {
       });
       if (
         store.getState().activeThreadId === threadId &&
+        store.getState().threads.find(t=>t.id===threadId)?.roleId===active?.roleId &&
+        store.getState().threads.find(t=>t.id===threadId)?.provider===active?.provider &&
         store.getState().transport === transport
       )
         set(result ?? []);
@@ -39,7 +43,7 @@ export function ExtensionAccess() {
     set([]);
     if (host.diagnostics().some((d) => !d.id.startsWith("core.")))
       void update();
-  }, [transport, worktreeId, threadId]);
+  }, [transport, worktreeId, threadId,active?.roleId,active?.provider]);
   if (!rows.length && !errors.length) return null;
   return (
     <section className="mb-4 space-y-3">
@@ -53,15 +57,15 @@ export function ExtensionAccess() {
           <h3>{zh ? "当前会话的工具授权" : "Tool grants in this session"}</h3>
           <p>
             {zh
-              ? "长期授权会在重启后保留，仅适用于此会话和当前版本的只读工具。"
+              ? "长期授权仅适用于此会话、角色、助手和工具版本。只读查询的结果会发送给当前模型。"
               : "Remembered access is limited to this chat and this build of the read tool."}
           </p>
         </>
       )}
       {rows.map((r) => (
-        <div className="flex gap-2 items-center" key={r.tool}>
-          <code>{r.tool}</code>
-          <small>{r.permission}</small>
+        <div className="flex gap-3 items-center border-b border-[var(--border-subtle)] pb-2" key={r.tool}>
+          <div className="flex-1 min-w-0"><div className="font-medium">{zh && (product.toolLabels as Record<string,string>)[r.tool] || r.tool}</div>
+          <small className="text-[var(--text-muted)]">{r.tool} · {r.permission}</small></div>
           {r.mode !== "ask" ? (
             <Action onClick={() => update(r.tool, "revoke")}>
               {zh ? "撤销授权" : "Revoke"}

@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -32,6 +34,9 @@ type codexServer struct {
 	resumeID, rollout     string
 	resumed               bool
 	ws                    *websocket.Conn
+	input                 io.WriteCloser
+	output                *bufio.Scanner
+	writeMu               sync.Mutex
 	done                  chan struct{}
 	closed                atomic.Bool
 	prompt                sync.Mutex
@@ -90,9 +95,27 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 	}()
 	socket := filepath.Join(r.dir, "rpc.sock")
 	r.endpoint = "unix://" + socket
+	if r.spec.RoleID != "" {
+		r.endpoint = "stdio://"
+	}
 	args := append([]string{"app-server", "--listen", r.endpoint}, mcp.Args...)
 	r.cmd = exec.Command(r.cfg.Command, args...)
 	r.cmd.Dir = r.spec.Cwd
+	if r.spec.RoleID != "" {
+		// A role has no raw TUI. Keep the CLI out of the project and use
+		// private pipes on every OS, including Windows.
+		r.cmd.Dir = r.dir
+		r.input, err = r.cmd.StdinPipe()
+		if err != nil {
+			return err
+		}
+		output, e := r.cmd.StdoutPipe()
+		if e != nil {
+			return e
+		}
+		r.output = bufio.NewScanner(output)
+		r.output.Buffer(nil, 32<<20)
+	}
 	r.cmd.Env = mergeEnv(os.Environ(), r.cfg.Env, r.spec.ExtraEnv, mcp.Env, map[string]string{"PRISM_ROVER_THREAD_ID": r.spec.ThreadID, "PRISM_ROVER_WORKTREE_ID": r.spec.WorktreeID})
 	if err = r.cmd.Start(); err != nil {
 		return err
@@ -103,26 +126,28 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 	// Bound the whole handshake below the client RPC deadline. Never replay a turn.
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}}
-	for {
-		r.ws, _, err = websocket.Dial(ctx, "ws://localhost/", &websocket.DialOptions{HTTPClient: client})
-		if err == nil {
-			break
+	if r.output == nil {
+		client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		}}}
+		for {
+			r.ws, _, err = websocket.Dial(ctx, "ws://localhost/", &websocket.DialOptions{HTTPClient: client})
+			if err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-r.done:
+				return errors.New("Codex app-server exited during startup. Check the CLI version and configuration")
+			case <-time.After(45 * time.Millisecond):
+			}
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-r.done:
-			return errors.New("Codex app-server exited during startup. Check the CLI version and configuration")
-		case <-time.After(45 * time.Millisecond):
-		}
+		r.ws.SetReadLimit(32 << 20)
 	}
-	r.ws.SetReadLimit(32 << 20)
 	init := map[string]any{"clientInfo": map[string]string{"name": "prismrover", "version": "0.2.0"}}
 	h, ok := r.host.(*threadHost)
-	dynamic := ok && h.mgr.opts.Automation != nil
+	dynamic := ok && (h.mgr.opts.Automation != nil || r.spec.RoleID != "")
 	if dynamic {
 		init["capabilities"] = map[string]bool{"experimentalApi": true}
 	}
@@ -143,8 +168,30 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 	if r.spec.Model != "" {
 		params["model"] = r.spec.Model
 	}
-	var started struct{ Thread struct{ ID, Path string } }
-	if r.resumeID != "" {
+	var started struct {
+		IsolatedDynamicTools bool
+		Thread               struct {
+			ID, Path  string
+			Ephemeral bool
+		}
+	}
+	if r.spec.RoleID != "" {
+		st, e := newSandboxTools(r.spec.Cwd, r.host)
+		if e != nil {
+			return e
+		}
+		tools := roleDefinitions(st)
+		if len(tools) == 0 {
+			return errors.New("role has no available tools")
+		}
+		for _, t := range tools {
+			t["type"] = "function"
+		}
+		params = map[string]any{"ephemeral": true, "isolatedDynamicTools": true, "environments": []string{}, "selectedCapabilityRoots": []string{}, "baseInstructions": "You are a business assistant. Use only the supplied tools to inspect or change real data. Do not invent tool results.", "developerInstructions": st.instructions(), "dynamicTools": tools}
+		if r.spec.Model != "" {
+			params["model"] = r.spec.Model
+		}
+	} else if r.resumeID != "" {
 		params["threadId"] = r.resumeID
 		err = r.call(ctx, "thread/resume", params, &started)
 		if err == nil {
@@ -161,7 +208,7 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 		}
 		delete(params, "threadId")
 	}
-	if dynamic {
+	if dynamic && r.spec.RoleID == "" {
 		var tools []map[string]any
 		for _, name := range []string{"browser_use", "computer_use"} {
 			spec := automationSpec(name)
@@ -171,6 +218,9 @@ func (r *codexServer) Start(ctx context.Context) (err error) {
 	}
 	if err = r.call(ctx, "thread/start", params, &started); err != nil {
 		return err
+	}
+	if r.spec.RoleID != "" && (!started.IsolatedDynamicTools || !started.Thread.Ephemeral || started.Thread.Path != "") {
+		return errors.New("Codex requires isolated dynamic tools support for this role")
 	}
 	if started.Thread.ID == "" {
 		return errors.New("Codex returned no thread ID")
@@ -229,6 +279,9 @@ func (r *codexServer) Close() error {
 	if id := r.PTYSessionID(); id != "" {
 		_ = r.manager.Kill(id, "SIGTERM")
 	}
+	if r.input != nil {
+		_ = r.input.Close()
+	}
 	if r.ws != nil {
 		_ = r.ws.CloseNow()
 	}
@@ -249,7 +302,30 @@ func (r *codexServer) Close() error {
 func (r *codexServer) write(ctx context.Context, data any) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return wsjson.Write(ctx, r.ws, data)
+	if r.input == nil {
+		return wsjson.Write(ctx, r.ws, data)
+	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// A cancelled pipe operation invalidates the transport, just like a cancelled websocket read.
+	defer context.AfterFunc(ctx, func() { _ = r.cmd.Process.Kill() })()
+	return json.NewEncoder(r.input).Encode(data)
+}
+func (r *codexServer) read(ctx context.Context, f *codexFrame) error {
+	if r.output == nil {
+		return wsjson.Read(ctx, r.ws, f)
+	}
+	defer context.AfterFunc(ctx, func() { _ = r.cmd.Process.Kill() })()
+	if !r.output.Scan() {
+		if err := r.output.Err(); err != nil {
+			return err
+		}
+		return io.EOF
+	}
+	return json.Unmarshal(r.output.Bytes(), f)
 }
 func (r *codexServer) call(ctx context.Context, method string, params, out any) error {
 	id := fmt.Sprint(r.seq.Add(1))
@@ -258,7 +334,7 @@ func (r *codexServer) call(ctx context.Context, method string, params, out any) 
 	}
 	for {
 		var f codexFrame
-		if err := wsjson.Read(ctx, r.ws, &f); err != nil {
+		if err := r.read(ctx, &f); err != nil {
 			return err
 		}
 		if f.Method != "" {
@@ -291,7 +367,11 @@ func (r *codexServer) authorize(ctx context.Context, f codexFrame) error {
 		result := apiToolOutcome{Output: "Automation unavailable for this turn"}
 		var args map[string]any
 		name := f.Params.Tool
-		if valid && ctx.Err() == nil && f.Params.Namespace == "" && (name == "browser_use" || name == "computer_use") && len(f.Params.Arguments) <= 8192 && json.Unmarshal(f.Params.Arguments, &args) == nil {
+		if r.spec.RoleID != "" {
+			if valid && ctx.Err() == nil && f.Params.Namespace == "" {
+				result = runRoleTool(ctx, r.host, r.spec.Cwd, name, f.Params.Arguments)
+			}
+		} else if valid && ctx.Err() == nil && f.Params.Namespace == "" && (name == "browser_use" || name == "computer_use") && len(f.Params.Arguments) <= 8192 && json.Unmarshal(f.Params.Arguments, &args) == nil {
 			result = runAutomationTool(ctx, r.host, name, args)
 		}
 		reply["result"] = map[string]any{"success": result.OK, "contentItems": []map[string]string{{"type": "inputText", "text": result.Output}}}
@@ -300,7 +380,7 @@ func (r *codexServer) authorize(ctx context.Context, f codexFrame) error {
 		r.mu.Lock()
 		current := r.turn
 		r.mu.Unlock()
-		if current != "" && current == f.Params.TurnID && f.Params.ThreadID == r.thread && r.thread != "" && ctx.Err() == nil {
+		if r.spec.RoleID == "" && current != "" && current == f.Params.TurnID && f.Params.ThreadID == r.thread && r.thread != "" && ctx.Err() == nil {
 			ask := PermissionAsk{ActionKind: ActionShell, Command: f.Params.Command, Description: f.Params.Reason, Source: SourceNative}
 			if f.Method == "item/fileChange/requestApproval" {
 				ask.ActionKind = ActionFileWrite
@@ -370,11 +450,11 @@ func (r *codexServer) Prompt(ctx context.Context, in PromptInput) (res TurnResul
 		}
 	}()
 	defer func() { stop(); <-exited; r.mu.Lock(); r.turn = ""; r.mu.Unlock() }()
-	progress := codexProgress{host: r.host, turn: id, started: map[string]time.Time{}, streams: map[string]bool{}}
+	progress := codexProgress{role: r.spec.RoleID != "", host: r.host, turn: id, started: map[string]time.Time{}, streams: map[string]bool{}}
 	defer progress.finish()
 	for {
 		var f codexFrame
-		if err = wsjson.Read(readCtx, r.ws, &f); err != nil {
+		if err = r.read(readCtx, &f); err != nil {
 			_ = r.Close()
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -416,6 +496,7 @@ func (r *codexServer) Prompt(ctx context.Context, in PromptInput) (res TurnResul
 // Only public summaries and commentary are shown. Raw reasoning, user input,
 // terminal redraws and tool payloads never become the final answer.
 type codexProgress struct {
+	role    bool
 	host    runtimeHost
 	turn    string
 	started map[string]time.Time
@@ -537,6 +618,9 @@ func (p *codexProgress) apply(f codexFrame, res *TurnResult) {
 			source = SourceMCP
 			summary = i.Server
 		case "dynamicToolCall":
+			if p.role {
+				return
+			}
 			name = i.Tool
 		case "webSearch", "imageView", "imageGeneration", "collabAgentToolCall":
 			name = i.Type

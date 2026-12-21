@@ -31,7 +31,7 @@ func (st *sandboxTools) localAction(ctx context.Context, args map[string]any) ap
 		return apiToolOutcome{Output: "local actions unavailable"}
 	}
 	h.ts.mu.Lock()
-	allowed := h.ts.turnActive && h.ts.currentMode != "plan" && h.ts.thread.Provider == a.ID
+	allowed := h.ts.turnActive && h.ts.currentMode != "plan" && roleOf(h.ts.thread) == a.ID && !a.ReadOnly
 	h.ts.mu.Unlock()
 	if !allowed {
 		return apiToolOutcome{Output: "local actions unavailable in this turn"}

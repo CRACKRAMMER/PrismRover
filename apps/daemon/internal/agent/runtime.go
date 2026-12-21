@@ -49,6 +49,8 @@ type TurnResult struct {
 
 // runtimeSpec carries per-thread launch parameters.
 type runtimeSpec struct {
+	RoleID          string
+	bridge          *roleBridge
 	CommandsChanged func()
 	ThreadID        string
 	WorktreeID      string

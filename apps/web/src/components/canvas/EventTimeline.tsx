@@ -1,3 +1,6 @@
+import {roleFor} from "../ui/RolePicker";
+import {product as workspaceProduct} from "@/platform/workspaces";
+const toolLabel=(tool:string)=>(workspaceProduct.toolLabels as Record<string,string>)[tool.replaceAll("__",".")];
 import {Outlet} from "@/platform/Outlet";
 
 import { restoreMessage } from "./PromptExtras";
@@ -50,6 +53,8 @@ function ToolCallRow({
   const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
 
   const zh=useWorkbenchStore(s=>s.locale==="zh");
+  const tool = callEv.payload.toolName;
+  const label = zh && toolLabel(tool);
   const names: Record<string,string>={read:"读取文件",list:"列出目录",search:"搜索",exec:"执行命令",patch:"编辑文件",webSearch:"搜索网页"};
   return (
     <div className="chat-call">
@@ -66,8 +71,8 @@ function ToolCallRow({
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           )}
           {callEv.payload.source==="native"?<Terminal size={14} className="shrink-0 text-[var(--text-muted)]"/>:<ToolSourceBadge source={callEv.payload.source} />}
-          <span className="font-mono-num shrink-0 font-medium text-[var(--text-primary)]">{zh ? names[callEv.payload.toolName]??callEv.payload.toolName : callEv.payload.toolName}</span>
-          <span className="truncate text-[var(--text-secondary)]">{callEv.payload.summary}</span>
+          <span className="font-mono-num shrink-0 font-medium text-[var(--text-primary)]">{label || (zh ? names[tool]??tool : tool)}</span>
+          <span className="truncate text-[var(--text-secondary)]">{label ? tool : callEv.payload.summary===tool?"":callEv.payload.summary}</span>
         </Action>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -119,13 +124,15 @@ function ToolCallRow({
 
 /** Compact single-line audit chip in the timeline (pending decisions happen in BottomInteractionDock). */
 function PermissionAuditPill({ permission }: { permission: PermissionRequest }) {
+  const zh=useWorkbenchStore(s=>s.locale==="zh");
+  const title=zh && toolLabel(permission.title) || permission.title;
   const t = useT();
   if (permission.status === "pending") {
     return (
       <div className="flex items-center gap-2 rounded-xl border border-[var(--accent-amber)]/35 bg-[var(--accent-amber)]/8 px-3 py-1.5 text-[12px] text-[var(--accent-amber)]">
         <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
         <span className="truncate font-medium">
-          {t("dock.approval")}: {permission.command || permission.title}
+          {t("dock.approval")}: {permission.command || title}
         </span>
       </div>
     );
@@ -146,7 +153,7 @@ function PermissionAuditPill({ permission }: { permission: PermissionRequest }) 
         ) : (
           <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--accent-rose)]" />
         )}
-        <span className="truncate text-[var(--text-secondary)]">{permission.title}</span>
+        <span className="truncate text-[var(--text-secondary)]">{title}</span>
         {permission.command && (
           <code className="font-mono-num truncate rounded bg-[var(--bg-code)] px-1.5 py-px text-[11px] text-[var(--text-primary)]">
             {permission.command}
@@ -356,8 +363,8 @@ export function EventTimeline({ thread }: { thread: Thread }) {
   if (!thread.turnCount && thread.status==="idle" && events.every(e=>e.kind==="handoff" || (e.kind==="system" && e.payload.message.startsWith("Thread created")))){
     return <div className="wb-scroll"><section className="wb-start empty-chat">
       <PrismBeam/>
-      <h1>{label??thread.provider}</h1>
-      <p>{zh?"输入任务开始会话，或先浏览工作区。":"Start a conversation or explore your workspace."}</p>
+      <h1>{roleFor(thread.roleId)?.name??label??thread.provider}</h1>
+      <p>{thread.roleId ? (zh?"选择数据或文档，再描述需要核查的问题。":"Choose your data and describe what to check.") : zh?"输入任务开始会话，或先浏览工作区。":"Start a conversation or explore your workspace."}</p>
       <WorkspaceTools/>
     </section></div>
   }

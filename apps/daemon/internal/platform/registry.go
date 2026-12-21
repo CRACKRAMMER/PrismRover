@@ -20,15 +20,16 @@ import (
 var data []byte
 
 type Product struct {
-	ProductID, DefaultAgent, DefaultWorkspace string
-	Features                                  struct{ CodingAgents, Git, Worktree, RemoteAccess, Automation, Terminal bool }
-	Agents                                    []Profile
-	Services                                  []Service
-	Tools                                     []Tool
-	Contexts                                  []string
-	WorkspaceKinds                            []string
+	ProductID, DefaultRole, DefaultAgent, DefaultWorkspace string
+	Features                                               struct{ CodingAgents, Git, Worktree, RemoteAccess, Automation, Terminal bool }
+	Agents                                                 []Profile
+	Services                                               []Service
+	Tools                                                  []Tool
+	Contexts                                               []string
+	WorkspaceKinds                                         []string
 }
 type Profile struct {
+	ReadOnly                          bool
 	LocalActions                      bool
 	ID, Name, Instructions            string
 	Tools, Skills, Contexts           []string

@@ -11,6 +11,9 @@
     "codingAgents": true,
     "automation": true
   },
+  "toolLabels": {},
+  "roles": [],
+  "defaultRole": "",
   "localActionAgents": [],
   "extensions": ["core.browser"],
   "defaultAgent": "claude_code"

@@ -4,7 +4,7 @@ import argparse, base64, hashlib, json, os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 PATHS = [
     "apps/web",
     "apps/daemon",
@@ -167,6 +167,14 @@ def product(profile):
             "defaultAgent",
         )
     }
+    meta["toolLabels"] = p.get("toolLabels", {})
+    meta["defaultRole"] = p.get("defaultRole", "")
+    meta["roles"] = [
+        {k: a[k] for k in ("id", "name", "readOnly", "localActions")}
+        for a in p.get("agents", []) if meta["defaultRole"]
+    ]
+    if meta["defaultRole"] and meta["defaultRole"] not in {a["id"] for a in meta["roles"]}:
+        raise ValueError("Unknown default role")
     meta["localActionAgents"] = [
         a["id"] for a in p.get("agents", []) if a.get("localActions")
     ]

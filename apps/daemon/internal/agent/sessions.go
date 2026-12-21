@@ -18,6 +18,7 @@ import (
 const deskKey = "workbench.sessions.v1"
 
 type queued struct {
+	Role     string                      `json:"role,omitempty"`
 	ID       string                      `json:"id"`
 	Prompt   protocol.ThreadPromptParams `json:"prompt"`
 	Provider string                      `json:"provider"`
@@ -337,7 +338,7 @@ func (m *Manager) EditDesk(ctx context.Context, p DeskEdit, local bool) error {
 		if len(p.Prompt.Text) > 256000 || len(p.Prompt.Attachments) > 40 {
 			return invalidf("message too large")
 		}
-		if err := platform.Current.Validate(p.Prompt.Context, th.WorktreeID, th.ID, th.Provider); err != nil {
+		if err := platform.Current.Validate(p.Prompt.Context, th.WorktreeID, th.ID, roleOf(th)); err != nil {
 			return invalidf("%s", err)
 		}
 		if err := validateSize(p.Prompt); err != nil {
@@ -373,7 +374,7 @@ func (m *Manager) EditDesk(ctx context.Context, p DeskEdit, local bool) error {
 			}
 		}
 		p.Prompt.ThreadID = th.ID
-		q := queued{p.ID, p.Prompt, th.Provider, th.Model, th.ProfileID}
+		q := queued{th.RoleID, p.ID, p.Prompt, th.Provider, th.Model, th.ProfileID}
 		if p.Action == "interrupt" {
 			if s.Claim != "" {
 				return invalidf("dispatch in progress")
@@ -405,6 +406,7 @@ func (m *Manager) EditDesk(ctx context.Context, p DeskEdit, local bool) error {
 			s.Queue[i].Provider = th.Provider
 			s.Queue[i].Model = th.Model
 			s.Queue[i].Profile = th.ProfileID
+			s.Queue[i].Role = th.RoleID
 		}
 	default:
 		return invalidf("unknown session operation")
@@ -471,7 +473,7 @@ func (m *Manager) drain(ctx context.Context, id string) {
 		return
 	}
 	q := s.Queue[0]
-	if th.ViewMode == "raw_cli" || th.Provider != q.Provider || th.Model != q.Model || th.ProfileID != q.Profile {
+	if th.ViewMode == "raw_cli" || th.RoleID != q.Role || th.Provider != q.Provider || th.Model != q.Model || th.ProfileID != q.Profile {
 		s.Paused = true
 		_ = m.persistDesk(ctx, "")
 		d.Unlock()

@@ -32,7 +32,7 @@ func (m *Manager) ForkThread(ctx context.Context, id, messageID string) (protoco
 		return protocol.Thread{}, invalidf("source conversation unavailable")
 	}
 	return m.createThread(ctx, protocol.ThreadCreateParams{
-		WorktreeID: th.WorktreeID, Provider: th.Provider, ProfileID: th.ProfileID, Model: th.Model, ReasoningEffort: th.ReasoningEffort,
+		WorktreeID: th.WorktreeID, Provider: th.Provider, RoleID: th.RoleID, ProfileID: th.ProfileID, Model: th.Model, ReasoningEffort: th.ReasoningEffort,
 		Title: truncate(th.Title, 72), Policy: th.Policy, ViewMode: "chat",
 	}, &forkPoint{threadID: id, messageID: messageID})
 }

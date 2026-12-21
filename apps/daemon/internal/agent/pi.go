@@ -275,9 +275,15 @@ func (r *piRuntime) Prompt(ctx context.Context, in PromptInput) (out TurnResult,
 					out.StopReason = "cancelled"
 				}
 			case "tool_execution_start":
+				if r.spec.bridge != nil {
+					continue
+				}
 				r.mirror.Write("\n" + e.ToolName + "\n")
 				r.host.EmitEvent("tool_call", map[string]any{"callId": e.ToolCallID, "toolName": e.ToolName, "source": SourceNative, "summary": e.ToolName, "input": e.Args, "command": stringField(e.Args, "command"), "filePath": stringField(e.Args, "path")})
 			case "tool_execution_end":
+				if r.spec.bridge != nil {
+					continue
+				}
 				var result struct{ Content []struct{ Type, Text string } }
 				_ = json.Unmarshal(e.Result, &result)
 				var parts []string
@@ -321,9 +327,11 @@ func (r *piRuntime) Alive() bool {
 		return true
 	}
 }
-func (r *piRuntime) PTYSessionID() string   { return r.mirror.SessionID() }
-func (r *piRuntime) MirrorSnapshot() []byte { return r.mirror.Snapshot() }
+func (r *piRuntime) PTYSessionID() string     { return r.mirror.SessionID() }
+func (r *piRuntime) MirrorSnapshot() []byte   { return r.mirror.Snapshot() }
+func (r *piRuntime) roleChannel() *roleBridge { return r.spec.bridge }
 func (r *piRuntime) Close() error {
+	r.spec.bridge.close()
 	r.closeOnce.Do(func() {
 		close(r.stop)
 		_ = r.stdin.Close()

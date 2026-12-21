@@ -255,6 +255,7 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, turn
 	{version: 4, name: "thread_reasoning_effort", sql: `ALTER TABLE threads ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '';`},
 	{version: 5, name: "codex_thread_binding", sql: `ALTER TABLE threads ADD COLUMN codex_thread_id TEXT NOT NULL DEFAULT '';`},
 	{version: 6, name: "workspace_kind", sql: `ALTER TABLE repositories ADD COLUMN kind TEXT NOT NULL DEFAULT 'git';`},
+	{version: 7, name: "thread_role", sql: `ALTER TABLE threads ADD COLUMN role_id TEXT NOT NULL DEFAULT '';`},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -688,11 +689,12 @@ func upsertThread(ctx context.Context, db interface {
 		th.UpdatedAt = now
 	}
 	_, err := db.ExecContext(ctx, `
-		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO threads (id, worktree_id, repo_id, target_id, title, provider, role_id, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = excluded.title,
 			provider = excluded.provider,
+            role_id=excluded.role_id,
 			profile_id = excluded.profile_id,
 			model = excluded.model,
 			reasoning_effort = excluded.reasoning_effort,
@@ -707,12 +709,12 @@ func upsertThread(ctx context.Context, db interface {
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			updated_at = excluded.updated_at
-	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.ProfileID, th.Model, th.ReasoningEffort, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.CodexThreadID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
+	`, th.ID, th.WorktreeID, th.RepoID, th.TargetID, th.Title, th.Provider, th.RoleID, th.ProfileID, th.Model, th.ReasoningEffort, th.Status, th.ViewMode, th.Policy, th.PTYSessionID, th.CodexThreadID, th.TurnCount, th.Additions, th.Deletions, th.InputTokens, th.OutputTokens, th.CreatedAt, th.UpdatedAt)
 	return err
 }
 
 func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]protocol.Thread, error) {
-	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
+	query := `SELECT id, worktree_id, repo_id, target_id, title, provider, role_id, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, turn_count, additions, deletions, input_tokens, output_tokens, created_at, updated_at FROM threads`
 	var clauses []string
 	var args []any
 	if worktreeID != "" {
@@ -737,7 +739,7 @@ func (s *Store) ListThreads(ctx context.Context, worktreeID, repoID string) ([]p
 	out := make([]protocol.Thread, 0)
 	for rows.Next() {
 		var th protocol.Thread
-		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.ProfileID, &th.Model, &th.ReasoningEffort, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.CodexThreadID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
+		if err := rows.Scan(&th.ID, &th.WorktreeID, &th.RepoID, &th.TargetID, &th.Title, &th.Provider, &th.RoleID, &th.ProfileID, &th.Model, &th.ReasoningEffort, &th.Status, &th.ViewMode, &th.Policy, &th.PTYSessionID, &th.CodexThreadID, &th.TurnCount, &th.Additions, &th.Deletions, &th.InputTokens, &th.OutputTokens, &th.CreatedAt, &th.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, th)

@@ -319,12 +319,14 @@ export function ModelField(props: Props) {
 
 type Page = "agent" | "model" | "effort";
 interface PickerProps extends Omit<Props, "onChange"> {
+  allowFull?: boolean;
   apply: (provider: string, v: Selection) => Promise<boolean>;
   disabled?: boolean;
   locked?: boolean;
 }
 
 export function ModelPicker({
+  allowFull,
   provider,
   threadId,
   value,
@@ -473,6 +475,7 @@ export function ModelPicker({
                   <Action
                     type="button"
                     key={a.id}
+                    disabled={a.roleAccess==="full"&&!allowFull}
                     className="model-row"
                     aria-pressed={a.id === provider}
                     data-browsing={menu.target === a.id || undefined}
@@ -508,7 +511,7 @@ export function ModelPicker({
                   >
                     <span className="model-name">
                       {a.label}
-                      {a.readOnly ? (
+                      {a.roleAccess==="full" ? <small>{zh?"仅限完全访问 · 助手管理原生工具":"Full access only"}</small> : a.readOnly ? (
                         <small>{zh ? "只读模式" : "Read-only"}</small>
                       ) : (
                         !a.supportsPolicy && (

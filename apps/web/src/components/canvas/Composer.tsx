@@ -1,3 +1,4 @@
+import { roleFor, RolePicker } from "../ui/RolePicker";
 import { product } from "@/platform/workspaces";
 import { useState, useEffect, useRef } from "react";
 import { ArrowUp, LoaderCircle, Square, X, RefreshCw, CornerDownRight } from "lucide-react";
@@ -288,7 +289,7 @@ export function Composer({ thread }: { thread: Thread }) {
               className="compose-tools"
               key={hasThreadPending || viewOnly ? "blocked" : "active"}
             >
-              {agent?.readOnly ? (
+              {roleFor(thread.roleId)?.readOnly || agent?.readOnly ? (
                 <span className="text-xs text-[var(--text-muted)]">
                   {locale === "zh" ? "只读模式" : "Read-only"}
                 </span>
@@ -301,12 +302,14 @@ export function Composer({ thread }: { thread: Thread }) {
               ) : (
                 <PolicyPicker
                   key={thread.id}
-                  localActions={(product.localActionAgents as string[]).includes(thread.provider)}
+                  localActions={(product.localActionAgents as string[]).includes(thread.roleId||thread.provider)}
                   value={thread.policy}
                   disabled={viewOnly || sending || hasThreadPending}
                   onChange={(v) => void setThreadPolicy(thread.id, v)}
                 />
               )}
+              <RolePicker value={thread.roleId} disabled={viewOnly || sending || pending || hasThreadPending || agent?.roleAccess==="full"}
+              onChange={id=>void useWorkbenchStore.getState().handoffThread(thread.id,thread.provider,thread.model,undefined,thread.profileId,thread.reasoningEffort,id)}/>
             </div>
             <div className="compose-model">
               <ContextMeter
@@ -314,14 +317,14 @@ export function Composer({ thread }: { thread: Thread }) {
                 model={thread.model}
                 profileId={thread.profileId}
               />
-              <ModelPicker
+              <ModelPicker allowFull={thread.policy==="turbo" && !roleFor(thread.roleId)?.readOnly}
                 key={thread.id}
                 provider={thread.provider}
                 threadId={thread.id}
                 value={thread}
                 disabled={viewOnly || sending}
                 locked={
-                  isWorking || hasThreadPending || thread.status === "blocked"
+                  pending || hasThreadPending || thread.status === "blocked"
                 }
                 apply={(provider, v) =>
                   useWorkbenchStore

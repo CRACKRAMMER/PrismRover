@@ -57,6 +57,7 @@ type Props = {
   submit: () => void;
   disabled: boolean;
   provider: string;
+  roleId?: string;
   worktree: string;
   threadId?: string;
   children: ReactNode;
@@ -110,6 +111,7 @@ export function PromptInput({
   submit,
   disabled,
   provider,
+  roleId,
   worktree,
   threadId,
   children,
@@ -117,7 +119,7 @@ export function PromptInput({
   const zh = store((s) => s.locale === "zh"),
     keys = useKeys(),
     grill = store((s) => s.grillDraft);
-  const { visible } = useCommands(provider, worktree, threadId, !threadId);
+  const { visible } = useCommands(provider, worktree, threadId, !threadId,roleId);
   const [search, show] = useState<Search>(),
     [idx, pick] = useState(0),
     [paths, list] = useState<{ path: string }[]>([]);

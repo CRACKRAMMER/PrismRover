@@ -130,7 +130,7 @@ func (r *apiRuntime) resolveConfig() (baseURL, apiKey, proto, model string, maxT
 		return baseURL, apiKey, proto, model, maxTokens
 	}
 
-	if !platform.Current.Features.CodingAgents {
+	if platform.Current.DefaultRole != "" || !platform.Current.Features.CodingAgents {
 		return "", "", "", "", 0
 	}
 	lookup := func(keys ...string) string {

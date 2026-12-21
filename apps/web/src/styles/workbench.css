@@ -1396,7 +1396,8 @@ button.agent-choice:focus-visible {
   max-width: 32%;
   flex: none;
 }
-.rover-root .compose-tools .policy-trigger {
+.rover-root .compose-tools .policy-trigger,
+.rover-root .compose-bar .role-trigger {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1414,7 +1415,7 @@ button.agent-choice:focus-visible {
 .rover-root .policy-trigger[data-policy="turbo"] {
   color: var(--accent-amber);
 }
-.rover-root .policy-trigger:is(:hover, [aria-expanded="true"]) {
+.rover-root :is(.policy-trigger, .role-trigger):is(:hover, [aria-expanded="true"]) {
   background: var(--bg-hover);
 }
 .runtime-menu.policy-menu {
@@ -1933,3 +1934,21 @@ button.agent-choice:focus-visible {
 .panel-tools .command-live {position:absolute;top:3px;left:3px;width:7px;height:7px;border-radius:50%;background:var(--accent-emerald);box-shadow:0 0 0 2px var(--bg-surface)}
 .rover-root .chat-actions span button {display:flex;width:auto;padding:0 6px;gap:4px}
 .panel-tools button {position:relative}
+
+.rover-root .compose-tools:has(.role-trigger) {
+  max-width: 48%;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+.rover-root .compose-tools:has(.role-trigger) > :first-child {
+  flex: none;
+}
+.rover-root .compose-bar .role-trigger svg {
+  flex-shrink: 0;
+}
+@container (max-width: 500px) {
+  .rover-root .compose-bar .role-trigger span,
+  .rover-root .compose-bar .role-trigger svg:last-child {
+    display: none;
+  }
+}

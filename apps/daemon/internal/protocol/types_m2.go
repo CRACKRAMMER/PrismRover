@@ -426,6 +426,7 @@ type ThreadCreateParams struct {
 	WorktreeID      string           `json:"worktreeId"`
 	Title           string           `json:"title,omitempty"`
 	Provider        string           `json:"provider"`
+	RoleID          string           `json:"roleId,omitempty"`
 	ProfileID       string           `json:"profileId,omitempty"`
 	Model           string           `json:"model,omitempty"`
 	ReasoningEffort string           `json:"reasoningEffort,omitempty"`
@@ -589,6 +590,7 @@ type QuestionNotification struct {
 type ThreadHandoffParams struct {
 	ThreadID          string `json:"threadId"`
 	ToProvider        string `json:"toProvider"`
+	ToRoleID          string `json:"toRoleId,omitempty"`
 	ToProfileID       string `json:"toProfileId,omitempty"`
 	ToModel           string `json:"toModel,omitempty"`
 	ToReasoningEffort string `json:"toReasoningEffort,omitempty"`

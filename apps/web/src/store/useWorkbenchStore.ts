@@ -254,7 +254,7 @@ interface WorkbenchState {
   setThreadPolicy: (threadId: string, policy: PermissionPolicy) => Promise<void>;
   restartThreadRuntime: (threadId: string) => Promise<void>;
   dismissPolicyRestart: () => void;
-  handoffThread: (threadId: string, toProvider: AgentProvider, toModel?: string, instructions?: string, toProfileId?: string, toReasoningEffort?: string) => Promise<boolean>;
+  handoffThread: (threadId: string, toProvider: AgentProvider, toModel?: string, instructions?: string, toProfileId?: string, toReasoningEffort?: string, toRoleId?:string) => Promise<boolean>;
   sendInlineComment: (params: {
     filePath: string;
     side: "old" | "new";
@@ -290,7 +290,7 @@ interface WorkbenchState {
     runSetupCommands: boolean;
   }) => Promise<void>;
   forkThread: (threadId:string, messageId:string)=>Promise<void>;
-  createThread: (worktreeId: string, provider?: AgentProvider, model?: string, profileId?: string, first?: {text:string; doc?:import("@tiptap/core").JSONContent; attachments?:ContextAttachment[]; grillMe?:boolean; mode:"plan"|"execute"; policy?:PermissionPolicy}, reasoningEffort?: string) => Promise<boolean | void>;
+  createThread: (worktreeId: string, provider?: AgentProvider, model?: string, profileId?: string, first?: {roleId?:string;text:string; doc?:import("@tiptap/core").JSONContent; attachments?:ContextAttachment[]; grillMe?:boolean; mode:"plan"|"execute"; policy?:PermissionPolicy}, reasoningEffort?: string) => Promise<boolean | void>;
   createPty: (opts?: { worktreeId?: string; targetId?: string; title?: string }) => Promise<PtySession>;
   killPty: (sessionId: string) => Promise<void>;
   forwardPort: (opts: { targetId: string; worktreeId?: string; remotePort: number; localPort?: number; label?: string }) => Promise<void>;
@@ -1298,10 +1298,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   dismissPolicyRestart: () => set({ policyRestartBanner: null }),
 
-  handoffThread: async (threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort) => {
+  handoffThread: async (threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort, toRoleId) => {
     const { transport } = get();
     try {
-      const res = await transport.call("thread.handoff", { threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort }, agentStartOptions);
+      const res = await transport.call("thread.handoff", { threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort, toRoleId }, agentStartOptions);
       if(get().transport!==transport)return false;
       remember(get().activeNodeId,get().worktrees.find(w=>w.id===res.thread.worktreeId)?.repoId,toProvider,toModel,toProfileId,toReasoningEffort);
       set((s) => ({
@@ -1309,7 +1309,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         handoffOpen: false,
       }));
       void get().refreshAgentCommands();
-      get().showToast(`${get().locale==="zh"?"已切换至":"Switched to"} ${res.thread.model||toProvider}`, "success");
+      get().showToast(`${get().locale==="zh"?"已切换至":"Switched to"} ${(product.roles as {id:string;name:string}[]).find(r=>r.id===toRoleId)?.name||res.thread.model||toProvider}`, "success");
       return true;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err), "error");
@@ -1554,7 +1554,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
     try {
       const frozen=first?capture(worktreeId):undefined;
-      const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, policy: first?.policy ?? "auto", title:first && promptTitle(first) });
+      const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, roleId:first?.roleId, policy: first?.policy ?? "auto", title:first && promptTitle(first) });
       if (get().transport !== transport) return;
       remember(get().activeNodeId,get().worktrees.find(w=>w.id===worktreeId)?.repoId,provider,model,profileId,reasoningEffort);
       if(first){

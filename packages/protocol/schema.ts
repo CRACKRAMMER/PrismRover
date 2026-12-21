@@ -380,6 +380,7 @@ export interface CustomProvider {
   models?: string[];
 }
 export interface AgentInfo {
+  roleAccess?: "isolated" | "full" | "unsupported";
   blockedReason?: "configuration" | "allowlist" | "worktree";
   allowedWorktrees?: string[];
   id: AgentProvider;
@@ -544,6 +545,7 @@ export interface Thread {
   targetId: string;
   title: string;
   provider: AgentProvider;
+  roleId?: string;
   profileId?: string;
   model: string;
   reasoningEffort?: string;
@@ -1257,6 +1259,7 @@ export interface RpcMethodMap {
       worktreeId: string;
       title?: string;
       provider: AgentProvider;
+      roleId?: string;
       profileId?: string;
       model?: string;
       reasoningEffort?: string;
@@ -1373,6 +1376,7 @@ export interface RpcMethodMap {
     params: {
       threadId: string;
       toProvider: AgentProvider;
+      toRoleId?: string;
       toProfileId?: string;
       toModel?: string;
       toReasoningEffort?: string;

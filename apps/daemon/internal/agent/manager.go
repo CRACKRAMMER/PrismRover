@@ -115,6 +115,7 @@ type threadState struct {
 	pendingCount     int
 	hookToken        string
 	turnActive       bool
+	turnCtx          context.Context
 	turnCancel       context.CancelFunc
 	turnDone         chan struct{}
 	restored         bool
@@ -206,6 +207,9 @@ func NewManager(opts Options) (*Manager, error) {
 		providers = map[string]ProviderConfig{}
 	}
 	for _, a := range platform.Current.Agents {
+		if platform.Current.DefaultRole != "" {
+			break
+		}
 		providers[a.ID] = ProviderConfig{Name: a.ID, DisplayName: a.Name, Protocol: ProtocolAPI}
 	}
 	m := &Manager{
@@ -256,6 +260,14 @@ func NewManager(opts Options) (*Manager, error) {
 		}
 	}
 	for _, th := range existing {
+		// Older products stored the business role in provider. Preserve their API profile and history.
+		if platform.Current.DefaultRole != "" && th.RoleID == "" {
+			th.Provider, th.RoleID = normalizeRole(th.Provider, "")
+			th.ViewMode = "chat"
+			if err := opts.Store.UpsertThread(ctx, th); err != nil {
+				return nil, err
+			}
+		}
 		if th.Status == "working" || th.Status == "blocked" || th.PTYSessionID != "" {
 			if th.Status == "working" || th.Status == "blocked" {
 				th.Status = "error"
@@ -368,6 +380,7 @@ func (m *Manager) createThread(ctx context.Context, params protocol.ThreadCreate
 	if providerName == "" {
 		providerName = platform.Current.DefaultAgent
 	}
+	providerName, roleID := normalizeRole(providerName, params.RoleID)
 	prov, ok := m.provider(providerName)
 	if !ok {
 		return protocol.Thread{}, invalidf("unknown provider %q", providerName)
@@ -412,6 +425,9 @@ func (m *Manager) createThread(ctx context.Context, params protocol.ThreadCreate
 	if viewMode == "" {
 		viewMode = "chat"
 	}
+	if err := checkRole(prov, roleID, profileID, policy, viewMode); err != nil {
+		return protocol.Thread{}, err
+	}
 	if viewMode != "chat" && viewMode != "raw_cli" {
 		return protocol.Thread{}, invalidf("invalid viewMode %q (want chat | raw_cli)", viewMode)
 	}
@@ -428,12 +444,12 @@ func (m *Manager) createThread(ctx context.Context, params protocol.ThreadCreate
 
 	now := nowUTC()
 	th := protocol.Thread{
-		ID:              newID("th"),
-		WorktreeID:      wtInfo.Worktree.ID,
-		RepoID:          wtInfo.Worktree.RepoID,
-		TargetID:        targetID,
-		Title:           title,
-		Provider:        providerName,
+		ID:         newID("th"),
+		WorktreeID: wtInfo.Worktree.ID,
+		RepoID:     wtInfo.Worktree.RepoID,
+		TargetID:   targetID,
+		Title:      title,
+		Provider:   providerName, RoleID: roleID,
 		ProfileID:       profileID,
 		Model:           modelName,
 		ReasoningEffort: params.ReasoningEffort,
@@ -447,7 +463,7 @@ func (m *Manager) createThread(ctx context.Context, params protocol.ThreadCreate
 	}
 
 	if params.History != nil {
-		if _, ok := platform.Current.Profile(providerName); !ok || fork != nil {
+		if _, ok := platform.Current.Profile(roleOf(th)); !ok || fork != nil {
 			return protocol.Thread{}, invalidf("import requires a product profile")
 		}
 		th.Policy = PolicyAuto
@@ -622,7 +638,7 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 		ts.mu.Unlock()
 		return protocol.ThreadPromptResult{}, ErrTurnInProgress
 	}
-	restore := (ts.restored || (ts.thread.CodexThreadID != "" && (ts.runtime == nil || !ts.runtime.Alive()))) && ts.pendingHandoff == ""
+	restore := (ts.restored || ((ts.thread.CodexThreadID != "" || ts.thread.RoleID != "" && ts.thread.TurnCount > 0) && (ts.runtime == nil || !ts.runtime.Alive()))) && ts.pendingHandoff == ""
 	previous := ts.thread
 	ts.mu.Unlock()
 	// Recheck under launchMu: the source may have changed since dispatch.
@@ -632,7 +648,7 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 	if err := m.validateRefs(ctx, previous, params); err != nil {
 		return protocol.ThreadPromptResult{}, err
 	}
-	if err := platform.Current.Validate(params.Context, previous.WorktreeID, previous.ID, previous.Provider); err != nil {
+	if err := platform.Current.Validate(params.Context, previous.WorktreeID, previous.ID, roleOf(previous)); err != nil {
 		return protocol.ThreadPromptResult{}, invalidf("%s", err)
 	}
 	guarded := previous.Provider == "agy"
@@ -703,7 +719,7 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 
 	ts.mu.Lock()
 	priorBinding := ts.thread.CodexThreadID
-	if server, ok := rt.(*codexServer); ok {
+	if server, ok := rt.(*codexServer); ok && ts.thread.RoleID == "" {
 		ts.thread.CodexThreadID = server.thread
 	}
 	ts.thread.TurnCount++
@@ -711,6 +727,7 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 	ts.thread.UpdatedAt = nowUTC()
 	ts.turnActive = true
 	ts.turnCancel = turnCancel
+	ts.turnCtx = turnCtx
 	ts.turnDone = turnDone
 	ts.currentMode = mode
 	ts.snapshot = params.Context
@@ -767,6 +784,11 @@ func (m *Manager) SendPrompt(ctx context.Context, params protocol.ThreadPromptPa
 		prompt = "If you produce a concrete implementation plan, wrap the entire final Markdown plan in <proposed_plan> and </proposed_plan>. Do not wrap questions or ordinary answers.\n\n" + prompt
 	}
 	composed := composePromptText(prompt, mode, params.Attachments, handoff)
+	if previous.RoleID != "" && previous.Provider != "api" && previous.Provider != "codex" {
+		if st, err := newSandboxTools(".", &threadHost{mgr: m, ts: ts}); err == nil {
+			composed = st.instructions() + "\nUse the workbench tools for business requests.\n\n" + composed
+		}
+	}
 
 	if params.Context != nil {
 		b, _ := json.Marshal(params.Context.Values)
@@ -1152,6 +1174,9 @@ func (m *Manager) SetViewMode(ctx context.Context, threadID, viewMode string) (p
 
 	ts.launchMu.Lock()
 	defer ts.launchMu.Unlock()
+	if viewMode == "raw_cli" && platform.Current.DefaultRole != "" {
+		return protocol.ThreadSetViewModeResult{}, invalidf("business sessions require chat mode")
+	}
 	if viewMode == "raw_cli" {
 		if err := m.checkSession(threadID, protocol.ThreadPromptParams{}); err != nil {
 			return protocol.ThreadSetViewModeResult{}, err
@@ -1227,6 +1252,10 @@ func (m *Manager) SetPolicy(ctx context.Context, threadID, policy string) (proto
 		return protocol.ThreadSetPolicyResult{}, err
 	}
 	ts.mu.Lock()
+	if a, ok := platform.Current.Profile(ts.thread.RoleID); ok && a.ReadOnly && norm == PolicyTurbo || ts.thread.RoleID != "" && needsFullAccess(ts.thread.Provider) && norm != PolicyTurbo {
+		ts.mu.Unlock()
+		return protocol.ThreadSetPolicyResult{}, invalidf("access mode incompatible with this role or agent")
+	}
 	if ts.thread.Provider == "agy" && norm != PolicyRequestReview {
 		ts.mu.Unlock()
 		return protocol.ThreadSetPolicyResult{}, invalidf("agy is read-only")
@@ -1333,6 +1362,9 @@ func (m *Manager) RestartThread(ctx context.Context, threadID string, preserveSu
 // ListCommands discovers native slash commands, installed Skills, custom markdown
 // commands, and MCP servers for the specified provider and optional worktree.
 func (m *Manager) ListCommands(ctx context.Context, worktreeID, provider, threadID string) []protocol.AgentCommandItem {
+	if platform.Current.DefaultRole != "" {
+		return []protocol.AgentCommandItem{}
+	}
 	wtPath := ""
 	var mcp map[string]protocol.MCPServerConfig
 	if strings.TrimSpace(worktreeID) != "" {
@@ -1375,6 +1407,12 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	toProvider := strings.TrimSpace(params.ToProvider)
 	if toProvider == "" {
 		return protocol.ThreadHandoffResult{}, invalidf("toProvider is required")
+	}
+	if platform.Current.DefaultRole != "" {
+		if _, ok := platform.Current.Profile(toProvider); ok {
+			params.ToRoleID = toProvider
+			toProvider = "api"
+		}
 	}
 	target, ok := m.provider(toProvider)
 	if !ok {
@@ -1450,6 +1488,14 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	ts.mu.Lock()
 	updated := ts.thread
 	updated.Provider = toProvider
+	if params.ToRoleID != "" && params.ToRoleID != th.RoleID {
+		updated.RoleID = params.ToRoleID
+		updated.Policy = PolicyAuto
+	}
+	if err := checkRole(target, updated.RoleID, toProfileID, updated.Policy, "chat"); err != nil {
+		ts.mu.Unlock()
+		return protocol.ThreadHandoffResult{}, err
+	}
 	if toProvider == "agy" {
 		updated.Policy = PolicyRequestReview
 	}
@@ -1466,6 +1512,7 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 		return protocol.ThreadHandoffResult{}, fmt.Errorf("persist handoff thread: %w", err)
 	}
 	ts.runtime = nil
+	ts.allowRules = make(map[string]bool)
 	ts.thread = updated
 	if th.TurnCount > 0 || failedPrompt != "" || params.Instructions != "" {
 		ts.pendingHandoff = summary
@@ -1478,6 +1525,7 @@ func (m *Manager) Handoff(ctx context.Context, params protocol.ThreadHandoffPara
 	}
 
 	payload := map[string]any{
+		"fromRoleId": th.RoleID, "toRoleId": updated.RoleID,
 		"fromProvider": fromProvider,
 		"toProvider":   toProvider,
 		"summary":      summary,
@@ -1808,8 +1856,13 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 		return rt, nil
 	}
 	th := ts.thread
+	stale := ts.runtime
+	ts.runtime = nil
 	hookToken := ts.hookToken
 	ts.mu.Unlock()
+	if stale != nil {
+		_ = stale.Close()
+	}
 
 	prov, ok := m.provider(th.Provider)
 	if !ok {
@@ -1824,8 +1877,11 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 		cwd = "."
 	}
 
+	if err := checkRole(prov, th.RoleID, th.ProfileID, th.Policy, th.ViewMode); err != nil {
+		return nil, err
+	}
 	var mcpServers map[string]protocol.MCPServerConfig
-	if wtInfo.ProjectConfig != nil {
+	if th.RoleID == "" && wtInfo.ProjectConfig != nil {
 		mcpServers = wtInfo.ProjectConfig.MCPServers
 	}
 
@@ -1856,7 +1912,7 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 	}
 
 	extraEnv := map[string]string{}
-	if wtInfo.ProjectConfig != nil && wtInfo.ProjectConfig.Worktree != nil {
+	if th.RoleID == "" && wtInfo.ProjectConfig != nil && wtInfo.ProjectConfig.Worktree != nil {
 		for _, k := range wtInfo.ProjectConfig.Worktree.EnvPassthrough {
 			k = strings.TrimSpace(k)
 			if k != "" {
@@ -1866,13 +1922,13 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 			}
 		}
 	}
-	if prov.Protocol == ProtocolCLI {
+	if th.RoleID == "" && prov.Protocol == ProtocolCLI {
 		for k, v := range m.profiles.CLIPassthroughEnv(th.Provider, th.ProfileID) {
 			extraEnv[k] = v
 		}
 	}
 
-	spec := runtimeSpec{
+	spec := runtimeSpec{RoleID: th.RoleID,
 		CommandsChanged: func() { m.opts.Bus.PublishEphemeral("agent.commandsChanged", map[string]string{"threadId": th.ID}) },
 		ThreadID:        th.ID,
 		WorktreeID:      th.WorktreeID,
@@ -1897,6 +1953,11 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 			return nil, fmt.Errorf("%w: %s: %v", ErrRuntimeUnavailable, prov.DisplayName, err)
 		}
 		prov.Command = path
+		if th.RoleID != "" && prov.Name != "codex" {
+			if err := attachRoleBridge(host, &spec, &prov); err != nil {
+				return nil, err
+			}
+		}
 	}
 	switch prov.Protocol {
 	case ProtocolPi:
@@ -1919,14 +1980,19 @@ func (m *Manager) ensureRuntime(ctx context.Context, ts *threadState) (Runtime, 
 	case ProtocolAPI:
 		rt = newAPIRuntime(host, prov, spec, m.opts.PTY)
 	default:
-		if runtime.GOOS != "windows" && prov.Name == "codex" && prov.BracketedPaste && len(prov.Args) == 0 {
+		if (runtime.GOOS != "windows" || spec.RoleID != "") && prov.Name == "codex" && prov.BracketedPaste && len(prov.Args) == 0 {
 			rt = &codexServer{host: host, cfg: prov, spec: spec, manager: m.opts.PTY, resumeID: th.CodexThreadID}
 		} else {
-			rt = newCLIRuntime(host, prov, spec, m.opts.PTY)
+			if spec.RoleID != "" {
+				rt = &roleClaude{spec: spec, command: prov.Command}
+			} else {
+				rt = newCLIRuntime(host, prov, spec, m.opts.PTY)
+			}
 		}
 	}
 
 	if err := rt.Start(ctx); err != nil {
+		spec.bridge.close()
 		return nil, err
 	}
 

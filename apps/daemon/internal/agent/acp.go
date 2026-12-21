@@ -721,6 +721,9 @@ func splitLines(s string) []string {
 }
 
 func (r *acpRuntime) onToolCall(turn *acpTurn, tc acpToolCall, initial bool) {
+	if r.spec.bridge != nil && acpToolSource(tc) == SourceMCP {
+		return
+	}
 	if turn == nil {
 		r.mirror.Write(fmt.Sprintf("\x1b[33m⏺ %s\x1b[0m %s\n", tc.Title, tc.Status))
 		return
@@ -1209,7 +1212,9 @@ func (r *acpRuntime) Alive() bool {
 	return r.alive
 }
 
+func (r *acpRuntime) roleChannel() *roleBridge { return r.spec.bridge }
 func (r *acpRuntime) Close() error {
+	r.spec.bridge.close()
 	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()

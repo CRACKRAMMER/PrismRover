@@ -48,7 +48,7 @@ func (st *sandboxTools) profile() (*threadHost, platform.Profile, bool) {
 	}
 	h.ts.mu.Lock()
 	defer h.ts.mu.Unlock()
-	a, ok := platform.Current.Profile(h.ts.thread.Provider)
+	a, ok := platform.Current.Profile(roleOf(h.ts.thread))
 	return h, a, ok
 }
 func (st *sandboxTools) instructions() string {
@@ -60,10 +60,13 @@ func (st *sandboxTools) instructions() string {
 func (st *sandboxTools) specs() []apiToolSpec {
 	var out []apiToolSpec
 	if h, a, ok := st.profile(); ok {
-		if a.LocalActions {
+		if a.LocalActions && !a.ReadOnly {
 			out = append(out, localActionSpec())
 		}
 		for _, t := range h.mgr.extensions.List(a) {
+			if a.ReadOnly && t.Write {
+				continue
+			}
 			out = append(out, apiToolSpec{t.Wire(), t.Description, t.Parameters})
 		}
 		return out
@@ -100,13 +103,13 @@ func (st *sandboxTools) extension(ctx context.Context, id string, args map[strin
 	h.ts.mu.Lock()
 	th, snap, mode, active := h.ts.thread, h.ts.snapshot, h.ts.currentMode, h.ts.turnActive
 	h.ts.mu.Unlock()
-	if !active || mode == "plan" && t.Write {
+	if !active || (mode == "plan" || profile.ReadOnly) && t.Write {
 		return apiToolOutcome{Output: "write unavailable in this turn"}
 	}
 	scope := platform.Scope{Workspace: th.WorktreeID, Thread: th.ID, Root: st.root, Context: snap}
 	res, err := h.mgr.extensions.Execute(ctx, scope, t, args, func(ctx context.Context, t platform.Tool) error {
 		if t.Risk == "read" {
-			remembered, _ := h.mgr.opts.Store.GetMeta(ctx, grantKey(th.ID, th.Provider, t))
+			remembered, _ := h.mgr.opts.Store.GetMeta(ctx, grantKey(th.ID, th.Provider+"/"+th.RoleID, t))
 			if strings.HasPrefix(remembered, "remember|") {
 				return ctx.Err()
 			}
@@ -122,7 +125,7 @@ func (st *sandboxTools) extension(ctx context.Context, id string, args map[strin
 			encoded, _ := json.Marshal(preview)
 			detail += "\n" + truncate(string(encoded), 1024)
 		}
-		v, err := h.Authorize(ctx, PermissionAsk{ActionKind: ActionMCPTool, Title: t.ID, Description: detail, ToolName: t.ID, Source: SourceMCP, grantScope: grantKey(th.ID, th.Provider, t), Force: true, Single: t.Risk == "high"})
+		v, err := h.Authorize(ctx, PermissionAsk{ActionKind: ActionMCPTool, Title: t.ID, Description: detail, ToolName: t.ID, Source: SourceMCP, grantScope: grantKey(th.ID, th.Provider+"/"+th.RoleID, t), Force: true, Single: t.Risk == "high"})
 		if err != nil {
 			return err
 		}
@@ -174,14 +177,14 @@ func (m *Manager) ExtensionAccess(ctx context.Context, p AccessChange) ([]Access
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	th := ts.thread
-	a, ok := platform.Current.Profile(th.Provider)
+	a, ok := platform.Current.Profile(roleOf(th))
 	if !ok || p.WorktreeID != th.WorktreeID {
 		return nil, invalidf("invalid permission scope")
 	}
 	var rows []AccessRow
 	changed := false
 	for _, t := range m.extensions.List(a) {
-		key := grantKey(th.ID, th.Provider, t)
+		key := grantKey(th.ID, th.Provider+"/"+th.RoleID, t)
 		session := key
 		if p.Tool == t.ID && p.Action != "" {
 			if p.Action != "revoke" && (p.Action != "remember" || t.Risk != "read") {

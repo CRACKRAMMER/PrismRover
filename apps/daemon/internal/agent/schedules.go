@@ -259,7 +259,7 @@ func (m *Manager) runJob(ctx context.Context, j Schedule, at int64) (string, str
 			}
 			tree = created.Worktree.ID
 		}
-		created, err := m.CreateThread(ctx, protocol.ThreadCreateParams{WorktreeID: tree, Title: j.Name, Provider: th.Provider, Model: th.Model, Policy: th.Policy, ReasoningEffort: th.ReasoningEffort, ProfileID: th.ProfileID})
+		created, err := m.CreateThread(ctx, protocol.ThreadCreateParams{WorktreeID: tree, Title: j.Name, Provider: th.Provider, RoleID: th.RoleID, Model: th.Model, Policy: th.Policy, ReasoningEffort: th.ReasoningEffort, ProfileID: th.ProfileID})
 		if err != nil {
 			return "unavailable", ""
 		}

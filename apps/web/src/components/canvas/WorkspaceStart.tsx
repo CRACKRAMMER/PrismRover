@@ -1,4 +1,5 @@
-import { brandName } from "@/platform/workspaces";
+import {RolePicker,roleFor} from "../ui/RolePicker";
+import { product,brandName } from "@/platform/workspaces";
 import {runCommand} from "@/platform/runtime";
 import {Outlet} from "@/platform/Outlet";
 import { allowed,activeGit,hasGit,features } from "@/platform/workspaces";
@@ -94,6 +95,7 @@ export function ResumePanel() {
 type Draft = Partial<Message> & {
   text: string;
   plan: boolean;
+  roleId?: string;
   agent?: string;
   selection?: Selection;
 };
@@ -130,18 +132,21 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
     drafts.set(key, next);
     setDraft(next);
   };
+  const role=roleFor(draft.roleId);
+  const legacy=roleFor(draft.agent);
+  const available = agents.filter(a=>a.roleAccess!=="full");
   const agent = draft.agent
-    ? agents.find((a) => a.id === draft.agent)
-    : agents[0];
+    ? agents.find((a) => a.id === (legacy?"api":draft.agent))
+    : available.find(a=>product.defaultRole && a.id==="codex") ?? available[0] ?? agents[0];
   const selection =
-    agent?.id === draft.agent && agent?.supportsModel
+    (legacy || agent?.id === draft.agent) && agent?.supportsModel
       ? (draft.selection ?? {})
       : {};
   const [policy, setPolicy] = useState<PermissionPolicy>("auto");
   const [sending, setSending] = useState(false);
   const store = useWorkbenchStore.getState;
   const keys=useKeys();
- const unavailable=draft.attachments?.some(a=>a.type==="external"&&!a.snippet);
+ const unavailable=(agent?.roleAccess==="full" && policy!=="turbo") || draft.attachments?.some(a=>a.type==="external"&&!a.snippet);
  const submit = async () => {
  if(unavailable)return;
  const grillMe=draft.grillMe||draft.text.trim().split(/\s+/)[0]===keys.workbench+"grill-me";
@@ -155,7 +160,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           selection.model,
           selection.profileId,
           {
-            text: draft.text.trim(),
+            roleId:role?.id, text: draft.text.trim(),
             grillMe, attachments:draft.attachments,doc:draft.doc,mode: grillMe||draft.plan ? "plan" : "execute",
             policy: agent.supportsPolicy && !agent.readOnly ? policy : "auto",
           },
@@ -163,7 +168,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
         )
       ) {
         drafts.delete(key);
-        setDraft({ text: "", plan: false, agent: agent.id, selection });
+        setDraft({ text: "", plan: false, roleId:role?.id, agent: agent.id, selection });
       }
     } finally {
       setSending(false);
@@ -224,28 +229,29 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
                   disabled={sending}
                   onChange={(plan) => update({ plan })}
                 />
-<PromptInput value={{...draft,attachments:draft.attachments??[]}} onChange={m=>update({...m,agent:agent.id})} plan={draft.plan} toggle={()=>update({plan:!draft.plan})} submit={()=>void submit()} disabled={sending} worktree={tree.id} provider={agent.id}>
-                  {agent.supportsPolicy && !agent.readOnly && (
-                    <div className="compose-tools">
-                      <PolicyPicker
+<PromptInput value={{...draft,attachments:draft.attachments??[]}} onChange={m=>update({...m,agent:agent.id})} plan={draft.plan} toggle={()=>update({plan:!draft.plan})} submit={()=>void submit()} disabled={sending} worktree={tree.id} provider={agent.id} roleId={role?.id}>
+                  <div className="compose-tools">
+                  {agent.supportsPolicy && !agent.readOnly && !role?.readOnly && (
+                      <PolicyPicker localActions={role?.localActions}
                         disabled={sending}
                         value={policy}
                         onChange={setPolicy}
                       />
-                    </div>
                   )}
+                  <RolePicker value={role?.id} disabled={sending || agent.roleAccess==="full"} onChange={roleId=>{setPolicy("auto");update({roleId})}}/>
+                  </div>
                   <div className="compose-model">
                     <ContextMeter
                       model={selection.model}
                       profileId={selection.profileId}
                     />
-                    <ModelPicker
+                    <ModelPicker allowFull={policy==="turbo" && !role?.readOnly}
                       key={agent.id}
                       provider={agent.id}
                       value={selection}
                       disabled={sending}
                       apply={async (provider, value) => {
-                        if (provider !== agent.id) setPolicy("auto");
+                        if (provider !== agent.id && agents.find(a=>a.id===provider)?.roleAccess!=="full") setPolicy("auto");
                         update({ agent: provider, selection: value });
                         return true;
                       }}

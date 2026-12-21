@@ -1,3 +1,4 @@
+import {product} from "@/platform/workspaces";
 import { host as extensions } from "@/platform/runtime";
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
@@ -19,7 +20,9 @@ export function useCommands(
   worktreeId: string,
   threadId?: string,
   fetch = false,
+  draftRole?: string,
 ) {
+  const role = store(s=>s.threads.find(t=>t.id===threadId)?.roleId) ?? draftRole ?? product.defaultRole;
   const transport = store((s) => s.transport);
   const host = store((s) => s.activeNodeId);
   const live = store((s) => s.agentCommands);
@@ -59,7 +62,7 @@ export function useCommands(
     const items = (
       fetch ? (data?.key === key ? data.commands : []) : live
     ).filter((c) => c.provider === provider);
-    for (const p of extensions.prompts(provider)) {
+    for (const p of extensions.prompts(role || provider)) {
       const name = "/" + p.name;
       if (items.some((c) => c.name === name)) continue;
       const item: AgentCommandItem = {
@@ -76,7 +79,7 @@ export function useCommands(
         Number(pinned.includes(commandId(b))) -
         Number(pinned.includes(commandId(a))),
     );
-  }, [fetch, data, key, live, provider, pinned, revision]);
+  }, [fetch, data, key, live, provider, role, pinned, revision]);
   const visible = useMemo(
     () => commands.filter((c) => !hidden.includes(commandId(c))),
     [commands, hidden],

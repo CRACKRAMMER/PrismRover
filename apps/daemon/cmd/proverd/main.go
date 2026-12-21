@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/prism-rover/prover/apps/daemon/internal/agent"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +19,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "role-mcp" {
+		if agent.ServeRoleMCP(os.Stdin, os.Stdout) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	os.Exit(run(os.Args[1:]))
 }
 

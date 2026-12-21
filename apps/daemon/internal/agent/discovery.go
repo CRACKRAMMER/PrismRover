@@ -38,6 +38,7 @@ type CustomProvider struct {
 }
 
 type AgentInfo struct {
+	RoleAccess       string          `json:"roleAccess,omitempty"`
 	BlockedReason    string          `json:"blockedReason,omitempty"`
 	AllowedWorktrees []string        `json:"allowedWorktrees,omitempty"`
 	ID               string          `json:"id"`
@@ -259,7 +260,7 @@ func (m *Manager) discover(ctx context.Context, owner, versions bool) []AgentInf
 			SupportsMCP:      c.Protocol == ProtocolACP || c.MCPInjection != ""}
 		if c.Protocol == ProtocolAPI {
 			_, info.Available = m.profiles.defaultProfileForAPI()
-			if platform.Current.Features.CodingAgents {
+			if platform.Current.DefaultRole == "" && platform.Current.Features.CodingAgents {
 				for _, k := range []string{"PRISM_ROVER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"} {
 					if os.Getenv(k) != "" || c.Env[k] != "" {
 						info.Available = true
@@ -298,6 +299,16 @@ func (m *Manager) discover(ctx context.Context, owner, versions bool) []AgentInf
 				}
 				info.Available = info.Available && info.BlockedReason == ""
 			}
+		}
+		if platform.Current.DefaultRole != "" {
+			info.RoleAccess = "unsupported"
+			if checkRole(c, platform.Current.DefaultRole, "", PolicyAuto, "chat") == nil {
+				info.RoleAccess = "isolated"
+				info.SupportsPolicy = true
+			} else if checkRole(c, platform.Current.DefaultRole, "", PolicyTurbo, "chat") == nil {
+				info.RoleAccess = "full"
+			}
+			info.SupportsMCP = info.RoleAccess != "unsupported"
 		}
 		if owner && isCustom {
 			p.Args = append([]string{}, p.Args...)

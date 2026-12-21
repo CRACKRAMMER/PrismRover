@@ -1,3 +1,4 @@
+import {product} from "@/platform/workspaces";
 import { useState } from "react";
 import { Pin, Eye, EyeOff, RefreshCw, FilePenLine } from "lucide-react";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
@@ -79,7 +80,7 @@ export function Extensions({ close }: { close: () => void }) {
           onChange={(e) => choose(e.target.value)}
         >
           {agents
-            .filter((a) => a.available || a.id === provider)
+            .filter((a) => (a.available && a.roleAccess!=="unsupported") || a.id === provider)
             .map((a) => (
               <option key={a.id} value={a.id}>
                 {a.label}
@@ -91,7 +92,7 @@ export function Extensions({ close }: { close: () => void }) {
         </Action>
       </div>
       <p>
-        {zh
+        {product.defaultRole ? (zh?"技能与工具由当前工作台提供。置顶和隐藏只影响快捷菜单，不改变工具授权。":"This workspace supplies its tools and skills. Pinning or hiding a shortcut does not change grants.") : zh
           ? "列表包含项目配置和助手发现的用户级配置。在这里新建的技能和 MCP 服务保存在当前项目。置顶和隐藏仅影响本设备上当前工作树与助手的快捷菜单。"
           : "This list can include user and project settings. New skills and MCP servers are saved in this project. Pinning and hiding only affect this device, worktree and agent."}
       </p>
@@ -105,7 +106,7 @@ export function Extensions({ close }: { close: () => void }) {
       {failed && (
         <p role="alert">{zh ? "扫描失败，请重试。" : "Scan failed. Retry."}</p>
       )}
-      {(["skill", "mcp"] as const).map((kind) => {
+      {(["skill", "mcp"] as const).filter(k=>!product.defaultRole||k==="skill").map((kind) => {
         const rows = commands.filter(
           (c) =>
             c.category === kind &&
@@ -170,7 +171,7 @@ export function Extensions({ close }: { close: () => void }) {
             {!rows.length && (
               <p>{loading ? "…" : zh ? "没有匹配项" : "No matches"}</p>
             )}
-            {kind === "skill" ? (
+            {product.defaultRole ? null : kind === "skill" ? (
               <div>
                 <Field
                   value={newSkill}

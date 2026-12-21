@@ -462,6 +462,7 @@ type Thread struct {
 	TargetID        string `json:"targetId"`
 	Title           string `json:"title"`
 	Provider        string `json:"provider"`
+	RoleID          string `json:"roleId,omitempty"`
 	ProfileID       string `json:"profileId,omitempty"`
 	Model           string `json:"model"`
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`

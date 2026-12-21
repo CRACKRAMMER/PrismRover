@@ -751,7 +751,9 @@ func (r *cliRuntime) cleanupFiles() {
 	r.createdFiles, r.createdDirs = nil, nil
 }
 
+func (r *cliRuntime) roleChannel() *roleBridge { return r.spec.bridge }
 func (r *cliRuntime) Close() error {
+	r.spec.bridge.close()
 	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()
