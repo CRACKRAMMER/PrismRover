@@ -622,6 +622,7 @@ export interface ThreadEventPayloadMap {
   assistant_message: {
     text: string;
     forkedFrom?: string;
+    imported?: boolean;
     isPlan?: boolean;
     model?: string;
     estimatedCostUSD?:number;

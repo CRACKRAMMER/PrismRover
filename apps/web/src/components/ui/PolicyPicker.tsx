@@ -8,11 +8,13 @@ import { useAnchoredMenu } from "./useAnchoredMenu";
 
 export function PolicyPicker({
   value,
+  localActions,
   disabled,
   onChange,
   onOpen,
 }: {
   value: PermissionPolicy;
+  localActions?: boolean;
   disabled?: boolean;
   onChange: (policy: PermissionPolicy) => void;
   onOpen?: () => void;
@@ -22,6 +24,7 @@ export function PolicyPicker({
   const [menu, show] = useState<{ anchor: HTMLElement; page: string } | null>(
     null,
   );
+  const policyKey = localActions ? "localPolicy" : "policy";
   const popup = useAnchoredMenu(menu, () => show(null));
   const id = useId();
   const title = zh ? "访问模式" : "Access mode";
@@ -32,7 +35,7 @@ export function PolicyPicker({
         type="button"
         className="policy-trigger"
         data-policy={value}
-        title={t(`thread.policy.${value}Hint`)}
+        title={t(`thread.${policyKey}.${value}Hint`)}
         aria-expanded={!!menu}
         aria-controls={menu ? id : undefined}
         disabled={disabled}
@@ -41,7 +44,7 @@ export function PolicyPicker({
           show(menu ? null : { anchor: e.currentTarget, page: "policy" });
         }}
       >
-        <span className="truncate">{t(`thread.policy.${value}`)}</span>
+        <span className="truncate">{t(`thread.${policyKey}.${value}`)}</span>
         <ChevronDown size={13} />
       </Action>
       {menu &&
@@ -69,8 +72,8 @@ export function PolicyPicker({
                 }}
               >
                 <span className="model-name">
-                  <span>{t(`thread.policy.${mode}`)}</span>
-                  <small>{t(`thread.policy.${mode}Hint`)}</small>
+                  <span>{t(`thread.${policyKey}.${mode}`)}</span>
+                  <small>{t(`thread.${policyKey}.${mode}Hint`)}</small>
                 </span>
                 {value === mode && <Check size={15} />}
               </Action>

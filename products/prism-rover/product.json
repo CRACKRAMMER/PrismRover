@@ -11,6 +11,7 @@
     "codingAgents": true,
     "automation": true
   },
+  "localActionAgents": [],
   "extensions": ["core.browser"],
   "defaultAgent": "claude_code"
 }

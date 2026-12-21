@@ -107,7 +107,9 @@ export function MessageActions({
       )}
       {parent && (
         <span className="text-xs text-[var(--text-muted)]">
-          {available ? (
+          {parent === "import" && reply?.payload.imported ? (
+            zh ? "已导入对话" : "Imported conversation"
+          ) : available ? (
             <Action
               type="button"
               title={zh ? "返回原会话" : "Return to original chat"}

@@ -1,3 +1,4 @@
+import { product } from "@/platform/workspaces";
 import { useState, useEffect, useRef } from "react";
 import { ArrowUp, LoaderCircle, Square, X, RefreshCw, CornerDownRight } from "lucide-react";
 import type { Thread } from "@prism-rover/protocol";
@@ -300,6 +301,7 @@ export function Composer({ thread }: { thread: Thread }) {
               ) : (
                 <PolicyPicker
                   key={thread.id}
+                  localActions={(product.localActionAgents as string[]).includes(thread.provider)}
                   value={thread.policy}
                   disabled={viewOnly || sending || hasThreadPending}
                   onChange={(v) => void setThreadPolicy(thread.id, v)}

@@ -167,6 +167,9 @@ def product(profile):
             "defaultAgent",
         )
     }
+    meta["localActionAgents"] = [
+        a["id"] for a in p.get("agents", []) if a.get("localActions")
+    ]
     save(ROOT / "products/prism-rover/product.json", meta)
     for a in p.get("agents", []):
         a["skills"] = [(source / f).read_text() for f in a.get("skills", [])]
