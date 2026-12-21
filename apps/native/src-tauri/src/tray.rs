@@ -1,8 +1,8 @@
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod desktop {
-    use tauri::menu::{IconMenuItem, Menu, PredefinedMenuItem};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use tauri::{image::Image, Wry};
+    use tauri::Wry;
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_global_shortcut::{
         Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
@@ -48,62 +48,25 @@ pub mod desktop {
     // Keep the original menu mounted. Linux tray backends cannot replace a
     // menu after registration, but can update existing items in place.
     struct TrayItems {
-        show: IconMenuItem<Wry>,
-        running: IconMenuItem<Wry>,
-        pending: IconMenuItem<Wry>,
-        schedules: IconMenuItem<Wry>,
-        host: IconMenuItem<Wry>,
-        settings: IconMenuItem<Wry>,
-        quit: IconMenuItem<Wry>,
+        show: MenuItem<Wry>,
+        running: MenuItem<Wry>,
+        pending: MenuItem<Wry>,
+        schedules: MenuItem<Wry>,
+        host: MenuItem<Wry>,
+        settings: MenuItem<Wry>,
+        quit: MenuItem<Wry>,
     }
 
     pub fn setup_tray_and_shortcuts(app: &AppHandle) -> tauri::Result<()> {
-        let item = |id: &str, title: &str, icon: &[u8]| {
-            IconMenuItem::with_id(
-                app,
-                id,
-                title,
-                true,
-                Some(Image::from_bytes(icon)?),
-                None::<&str>,
-            )
-        };
+        let item = |id: &str, title: &str| MenuItem::with_id(app, id, title, true, None::<&str>);
         let items = TrayItems {
-            show: item(
-                "show",
-                env!("PRODUCT_NAME"),
-                include_bytes!("../icons/32x32.png"),
-            )?,
-            running: item(
-                "running",
-                "运行中的任务",
-                include_bytes!("../icons/tray/running.png"),
-            )?,
-            pending: item(
-                "pending",
-                "等待处理",
-                include_bytes!("../icons/tray/pending.png"),
-            )?,
-            schedules: item(
-                "schedules",
-                "定时任务…",
-                include_bytes!("../icons/tray/schedules.png"),
-            )?,
-            host: item(
-                "host",
-                "主机管理…",
-                include_bytes!("../icons/tray/host.png"),
-            )?,
-            settings: item(
-                "settings",
-                "设置…",
-                include_bytes!("../icons/tray/settings.png"),
-            )?,
-            quit: item(
-                "quit",
-                concat!("退出 ", env!("PRODUCT_NAME")),
-                include_bytes!("../icons/tray/quit.png"),
-            )?,
+            show: item("show", env!("PRODUCT_NAME"))?,
+            running: item("running", "运行中的任务")?,
+            pending: item("pending", "等待处理")?,
+            schedules: item("schedules", "定时任务…")?,
+            host: item("host", "主机管理…")?,
+            settings: item("settings", "设置…")?,
+            quit: item("quit", concat!("退出 ", env!("PRODUCT_NAME")))?,
         };
         items.running.set_enabled(false)?;
         items.pending.set_enabled(false)?;
@@ -178,7 +141,7 @@ pub mod desktop {
             return Ok(());
         };
         let (_menu, items) = tray_state.inner();
-        let label = |item: &IconMenuItem<Wry>, text: &str| -> tauri::Result<()> {
+        let label = |item: &MenuItem<Wry>, text: &str| -> tauri::Result<()> {
             if item.text()? == text {
                 return Ok(());
             }

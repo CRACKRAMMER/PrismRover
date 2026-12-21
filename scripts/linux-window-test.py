@@ -68,9 +68,22 @@ def check_windows(app):
         def Get(self, interface, key):
             return self.GetAll(interface)[key]
 
-        @dbus.service.method(watcher, in_signature="s", out_signature="")
-        def RegisterStatusNotifierItem(self, item):
+        @dbus.service.method(watcher, in_signature="s", out_signature="", sender_keyword="sender")
+        def RegisterStatusNotifierItem(self, item, sender=None):
+            self.service = sender if item.startswith("/") else str(item)
+            self.path = str(item) if item.startswith("/") else "/StatusNotifierItem"
             self.registered = True
+
+        def check_text_menu(self):
+            item = bus.get_object(self.service, self.path)
+            props = dbus.Interface(item, "org.freedesktop.DBus.Properties")
+            path = props.Get("org.kde.StatusNotifierItem", "Menu")
+            menu = dbus.Interface(bus.get_object(self.service, path), "com.canonical.dbusmenu")
+            _, layout = menu.GetLayout(0, -1, dbus.Array([], signature="s"))
+            labels = [attrs for _, attrs, _ in layout[2] if attrs.get("label")]
+            if not labels or any(row.get("icon-data") or row.get("icon-name") for row in labels):
+                raise RuntimeError("Expected a text-only tray menu")
+            print("PASS text-only tray menu", len(labels), flush=True)
 
     def inspect(close):
         script = Path(f"inspect-{len(reports)}.js").resolve()
@@ -105,6 +118,8 @@ def check_windows(app):
                     wait_for(lambda: panel.registered, "indicator registration")
                 wait_for(lambda: inspect(False) == 1, "main window", 25)
                 time.sleep(2)  # allow the initial WebView navigation to finish
+                if mode == "visible":
+                    panel.check_text_menu()
                 if mode == "no-panel":
                     # The indicator is still registered but its panel went away.
                     panel.host = False
