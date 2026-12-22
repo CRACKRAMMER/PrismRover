@@ -740,7 +740,21 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
                 let path = raw.get("path").and_then(Value::as_str).unwrap_or("");
                 let content = raw.get("content").and_then(Value::as_str).unwrap_or("");
-                let encoding = raw.get("encoding").and_then(Value::as_str).unwrap_or("utf8");
+                let encoding = raw.get("encoding").and_then(Value::as_str).unwrap_or("utf-8");
+                if let Some(expected) = raw
+                    .get("expectedRevision")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(cur) = git.read_file(wid, path) {
+                        if cur.revision != expected {
+                            return Err(RpcError::conflict(format!(
+                                "file revision conflict: expected {expected}, current {}",
+                                cur.revision
+                            )));
+                        }
+                    }
+                }
                 let res = git
                     .write_file(wid, path, content, encoding, false)
                     .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -756,8 +770,9 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
                 let path = raw.get("path").and_then(Value::as_str).unwrap_or("");
                 let content = raw.get("content").and_then(Value::as_str).unwrap_or("");
+                let encoding = raw.get("encoding").and_then(Value::as_str).unwrap_or("utf-8");
                 let res = git
-                    .write_file(wid, path, content, "utf8", true)
+                    .write_file(wid, path, content, encoding, true)
                     .map_err(|e| RpcError::conflict(e.to_string()))?;
                 serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
             }

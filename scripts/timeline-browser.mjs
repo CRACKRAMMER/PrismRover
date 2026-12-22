@@ -48,7 +48,7 @@ try {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.resolvedUrls.local[0]);
-  const list = page.locator("#root > div > .overflow-y-auto");
+  const list = page.locator("#root > div .overflow-y-auto");
   const gap = () => list.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
   const action = async name => page.evaluate(async name => {
     window.change(name);

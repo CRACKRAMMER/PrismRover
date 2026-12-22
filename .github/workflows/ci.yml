@@ -1,0 +1,84 @@
+name: CI Gate (Checks & Tiered E2E)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Protocol, Design, Unit Tests & Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install workspace npm dependencies
+        run: npm ci
+
+      - name: Protocol & design checks
+        run: |
+          npm run protocol:check
+          npm run design:check
+
+      - name: Web typecheck & unit tests
+        run: |
+          npm --prefix apps/web run typecheck
+          npm --prefix apps/web run test
+
+      - name: Rust clippy & workspace tests
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+  e2e:
+    name: Headless E2E (UI & Fullstack)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install npm dependencies & Playwright Chromium
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Build proverd & web bundle
+        run: |
+          cargo build --release --locked --bin proverd
+          npm --prefix apps/web run build
+
+      - name: Run full E2E suite (ui + fullstack)
+        env:
+          PROVERD: ${{ github.workspace }}/target/release/proverd
+        run: npm run test:e2e
+
+      - name: Upload E2E report, traces & proverd logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismrover-e2e-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            e2e/playwright-report/
+            e2e/test-results/

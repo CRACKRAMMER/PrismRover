@@ -1929,7 +1929,7 @@ impl AgentManager {
         let _ = self.bus.publish_durable(
             &format!("thread:{thread_id}"),
             EVENT_PERMISSION_REQUESTED,
-            &req,
+            &json!({ "permission": req }),
         );
         self.fire_blind_push("approval_waiting");
 
@@ -1988,7 +1988,7 @@ impl AgentManager {
         let _ = self.bus.publish_durable(
             &format!("thread:{}", perm.thread_id),
             EVENT_PERMISSION_RESOLVED,
-            &perm,
+            &json!({ "permission": perm }),
         );
         Ok(perm)
     }
@@ -2028,7 +2028,7 @@ impl AgentManager {
         let _ = self.bus.publish_durable(
             &format!("thread:{}", th.id),
             EVENT_QUESTION_REQUESTED,
-            &q,
+            &json!({ "question": q }),
         );
         self.fire_blind_push("approval_waiting");
         q
@@ -2073,7 +2073,7 @@ impl AgentManager {
         let _ = self.bus.publish_durable(
             &format!("thread:{}", th.id),
             EVENT_QUESTION_REQUESTED,
-            &q,
+            &json!({ "question": q }),
         );
         self.fire_blind_push("approval_waiting");
         match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
@@ -2153,7 +2153,7 @@ impl AgentManager {
         let _ = self.bus.publish_durable(
             &format!("thread:{}", waiter.req.thread_id),
             EVENT_QUESTION_RESOLVED,
-            &waiter.req,
+            &json!({ "question": waiter.req }),
         );
         Ok(waiter.req)
     }

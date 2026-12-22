@@ -44,7 +44,7 @@ export function bytesLabel(n: number) {
 }
 export type Payload = { encoding: "utf-8" | "base64"; content: string };
 export function toBytes(p: Payload) {
-  if (p.encoding === "utf-8") return new TextEncoder().encode(p.content);
+  if (p.encoding !== "base64") return new TextEncoder().encode(p.content);
   const raw = atob(p.content);
   const out = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);

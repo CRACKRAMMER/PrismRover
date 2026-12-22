@@ -34,9 +34,10 @@ pub struct FsReadFileResult {
     pub worktree_id: String,
     pub path: String,
     pub content: String,
-    pub encoding: String, // "utf8" | "base64"
+    pub encoding: String, // "utf-8" | "base64"
     pub size: u64,
     pub sha256: String,
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,7 +46,9 @@ pub struct FsWriteFileResult {
     pub worktree_id: String,
     pub path: String,
     pub size: u64,
+    pub bytes_written: u64,
     pub sha256: String,
+    pub revision: String,
 }
 
 fn clean_rel_path(rel: &str) -> GitResult<PathBuf> {
@@ -281,7 +284,7 @@ impl GitManager {
         let sha256 = hex::encode(Sha256::digest(&bytes));
         let is_text = !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok();
         let (encoding, content) = if is_text {
-            ("utf8".to_string(), String::from_utf8(bytes.clone()).unwrap())
+            ("utf-8".to_string(), String::from_utf8(bytes.clone()).unwrap())
         } else {
             ("base64".to_string(), STANDARD.encode(&bytes))
         };
@@ -291,6 +294,7 @@ impl GitManager {
             content,
             encoding,
             size: bytes.len() as u64,
+            revision: sha256.clone(),
             sha256,
         })
     }
@@ -326,10 +330,13 @@ impl GitManager {
         }
         atomic::replace(&full, &bytes).map_err(|e| GitError::Fs(e.to_string()))?;
         let sha256 = hex::encode(Sha256::digest(&bytes));
+        let len = bytes.len() as u64;
         Ok(FsWriteFileResult {
             worktree_id: wt.id,
             path: clean.to_string_lossy().replace('\\', "/"),
-            size: bytes.len() as u64,
+            size: len,
+            bytes_written: len,
+            revision: sha256.clone(),
             sha256,
         })
     }

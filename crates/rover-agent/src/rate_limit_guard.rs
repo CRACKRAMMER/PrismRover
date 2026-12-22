@@ -103,6 +103,31 @@ pub fn parse_retry_after_secs(text: &str) -> Option<u64> {
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Some(secs.clamp(5, 86_400));
     }
+    // Support standalone compact durations such as "45s", "2m", "1h" (from QuotaFailure::retry_after).
+    let lower = trimmed.to_ascii_lowercase();
+    for (suffix, mult) in [
+        ("seconds", 1u64),
+        ("second", 1),
+        ("secs", 1),
+        ("sec", 1),
+        ("s", 1),
+        ("minutes", 60),
+        ("minute", 60),
+        ("mins", 60),
+        ("min", 60),
+        ("m", 60),
+        ("hours", 3600),
+        ("hour", 3600),
+        ("hrs", 3600),
+        ("hr", 3600),
+        ("h", 3600),
+    ] {
+        if let Some(num_str) = lower.strip_suffix(suffix) {
+            if let Ok(num) = num_str.trim().parse::<u64>() {
+                return Some(num.saturating_mul(mult).clamp(5, 86_400));
+            }
+        }
+    }
     if let Some(cap) = RETRY_SECS_RE.captures(trimmed) {
         let num: u64 = cap[1].parse().ok()?;
         let unit = cap[2].to_ascii_lowercase();

@@ -67,6 +67,7 @@ class WsConnection {
   rttMs?: number;
 
   private ws?: WebSocket;
+  private opened = false;
   private queued?: JsonRpcNotification[];
   private seq = 0;
   private pending = new Map<string | number, Pending>();
@@ -150,12 +151,14 @@ class WsConnection {
     this.attempt += 1;
     const opening = { phase: "connecting", attempt: this.attempt } as const;
     this.setState(opening);
+    this.opened = false;
     let ws: WebSocket;
+    let authToken: string | null = null;
     try {
-      const token = await platform.secureStore.get(`token.${this.key}`);
+      authToken = await platform.secureStore.get(`token.${this.key}`);
       if (this.stopped || this.state !== opening) return;
       const url = new URL(toWsUrl(this.baseUrl));
-      if (token) url.searchParams.set("token", token);
+      if (authToken) url.searchParams.set("token", authToken);
       ws = new WebSocket(url.toString());
     } catch (err) {
       if (this.state === opening) this.scheduleReconnect(String(err));
@@ -164,6 +167,7 @@ class WsConnection {
     this.ws = ws;
 
     ws.onopen = () => {
+      this.opened = true;
       if (this.ws === ws) void this.handshake(ws);
     };
     ws.onmessage = (ev) => { if (this.ws === ws) this.handleRaw(ev.data); };
@@ -172,6 +176,8 @@ class WsConnection {
     };
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
+      const wasOpened = this.opened;
+      this.opened = false;
       clearInterval(this.heartbeat);
       this.ws = undefined;
       this.rejectAll(new Error(`socket closed (${ev.code})`));
@@ -179,8 +185,31 @@ class WsConnection {
         this.setState({ phase: "unauthorized", message: ev.reason || "配对令牌无效或已过期 / invalid pairing token" });
         return;
       }
+      if (!wasOpened && !this.stopped && ev.code === 1006) {
+        void this.probeAuthThenReconnect(authToken, ev.reason || `code ${ev.code}`);
+        return;
+      }
       if (!this.stopped) this.scheduleReconnect(ev.reason || `code ${ev.code}`);
     };
+  }
+
+  private async probeAuthThenReconnect(token: string | null, lastError: string): Promise<void> {
+    try {
+      const checkUrl = new URL(this.baseUrl, window.location.href);
+      checkUrl.protocol = checkUrl.protocol === "wss:" ? "https:" : checkUrl.protocol === "ws:" ? "http:" : checkUrl.protocol;
+      checkUrl.pathname = checkUrl.pathname.replace(/\/ws$/, "").replace(/\/$/, "") + "/api/auth/check";
+      checkUrl.search = "";
+      if (token) checkUrl.searchParams.set("token", token);
+      const res = await fetch(checkUrl.toString(), { method: "GET" });
+      if (this.stopped || this.ws) return;
+      if (res.status === 401 || res.status === 403) {
+        this.setState({ phase: "unauthorized", message: "Unauthorized: invalid or expired pairing token" });
+        return;
+      }
+    } catch {
+      // Daemon unreachable or restarting — fall back to standard reconnect loop.
+    }
+    if (!this.stopped && !this.ws) this.scheduleReconnect(lastError);
   }
 
   private async handshake(ws: WebSocket) {
@@ -570,11 +599,14 @@ export class WsRoverTransport implements RoverTransport {
     for (const c of this.conns.values()) {
       const n = c.node;
       const t = c.telemetry;
-      const host = n?.tsnetUrl ? new URL(n.tsnetUrl).host : n ? `${n.hostname}` : new URL(c.baseUrl, location.href).host;
+      const hostUrl = new URL(c.baseUrl, location.href);
+      const isLoopback = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(hostUrl.hostname.toLowerCase());
+      const host = n?.tsnetUrl ? new URL(n.tsnetUrl).host : n ? `${n.hostname}` : hostUrl.host;
       out.push({
         id: c.nodeId,
         name: n?.name ?? c.name,
         kind: n?.mode ?? "local",
+        linkKind: isLoopback ? "local" : undefined,
         host,
         status:
           c.state.phase === "open"

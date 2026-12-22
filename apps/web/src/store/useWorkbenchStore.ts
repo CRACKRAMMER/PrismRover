@@ -373,7 +373,15 @@ function attachTransportListeners(
   unsubs.push(
     transport.onState((connectionState) => {
       set({ connectionState });
-      if (connectionState.phase === "open") {
+      if (connectionState.phase === "unauthorized") {
+        const zh = get().locale === "zh";
+        get().showToast(
+          zh
+            ? "未授权：配对令牌无效或已过期，请检查令牌后重试。"
+            : "Unauthorized: invalid or expired pairing token.",
+          "error",
+        );
+      } else if (connectionState.phase === "open") {
         const r=connectionState.recovery;
         if(r&&r.host===get().activeNodeId){
           const zh=get().locale==="zh";

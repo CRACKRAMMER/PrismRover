@@ -1624,7 +1624,7 @@ pub async fn run_api_turn(
             API_PROTOCOL_GEMINI => {
                 call_gemini(&client, profile, &api_key, &history).await
             }
-            _ => call_openai_compat(&client, profile, &api_key, &history).await,
+            _ => call_openai_compat(&client, profile, &api_key, &history, Some(&on_delta)).await,
         };
 
         let resp = match step_res {
@@ -1648,7 +1648,9 @@ pub async fn run_api_turn(
         total_out += resp.output_tokens;
 
         if !resp.text.is_empty() {
-            on_delta(&resp.text);
+            if !resp.streamed {
+                on_delta(&resp.text);
+            }
             if !final_text.is_empty() {
                 final_text.push('\n');
             }
@@ -1855,7 +1857,7 @@ pub async fn run_llm_compaction(
     let resp = match profile.protocol.as_str() {
         API_PROTOCOL_ANTHROPIC => call_anthropic(&client, profile, &api_key, &msgs).await?,
         API_PROTOCOL_GEMINI => call_gemini(&client, profile, &api_key, &msgs).await?,
-        _ => call_openai_compat(&client, profile, &api_key, &msgs).await?,
+        _ => call_openai_compat(&client, profile, &api_key, &msgs, None).await?,
     };
     Ok(resp.text)
 }
@@ -1889,7 +1891,7 @@ pub async fn run_llm_judge(
     let resp = match profile.protocol.as_str() {
         API_PROTOCOL_ANTHROPIC => call_anthropic(&client, profile, &api_key, &msgs).await?,
         API_PROTOCOL_GEMINI => call_gemini(&client, profile, &api_key, &msgs).await?,
-        _ => call_openai_compat(&client, profile, &api_key, &msgs).await?,
+        _ => call_openai_compat(&client, profile, &api_key, &msgs, None).await?,
     };
     Ok(resp.text)
 }
@@ -1906,6 +1908,28 @@ struct ApiStepResponse {
     input_tokens: i64,
     cached_input_tokens: i64,
     output_tokens: i64,
+    streamed: bool,
+}
+
+fn format_http_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    raw: &str,
+) -> String {
+    let retry_hint = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            if v.chars().all(|c| c.is_ascii_digit()) {
+                format!(" (retry-after: {v}s)")
+            } else {
+                format!(" (retry-after: {v})")
+            }
+        })
+        .unwrap_or_default();
+    format!("HTTP {}{}: {}", status.as_u16(), retry_hint, raw)
 }
 
 async fn call_openai_compat(
@@ -1913,6 +1937,7 @@ async fn call_openai_compat(
     profile: &StoredApiProfile,
     api_key: &str,
     history: &[ChatMessage],
+    on_delta: Option<&EmitDeltaFn>,
 ) -> Result<ApiStepResponse, String> {
     let base = profile.base_url.trim_end_matches('/');
     let url = if base.ends_with("/chat/completions") {
@@ -1941,23 +1966,143 @@ async fn call_openai_compat(
         })
         .collect();
 
-    let body = json!({
+    let mut body = json!({
         "model": profile.model,
         "messages": messages,
         "max_tokens": profile.max_tokens.max(1024),
         "tools": sandbox_tool_definitions(),
     });
+    if on_delta.is_some() {
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({ "include_usage": true });
+    }
 
     let mut req = client.post(&url).json(&body);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
-    let resp = req.send().await.map_err(|e| format!("openai_compat request: {e}"))?;
+    let mut resp = req.send().await.map_err(|e| format!("openai_compat request: {e}"))?;
     let status = resp.status();
-    let raw = resp.text().await.map_err(|e| e.to_string())?;
+    let headers = resp.headers().clone();
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), raw));
+        let raw = resp.text().await.map_err(|e| e.to_string())?;
+        return Err(format_http_error(status, &headers, &raw));
     }
+
+    let content_type = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if content_type.contains("text/event-stream") {
+        let mut buf = String::new();
+        let mut text = String::new();
+        let mut pending_calls: std::collections::BTreeMap<usize, (String, String, String)> =
+            std::collections::BTreeMap::new();
+        let mut input_tokens: Option<i64> = None;
+        let mut cached_input_tokens: i64 = 0;
+        let mut output_tokens: Option<i64> = None;
+        let mut emitted = false;
+
+        let mut handle_line = |line: &str| {
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                return;
+            };
+            let payload = data.trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                return;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(payload) else {
+                return;
+            };
+            if let Some(u) = val.get("usage").filter(|u| !u.is_null()) {
+                if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
+                    input_tokens = Some(pt);
+                }
+                if let Some(ct) = u
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .and_then(Value::as_i64)
+                {
+                    cached_input_tokens = ct;
+                }
+                if let Some(ot) = u.get("completion_tokens").and_then(Value::as_i64) {
+                    output_tokens = Some(ot);
+                }
+            }
+            if let Some(delta) = val.pointer("/choices/0/delta") {
+                if let Some(chunk) = delta.get("content").and_then(Value::as_str) {
+                    if !chunk.is_empty() {
+                        text.push_str(chunk);
+                        if let Some(cb) = on_delta {
+                            cb(chunk);
+                            emitted = true;
+                        }
+                    }
+                }
+                if let Some(arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in arr {
+                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let entry = pending_calls.entry(idx).or_default();
+                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                            if !id.is_empty() {
+                                entry.0 = id.to_string();
+                            }
+                        }
+                        if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
+                            entry.1.push_str(name);
+                        }
+                        if let Some(args) =
+                            tc.pointer("/function/arguments").and_then(Value::as_str)
+                        {
+                            entry.2.push_str(args);
+                        }
+                    }
+                }
+            }
+        };
+
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].to_string();
+                buf.drain(..=pos);
+                handle_line(&line);
+            }
+        }
+        if !buf.trim().is_empty() {
+            let tail = std::mem::take(&mut buf);
+            handle_line(&tail);
+        }
+
+        let tool_calls = pending_calls
+            .into_iter()
+            .filter_map(|(i, (id, name, args_raw))| {
+                if name.is_empty() {
+                    return None;
+                }
+                let args = serde_json::from_str::<Value>(&args_raw).unwrap_or_else(|_| json!({}));
+                Some(ApiStepToolCall {
+                    id: if id.is_empty() { format!("call_{i}") } else { id },
+                    name,
+                    args,
+                })
+            })
+            .collect();
+
+        return Ok(ApiStepResponse {
+            input_tokens: input_tokens
+                .unwrap_or_else(|| history.iter().map(|m| estimate_tokens(&m.content)).sum()),
+            cached_input_tokens,
+            output_tokens: output_tokens.unwrap_or_else(|| estimate_tokens(&text)),
+            text,
+            tool_calls,
+            streamed: emitted,
+        });
+    }
+
+    let raw = resp.text().await.map_err(|e| e.to_string())?;
     let val: Value = serde_json::from_str(&raw).map_err(|e| format!("parse openai json: {e}"))?;
     let msg = val.pointer("/choices/0/message").cloned().unwrap_or(Value::Null);
     let text = msg
@@ -2009,6 +2154,7 @@ async fn call_openai_compat(
         input_tokens,
         cached_input_tokens,
         output_tokens,
+        streamed: false,
     })
 }
 
@@ -2049,9 +2195,10 @@ async fn call_anthropic(
         .await
         .map_err(|e| format!("anthropic request: {e}"))?;
     let status = resp.status();
+    let headers = resp.headers().clone();
     let raw = resp.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), raw));
+        return Err(format_http_error(status, &headers, &raw));
     }
     let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let mut text = String::new();
@@ -2076,6 +2223,7 @@ async fn call_anthropic(
         input_tokens,
         cached_input_tokens,
         output_tokens,
+        streamed: false,
     })
 }
 
@@ -2108,9 +2256,10 @@ async fn call_gemini(
         .await
         .map_err(|e| format!("gemini request: {e}"))?;
     let status = resp.status();
+    let headers = resp.headers().clone();
     let raw = resp.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), raw));
+        return Err(format_http_error(status, &headers, &raw));
     }
     let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let text = val
@@ -2136,6 +2285,7 @@ async fn call_gemini(
         input_tokens,
         cached_input_tokens,
         output_tokens,
+        streamed: false,
     })
 }
 

@@ -13,12 +13,20 @@
     "daemon:test": "cargo test --workspace --locked",
     "daemon:lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
     "daemon:build": "cargo build --release --locked --workspace --bins",
-    "design:check": "node scripts/check-design.mjs"
+    "design:check": "node scripts/check-design.mjs",
+    "test:e2e": "playwright test -c e2e/playwright.config.ts",
+    "test:e2e:ui": "playwright test -c e2e/playwright.config.ts --project=ui",
+    "test:e2e:fullstack": "playwright test -c e2e/playwright.config.ts --project=fullstack",
+    "test:e2e:install": "playwright install chromium"
   },
   "overrides": {
     "pdfjs-dist": "6.2.108"
   },
   "dependencies": {
     "pdfjs-dist": "6.2.108"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "playwright": "^1.66.1"
   }
 }

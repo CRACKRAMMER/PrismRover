@@ -64,3 +64,7 @@ Thumbs.db
 
 /apps/native/src-tauri/binaries/
 /examples/
+
+# E2E reports and diagnostics
+e2e/playwright-report/
+e2e/test-results/

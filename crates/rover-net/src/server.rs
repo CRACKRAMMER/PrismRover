@@ -383,6 +383,7 @@ impl RpcServer {
         let mut r = Router::new()
             .route("/healthz", get(handle_healthz))
             .route("/api/info", get(handle_api_info))
+            .route("/api/auth/check", get(handle_auth_check))
             .route("/ws", get(handle_ws_upgrade))
             .route("/pair", get(handle_pair_ws_upgrade))
             .with_state(self.clone());
@@ -953,6 +954,54 @@ struct WsQuery {
 
 async fn handle_healthz() -> Json<Value> {
     Json(json!({"status": "ok"}))
+}
+
+fn loopback_cors_origin(headers: &HeaderMap) -> Option<axum::http::HeaderValue> {
+    let origin = headers.get(axum::http::header::ORIGIN)?.to_str().ok()?;
+    let allowed = origin.starts_with("http://127.0.0.1:")
+        || origin == "http://127.0.0.1"
+        || origin.starts_with("http://localhost:")
+        || origin == "http://localhost"
+        || origin == "tauri://localhost"
+        || origin == "https://tauri.localhost";
+    if allowed {
+        axum::http::HeaderValue::from_str(origin).ok()
+    } else {
+        None
+    }
+}
+
+async fn handle_auth_check(
+    State(srv): State<Arc<RpcServer>>,
+    connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Query(q): Query<WsQuery>,
+) -> impl IntoResponse {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    let token = if !bearer.is_empty() {
+        bearer.to_string()
+    } else {
+        q.token.unwrap_or_default()
+    };
+    let is_local = connect_info
+        .map(|axum::Extension(ConnectInfo(addr))| addr.ip().is_loopback())
+        .unwrap_or(false);
+    let authorized = srv.authenticate_token(&token, is_local).is_some();
+    let mut resp = if authorized {
+        (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
+    };
+    if let Some(origin) = loopback_cors_origin(&headers) {
+        resp.headers_mut()
+            .insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    resp
 }
 
 async fn handle_api_info(

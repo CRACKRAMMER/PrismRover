@@ -27,7 +27,8 @@ export function ThreadTerminalDrawer({
   const t = useT();
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
-  const activeWorktreeId = worktreeId ?? useWorkbenchStore((s) => s.activeWorktreeId) ?? undefined;
+  const storeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
+  const activeWorktreeId = worktreeId ?? storeWorktreeId ?? undefined;
   const ptySessions = useWorkbenchStore((s) => s.ptySessions).filter(
     (p) => !p.internalMirror && (!p.worktreeId || p.worktreeId === activeWorktreeId),
   );

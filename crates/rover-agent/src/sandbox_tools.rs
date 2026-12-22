@@ -499,18 +499,33 @@ fn scan_file_matches(root: &Path, file: &Path, re: &regex::Regex, hits: &mut Vec
     }
 }
 
-/// Extracts structured `!grill-me` / `prover-questions` fenced JSON question arrays from assistant text.
+/// Extracts structured `!grill-me` / `prover-question(s)` fenced JSON question items from assistant text.
 pub fn parse_grill_me_questions(text: &str) -> Vec<QuestionItem> {
-    for fence in ["```prover-questions", "```grill-me-questions", "```questions"] {
+    for fence in [
+        "```prover-questions",
+        "```prover-question",
+        "```grill-me-questions",
+        "```questions",
+    ] {
         if let Some(start) = text.find(fence) {
             let rest = &text[start + fence.len()..];
             let body = rest.trim_start_matches(['\r', '\n']);
             if let Some(end) = body.find("```") {
                 let json_str = body[..end].trim();
                 if let Ok(val) = serde_json::from_str::<Value>(json_str) {
-                    let arr = val
-                        .as_array()
-                        .or_else(|| val.get("questions").and_then(Value::as_array));
+                    let single_slice;
+                    let arr: Option<&[Value]> = if let Some(a) = val.as_array() {
+                        Some(a.as_slice())
+                    } else if let Some(a) = val.get("questions").and_then(Value::as_array) {
+                        Some(a.as_slice())
+                    } else if val.is_object()
+                        && (val.get("prompt").is_some() || val.get("question").is_some())
+                    {
+                        single_slice = [val.clone()];
+                        Some(&single_slice)
+                    } else {
+                        None
+                    };
                     if let Some(items) = arr {
                         let parsed: Vec<QuestionItem> = items
                             .iter()

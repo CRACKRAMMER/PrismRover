@@ -293,13 +293,19 @@ export function App() {
     (s) => s.ptySessions.length > 0 || s.portForwards.length > 0,
   );
   const worktree = useWorkbenchStore((s) => s.activeWorktreeId);
+  const isLocalHost = useWorkbenchStore(
+    (s) =>
+      !s.activeNodeId ||
+      s.activeNodeId === initialTransport.localId ||
+      s.nodes.some((n) => n.id === s.activeNodeId && n.linkKind === "local"),
+  );
   const showOnboarding =
     workspaceView === "chat" &&
     (!onboardingDismissed ||
       (!hasSessions &&
         !repos.length &&
         !threads.some((th) => th.id !== "rover_main") &&
-        (!host || host === initialTransport.localId)));
+        isLocalHost));
 
   const centerStage =
     workspaceView === "rover" ? (
