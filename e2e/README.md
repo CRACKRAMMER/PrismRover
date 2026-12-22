@@ -4,7 +4,7 @@ Offline-reproducible, zero-pollution Playwright E2E suite covering both legacy U
 
 ## Structure
 
-- `e2e/playwright.config.ts` — Playwright configuration (`ui` and `fullstack` projects, HTML report in `e2e/playwright-report/`, failure traces/screenshots/`proverd` logs in `e2e/test-results/`).
+- `e2e/playwright.config.ts` — Playwright configuration (`ui` and `fullstack` projects, HTML report in `e2e/playwright-report/`, failure screenshots and `proverd` logs in `e2e/test-results/`).
 - `e2e/fixtures/` — Isolated test infrastructure:
   - `proverd.ts` — Spawns an isolated `proverd` on a free loopback port with `mkdtemp` `HOME`/`config`/`data` directories and attaches `proverd.log` on failure.
   - `gitRepo.ts` — Creates isolated temporary Git repositories without inheriting host Git config.
@@ -49,17 +49,40 @@ npx playwright test -c e2e/playwright.config.ts e2e/fullstack/01-auth-and-reconn
 npx playwright test -c e2e/playwright.config.ts e2e/fullstack/03-agent-stream-approval-checkpoint.spec.ts --headed --debug
 ```
 
-## Inspecting Reports & Traces
+## Inspecting Reports
 
 ```bash
 # Open the HTML report
 npx playwright show-report e2e/playwright-report
 
-# Open a failure trace archive
-npx playwright show-trace e2e/test-results/<test-dir>/trace.zip
 ```
 
 On failure, `proverd.log` is automatically saved inside `e2e/test-results/<test-dir>/` and attached to the HTML report.
+
+No automatic retries or network traces are enabled. Treat screenshots and local reports as private. The CI summary publishes aggregate counts only.
+
+## Native checks
+
+Use a clean build of the desktop app with matching sidecars. On Linux the WebDriver test needs WebKitWebDriver, tauri-driver, Xvfb, xauth, dbus-run-session, gnome-keyring-daemon and secret-tool. The wrapper creates its own home, runtime, D-Bus and X display. The separate KWin test exercises the tray on a disposable compositor.
+
+```bash
+npm --prefix apps/native run build -- --bundles deb,appimage
+cargo test --locked --manifest-path apps/native/src-tauri/Cargo.toml --lib
+node scripts/smoke-engine.mjs apps/native/src-tauri/target/release
+python3 scripts/smoke-desktop.py apps/native/src-tauri/target/release/prism-rover-native
+python3 scripts/linux-window-test.py apps/native/src-tauri/target/release/bundle/appimage/*.AppImage
+```
+
+Use a disposable x86_64 emulator with a fresh APK, an unlocked screen, and the soft keyboard enabled. Set ANDROID_HOME, JAVA_HOME, ANDROID_SERIAL and PATH for the emulator. The CI workflow shows the test signing steps. The Python interpreter for the journey needs websockets 15–17.
+
+```bash
+cargo build --release --locked --bin proverd
+bash scripts/install-smoke-distributor.sh
+python3 scripts/android-back-test.py
+python3 scripts/smoke-android.py
+```
+
+The distributor is a test-only APK without network permission. The emulator reaches a temporary local WSS host via 10.0.2.2. A signed coordinator test captures the webhook body independently. No production push provider, FCM delivery, OEM background policy or internet traversal is exercised. Pull requests run the Android build and back-stack checks. Main, manual and scheduled runs also execute the paired journey.
 
 ## Adding a New Golden Journey
 

@@ -92,6 +92,7 @@ try {
                 events: [],
               },
               "permission.list": { permissions: [] },
+              "question.list": { questions: [] },
               "port.list": { forwards: [] },
               "pty.list": { sessions: [] },
               "agent.listProviders": {

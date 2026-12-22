@@ -172,6 +172,7 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       // 6. Responsive mobile viewport (390x820): zero horizontal overflow & bottom tabs visible
       await page.setViewportSize({ width: 390, height: 820 });
       await expect(page.getByLabel("Open nodes and worktrees drawer")).toBeVisible();
+      await expect(page.getByLabel("Mobile workspace tabs").getByRole("button")).toHaveCount(3);
       const noOverflow = await page.evaluate(
         () => document.documentElement.scrollWidth <= window.innerWidth + 1,
       );

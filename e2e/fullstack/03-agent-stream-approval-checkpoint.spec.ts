@@ -121,7 +121,7 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
         },
         {
           kind: "sse_text",
-          chunks: ["SSE_TURN1_PART_A ", "SSE_TURN1_PART_B"],
+          chunks: ["SSE_TURN1_PART_A ", "SSE_TURN1_PART_B 中文🚀"],
           chunkDelayMs: 25,
         },
       );
@@ -130,9 +130,15 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
 
       const approvalSheet = page.getByRole("region", { name: "Approval Required" });
       await expect(approvalSheet).toBeVisible();
+      const {permissions:[{threadId}]} = await daemon.rpcCall<{permissions:{threadId:string}[]}>("permission.list",{status:"pending"});
+      const events = () => daemon.rpcCall<{events:{kind:string}[]}>("thread.events",{threadId})
+        .then(r => r.events.filter(x => x.kind === "user_message").length);
+      const count = await events();
+      await expect(daemon.rpcCall("thread.prompt",{threadId,text:"must not run"})).rejects.toThrow(/active turn/);
+      expect(await events()).toBe(count);
       await approvalSheet.getByRole("button", { name: /Allow Once/i }).click();
 
-      await expect(page.getByText(/SSE_TURN1_PART_A SSE_TURN1_PART_B/)).toBeVisible();
+      await expect(page.getByText(/SSE_TURN1_PART_A SSE_TURN1_PART_B 中文🚀/)).toBeVisible();
       expect(await readFile(join(repo.path, "src/app.ts"), "utf8")).toContain("1.1.0-cp1");
       // Verify Turn 1 created a hidden checkpoint ref without polluting git log
       await expect.poll(() => repo.listCheckpointRefs().length).toBeGreaterThanOrEqual(1);
@@ -250,6 +256,18 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
       await expect(page.getByText(/FAKE_ACP_SCRIPTED_ERROR/)).toBeVisible();
 
       expect(acpThread.id).toBeTruthy();
+      const node = await daemon.rpcCall<{id:string}>("node.info");
+      const queued = {threadId:apiThread.id, mode:"execute", text:"queued once",
+        expectedNodeId:node.id, expectedWorktreeId:mainWt.id, requestId:"retry-after-ack-loss"};
+      await expect(daemon.rpcCall("thread.prompt",{...queued,expectedNodeId:"other"})).rejects.toThrow();
+      await expect(daemon.rpcCall("thread.prompt",{...queued,expectedWorktreeId:"other"})).rejects.toThrow();
+      fakeLlm.enqueue({kind:"sse_text", chunks:["ack"]});
+      const replies=await Promise.all([daemon.rpcCall("thread.prompt",queued),daemon.rpcCall("thread.prompt",queued)]);
+      expect(replies).toEqual([expect.objectContaining({accepted:true}),expect.objectContaining({accepted:true})]);
+      await expect(daemon.rpcCall("thread.prompt",{...queued,text:"different"})).rejects.toThrow(/already used/);
+      const history = await daemon.rpcCall<{events:{kind:string;payload:{text:string}}[]}>("thread.events",{threadId:apiThread.id});
+      expect(history.events.filter(ev=>ev.kind==="user_message"&&ev.payload.text===queued.text)).toHaveLength(1);
+
       errors.assertClean();
     } finally {
       await fakeLlm.close();

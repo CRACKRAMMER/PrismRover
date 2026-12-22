@@ -5,7 +5,7 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   forbidOnly: Boolean(process.env.CI),
-  retries: process.env.CI ? 1 : 0,
+  retries: 0,
   timeout: 120_000,
   expect: {
     timeout: 15_000,
@@ -14,13 +14,14 @@ export default defineConfig({
   reporter: [
     ["list"],
     ["html", { outputFolder: "./playwright-report", open: "never" }],
+    ["junit", { outputFile: "./results.xml" }],
   ],
   use: {
     headless: true,
     viewport: { width: 1366, height: 860 },
     locale: "en-US",
     actionTimeout: 15_000,
-    trace: "retain-on-failure",
+    trace: "off",
     screenshot: "only-on-failure",
   },
   projects: [
@@ -40,7 +41,7 @@ export default defineConfig({
       timeout: 120_000,
       use: {
         browserName: "chromium",
-        trace: "retain-on-failure",
+        trace: "off",
         screenshot: "only-on-failure",
       },
     },

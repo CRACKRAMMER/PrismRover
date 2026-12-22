@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.rover.push">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+  <application android:allowBackup="false">
+    <receiver android:name=".Distributor" android:exported="true">
+      <intent-filter>
+        <action android:name="org.unifiedpush.android.distributor.REGISTER"/>
+        <action android:name="org.unifiedpush.android.distributor.UNREGISTER"/>
+      </intent-filter>
+    </receiver>
+  </application>
+</manifest>

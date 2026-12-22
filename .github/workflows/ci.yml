@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 2 * * *"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -11,6 +14,11 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   checks:
@@ -72,13 +80,86 @@ jobs:
           PROVERD: ${{ github.workspace }}/target/release/proverd
         run: npm run test:e2e
 
-      - name: Upload E2E report, traces & proverd logs
+      - name: Report aggregate counts only
         if: always()
-        uses: actions/upload-artifact@v4
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, xml.etree.ElementTree as ET
+          report = pathlib.Path("e2e/results.xml")
+          if report.exists():
+              result = ET.parse(report).getroot()
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+                  for name in ("tests", "failures", "errors", "skipped"):
+                      print(name, int(result.get(name, 0)), file=out)
+          PY
+
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NO_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
         with:
-          name: prismrover-e2e-diagnostics
-          if-no-files-found: ignore
-          retention-days: 14
-          path: |
-            e2e/playwright-report/
-            e2e/test-results/
+          node-version: "22"
+          cache: npm
+      - name: WebKitGTK and isolated desktop services
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libgtk-3-dev webkit2gtk-driver xvfb xauth gnome-keyring libsecret-tools dbus-x11
+          cargo install tauri-driver --version 2.2.0 --locked
+          npm ci
+          npm ci --prefix apps/native
+      - name: Build desktop with matching sidecars
+        run: |
+          npm --prefix apps/native run build -- --bundles deb
+          cargo test --manifest-path apps/native/src-tauri/Cargo.toml --lib --locked
+      - name: Real WebView, vault and packaged engine
+        run: |
+          node scripts/smoke-engine.mjs apps/native/src-tauri/target/release
+          python3 scripts/smoke-desktop.py apps/native/src-tauri/target/release/prism-rover-native
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      ANDROID_BUILD_TOOLS: 36.0.0
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: android-actions/setup-android@v3
+      - name: Prepare test APK and isolated distributor
+        run: |
+          sudo chmod 666 /dev/kvm
+          sdkmanager "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;$ANDROID_BUILD_TOOLS"
+          npm ci
+          npm ci --prefix apps/native
+          export NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          (cd apps/native && npx tauri android init --ci && npm run android:build -- --apk --target x86_64)
+          keytool -genkeypair -keyalg RSA -keystore "$RUNNER_TEMP/smoke.p12" -storepass android -alias smoke -dname CN=OfflineSmoke -validity 1
+          apk=$(find apps/native/src-tauri/gen/android/app/build/outputs/apk -name '*-release-unsigned.apk' -print -quit)
+          "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$RUNNER_TEMP/smoke.p12" --ks-pass pass:android --out "$RUNNER_TEMP/rover.apk" "$apk"
+          python3 -m venv "$RUNNER_TEMP/smoke-env"
+          "$RUNNER_TEMP/smoke-env/bin/pip" install "websockets>=15,<18"
+          cargo build --release --locked --bin proverd
+      - name: Disposable Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          script: bash scripts/ci-android.sh

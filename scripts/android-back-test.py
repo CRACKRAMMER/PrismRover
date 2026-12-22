@@ -1,4 +1,4 @@
-"""Test the installed debug APK on a clean, dedicated Android emulator.
+"""Test the installed APK on a clean, dedicated Android emulator.
 
 Run ANDROID_SERIAL=emulator-XXXX python3 scripts/android-back-test.py.
 The first-run screen must be available. Does not create or connect to a host.
@@ -40,6 +40,9 @@ def nodes():
         if "dumped to" not in shell("uiautomator", "dump", path):
             return []
         xml = shell("cat", path)
+    except subprocess.CalledProcessError:
+        # WebView may be between accessibility roots while a sheet opens.
+        return []
     finally:
         shell("rm", "-f", path)
     return [node.attrib for node in ET.fromstring(xml).iter("node") if node.get("package") == app]

@@ -201,7 +201,7 @@ async function writeStep(res: ServerResponse, step: FakeLlmStep, streamRequested
   });
   for (let i = 0; i < step.chunks.length; i++) {
     const chunk = step.chunks[i];
-    res.write(
+    const frame = Buffer.from(
       `data: ${JSON.stringify({
         id: "chatcmpl-fake-text",
         choices: [
@@ -212,6 +212,16 @@ async function writeStep(res: ServerResponse, step: FakeLlmStep, streamRequested
         ],
       })}\n\n`,
     );
+    // Force a transport boundary inside each multi-byte scalar.
+    let start = 0;
+    for (let j=0; j<frame.length; j++) {
+      if (frame[j] >= 0xc0) {
+        res.write(frame.subarray(start,j+1));
+        start=j+1;
+        await new Promise(resolve=>setTimeout(resolve,8));
+      }
+    }
+    res.write(frame.subarray(start));
     if (step.chunkDelayMs && i + 1 < step.chunks.length) {
       await new Promise((r) => setTimeout(r, step.chunkDelayMs));
     }

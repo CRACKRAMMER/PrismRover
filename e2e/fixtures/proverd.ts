@@ -84,6 +84,7 @@ async function waitForDaemonReady(
   daemonJsonPath: string,
   port: number,
   logs: string[],
+  token: string,
   timeoutMs = 20_000,
 ): Promise<DaemonRuntimeInfo> {
   const deadline = Date.now() + timeoutMs;
@@ -97,14 +98,14 @@ async function waitForDaemonReady(
     while (Date.now() < deadline) {
       if (exitInfo) {
         throw new Error(
-          `proverd exited before becoming ready (${exitInfo}). Logs:\n${logs.slice(-40).join("")}`,
+          `proverd exited before becoming ready (${exitInfo}). Logs:\n${logs.join("").replaceAll(token, "[redacted]").slice(-2048)}`,
         );
       }
       try {
         const raw = await readFile(daemonJsonPath, "utf8");
         const parsed = JSON.parse(raw) as DaemonRuntimeInfo;
         if (parsed.localHttpUrl && parsed.localWsUrl) {
-          const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+          const res = await fetch(`http://127.0.0.1:${port}/healthz`, {signal:AbortSignal.timeout(900)});
           if (res.ok) {
             return parsed;
           }
@@ -115,7 +116,7 @@ async function waitForDaemonReady(
       await new Promise((r) => setTimeout(r, 50));
     }
     throw new Error(
-      `Timed out waiting ${timeoutMs}ms for proverd on 127.0.0.1:${port}. Logs:\n${logs.slice(-40).join("")}`,
+      `Timed out waiting ${timeoutMs}ms for proverd on 127.0.0.1:${port}. Logs:\n${logs.join("").replaceAll(token, "[redacted]").slice(-2048)}`,
     );
   } finally {
     child.off("exit", onExit);
@@ -124,7 +125,9 @@ async function waitForDaemonReady(
 
 async function terminateChild(child: ChildProcess | null): Promise<void> {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolveExit) => {
+  if (!child.pid) return;
+  await new Promise<void>((resolveExit, reject) => {
+    const deadline = setTimeout(() => reject(new Error("proverd did not exit after kill")), 8500);
     const timer = setTimeout(() => {
       try {
         child.kill("SIGKILL");
@@ -134,12 +137,14 @@ async function terminateChild(child: ChildProcess | null): Promise<void> {
     }, 5_000);
     child.once("exit", () => {
       clearTimeout(timer);
+      clearTimeout(deadline);
       resolveExit();
     });
     try {
       child.kill("SIGTERM");
     } catch {
       clearTimeout(timer);
+      clearTimeout(deadline);
       resolveExit();
     }
   });
@@ -184,15 +189,20 @@ export async function startIsolatedProverd(opts?: {
       token,
       ...(opts?.extraArgs ?? []),
     ];
-    logs.push(`\n--- [e2e] spawning ${binPath} ${args.join(" ")} ---\n`);
+    logs.push(`\n--- [e2e] spawning ${binPath} [arguments redacted] ---\n`);
     child = spawn(binPath, args, {
       cwd: home,
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    child.stdout?.on("data", (chunk: Buffer) => logs.push(chunk.toString("utf8")));
-    child.stderr?.on("data", (chunk: Buffer) => logs.push(chunk.toString("utf8")));
-    return waitForDaemonReady(child, daemonJsonPath, port, logs);
+    const record = (chunk: Buffer) => {
+      logs.push(chunk.toString("utf8").replaceAll(token,"[redacted]"));
+      if (logs.length > 500) logs.shift();
+    };
+    child.stdout?.on("data", record);
+    child.stderr?.on("data", record);
+    child.once("error", err => logs.push(err.message));
+    return waitForDaemonReady(child, daemonJsonPath, port, logs, token);
   };
 
   let runtime: DaemonRuntimeInfo;
@@ -277,7 +287,7 @@ export async function startIsolatedProverd(opts?: {
       child = null;
       if (testInfo && testInfo.status !== testInfo.expectedStatus) {
         const logPath = testInfo.outputPath("proverd.log");
-        await writeFile(logPath, logs.join(""), "utf8").catch(() => {});
+        await writeFile(logPath, logs.join("").replaceAll(token,"[redacted]"), "utf8").catch(() => {});
         await testInfo
           .attach("proverd.log", {
             path: logPath,

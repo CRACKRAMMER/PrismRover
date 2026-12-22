@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { createTempGitRepo } from "../fixtures/gitRepo";
@@ -49,6 +49,22 @@ test.describe("05 · Documents, Revision Conflict, Save Copy, Browser Preview & 
       });
 
       await daemon.rpcCall("repo.add", { path: repo.path });
+
+      const {worktrees:[{id:worktreeId}]} = await daemon.rpcCall<{worktrees:{id:string}[]}>("worktree.list");
+      const file = {worktreeId, path:"race.txt"};
+      const race = async (method:string, fields = {}) => {
+        const attempts = await Promise.allSettled(["one", "two"].map(content =>
+          daemon.rpcCall(method, {...file, ...fields, content})));
+        expect(attempts.filter(r => r.status === "fulfilled")).toHaveLength(1);
+      };
+      await race("fs.createFile");
+      const {revision} = await daemon.rpcCall<{revision:string}>("fs.readFile", file);
+      const updates = await Promise.allSettled(["three","four"].map(content =>
+        daemon.rpcCall("fs.writeFile", {...file,content,expectedRevision:revision})));
+      expect(updates.filter(r => r.status === "fulfilled")).toHaveLength(1);
+      await unlink(join(repo.path, file.path));
+      await expect(daemon.rpcCall("fs.writeFile", {...file, content:"lost", expectedRevision:revision})).rejects.toThrow();
+      await expect(readFile(join(repo.path,file.path))).rejects.toMatchObject({code:"ENOENT"});
 
       await seedLiveConnection(page, {
         localHttpUrl: daemon.runtime.localHttpUrl,
