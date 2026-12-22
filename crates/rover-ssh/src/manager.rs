@@ -440,17 +440,45 @@ impl SshManager {
         let remote_os = lines.next().unwrap_or("linux").trim().to_ascii_lowercase();
         let remote_arch = normalize_arch(lines.next().unwrap_or("x86_64").trim());
 
-        let bin_path = if target.remote_bin_path.is_empty() {
-            ".prover/bin/proverd".to_string()
+        let raw_bin = if target.remote_bin_path.trim().is_empty() {
+            "~/.prover/bin/proverd"
         } else {
-            target
-                .remote_bin_path
-                .trim_start_matches("~/")
-                .to_string()
+            target.remote_bin_path.trim()
+        };
+        let (is_abs, bin_rel, sftp_path) = sanitize_remote_bin_path(raw_bin)?;
+        let remote_bin_expr = if is_abs {
+            shell_quote(&bin_rel)
+        } else {
+            format!("\"$HOME\"/{}", shell_quote(&bin_rel))
+        };
+        let remote_tmp_expr = if is_abs {
+            shell_quote(&format!("{bin_rel}.tmp"))
+        } else {
+            format!("\"$HOME\"/{}", shell_quote(&format!("{bin_rel}.tmp")))
+        };
+        let remote_parent_expr = if is_abs {
+            let parent = PathBuf::from(&bin_rel)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/".to_string());
+            shell_quote(&parent)
+        } else {
+            let parent = PathBuf::from(&bin_rel)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if parent.is_empty() {
+                "\"$HOME\"".to_string()
+            } else {
+                format!("\"$HOME\"/{}", shell_quote(&parent))
+            }
         };
 
         let existing_ver = self
-            .exec_on_handle(&handle, &format!("$HOME/{bin_path} --version 2>/dev/null || true"))
+            .exec_on_handle(
+                &handle,
+                &format!("{remote_bin_expr} --version 2>/dev/null || true"),
+            )
             .await
             .unwrap_or_default()
             .trim()
@@ -467,7 +495,9 @@ impl SshManager {
             let bytes = std::fs::read(&local_bin)
                 .map_err(|e| SshError::Bootstrap(format!("read {}: {e}", local_bin.display())))?;
 
-            let _ = self.exec_on_handle(&handle, "mkdir -p $HOME/.prover/bin").await?;
+            let _ = self
+                .exec_on_handle(&handle, &format!("mkdir -p {remote_parent_expr}"))
+                .await?;
             let channel = handle
                 .channel_open_session()
                 .await
@@ -479,7 +509,7 @@ impl SshManager {
             let sftp = SftpSession::new(channel.into_stream())
                 .await
                 .map_err(|e| SshError::Bootstrap(format!("init sftp session: {e}")))?;
-            let tmp_remote = format!("{bin_path}.tmp");
+            let tmp_remote = format!("{sftp_path}.tmp");
             let mut file = sftp
                 .create(&tmp_remote)
                 .await
@@ -494,7 +524,7 @@ impl SshManager {
 
             self.exec_on_handle(
                 &handle,
-                &format!("chmod 0700 \"$HOME/{tmp_remote}\" && mv -f \"$HOME/{tmp_remote}\" \"$HOME/{bin_path}\""),
+                &format!("chmod 0700 {remote_tmp_expr} && mv -f {remote_tmp_expr} {remote_bin_expr}"),
             )
             .await?;
             uploaded = true;
@@ -506,11 +536,14 @@ impl SshManager {
             opts.remote_port
         };
         let start_cmd = format!(
-            "mkdir -p \"$HOME/.prover/logs\" && nohup \"$HOME/{bin_path}\" --listen 127.0.0.1:{port} > \"$HOME/.prover/logs/proverd.log\" 2>&1 < /dev/null & echo $! > \"$HOME/.prover/proverd.pid\""
+            "mkdir -p \"$HOME/.prover/logs\" && nohup {remote_bin_expr} --listen 127.0.0.1:{port} > \"$HOME/.prover/logs/proverd.log\" 2>&1 < /dev/null & echo $! > \"$HOME/.prover/proverd.pid\""
         );
         self.exec_on_handle(&handle, &start_cmd).await?;
         let remote_version = self
-            .exec_on_handle(&handle, &format!("\"$HOME/{bin_path}\" --version 2>/dev/null || echo installed"))
+            .exec_on_handle(
+                &handle,
+                &format!("{remote_bin_expr} --version 2>/dev/null || echo installed"),
+            )
             .await
             .unwrap_or_else(|_| "installed".to_string())
             .trim()
@@ -520,7 +553,11 @@ impl SshManager {
             target_id: target.id,
             remote_os,
             remote_arch,
-            remote_bin_path: format!("~/{bin_path}"),
+            remote_bin_path: if is_abs {
+                bin_rel
+            } else {
+                format!("~/{bin_rel}")
+            },
             remote_version,
             uploaded,
             started: true,
@@ -836,6 +873,38 @@ fn rand_hex(bytes: usize) -> String {
     hex::encode(buf)
 }
 
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn sanitize_remote_bin_path(raw: &str) -> SshResult<(bool, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return Err(SshError::InvalidParams(format!(
+            "unsafe remote_bin_path: {raw:?}"
+        )));
+    }
+    if trimmed.starts_with('/') {
+        let norm = trimmed.to_string();
+        Ok((true, norm.clone(), norm))
+    } else {
+        let rel = trimmed
+            .strip_prefix("~/")
+            .unwrap_or(trimmed)
+            .trim_start_matches('/')
+            .to_string();
+        if rel.is_empty() {
+            return Err(SshError::InvalidParams("remote_bin_path is empty".into()));
+        }
+        Ok((false, rel.clone(), rel))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::config_parser::parse_ssh_config;
@@ -913,5 +982,172 @@ mod tests {
         assert_eq!(&pkt[..6], &[0xFF; 6]);
         assert_eq!(&pkt[6..12], &mac);
         assert_eq!(&pkt[96..102], &mac);
+    }
+
+    #[test]
+    fn sanitize_remote_bin_path_blocks_shell_injection_and_traversal() {
+        use super::sanitize_remote_bin_path;
+        assert_eq!(
+            sanitize_remote_bin_path("~/.prover/bin/proverd").unwrap(),
+            (false, ".prover/bin/proverd".into(), ".prover/bin/proverd".into())
+        );
+        assert_eq!(
+            sanitize_remote_bin_path("/usr/local/bin/proverd").unwrap(),
+            (true, "/usr/local/bin/proverd".into(), "/usr/local/bin/proverd".into())
+        );
+        for bad in [
+            "",
+            "../etc/passwd",
+            "/tmp/a/../../etc/shadow",
+            "~/.prover/bin/proverd\nwhoami",
+            "~/.prover/bin/proverd\0evil",
+        ] {
+            assert!(
+                sanitize_remote_bin_path(bad).is_err(),
+                "expected unsafe path rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_macos_lsof_and_windows_netstat_listening_ports() {
+        use crate::ports::{parse_lsof_listen_output, parse_netstat_windows_output};
+        use std::collections::HashSet;
+
+        let excluded: HashSet<i32> = [7420].into_iter().collect();
+        let lsof = "\
+COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+node    12345 dev   21u  IPv4 0x1234567890      0t0  TCP 127.0.0.1:5173 (LISTEN)
+proverd 22222 dev   10u  IPv4 0x1234567891      0t0  TCP 127.0.0.1:7420 (LISTEN)
+httpd     100 root   4u  IPv6 0x1234567892      0t0  TCP *:80 (LISTEN)
+python3 33333 dev   11u  IPv6 0x1234567893      0t0  TCP [::1]:8000 (LISTEN)
+";
+        let mac_ports = parse_lsof_listen_output(lsof, &excluded);
+        assert_eq!(mac_ports.len(), 2);
+        assert_eq!(mac_ports[0].port, 5173);
+        assert_eq!(mac_ports[0].process_name, "node");
+        assert_eq!(mac_ports[0].pid, 12345);
+        assert_eq!(mac_ports[1].port, 8000);
+        assert_eq!(mac_ports[1].host, "::1");
+
+        let netstat = "\
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:80             0.0.0.0:0              LISTENING       4
+  TCP    127.0.0.1:3000         0.0.0.0:0              LISTENING       4512
+  TCP    127.0.0.1:7420         0.0.0.0:0              LISTENING       8888
+  TCP    [::]:5173              [::]:0                 LISTENING       9001
+  TCP    127.0.0.1:50000        127.0.0.1:3000         ESTABLISHED     4512
+";
+        let win_ports = parse_netstat_windows_output(netstat, &excluded);
+        assert_eq!(win_ports.len(), 2);
+        assert_eq!(win_ports[0].port, 3000);
+        assert_eq!(win_ports[0].pid, 4512);
+        assert_eq!(win_ports[1].port, 5173);
+        assert_eq!(win_ports[1].host, "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn preview_proxy_blocks_raw_port_requires_hmac_ticket_and_preserves_query() {
+        use crate::ports::PortForwardManager;
+        use axum::extract::{ConnectInfo, OriginalUri};
+        use axum::routing::get;
+        use axum::Router;
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_app = Router::new().fallback(get(|OriginalUri(uri): OriginalUri| async move {
+            uri.to_string()
+        }));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let ports = Arc::new(PortForwardManager::new());
+        let pf = ports
+            .create_local_forward("wt_1", "127.0.0.1", upstream_port, 0, "dev", false)
+            .await
+            .unwrap();
+        assert!(pf.id.starts_with("pf_"));
+        assert!(pf.proxy_url.contains("?pt="));
+        let ticket = pf
+            .proxy_url
+            .split("?pt=")
+            .nth(1)
+            .expect("preview ticket in proxy_url")
+            .to_string();
+
+        let remote_addr: SocketAddr = "198.51.100.10:50000".parse().unwrap();
+        let preview_app = ports
+            .clone()
+            .router_with_auth(Some(Arc::new(|tok: &str| tok == "valid-bearer")))
+            .layer(axum::middleware::from_fn(
+                move |mut req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| async move {
+                    req.extensions_mut().insert(ConnectInfo(remote_addr));
+                    next.run(req).await
+                },
+            ));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, preview_app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // A. Raw numeric port SSRF must return 404.
+        let r_raw = client
+            .get(format!("http://{proxy_addr}/preview/{upstream_port}/api"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_raw.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // B. Non-loopback access to registered pf_* without ticket/cookie/bearer -> 401.
+        let r_unauth = client
+            .get(format!("http://{proxy_addr}/preview/{}/api?a=1&b=2", pf.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // C. Valid HMAC ?pt= ticket -> 200 + Set-Cookie + preserved query string!
+        let r_ticket = client
+            .get(format!(
+                "http://{proxy_addr}/preview/{}/api?a=1&pt={ticket}&b=2",
+                pf.id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ticket.status(), reqwest::StatusCode::OK);
+        let set_cookie = r_ticket
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("Set-Cookie issued on ticket auth")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains(&format!("prover_pt_{}={ticket}", pf.id)));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert_eq!(r_ticket.text().await.unwrap(), "/api?a=1&b=2");
+
+        // D. Follow-up subresource request using scoped cookie (no ?pt=) succeeds!
+        let cookie_pair = set_cookie.split(';').next().unwrap();
+        let r_cookie = client
+            .get(format!(
+                "http://{proxy_addr}/preview/{}/assets/app.js?v=9",
+                pf.id
+            ))
+            .header(reqwest::header::COOKIE, cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_cookie.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_cookie.text().await.unwrap(), "/assets/app.js?v=9");
     }
 }

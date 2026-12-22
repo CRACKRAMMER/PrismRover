@@ -1160,6 +1160,9 @@ export interface AutomationSnapshot {
   hasSensitiveFields?: boolean;
   paused?: boolean;
   passed?: boolean;
+  streaming?: boolean;
+  activeTabId?: string;
+  tabs?: Array<{ id: string; title: string; url: string; active: boolean }>;
   pending?: { id: number; action: { op: string; target?: string; text?: string; url?: string; key?: string } };
   audit?: { time: number; op: string; ok: boolean; kind: string }[];
 }
@@ -1179,6 +1182,8 @@ export interface RpcMethodMap {
       width?: number;
       height?: number;
       target?: string;
+      tabId?: string;
+      quality?: number;
       text?: string;
       key?: string;
       selector?: string;
@@ -1415,6 +1420,10 @@ export interface RpcMethodMap {
     params: { id: string };
     result: { removed: boolean };
   };
+  "repo.trustSetup": {
+    params: { repoId: string; sha256: string; worktreeId?: string };
+    result: { trusted: boolean; sha256: string; setupLogs?: string[] };
+  };
   "worktree.create": {
     params: {
       repoId: string;
@@ -1423,10 +1432,16 @@ export interface RpcMethodMap {
       name?: string;
       targetId?: string;
       runSetupCommands?: boolean;
+      trustSetup?: boolean;
     };
     result: {
       worktree: Worktree;
       setupLogs?: string[];
+      setupTrustRequired?: {
+        repoId: string;
+        sha256: string;
+        commands: string[];
+      };
     };
   };
   "worktree.list": {
@@ -2165,6 +2180,14 @@ export interface PushEventMap {
   "verification.updated": VerificationReport;
   "racing.updated": RacingSession;
   "port.discovered": { ports: DiscoveredPort[] };
+  "automation.frame": {
+    kind?: "browser" | "computer";
+    format?: "jpeg" | "png";
+    image: string;
+    width?: number;
+    height?: number;
+    timestamp?: number;
+  };
   "providers.updated": {
     reason: string;
     catalogOnly?: boolean;
@@ -2206,6 +2229,7 @@ export const RpcMethods = {
   RepoList: "repo.list",
   RepoAdd: "repo.add",
   RepoRemove: "repo.remove",
+  RepoTrustSetup: "repo.trustSetup",
   WorktreeCreate: "worktree.create",
   WorktreeList: "worktree.list",
   WorktreeRemove: "worktree.remove",
@@ -2321,6 +2345,7 @@ export const PushEvents = {
   VerificationUpdated: "verification.updated",
   RacingUpdated: "racing.updated",
   PortDiscovered: "port.discovered",
+  AutomationFrame: "automation.frame",
   ProvidersUpdated: "providers.updated",
 } as const satisfies Record<string, PushEventName>;
 

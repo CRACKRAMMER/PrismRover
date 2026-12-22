@@ -389,6 +389,20 @@ UPDATE threads SET view_mode = 'chat', pty_session_id = ''
 WHERE view_mode != 'chat' OR pty_session_id != '';
 "#,
     },
+    Migration {
+        version: 12,
+        name: "paired_devices_allow_pending",
+        sql: r#"
+CREATE TABLE paired_devices_new(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+  access TEXT NOT NULL CHECK(access IN ('pending','view','control'))
+);
+INSERT INTO paired_devices_new(id, name, digest, fingerprint, access)
+SELECT id, name, digest, fingerprint, access FROM paired_devices;
+DROP TABLE paired_devices;
+ALTER TABLE paired_devices_new RENAME TO paired_devices;
+"#,
+    },
 ];
 
 impl Store {

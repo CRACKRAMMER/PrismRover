@@ -865,16 +865,20 @@ impl AuthProvider for OidcProvider {
             if sub.is_empty() {
                 return Err(AuthError::Unauthenticated);
             }
-            if let Some(iss) = claims.get("iss").and_then(Value::as_str) {
-                if !iss.is_empty() && iss.trim_end_matches('/') != self.cfg.issuer_url {
-                    return Err(AuthError::InvalidSignature);
-                }
+            let iss = claims
+                .get("iss")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if iss.is_empty() || iss.trim_end_matches('/') != self.cfg.issuer_url {
+                return Err(AuthError::InvalidSignature);
             }
             let now = Utc::now().timestamp();
-            if let Some(exp) = claims.get("exp").and_then(Value::as_i64) {
-                if exp > 0 && now >= exp + 30 {
-                    return Err(AuthError::Unauthenticated);
-                }
+            let Some(exp) = claims.get("exp").and_then(Value::as_i64).filter(|&e| e > 0) else {
+                return Err(AuthError::Unauthenticated);
+            };
+            if now >= exp + 30 {
+                return Err(AuthError::Unauthenticated);
             }
             if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64) {
                 if nbf > 0 && now + 30 < nbf {
@@ -882,10 +886,11 @@ impl AuthProvider for OidcProvider {
                 }
             }
             if !self.cfg.audience.is_empty() {
-                if let Some(aud) = claims.get("aud") {
-                    if !aud_contains(aud, &self.cfg.audience) {
-                        return Err(AuthError::Forbidden);
-                    }
+                let Some(aud) = claims.get("aud") else {
+                    return Err(AuthError::Forbidden);
+                };
+                if !aud_contains(aud, &self.cfg.audience) {
+                    return Err(AuthError::Forbidden);
                 }
             }
 

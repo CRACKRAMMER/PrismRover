@@ -76,40 +76,60 @@ async fn serve(rt: Value, path: &Path) -> Result<()> {
         ))
         .await?;
 
-    let mut engine = Engine::default();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mut engine = Engine::with_events(event_tx);
     let log = path.with_file_name("automation.jsonl");
 
-    while let Some(msg_res) = ws_rx.next().await {
-        let message = msg_res?;
-        if message.is_close() {
-            break;
+    loop {
+        tokio::select! {
+            biased;
+            Some(ev) = event_rx.recv() => {
+                if ws_sink
+                    .send(Message::Text(
+                        json!({"jsonrpc":"2.0","method":"core.event","params":ev})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            maybe_msg = ws_rx.next() => {
+                let Some(msg_res) = maybe_msg else { break };
+                let message = msg_res?;
+                if message.is_close() {
+                    break;
+                }
+                if !message.is_text() {
+                    continue;
+                }
+                let frame: Value = serde_json::from_str(message.to_text()?)?;
+                if frame["id"] == 1 && frame["result"] != true {
+                    break;
+                }
+                if frame["method"] == "core.retire" {
+                    break;
+                }
+                if frame["method"] != "core.request" {
+                    continue;
+                }
+                let p = &frame["params"];
+                let mut result = json!({ "id": p["id"] });
+                match engine.run(&p["action"], &log).await {
+                    Ok(r) => result["result"] = r,
+                    Err(e) => result["error"] = json!(e.to_string()),
+                }
+                ws_sink
+                    .send(Message::Text(
+                        json!({"jsonrpc":"2.0","method":"core.reply","params":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await?;
+            }
         }
-        if !message.is_text() {
-            continue;
-        }
-        let frame: Value = serde_json::from_str(message.to_text()?)?;
-        if frame["id"] == 1 && frame["result"] != true {
-            break;
-        }
-        if frame["method"] == "core.retire" {
-            break;
-        }
-        if frame["method"] != "core.request" {
-            continue;
-        }
-        let p = &frame["params"];
-        let mut result = json!({ "id": p["id"] });
-        match engine.run(&p["action"], &log).await {
-            Ok(r) => result["result"] = r,
-            Err(e) => result["error"] = json!(e.to_string()),
-        }
-        ws_sink
-            .send(Message::Text(
-                json!({"jsonrpc":"2.0","method":"core.reply","params":result})
-                    .to_string()
-                    .into(),
-            ))
-            .await?;
     }
     Ok(())
 }
@@ -122,10 +142,21 @@ enum Target {
 #[derive(Default)]
 struct Engine {
     target: Option<Target>,
+    paused: bool,
+    event_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     audit: Vec<Value>,
 }
 
 impl Engine {
+    fn with_events(event_tx: tokio::sync::mpsc::UnboundedSender<Value>) -> Self {
+        Self {
+            target: None,
+            paused: false,
+            event_tx: Some(event_tx),
+            audit: Vec::new(),
+        }
+    }
+
     async fn run(&mut self, a: &Value, log: &Path) -> Result<Value> {
         let op = a["op"].as_str().context("operation required")?;
         let kind = match self.target {
@@ -150,6 +181,11 @@ impl Engine {
                 | "forward"
                 | "reload"
                 | "set_viewport"
+                | "new_tab"
+                | "switch_tab"
+                | "close_tab"
+                | "stream_start"
+                | "stream_stop"
                 | "assert"
                 | "design_pick"
                 | "visual_snapshot"
@@ -199,6 +235,7 @@ impl Engine {
             "windows" => return desktop::windows(),
             "start" => {
                 ensure!(self.target.is_none(), "session already active");
+                self.paused = false;
                 self.target = Some(match a["kind"].as_str() {
                     Some("browser") => {
                         let raw_url = field(a, "url")?;
@@ -223,8 +260,15 @@ impl Engine {
                         let vw = a.get("width").and_then(Value::as_i64).unwrap_or(1280);
                         let vh = a.get("height").and_then(Value::as_i64).unwrap_or(800);
                         Target::Browser(Box::new(
-                            browser::Browser::open(raw_url, mode, profile, allowed_origins, (vw, vh))
-                                .await?,
+                            browser::Browser::open(
+                                raw_url,
+                                mode,
+                                profile,
+                                allowed_origins,
+                                (vw, vh),
+                                self.event_tx.clone(),
+                            )
+                            .await?,
                         ))
                     }
                     Some("computer") => Target::Computer(desktop::DesktopSession::open(a)?),
@@ -233,11 +277,20 @@ impl Engine {
             }
             "stop" => {
                 self.target = None;
+                self.paused = false;
                 return Ok(json!({ "stopped": true }));
             }
-            "pause" => return Ok(json!({ "paused": true })),
+            "pause" => {
+                self.paused = true;
+                if let Some(Target::Browser(ref mut b)) = self.target {
+                    b.stop_screencast().await;
+                }
+                return Ok(json!({ "paused": true }));
+            }
+            "resume" => {
+                self.paused = false;
+            }
             "inspect"
-            | "resume"
             | "assert"
             | "fill"
             | "click"
@@ -254,7 +307,34 @@ impl Engine {
             | "wait_for"
             | "design_pick"
             | "console_logs"
-            | "visual_snapshot" => {}
+            | "visual_snapshot"
+            | "new_tab"
+            | "list_tabs"
+            | "switch_tab"
+            | "close_tab"
+            | "stream_start"
+            | "stream_stop" => {
+                if self.paused
+                    && matches!(
+                        op,
+                        "fill"
+                            | "click"
+                            | "press_key"
+                            | "select"
+                            | "scroll"
+                            | "navigate"
+                            | "back"
+                            | "forward"
+                            | "reload"
+                            | "set_viewport"
+                            | "new_tab"
+                            | "switch_tab"
+                            | "close_tab"
+                    )
+                {
+                    bail!("automation session is paused; resume before performing {op}");
+                }
+            }
             _ => bail!("unsupported operation"),
         }
 
@@ -363,5 +443,22 @@ mod tests {
             .await
             .is_err());
         assert!(!fs::read_to_string(p).unwrap().contains("private message"));
+    }
+
+    #[tokio::test]
+    async fn paused_engine_rejects_mutating_ops() {
+        let mut e = Engine::default();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("log");
+        let paused = e.run(&json!({"op": "pause"}), &p).await.unwrap();
+        assert_eq!(paused["paused"], true);
+        let err = e
+            .run(&json!({"op": "click", "x": 10, "y": 10}), &p)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("paused"),
+            "expected paused error, got: {err}"
+        );
     }
 }

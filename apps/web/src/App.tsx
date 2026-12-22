@@ -145,6 +145,71 @@ export function App() {
     void boot();
   }, [boot]);
 
+  // Android UnifiedPush endpoint sync + offline blind wakeup deep-link handler.
+  useEffect(() => {
+    const bridge = window.AndroidPush;
+    if (!bridge) return;
+
+    const reportEndpoint = async (endpoint: string) => {
+      const st = useWorkbenchStore.getState();
+      const coordUrl = st.coordUrl?.trim();
+      if (!coordUrl) return;
+      const clientId = await platform.secureStore.get("coord_client_device_id");
+      if (!clientId) return;
+      try {
+        await platform.native.coordRequest({
+          coordUrl,
+          method: "POST",
+          path: `/api/v1/devices/${encodeURIComponent(clientId)}/push-endpoint`,
+          body: { pushEndpoint: endpoint },
+          deviceId: clientId,
+        });
+      } catch {
+        // Retry automatically on next app launch or coordinator sync.
+      }
+    };
+
+    const handleWakeup = (detail?: { deviceId?: string; eventType?: string }) => {
+      const st = useWorkbenchStore.getState();
+      const msg =
+        detail?.eventType === "quota_exhausted"
+          ? st.locale === "zh"
+            ? "收到宿主机盲唤醒：Agent 额度已耗尽，正在拉取最新状态…"
+            : "Blind wakeup received: Agent quota exhausted, reconnecting…"
+          : st.locale === "zh"
+            ? "收到宿主机盲唤醒：有待审批操作，正在直连宿主机…"
+            : "Blind wakeup received: approval waiting, reconnecting to host…";
+      st.showToast(msg, "info");
+      st.setMobileTab("chat");
+      void st.boot();
+    };
+
+    const existing = bridge.getEndpoint();
+    if (existing) void reportEndpoint(existing);
+    const pendingRaw = bridge.consumePendingWakeup();
+    if (pendingRaw) {
+      try {
+        handleWakeup(JSON.parse(pendingRaw) as { deviceId?: string; eventType?: string });
+      } catch {
+        handleWakeup();
+      }
+    }
+
+    const onEndpoint = (e: Event) => {
+      const ep = (e as CustomEvent<{ endpoint?: string }>).detail?.endpoint ?? "";
+      void reportEndpoint(ep);
+    };
+    const onWakeup = (e: Event) => {
+      handleWakeup((e as CustomEvent<{ deviceId?: string; eventType?: string }>).detail);
+    };
+    window.addEventListener("prismrover-push-endpoint", onEndpoint);
+    window.addEventListener("prismrover-blind-wakeup", onWakeup);
+    return () => {
+      window.removeEventListener("prismrover-push-endpoint", onEndpoint);
+      window.removeEventListener("prismrover-blind-wakeup", onWakeup);
+    };
+  }, []);
+
   useEffect(() => {
     const warn = () =>
       useWorkbenchStore

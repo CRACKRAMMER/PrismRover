@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     #[cfg(target_os = "linux")]
     if let Err(error) = appimage::register_icon() {
         eprintln!("PrismRover desktop icon unavailable: {error}");
@@ -128,6 +130,25 @@ pub fn run() {
 }
 
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_crackrammer_prismrover_MainActivity_nativeSetVaultKek(
+    env: jni::JNIEnv,
+    _class: jni::objects::JObject,
+    kek_bytes: jni::objects::JByteArray,
+) {
+    if let Ok(raw) = env.convert_byte_array(kek_bytes) {
+        if raw.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&raw);
+            rover_crypto::set_process_external_kek(
+                key,
+                rover_crypto::VaultSecurityBackend::AndroidKeystore,
+            );
+        }
+    }
+}
 
 #[tauri::command]
 fn prover_exit(app: tauri::AppHandle) {

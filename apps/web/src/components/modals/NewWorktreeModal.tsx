@@ -28,6 +28,12 @@ function WorktreeForm() {
   const [setup, run] = useState(false);
   const [busy, wait] = useState(false);
   const [error, fail] = useState("");
+  const [pendingTrust, setPendingTrust] = useState<{
+    worktreeId: string;
+    repoId: string;
+    sha256: string;
+    commands: string[];
+  } | null>(null);
   const commands = repo?.config?.worktree?.setupCommands ?? [];
   const links = repo?.config?.worktree?.sharedDirectories ?? [];
   const name = branch.trim();
@@ -54,7 +60,7 @@ function WorktreeForm() {
     wait(true);
     fail("");
     try {
-      await store
+      const outcome = await store
         .getState()
         .createWorktree({
           repoId: repo.id,
@@ -63,11 +69,62 @@ function WorktreeForm() {
           targetId: host,
           runSetupCommands: setup,
         });
+      if (outcome?.setupTrustRequired) {
+        setPendingTrust({
+          worktreeId: outcome.worktreeId,
+          ...outcome.setupTrustRequired,
+        });
+      }
     } catch (e) {
       fail(e instanceof Error ? e.message : String(e));
     } finally {
       wait(false);
     }
+  }
+  async function confirmTrust() {
+    if (!pendingTrust || busy) return;
+    wait(true);
+    fail("");
+    try {
+      await store.getState().trustRepoSetup(pendingTrust);
+      setPendingTrust(null);
+    } catch (e) {
+      fail(e instanceof Error ? e.message : String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  if (pendingTrust) {
+    return (
+      <Modal
+        open
+        onClose={() => !busy && close()}
+        title={zh ? "确认信任 prover.yaml 初始化脚本" : "Trust prover.yaml setup commands"}
+        maxWidthClass="max-w-lg"
+      >
+        <div className="roots-form">
+          <p>
+            {zh
+              ? "工作树已创建，但该仓库的 prover.yaml 尚未信任或内容已变更。确认后将按 SHA-256 哈希记住信任并执行以下命令："
+              : "Worktree created, but this repository's prover.yaml is not trusted yet or changed. Confirm to pin its SHA-256 hash and run:"}
+          </p>
+          <p className="font-mono text-xs opacity-75">
+            SHA-256: {pendingTrust.sha256.slice(0, 16)}…
+          </p>
+          <pre>{pendingTrust.commands.join("\n")}</pre>
+          {error && <p role="alert">{error}</p>}
+          <footer>
+            <Action type="button" onClick={close} disabled={busy}>
+              {zh ? "暂不执行" : "Skip"}
+            </Action>
+            <Action type="button" className="wb-primary" onClick={confirmTrust} disabled={busy}>
+              {busy ? <Loader2 className="animate-spin" size={15} /> : <GitBranch size={15} />}
+              {zh ? "信任并执行初始化" : "Trust & Run Setup"}
+            </Action>
+          </footer>
+        </div>
+      </Modal>
+    );
   }
   return (
     <Modal

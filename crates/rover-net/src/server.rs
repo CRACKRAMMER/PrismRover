@@ -4,6 +4,7 @@
 use crate::access::{ClientConn, ClientRole, PtyControlRegistry, RoleLookup};
 use crate::engine_bridge::{CoreReplyPayload, EngineBridge};
 use crate::eventbus::EventBus;
+use crate::telemetry::TelemetrySampler;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,8 +21,8 @@ use rover_protocol::{
     NodeCapabilities, NodeInfo, NodeTelemetry, PtyExitNotification, PtyOutputNotification,
     Request, Response, RpcError, SyncHelloParams, SyncHelloResult, SyncReplayParams,
     SyncReplayResult, ERR_CODE_INVALID_REQUEST, ERR_CODE_METHOD_NOT_FOUND,
-    ERR_CODE_PERMISSION_DENIED, EVENT_PTY_EXIT, EVENT_PTY_OUTPUT, JSONRPC_VERSION,
-    PROTOCOL_VERSION,
+    ERR_CODE_PERMISSION_DENIED, EVENT_AUTOMATION_FRAME, EVENT_PTY_EXIT, EVENT_PTY_OUTPUT,
+    JSONRPC_VERSION, PROTOCOL_VERSION,
 };
 use rover_pty::{CreateOptions, PtyManager};
 use rover_store::Store;
@@ -41,6 +42,7 @@ use tokio_rustls::TlsAcceptor;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type MethodHandler =
     Arc<dyn Fn(RpcContext, Value) -> BoxFuture<'static, Result<Value, RpcError>> + Send + Sync>;
+pub type DeviceChangedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RpcContext {
@@ -95,6 +97,7 @@ pub struct RpcServer {
     pub engine: Arc<EngineBridge>,
     pub product: Product,
     pub pty_control: Arc<PtyControlRegistry>,
+    telemetry: Arc<TelemetrySampler>,
     started_at: DateTime<Utc>,
     options: RwLock<ServerOptions>,
     handlers: RwLock<HashMap<String, MethodHandler>>,
@@ -102,6 +105,7 @@ pub struct RpcServer {
     remote_enabled: AtomicBool,
     pairing_invites: RwLock<HashMap<String, DateTime<Utc>>>,
     coord_info: RwLock<Option<CoordInviteInfo>>,
+    device_changed_hook: RwLock<Option<DeviceChangedHook>>,
 }
 
 impl RpcServer {
@@ -122,6 +126,7 @@ impl RpcServer {
             engine: EngineBridge::new(),
             product,
             pty_control: Arc::new(PtyControlRegistry::default()),
+            telemetry: TelemetrySampler::start(),
             started_at: Utc::now(),
             options: RwLock::new(options),
             handlers: RwLock::new(HashMap::new()),
@@ -129,6 +134,7 @@ impl RpcServer {
             remote_enabled: AtomicBool::new(initial_remote),
             pairing_invites: RwLock::new(HashMap::new()),
             coord_info: RwLock::new(None),
+            device_changed_hook: RwLock::new(None),
         });
         srv.register_core_methods();
         srv
@@ -251,6 +257,13 @@ impl RpcServer {
             .insert(method.into(), wrapped);
     }
 
+    pub fn has_method(&self, method: &str) -> bool {
+        self.handlers
+            .read()
+            .expect("handlers lock poisoned")
+            .contains_key(method)
+    }
+
     pub fn node_info(&self) -> NodeInfo {
         let opts = self.options.read().expect("options lock poisoned");
         let uptime_sec = Utc::now()
@@ -293,11 +306,12 @@ impl RpcServer {
             .unwrap_or((0, 0));
         let pending_permissions = self.store.count_pending_permissions().unwrap_or(0);
         let worktree_count = self.store.count_worktrees().unwrap_or(0);
+        let metrics = self.telemetry.snapshot();
         NodeTelemetry {
             node_id: opts.node_id.clone(),
-            cpu_percent: 0.0,
-            memory_used_bytes: 0,
-            memory_total_bytes: 0,
+            cpu_percent: metrics.cpu_percent,
+            memory_used_bytes: metrics.memory_used_bytes,
+            memory_total_bytes: metrics.memory_total_bytes,
             goroutines: 0,
             rtt_ms: 0,
             active_ptys: self.pty.active_count(),
@@ -307,6 +321,18 @@ impl RpcServer {
             worktree_count,
             collected_at: Utc::now().to_rfc3339(),
         }
+    }
+
+    pub fn set_device_changed_hook(&self, hook: DeviceChangedHook) {
+        *self
+            .device_changed_hook
+            .write()
+            .expect("device_changed_hook lock poisoned") = Some(hook);
+    }
+
+    /// Validates whether a Bearer token belongs to the local owner or an approved paired device.
+    pub fn verify_remote_bearer(&self, token: &str) -> bool {
+        self.authenticate_token(token, false).is_some()
     }
 
     pub fn device_changed(&self, device_id: &str) {
@@ -323,11 +349,19 @@ impl RpcServer {
             if role != "control" {
                 self.pty_control.release_all_for(&c);
             }
-            if role.is_empty() {
+            if !matches!(role.as_str(), "view" | "control") {
                 c.close();
             } else {
                 let _ = c.notify("device.accessChanged", &json!({"access": role}));
             }
+        }
+        if let Some(hook) = self
+            .device_changed_hook
+            .read()
+            .expect("device_changed_hook lock poisoned")
+            .clone()
+        {
+            hook(device_id);
         }
     }
 
@@ -504,6 +538,11 @@ impl RpcServer {
         let found = devices
             .into_iter()
             .find(|d| constant_time_eq(d.digest.as_bytes(), digest.as_bytes()))?;
+        // Security: reject unapproved (`pending`) or revoked devices before WS upgrade
+        // so they can never subscribe to EventBus broadcasts.
+        if !matches!(found.access.as_str(), "view" | "control") {
+            return None;
+        }
         let store = self.store.clone();
         let dev_id = found.id.clone();
         let dev_id_lookup = dev_id.clone();
@@ -512,6 +551,7 @@ impl RpcServer {
                 .devices()
                 .ok()
                 .and_then(|list| list.into_iter().find(|d| d.id == dev_id_lookup))
+                .filter(|d| matches!(d.access.as_str(), "view" | "control"))
                 .map(|d| d.access)
                 .unwrap_or_default()
         });
@@ -742,6 +782,14 @@ impl RpcServer {
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+            if !ctx.server.pty_control.is_owner(&ctx.conn, sid)
+                && !ctx.server.pty_control.acquire(&ctx.conn, sid, false)
+                && (!ctx.conn.local || ctx.server.pty_control.has_owner(sid))
+            {
+                return Err(RpcError::permission_denied(
+                    "another client controls this terminal; call pty.takeControl first",
+                ));
+            }
             let data = if let Some(b64) = raw.get("dataBase64").and_then(Value::as_str) {
                 STANDARD
                     .decode(b64)
@@ -763,6 +811,14 @@ impl RpcServer {
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+            if !ctx.server.pty_control.is_owner(&ctx.conn, sid)
+                && !ctx.server.pty_control.acquire(&ctx.conn, sid, false)
+                && (!ctx.conn.local || ctx.server.pty_control.has_owner(sid))
+            {
+                return Err(RpcError::permission_denied(
+                    "another client controls this terminal; call pty.takeControl first",
+                ));
+            }
             let cols = raw.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
             let rows = raw.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16;
             ctx.server
@@ -801,6 +857,23 @@ impl RpcServer {
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let ok = ctx.server.engine.handle_reply(&ctx.conn, payload).await;
             Ok(json!(ok))
+        });
+
+        self.register_method("core.event", |ctx, raw| async move {
+            if !ctx.conn.local || !ctx.server.engine.is_current_engine(&ctx.conn).await {
+                return Err(RpcError::permission_denied("local active engine only"));
+            }
+            let event_name = raw
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if event_name == EVENT_AUTOMATION_FRAME {
+                let payload = raw.get("payload").cloned().unwrap_or_else(|| json!({}));
+                if let Some(owner) = ctx.server.engine.owner_conn().await {
+                    let _ = owner.notify(EVENT_AUTOMATION_FRAME, &payload);
+                }
+            }
+            Ok(json!({ "ok": true }))
         });
 
         self.register_method("automation.run", |ctx, raw| async move {
@@ -850,8 +923,32 @@ async fn handle_healthz() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn handle_api_info(State(srv): State<Arc<RpcServer>>) -> Json<NodeInfo> {
-    Json(srv.node_info())
+async fn handle_api_info(
+    State(srv): State<Arc<RpcServer>>,
+    connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Query(q): Query<WsQuery>,
+) -> impl IntoResponse {
+    let is_local = connect_info
+        .map(|axum::Extension(ConnectInfo(addr))| addr.ip().is_loopback())
+        .unwrap_or(false);
+    if !is_local {
+        let bearer = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or_default();
+        let token = if !bearer.is_empty() {
+            bearer.to_string()
+        } else {
+            q.token.unwrap_or_default()
+        };
+        if srv.authenticate_token(&token, false).is_none() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    Json(srv.node_info()).into_response()
 }
 
 async fn handle_ws_upgrade(
@@ -1124,4 +1221,198 @@ fn rand_base32_26() -> String {
         .iter()
         .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rover_protocol::PairedDevice;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn pending_device_ws_rejected_401_and_pty_single_owner_enforced() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        let pty = Arc::new(PtyManager::new(
+            1024 * 1024,
+            String::new(),
+            rover_pty::PtyCallbacks::default(),
+        ));
+        let bus = Arc::new(EventBus::new(store.clone()));
+        let srv = RpcServer::new(
+            store.clone(),
+            pty.clone(),
+            bus.clone(),
+            Product::embedded_prism_rover(),
+            ServerOptions {
+                auth_token: "owner-secret".into(),
+                auth_disabled: false,
+                ..Default::default()
+            },
+        );
+
+        // Save a pending device (never approved) and verify WS rejects it with 401!
+        let pending_tok = "pending-tok-xyz";
+        let pending_digest = hex::encode(Sha256::digest(pending_tok.as_bytes()));
+        store
+            .save_device(&PairedDevice {
+                fingerprint: String::new(),
+                id: "dev_pending".into(),
+                name: "Pending Phone".into(),
+                access: "pending".into(),
+                digest: pending_digest,
+            })
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = srv.router(None);
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let ws_err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={pending_tok}"))
+            .await
+            .expect_err("pending device WS upgrade must be rejected with 401");
+        match ws_err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status().as_u16(), 401);
+            }
+            other => panic!("expected HTTP 401 on pending WS upgrade, got: {other:?}"),
+        }
+        assert_eq!(srv.active_connections(), 0);
+
+        // Now verify PTY single-owner enforcement across two VirtualSessions.
+        let mut s1 = srv.open_virtual_session(true, ClientRole::LocalOwner);
+        let mut s2 = srv.open_virtual_session(
+            false,
+            ClientRole::Paired {
+                device_id: "dev_ctrl".into(),
+                role: Arc::new(|| "control".into()),
+            },
+        );
+        // Create a real PTY session.
+        s1.handle_incoming(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "pty.create",
+                "params": { "cols": 80, "rows": 24 }
+            })
+            .to_string(),
+        )
+        .await;
+        let create_resp: Value =
+            serde_json::from_str(&s1.next_outgoing().await.unwrap()).unwrap();
+        let sid = create_resp["result"]["session"]["id"]
+            .as_str()
+            .expect("pty session id")
+            .to_string();
+
+        // s1 attaches -> becomes controller.
+        s1.handle_incoming(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "pty.attach",
+                "params": { "sessionId": sid }
+            })
+            .to_string(),
+        )
+        .await;
+        let attach1: Value = loop {
+            let f: Value = serde_json::from_str(&s1.next_outgoing().await.unwrap()).unwrap();
+            if f.get("id") == Some(&json!(2)) {
+                break f;
+            }
+        };
+        assert_eq!(attach1["result"]["controlling"], json!(true));
+
+        // s2 tries to send pty.input without taking control -> MUST be rejected!
+        s2.handle_incoming(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "pty.input",
+                "params": { "sessionId": sid, "data": "echo hi\n" }
+            })
+            .to_string(),
+        )
+        .await;
+        let denied: Value = loop {
+            let f: Value = serde_json::from_str(&s2.next_outgoing().await.unwrap()).unwrap();
+            if f.get("id") == Some(&json!(3)) {
+                break f;
+            }
+        };
+        assert!(
+            denied.get("error").is_some(),
+            "non-owner pty.input must fail: {denied}"
+        );
+
+        // s2 attaches and calls pty.takeControl -> now pty.input succeeds!
+        s2.handle_incoming(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "pty.attach",
+                "params": { "sessionId": sid }
+            })
+            .to_string(),
+        )
+        .await;
+        loop {
+            let f: Value = serde_json::from_str(&s2.next_outgoing().await.unwrap()).unwrap();
+            if f.get("id") == Some(&json!(4)) {
+                break;
+            }
+        }
+        s2.handle_incoming(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "pty.takeControl",
+                "params": { "sessionId": sid }
+            })
+            .to_string(),
+        )
+        .await;
+        let took: Value = loop {
+            let f: Value = serde_json::from_str(&s2.next_outgoing().await.unwrap()).unwrap();
+            if f.get("id") == Some(&json!(5)) {
+                break f;
+            }
+        };
+        assert_eq!(took["result"]["controlling"], json!(true));
+
+        s2.handle_incoming(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "pty.input",
+                "params": { "sessionId": sid, "data": "echo ok\n" }
+            })
+            .to_string(),
+        )
+        .await;
+        let ok_in: Value = timeout(Duration::from_secs(3), async {
+            loop {
+                let f: Value = serde_json::from_str(&s2.next_outgoing().await.unwrap()).unwrap();
+                if f.get("id") == Some(&json!(6)) {
+                    return f;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok_in["result"]["ok"], json!(true));
+
+        let _ = pty.kill(&sid);
+        s1.close();
+        s2.close();
+        srv_task.abort();
+    }
 }

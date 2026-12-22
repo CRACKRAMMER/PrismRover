@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use rover_coord_core::unix_admin::send_unix_admin_command;
 use rover_coord_core::{
     AdminCommand, AuthProvider, BlindPushConfig, CitadelConfig, CitadelProvider, CoordServer,
-    CoordServerConfig, CoordStore, OidcConfig, OidcProvider, StunServer,
+    CoordServerConfig, CoordStore, HotReloadableConfig, OidcConfig, OidcProvider, StunServer,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -29,6 +29,7 @@ struct FileConfig {
     signaling_url: String,
     public_stun_addr: String,
     allowed_origins: Vec<String>,
+    trusted_proxies: Vec<String>,
     auth_mode: String,
     citadel: CitadelFileConfig,
     oidc: OidcFileConfig,
@@ -89,6 +90,7 @@ impl Default for FileConfig {
             signaling_url: String::new(),
             public_stun_addr: String::new(),
             allowed_origins: Vec::new(),
+            trusted_proxies: vec!["127.0.0.1".into(), "::1".into()],
             auth_mode: "citadel".into(),
             citadel: CitadelFileConfig::default(),
             oidc: OidcFileConfig::default(),
@@ -343,12 +345,41 @@ async fn run_serve(config_path: &str, socket_override: &str) -> Result<(), Strin
             signaling_url: cfg.signaling_url.clone(),
             public_stun_addr: cfg.public_stun_addr.clone(),
             allowed_origins: cfg.allowed_origins.clone(),
+            trusted_proxies: cfg.trusted_proxies.clone(),
             blind_push: cfg.blind_push.clone(),
             version: VERSION.to_string(),
         },
         store,
         Some(auth),
     );
+
+    let reload_path = config_path.to_string();
+    srv.set_reload_hook(Arc::new(move || {
+        let next = load_config(&reload_path)?;
+        Ok(HotReloadableConfig {
+            signaling_url: next.signaling_url,
+            public_stun_addr: next.public_stun_addr,
+            allowed_origins: next.allowed_origins,
+            trusted_proxies: next.trusted_proxies,
+            blind_push: next.blind_push,
+        })
+    }));
+
+    #[cfg(unix)]
+    {
+        let srv_sighup = srv.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut hup) = signal(SignalKind::hangup()) {
+                while hup.recv().await.is_some() {
+                    match srv_sighup.reload_config() {
+                        Ok(summary) => eprintln!("prover-coord reloaded via SIGHUP: {summary}"),
+                        Err(err) => eprintln!("prover-coord SIGHUP reload failed: {err}"),
+                    }
+                }
+            }
+        });
+    }
 
     if !cfg.disable_stun {
         let stun = Arc::new(
@@ -385,7 +416,10 @@ async fn run_serve(config_path: &str, socket_override: &str) -> Result<(), Strin
     );
 
     let router = srv.clone().router();
-    axum::serve(listener, router)
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

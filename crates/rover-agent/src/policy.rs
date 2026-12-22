@@ -21,11 +21,6 @@ pub const DECISION_ALLOW_ONCE: &str = "allow_once";
 pub const DECISION_ALLOW_ALWAYS: &str = "allow_always";
 pub const DECISION_DENY: &str = "deny";
 
-static SAFE_READONLY_SHELL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:git\s+(?:status|diff|log|branch|show|rev-parse|ls-files)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|rg\b|grep\b|find\b)")
-        .unwrap()
-});
-
 static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     vec![
         ("AWS Access Key", Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap()),
@@ -81,10 +76,108 @@ pub fn is_gated(policy: &str, action_kind: &str) -> bool {
 
 pub fn is_safe_readonly_shell(cmd: &str) -> bool {
     let trimmed = cmd.trim();
-    if trimmed.is_empty() || trimmed.contains([';', '|', '&', '>', '<', '`', '$']) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '>' | '<' | '`' | '$' | '(' | ')' | '\\' | '\n' | '\r'
+                )
+        })
+    {
         return false;
     }
-    SAFE_READONLY_SHELL_RE.is_match(trimmed)
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(&prog) = tokens.first() else {
+        return false;
+    };
+    let args = &tokens[1..];
+
+    // Reject path traversal or reading outside the worktree (absolute paths, ~, ..)
+    let has_unsafe_path = |slice: &[&str]| {
+        slice.iter().any(|t| {
+            let unq = t.trim_matches(|c| c == '"' || c == '\'');
+            unq.starts_with('/')
+                || unq.starts_with('~')
+                || unq == ".."
+                || unq.contains("../")
+                || unq.contains("/..")
+                || unq.contains("..\\")
+        })
+    };
+
+    match prog {
+        "pwd" => args.is_empty(),
+        "ls" | "wc" | "head" | "tail" | "cat" | "rg" | "grep" => {
+            // Disallow output/in-place/file-from flags and external paths.
+            if has_unsafe_path(args) {
+                return false;
+            }
+            !args.iter().any(|a| {
+                matches!(*a, "-f" | "--file" | "-o" | "--output")
+                    || a.starts_with("--file=")
+                    || a.starts_with("--output=")
+            })
+        }
+        "find" => {
+            if has_unsafe_path(args) {
+                return false;
+            }
+            !args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-delete"
+                        | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
+                        | "-fls"
+                )
+            })
+        }
+        "git" => {
+            let Some(&sub) = args.first() else {
+                return false;
+            };
+            let rest = &args[1..];
+            if has_unsafe_path(rest) {
+                return false;
+            }
+            match sub {
+                "status" | "log" | "show" | "rev-parse" | "ls-files" => true,
+                "diff" => !rest.iter().any(|a| {
+                    *a == "--output"
+                        || a.starts_with("--output=")
+                        || *a == "--ext-diff"
+                        || *a == "--textconv"
+                }),
+                "branch" => {
+                    // Only allow pure inspection flags on `git branch`; reject delete/rename/force/create.
+                    rest.iter().all(|a| {
+                        matches!(
+                            *a,
+                            "-a" | "--all"
+                                | "-r"
+                                | "--remotes"
+                                | "-l"
+                                | "--list"
+                                | "-v"
+                                | "-vv"
+                                | "--verbose"
+                                | "--show-current"
+                                | "--no-color"
+                                | "--color=never"
+                        )
+                    })
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Evaluates declarative policy rules (`denyCommands`, `protectedPaths`, `allowCommands`,
@@ -212,4 +305,58 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_shell_guard_blocks_all_bypasses_and_allows_safe_commands() {
+        for safe in [
+            "git status",
+            "git diff --stat",
+            "git log -n 5",
+            "git branch --list",
+            "rg fn src/",
+            "ls -la",
+            "pwd",
+            "cat Cargo.toml",
+            "find src -name '*.rs'",
+        ] {
+            assert!(
+                is_safe_readonly_shell(safe),
+                "expected safe read-only command to pass: {safe}"
+            );
+        }
+
+        for dangerous in [
+            "pwd\nwhoami",
+            "pwd\r\nid",
+            "ls; rm -rf /",
+            "ls | sh",
+            "ls $(id)",
+            "ls `id`",
+            "find . -delete",
+            "find . -exec sh -c id \\;",
+            "find . -execdir rm {} +",
+            "find . -ok rm {} \\;",
+            "find . -fprint /tmp/out",
+            "git branch -D main",
+            "git branch -d feat",
+            "git branch -m a b",
+            "git diff --output=/tmp/leak",
+            "git diff --ext-diff",
+            "cat /etc/passwd",
+            "cat ~/.ssh/id_ed25519",
+            "cat ../secret.env",
+            "rm -rf .",
+            "curl https://evil.test",
+        ] {
+            assert!(
+                !is_safe_readonly_shell(dangerous),
+                "expected dangerous shell command to be BLOCKED: {dangerous}"
+            );
+        }
+    }
 }

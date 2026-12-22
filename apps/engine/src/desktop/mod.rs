@@ -5,6 +5,7 @@
 //! - Linux Background A11y (`AT-SPI2` over D-Bus): silent background control of a pinned host window.
 //! - Windows & macOS platform adapters (`windows.rs`, `macos.rs`).
 
+pub mod safety;
 #[cfg(target_os = "linux")]
 pub mod linux_atspi;
 #[cfg(target_os = "linux")]

@@ -12,14 +12,15 @@ pub mod verification;
 
 pub use checkpoint::RollbackPreview;
 pub use config::{
-    config_dir, default_data_dir, load_daemon_config, load_project_config, save_daemon_config,
-    CoordConfig, DaemonConfig, PolicyConfig, TelemetryBudgetConfig,
+    config_dir, default_data_dir, load_daemon_config, load_project_config, prover_yaml_sha256,
+    save_daemon_config, CoordConfig, DaemonConfig, PolicyConfig, TelemetryBudgetConfig,
 };
 pub use diff_parser::{build_hunk_patch, is_image_path, language_for_path, parse_unified_diff};
 pub use fs::{FileEntry, FsReadFileResult, FsWriteFileResult};
 pub use manager::{
-    CommitOptions, CommitResult, CreateWorktreeOptions, DiffOptions, EventPublisher, GitError,
-    GitManager, GitResult, PushOptions, PushResult,
+    CommitOptions, CommitResult, CreateWorktreeOptions, CreateWorktreeResult, DiffOptions,
+    EventPublisher, GitError, GitManager, GitResult, PushOptions, PushResult,
+    SetupTrustRequirement,
 };
 pub use memory::{load_repo_memories_from_disk, match_memories_for_paths, write_repo_memory_to_disk};
 pub use verification::{format_verification_failure_prompt, run_verification_gates};

@@ -19,4 +19,7 @@ pub use tls_pin::{
     build_pinned_tls_config, build_server_tls_config, extract_sdp_fingerprint,
     format_cert_fingerprint, normalize_fingerprint, verify_fingerprint, PinnedFingerprintVerifier,
 };
-pub use vault::{DeviceIdentitySummary, DeviceVault};
+pub use vault::{
+    detect_vault_backend, set_process_external_kek, DeviceIdentitySummary, DeviceVault,
+    VaultSecurityBackend,
+};

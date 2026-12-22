@@ -135,6 +135,32 @@ export function SettingsManagementModal() {
   // SSH probe state
   const [sshOutput, setSshOutput] = useState<Record<string, string>>({});
 
+  // Android UnifiedPush & optional foreground keep-alive state
+  const [androidPushEndpoint, setAndroidPushEndpoint] = useState(() =>
+    typeof window !== "undefined" ? window.AndroidPush?.getEndpoint() ?? "" : "",
+  );
+  const [androidPushDistributor, setAndroidPushDistributor] = useState(() =>
+    typeof window !== "undefined"
+      ? window.AndroidPush?.getDistributor() || "io.heckel.ntfy"
+      : "io.heckel.ntfy",
+  );
+  const [androidKeepAlive, setAndroidKeepAlive] = useState(() =>
+    typeof window !== "undefined"
+      ? window.AndroidPush?.isKeepAliveEnabled() ?? false
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.AndroidPush) return;
+    const onEp = (e: Event) => {
+      setAndroidPushEndpoint(
+        (e as CustomEvent<{ endpoint?: string }>).detail?.endpoint ?? "",
+      );
+    };
+    window.addEventListener("prismrover-push-endpoint", onEp);
+    return () => window.removeEventListener("prismrover-push-endpoint", onEp);
+  }, []);
+
 
 
   useEffect(() => {
@@ -848,6 +874,90 @@ export function SettingsManagementModal() {
                       </div>
                     )}
                   </div>
+
+                  {/* Android UnifiedPush Offline Blind Wakeup + Optional Keep-Alive */}
+                  {typeof window !== "undefined" && window.AndroidPush && (
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                          {zh
+                            ? "Android 离线盲推送 (UnifiedPush / ntfy) 与保活"
+                            : "Android Offline Blind Wakeup (UnifiedPush) & Keep-Alive"}
+                        </span>
+                        <span className="font-mono-num rounded border border-[var(--accent-sky)]/35 bg-[var(--accent-sky)]/10 px-2 py-0.5 text-[10px] text-[var(--accent-sky)]">
+                          {zh ? "零业务内容" : "Zero-Content"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        {zh
+                          ? "锁屏/杀后台后仅通过 UnifiedPush (兼容自建 ntfy) 发送空载荷唤醒通知，点开后 P2P 直连宿主机拉取真实审批卡片。"
+                          : "Sends zero-content wakeup pings via UnifiedPush (ntfy/NextPush compatible) when backgrounded; tapping reconnects P2P to fetch the approval card."}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Field
+                          value={androidPushDistributor}
+                          onChange={(e) => setAndroidPushDistributor(e.target.value)}
+                          placeholder="io.heckel.ntfy"
+                          className="font-mono-num prism-focus min-w-[160px] flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+                        />
+                        <Action
+                          type="button"
+                          onClick={() => {
+                            window.AndroidPush?.registerUnifiedPush(androidPushDistributor);
+                            showToast(
+                              zh
+                                ? "已向 UnifiedPush 分发器发起注册"
+                                : "Requested UnifiedPush endpoint registration",
+                              "info",
+                            );
+                          }}
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          {zh ? "注册 UnifiedPush" : "Register Push"}
+                        </Action>
+                        {androidPushEndpoint && (
+                          <Action
+                            type="button"
+                            onClick={() => {
+                              window.AndroidPush?.unregisterUnifiedPush();
+                              setAndroidPushEndpoint("");
+                            }}
+                            className="rounded-md border border-[var(--border-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--accent-rose)] hover:bg-[var(--accent-rose)]/10"
+                          >
+                            {zh ? "注销" : "Unregister"}
+                          </Action>
+                        )}
+                      </div>
+                      {androidPushEndpoint && (
+                        <div className="font-mono-num truncate rounded border border-[var(--accent-emerald)]/35 bg-[var(--accent-emerald)]/10 px-2.5 py-1 text-[10.5px] text-[var(--accent-emerald)]">
+                          Endpoint: {androidPushEndpoint}
+                        </div>
+                      )}
+                      <label className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px] text-[var(--text-primary)]">
+                        <div>
+                          <div>
+                            {zh
+                              ? "Android 前台保活服务（可选）"
+                              : "Android Foreground Keep-Alive (Optional)"}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-muted)]">
+                            {zh
+                              ? "无自建 ntfy 时可开启常驻通知保活直连通道"
+                              : "Keeps direct LAN/P2P socket active without UnifiedPush"}
+                          </div>
+                        </div>
+                        <Checkbox
+                          wrapLabel={false}
+                          checked={androidKeepAlive}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setAndroidKeepAlive(checked);
+                            window.AndroidPush?.setKeepAlive(checked);
+                          }}
+                        />
+                      </label>
+                    </div>
+                  )}
 
                   {/* 5-Minute Single-Use Pairing Token Generator */}
                   <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-2">

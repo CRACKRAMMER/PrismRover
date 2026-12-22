@@ -132,6 +132,41 @@ fn run_virtual_launch_helper() -> Result<()> {
     Ok(())
 }
 
+/// Generates a `0600` Xauthority file containing a random 16-byte `MIT-MAGIC-COOKIE-1`
+/// for `display_num` so the isolated Xvfb/Xwayland server never runs with `-ac`.
+fn write_xauthority_file(path: &Path, display_num: &str) -> Result<()> {
+    let mut cookie = [0u8; 16];
+    {
+        use std::io::Read;
+        let mut f = fs::File::open("/dev/urandom").context("open /dev/urandom")?;
+        f.read_exact(&mut cookie).context("read xauth cookie")?;
+    }
+    let write_counted = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        out.extend_from_slice(bytes);
+    };
+    let mut buf = Vec::with_capacity(64);
+    // FamilyWild (0xFFFF) allows matching local Unix socket connections regardless of hostname.
+    buf.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    write_counted(&mut buf, b"");
+    write_counted(&mut buf, display_num.as_bytes());
+    write_counted(&mut buf, b"MIT-MAGIC-COOKIE-1");
+    write_counted(&mut buf, &cookie);
+
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .context("create xauthority file")?;
+    file.write_all(&buf).context("write xauthority file")?;
+    file.sync_all().ok();
+    Ok(())
+}
+
 /// Parses an Xauthority binary file and returns the first matching auth `(name, data)` pair.
 fn parse_xauthority(path: &Path, display_num: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     let bytes = fs::read(path).ok()?;
@@ -292,13 +327,17 @@ impl IsolatedVirtualSession {
                 let dnum = pick_free_x11_display()?;
                 let display = format!(":{dnum}");
                 let sock = PathBuf::from(format!("/tmp/.X11-unix/X{dnum}"));
+                let xauth_file = runtime_dir.path().join("xauth");
+                write_xauthority_file(&xauth_file, &dnum.to_string())?;
+                let xauth_str = xauth_file.to_string_lossy().into_owned();
                 let mut cmd = Command::new(xvfb);
                 cmd.args([
                     &display,
                     "-screen",
                     "0",
                     &format!("{width}x{height}x24"),
-                    "-ac",
+                    "-auth",
+                    &xauth_str,
                     "-nolisten",
                     "tcp",
                 ])
@@ -316,6 +355,7 @@ impl IsolatedVirtualSession {
                 app_cmd
                     .args(&args)
                     .env("DISPLAY", &display)
+                    .env("XAUTHORITY", &xauth_file)
                     .env("GDK_BACKEND", "x11")
                     .env("QT_QPA_PLATFORM", "xcb")
                     .env("SDL_VIDEODRIVER", "x11")
@@ -332,7 +372,7 @@ impl IsolatedVirtualSession {
                         .spawn()
                         .with_context(|| format!("spawn isolated app {command}"))?,
                 };
-                ("xvfb", display, None::<PathBuf>, comp, None, Some(app_child))
+                ("xvfb", display, Some(xauth_file), comp, None, Some(app_child))
             } else if let Some(kwin) = find_executable(&["kwin_wayland"]) {
                 let xwayland = find_executable(&["Xwayland"])
                     .context("Xwayland is required alongside kwin_wayland")?;
@@ -368,18 +408,21 @@ impl IsolatedVirtualSession {
                     .context("kwin_wayland virtual Wayland socket did not become ready")?;
 
                 // 2. Start a ROOTFUL Xwayland server on top of that isolated virtual Wayland
-                // display. Rootful Xwayland owns a real root framebuffer AND native XTEST input
-                // (no libei / no portal prompts / zero host interference).
+                // display with a private 0600 Xauthority cookie (never -ac).
                 let dnum = pick_free_x11_display()?;
                 let display = format!(":{dnum}");
                 let x11_sock = PathBuf::from(format!("/tmp/.X11-unix/X{dnum}"));
+                let xauth_file = runtime_dir.path().join("xauth");
+                write_xauthority_file(&xauth_file, &dnum.to_string())?;
+                let xauth_str = xauth_file.to_string_lossy().into_owned();
                 let mut xw_cmd = Command::new(xwayland);
                 xw_cmd
                     .args([
                         &display,
                         "-geometry",
                         &format!("{width}x{height}"),
-                        "-ac",
+                        "-auth",
+                        &xauth_str,
                         "-nolisten",
                         "tcp",
                     ])
@@ -400,6 +443,7 @@ impl IsolatedVirtualSession {
                 app_cmd
                     .args(&args)
                     .env("DISPLAY", &display)
+                    .env("XAUTHORITY", &xauth_file)
                     .env("GDK_BACKEND", "x11")
                     .env("QT_QPA_PLATFORM", "xcb")
                     .env("SDL_VIDEODRIVER", "x11")
@@ -417,7 +461,7 @@ impl IsolatedVirtualSession {
                         .spawn()
                         .with_context(|| format!("spawn isolated app {command}"))?,
                 };
-                ("kwin_wayland", display, None, comp, Some(xw), Some(app_child))
+                ("kwin_wayland", display, Some(xauth_file), comp, Some(xw), Some(app_child))
             } else {
                 bail!("Install Xvfb or kwin_wayland + Xwayland for Isolated Virtual Display mode");
             };
@@ -640,6 +684,9 @@ impl IsolatedVirtualSession {
     }
 
     fn press_key_combo(&self, combo: &str) -> Result<()> {
+        if let Err(reason) = super::safety::check_blocked_key_combo("linux", combo) {
+            bail!("{reason}");
+        }
         let mut mods = Vec::new();
         let mut main_part = "";
         for part in combo.split('+') {

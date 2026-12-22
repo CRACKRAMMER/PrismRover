@@ -17,7 +17,8 @@ use rover_crypto::{atomic, DeviceVault};
 use rover_git::{load_daemon_config, EventPublisher, GitManager};
 use rover_net::{
     build_advertised_endpoints, discover_routes, resolve_bind_addr, serve_http, serve_pinned_tls,
-    CoordClient, CoordInviteInfo, EventBus, HostP2pEngine, RpcServer, ServerOptions,
+    store_peer_authorizer, CoordClient, CoordInviteInfo, EventBus, HostP2pEngine, RpcServer,
+    ServerOptions,
 };
 use rover_orchestrator::{OrchestratorDesk, RacingOrchestrator};
 use rover_platform::{Host as PlatformHost, Product};
@@ -381,7 +382,7 @@ async fn main() {
             pty.clone(),
             ice,
             Some(Arc::new(move |id| ports_resolver.resolve_target(id))),
-            None,
+            Some(store_peer_authorizer(store.clone())),
         ) {
             let client = Arc::new(CoordClient::new(
                 cfg.coord.url.clone(),
@@ -401,6 +402,25 @@ async fn main() {
             });
         }
     }
+
+    let p2p_for_revoke = p2p_slot.clone();
+    let store_for_revoke = store.clone();
+    server.set_device_changed_hook(Arc::new(move |device_id: &str| {
+        let should_drop = device_id.is_empty()
+            || !store_for_revoke
+                .devices()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.id == device_id))
+                .is_some_and(|d| matches!(d.access.as_str(), "view" | "control"));
+        if should_drop {
+            if let Some(eng) = p2p_for_revoke.read().expect("p2p lock").clone() {
+                let id = device_id.to_string();
+                tokio::spawn(async move {
+                    eng.disconnect_device(&id).await;
+                });
+            }
+        }
+    }));
 
     let handles = Arc::new(DaemonHandles {
         instance_id: instance_id.clone(),
@@ -497,7 +517,10 @@ async fn main() {
         rt_info.node_name, rt_info.node_id, VERSION, rt_info.pid, rt_info.local_ws_url
     );
 
-    let router = server.router(Some(ports.clone().router()));
+    let srv_for_ports = server.clone();
+    let router = server.router(Some(ports.clone().router_with_auth(Some(Arc::new(
+        move |tok| srv_for_ports.verify_remote_bearer(tok),
+    )))));
     let sd_sig = shutdown_tx.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;

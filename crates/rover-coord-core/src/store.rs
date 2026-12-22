@@ -45,6 +45,8 @@ pub struct Device {
     pub dtls_expires_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advertised_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub push_endpoint: String,
     pub last_seen_at: String,
     pub revoked: bool,
     pub created_at: String,
@@ -120,6 +122,17 @@ impl CoordStore {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         }
         conn.execute_batch(COORD_SCHEMA)?;
+        let has_push_col = conn
+            .prepare("PRAGMA table_info(devices)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|c| c == "push_endpoint");
+        if !has_push_col {
+            conn.execute(
+                "ALTER TABLE devices ADD COLUMN push_endpoint TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -175,8 +188,8 @@ impl CoordStore {
         conn.execute(
             "INSERT INTO devices
                 (device_id, owner_sub, alias, role, ed25519_pubkey, dtls_fingerprint,
-                 dtls_expires_at, advertised_endpoints, last_seen_at, revoked, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+                 dtls_expires_at, advertised_endpoints, push_endpoint, last_seen_at, revoked, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
             params![
                 d.device_id,
                 d.owner_sub,
@@ -186,6 +199,7 @@ impl CoordStore {
                 d.dtls_fingerprint,
                 d.dtls_expires_at,
                 ep_json,
+                d.push_endpoint,
                 d.last_seen_at,
                 d.created_at,
             ],
@@ -198,7 +212,7 @@ impl CoordStore {
         let conn = self.conn.lock().expect("coord db lock");
         conn.query_row(
             "SELECT device_id, owner_sub, alias, role, ed25519_pubkey, dtls_fingerprint,
-                    dtls_expires_at, advertised_endpoints, last_seen_at, revoked, created_at
+                    dtls_expires_at, advertised_endpoints, push_endpoint, last_seen_at, revoked, created_at
              FROM devices WHERE device_id = ?1",
             params![device_id],
             row_to_device,
@@ -213,7 +227,7 @@ impl CoordStore {
         if owner_sub.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT device_id, owner_sub, alias, role, ed25519_pubkey, dtls_fingerprint,
-                        dtls_expires_at, advertised_endpoints, last_seen_at, revoked, created_at
+                        dtls_expires_at, advertised_endpoints, push_endpoint, last_seen_at, revoked, created_at
                  FROM devices ORDER BY created_at ASC",
             )?;
             let rows = stmt.query_map([], row_to_device)?;
@@ -223,7 +237,7 @@ impl CoordStore {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT device_id, owner_sub, alias, role, ed25519_pubkey, dtls_fingerprint,
-                        dtls_expires_at, advertised_endpoints, last_seen_at, revoked, created_at
+                        dtls_expires_at, advertised_endpoints, push_endpoint, last_seen_at, revoked, created_at
                  FROM devices WHERE owner_sub = ?1 ORDER BY created_at ASC",
             )?;
             let rows = stmt.query_map(params![owner_sub], row_to_device)?;
@@ -232,6 +246,23 @@ impl CoordStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn update_device_push_endpoint(
+        &self,
+        device_id: &str,
+        push_endpoint: &str,
+    ) -> CoordStoreResult<()> {
+        let conn = self.conn.lock().expect("coord db lock");
+        let n = conn.execute(
+            "UPDATE devices SET push_endpoint = ?1, last_seen_at = ?2
+             WHERE device_id = ?3 AND revoked = 0",
+            params![push_endpoint, Utc::now().to_rfc3339(), device_id],
+        )?;
+        if n == 0 {
+            return Err(CoordStoreError::DeviceNotFound);
+        }
+        Ok(())
     }
 
     pub fn update_device_endpoints(
@@ -371,7 +402,8 @@ impl CoordStore {
 
 fn row_to_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
     let ep_str: String = r.get(7)?;
-    let revoked: i32 = r.get(9)?;
+    let push_endpoint: String = r.get(8)?;
+    let revoked: i32 = r.get(10)?;
     let advertised_endpoints: Vec<String> = serde_json::from_str(&ep_str).unwrap_or_default();
     Ok(Device {
         device_id: r.get(0)?,
@@ -382,9 +414,10 @@ fn row_to_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         dtls_fingerprint: r.get(5)?,
         dtls_expires_at: r.get(6)?,
         advertised_endpoints,
-        last_seen_at: r.get(8)?,
+        push_endpoint,
+        last_seen_at: r.get(9)?,
         revoked: revoked != 0,
-        created_at: r.get(10)?,
+        created_at: r.get(11)?,
     })
 }
 

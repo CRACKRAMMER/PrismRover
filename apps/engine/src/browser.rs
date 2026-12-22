@@ -17,7 +17,10 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -135,6 +138,23 @@ fn is_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
 }
 
+/// Checks whether a parsed IP address is a private, loopback, link-local, CGNAT, or metadata address.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// Checks whether an IP or hostname is a cloud metadata or private SSRF target blocked in `Standalone` mode.
 fn is_blocked_ssrf_host(host: &str) -> bool {
     let clean = host
@@ -152,21 +172,64 @@ fn is_blocked_ssrf_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = clean.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_blocked_ipv4(v4),
-            IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    return is_blocked_ipv4(mapped);
-                }
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
+        return is_blocked_ip(ip);
     }
     false
+}
+
+/// Resolves DNS records (A + AAAA) for `host` and blocks if ANY resolved address is private/loopback/metadata
+/// or if DNS resolution fails/times out (Fail-Closed SSRF & DNS-rebinding defense).
+pub async fn is_blocked_resolved_host(host: &str, port: u16) -> bool {
+    if is_blocked_ssrf_host(host) {
+        return true;
+    }
+    let clean = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.parse::<IpAddr>().is_ok() {
+        // Already validated by `is_blocked_ssrf_host` above.
+        return false;
+    }
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((clean.as_str(), port)),
+    )
+    .await;
+    match lookup {
+        Ok(Ok(addrs)) => {
+            let mut count = 0usize;
+            for addr in addrs {
+                count += 1;
+                if is_blocked_ip(addr.ip()) {
+                    return true;
+                }
+            }
+            count == 0
+        }
+        _ => true,
+    }
+}
+
+/// Async navigation guard combining syntactic URL validation with live DNS resolution SSRF checks.
+pub async fn validate_nav_url_resolved(
+    raw: &str,
+    mode: BrowserMode,
+    allowed_origins: &[String],
+) -> Result<Url> {
+    let u = validate_nav_url(raw, mode, allowed_origins)?;
+    let origin = u.origin().ascii_serialization();
+    if mode == BrowserMode::Standalone
+        && !allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(&origin))
+    {
+        let host = u.host_str().context("URL missing host")?;
+        let port = u.port_or_known_default().unwrap_or(443);
+        ensure!(
+            !is_blocked_resolved_host(host, port).await,
+            "Standalone Web mode blocked DNS/SSRF private or unresolved host ({host})"
+        );
+    }
+    Ok(u)
 }
 
 /// Validates a navigation URL for the requested `BrowserMode` and `allowed_origins`.
@@ -340,7 +403,12 @@ pub struct Browser {
     tx: mpsc::UnboundedSender<String>,
     shared: Arc<Mutex<SharedCdpState>>,
     reader_task: tokio::task::JoinHandle<()>,
+    session_bg: Arc<Mutex<Option<String>>>,
     session: Option<String>,
+    tabs: HashMap<String, String>,
+    tab_order: Vec<String>,
+    active_tab: String,
+    streaming: bool,
     next_id: u64,
     mode: BrowserMode,
     profile_name: String,
@@ -368,8 +436,9 @@ impl Browser {
         profile_name: &str,
         allowed_origins: Vec<String>,
         viewport: (i64, i64),
+        event_tx: Option<mpsc::UnboundedSender<Value>>,
     ) -> Result<Self> {
-        let url = validate_nav_url(raw_url, mode, &allowed_origins)?;
+        let url = validate_nav_url_resolved(raw_url, mode, &allowed_origins).await?;
         let backing = resolve_profile_backing(profile_name)?;
         // Remove any stale DevToolsActivePort from a previous persistent-profile crash
         // so we never dial an obsolete port before the newly spawned Chromium writes its own.
@@ -436,6 +505,9 @@ impl Browser {
         let allowed_bg = allowed_origins.clone();
         let session_bg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let session_reader = session_bg.clone();
+        let dns_cache: Arc<Mutex<HashMap<String, (bool, Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let bg_id_counter = Arc::new(AtomicU64::new(900_000));
 
         let writer_handle = tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
@@ -446,7 +518,7 @@ impl Browser {
         });
 
         let reader_task = tokio::spawn(async move {
-            let mut bg_id: u64 = 900_000;
+            let mut last_stream_frame = Instant::now() - Duration::from_secs(1);
             while let Some(Ok(msg)) = ws_rx.next().await {
                 let Message::Text(txt) = msg else { continue };
                 let Ok(mut m) = serde_json::from_str::<Value>(&txt) else {
@@ -467,12 +539,19 @@ impl Browser {
                     }
                     continue;
                 }
+                let ev_session = m
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
                 let p = &m["params"];
-                let sid = session_reader.lock().await.clone();
-                let mut send_bg = |method: &str, params: Value| {
-                    bg_id += 1;
-                    let mut frame = json!({"id": bg_id, "method": method, "params": params});
-                    if let Some(ref s) = sid {
+                let active_sid = match ev_session {
+                    Some(s) => Some(s),
+                    None => session_reader.lock().await.clone(),
+                };
+                let send_bg = |method: &str, params: Value, target_sid: Option<String>| {
+                    let id = bg_id_counter.fetch_add(1, Ordering::Relaxed);
+                    let mut frame = json!({"id": id, "method": method, "params": params});
+                    if let Some(s) = target_sid {
                         frame["sessionId"] = json!(s);
                     }
                     let _ = tx_bg.send(frame.to_string());
@@ -483,16 +562,124 @@ impl Browser {
                         let req_url = p["request"]["url"].as_str().unwrap_or_default();
                         let req_method = p["request"]["method"].as_str().unwrap_or("GET");
                         let rtype = p["resourceType"].as_str().unwrap_or("Other");
-                        if should_allow_subresource(req_url, rtype, req_method, mode, &allowed_bg) {
-                            send_bg(
-                                "Fetch.continueRequest",
-                                json!({"requestId": p["requestId"]}),
-                            );
-                        } else {
+                        let req_id = p["requestId"].clone();
+                        if !should_allow_subresource(req_url, rtype, req_method, mode, &allowed_bg) {
                             send_bg(
                                 "Fetch.failRequest",
-                                json!({"requestId": p["requestId"], "errorReason": "BlockedByClient"}),
+                                json!({"requestId": req_id, "errorReason": "BlockedByClient"}),
+                                active_sid,
                             );
+                        } else if mode == BrowserMode::Standalone {
+                            if let Ok(parsed) = Url::parse(req_url) {
+                                let origin = parsed.origin().ascii_serialization();
+                                let allowed_origin = allowed_bg
+                                    .iter()
+                                    .any(|o| o.eq_ignore_ascii_case(&origin));
+                                if matches!(parsed.scheme(), "http" | "https") && !allowed_origin {
+                                    let host = parsed.host_str().unwrap_or_default().to_string();
+                                    let port = parsed.port_or_known_default().unwrap_or(443);
+                                    let key = format!("{host}:{port}");
+                                    let cached = {
+                                        let guard = dns_cache.lock().await;
+                                        guard.get(&key).and_then(|(blocked, ts)| {
+                                            (ts.elapsed() < Duration::from_secs(60))
+                                                .then_some(*blocked)
+                                        })
+                                    };
+                                    match cached {
+                                        Some(true) => send_bg(
+                                            "Fetch.failRequest",
+                                            json!({"requestId": req_id, "errorReason": "BlockedByClient"}),
+                                            active_sid,
+                                        ),
+                                        Some(false) => send_bg(
+                                            "Fetch.continueRequest",
+                                            json!({"requestId": req_id}),
+                                            active_sid,
+                                        ),
+                                        None => {
+                                            let tx_task = tx_bg.clone();
+                                            let cache_task = dns_cache.clone();
+                                            let id_ctr = bg_id_counter.clone();
+                                            let sid_task = active_sid.clone();
+                                            tokio::spawn(async move {
+                                                let blocked =
+                                                    is_blocked_resolved_host(&host, port).await;
+                                                cache_task
+                                                    .lock()
+                                                    .await
+                                                    .insert(key, (blocked, Instant::now()));
+                                                let id = id_ctr.fetch_add(1, Ordering::Relaxed);
+                                                let mut frame = if blocked {
+                                                    json!({
+                                                        "id": id,
+                                                        "method": "Fetch.failRequest",
+                                                        "params": {
+                                                            "requestId": req_id,
+                                                            "errorReason": "BlockedByClient"
+                                                        }
+                                                    })
+                                                } else {
+                                                    json!({
+                                                        "id": id,
+                                                        "method": "Fetch.continueRequest",
+                                                        "params": {"requestId": req_id}
+                                                    })
+                                                };
+                                                if let Some(s) = sid_task {
+                                                    frame["sessionId"] = json!(s);
+                                                }
+                                                let _ = tx_task.send(frame.to_string());
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    send_bg(
+                                        "Fetch.continueRequest",
+                                        json!({"requestId": req_id}),
+                                        active_sid,
+                                    );
+                                }
+                            } else {
+                                send_bg(
+                                    "Fetch.continueRequest",
+                                    json!({"requestId": req_id}),
+                                    active_sid,
+                                );
+                            }
+                        } else {
+                            send_bg(
+                                "Fetch.continueRequest",
+                                json!({"requestId": req_id}),
+                                active_sid,
+                            );
+                        }
+                    }
+                    Some("Page.screencastFrame") => {
+                        if let Some(frame_sid) = p.get("sessionId").and_then(Value::as_i64) {
+                            send_bg(
+                                "Page.screencastFrameAck",
+                                json!({"sessionId": frame_sid}),
+                                active_sid,
+                            );
+                        }
+                        if let Some(ref ev_tx) = event_tx {
+                            if last_stream_frame.elapsed() >= Duration::from_millis(65) {
+                                last_stream_frame = Instant::now();
+                                if let Some(data) = p.get("data").and_then(Value::as_str) {
+                                    let _ = ev_tx.send(json!({
+                                        "event": "automation.frame",
+                                        "payload": {
+                                            "kind": "browser",
+                                            "format": "jpeg",
+                                            "image": data,
+                                            "width": p["metadata"]["deviceWidth"],
+                                            "height": p["metadata"]["deviceHeight"],
+                                            "timestamp": p["metadata"]["timestamp"],
+                                        }
+                                    }));
+                                }
+                            }
                         }
                     }
                     Some("Runtime.exceptionThrown") => {
@@ -563,7 +750,11 @@ impl Browser {
                         }
                     }
                     Some("Page.javascriptDialogOpening") => {
-                        send_bg("Page.handleJavaScriptDialog", json!({"accept": false}));
+                        send_bg(
+                            "Page.handleJavaScriptDialog",
+                            json!({"accept": false}),
+                            active_sid,
+                        );
                         log_line = Some("JavaScript dialog dismissed".to_string());
                     }
                     _ => {}
@@ -584,7 +775,12 @@ impl Browser {
             tx,
             shared,
             reader_task,
+            session_bg,
             session: None,
+            tabs: HashMap::new(),
+            tab_order: Vec::new(),
+            active_tab: String::new(),
+            streaming: false,
             next_id: 0,
             mode,
             profile_name: if profile_name.is_empty() {
@@ -600,42 +796,16 @@ impl Browser {
             current_url: url.as_str().to_string(),
         };
 
-        b.call("Browser.setDownloadBehavior", json!({"behavior": "deny"}))
+        b.call_browser("Browser.setDownloadBehavior", json!({"behavior": "deny"}))
             .await?;
-        let info = b.call("Target.getTargets", json!({})).await?;
-        let target = info["targetInfos"]
+        let info = b.call_browser("Target.getTargets", json!({})).await?;
+        let target_id = info["targetInfos"]
             .as_array()
             .and_then(|a| a.iter().find(|t| t["type"] == "page"))
+            .and_then(|t| t["targetId"].as_str())
+            .map(ToOwned::to_owned)
             .context("no browser page target")?;
-        let attached = b
-            .call(
-                "Target.attachToTarget",
-                json!({"targetId": target["targetId"], "flatten": true}),
-            )
-            .await?;
-        let sid = field(&attached, "sessionId")?.to_owned();
-        *session_bg.lock().await = Some(sid.clone());
-        b.session = Some(sid);
-
-        for method in [
-            "Page.enable",
-            "Runtime.enable",
-            "Log.enable",
-            "Network.enable",
-            "Fetch.enable",
-        ] {
-            b.call(method, json!({})).await?;
-        }
-        b.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": vw <= 480}),
-        )
-        .await?;
-        b.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": "window.open=()=>null"}),
-        )
-        .await?;
+        b.attach_and_init_tab(&target_id).await?;
         let nav = b
             .call("Page.navigate", json!({"url": url.as_str()}))
             .await?;
@@ -647,11 +817,11 @@ impl Browser {
         Ok(b)
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn call_raw(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let mut msg = json!({"id": id, "method": method, "params": params});
-        if let Some(ref s) = self.session {
+        if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
         let (tx, rx) = oneshot::channel();
@@ -667,6 +837,95 @@ impl Browser {
                 self.shared.lock().await.pending.remove(&id);
                 bail!("CDP call {method} timed out after 12s");
             }
+        }
+    }
+
+    async fn call_browser(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.call_raw(method, params, None).await
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let sid = self.session.clone();
+        self.call_raw(method, params, sid.as_deref()).await
+    }
+
+    async fn attach_and_init_tab(&mut self, target_id: &str) -> Result<String> {
+        let attached = self
+            .call_browser(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+            )
+            .await?;
+        let sid = field(&attached, "sessionId")?.to_owned();
+        self.tabs.insert(target_id.to_string(), sid.clone());
+        if !self.tab_order.iter().any(|t| t == target_id) {
+            self.tab_order.push(target_id.to_string());
+        }
+        self.active_tab = target_id.to_string();
+        self.session = Some(sid.clone());
+        *self.session_bg.lock().await = Some(sid.clone());
+
+        for method in ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"] {
+            self.call(method, json!({})).await?;
+        }
+        self.call(
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+        )
+        .await?;
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": self.viewport_w,
+                "height": self.viewport_h,
+                "deviceScaleFactor": 1,
+                "mobile": self.viewport_w <= 480
+            }),
+        )
+        .await?;
+        self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": "window.open=()=>null"}),
+        )
+        .await?;
+        Ok(sid)
+    }
+
+    async fn list_tabs_vec(&mut self) -> Result<Vec<Value>> {
+        let info = self.call_browser("Target.getTargets", json!({})).await?;
+        let mut by_id: HashMap<String, (String, String)> = HashMap::new();
+        if let Some(arr) = info["targetInfos"].as_array() {
+            for t in arr {
+                if t["type"] == "page" {
+                    if let Some(id) = t["targetId"].as_str() {
+                        let title = t["title"].as_str().unwrap_or("").to_string();
+                        let url = t["url"].as_str().unwrap_or("").to_string();
+                        by_id.insert(id.to_string(), (title, url));
+                    }
+                }
+            }
+        }
+        // Keep tracked tab order while dropping closed tabs.
+        self.tab_order.retain(|id| by_id.contains_key(id));
+        self.tabs.retain(|id, _| by_id.contains_key(id));
+        let mut out = Vec::new();
+        for id in &self.tab_order {
+            if let Some((title, url)) = by_id.get(id) {
+                out.push(json!({
+                    "id": id,
+                    "title": title,
+                    "url": url,
+                    "active": *id == self.active_tab,
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn stop_screencast(&mut self) {
+        if self.streaming {
+            let _ = self.call("Page.stopScreencast", json!({})).await;
+            self.streaming = false;
         }
     }
 
@@ -850,6 +1109,189 @@ impl Browser {
 
     pub async fn perform(&mut self, op: &str, a: &Value) -> Result<Value> {
         match op {
+            "list_tabs" => {
+                let tabs = self.list_tabs_vec().await?;
+                return Ok(json!({
+                    "tabs": tabs,
+                    "activeTabId": self.active_tab,
+                    "streaming": self.streaming,
+                }));
+            }
+            "new_tab" => {
+                let raw_opt = a
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_url = if let Some(raw) = raw_opt {
+                    validate_nav_url_resolved(raw, self.mode, &self.allowed_origins)
+                        .await?
+                        .to_string()
+                } else {
+                    "about:blank".to_string()
+                };
+                let was_streaming = self.streaming;
+                if was_streaming {
+                    let _ = self.call("Page.stopScreencast", json!({})).await;
+                }
+                let created = self
+                    .call_browser("Target.createTarget", json!({"url": "about:blank"}))
+                    .await?;
+                let tid = field(&created, "targetId")?.to_owned();
+                self.attach_and_init_tab(&tid).await?;
+                let _ = self
+                    .call_browser("Target.activateTarget", json!({"targetId": tid}))
+                    .await;
+                if target_url != "about:blank" {
+                    let nav = self
+                        .call("Page.navigate", json!({"url": target_url}))
+                        .await?;
+                    ensure!(nav["errorText"].is_null(), "Navigation failed");
+                    self.current_url = target_url;
+                } else {
+                    self.current_url = "about:blank".to_string();
+                }
+                if was_streaming {
+                    let _ = self
+                        .call(
+                            "Page.startScreencast",
+                            json!({
+                                "format": "jpeg",
+                                "quality": 65,
+                                "maxWidth": self.viewport_w,
+                                "maxHeight": self.viewport_h,
+                                "everyNthFrame": 1
+                            }),
+                        )
+                        .await;
+                }
+            }
+            "switch_tab" => {
+                let tid = a
+                    .get("tabId")
+                    .or_else(|| a.get("target"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .context("tabId is required")?
+                    .to_string();
+                ensure!(
+                    self.tabs.contains_key(&tid),
+                    "unknown browser tab: {tid}"
+                );
+                let was_streaming = self.streaming;
+                if was_streaming {
+                    let _ = self.call("Page.stopScreencast", json!({})).await;
+                }
+                let sid = self.tabs.get(&tid).cloned().context("missing tab session")?;
+                self.active_tab = tid.clone();
+                self.session = Some(sid.clone());
+                *self.session_bg.lock().await = Some(sid);
+                let _ = self
+                    .call_browser("Target.activateTarget", json!({"targetId": tid}))
+                    .await;
+                if was_streaming {
+                    let _ = self
+                        .call(
+                            "Page.startScreencast",
+                            json!({
+                                "format": "jpeg",
+                                "quality": 65,
+                                "maxWidth": self.viewport_w,
+                                "maxHeight": self.viewport_h,
+                                "everyNthFrame": 1
+                            }),
+                        )
+                        .await;
+                }
+            }
+            "close_tab" => {
+                let tid = a
+                    .get("tabId")
+                    .or_else(|| a.get("target"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.active_tab.clone());
+                ensure!(
+                    self.tab_order.len() > 1,
+                    "cannot close the last remaining browser tab"
+                );
+                ensure!(self.tabs.contains_key(&tid), "unknown browser tab: {tid}");
+                let closing_active = tid == self.active_tab;
+                let was_streaming = self.streaming;
+                if closing_active && was_streaming {
+                    let _ = self.call("Page.stopScreencast", json!({})).await;
+                }
+                let _ = self
+                    .call_browser("Target.closeTarget", json!({"targetId": tid}))
+                    .await;
+                self.tabs.remove(&tid);
+                self.tab_order.retain(|id| id != &tid);
+                if closing_active {
+                    let next_tid = self
+                        .tab_order
+                        .last()
+                        .cloned()
+                        .context("no remaining browser tab")?;
+                    let next_sid = self
+                        .tabs
+                        .get(&next_tid)
+                        .cloned()
+                        .context("missing tab session")?;
+                    self.active_tab = next_tid.clone();
+                    self.session = Some(next_sid.clone());
+                    *self.session_bg.lock().await = Some(next_sid);
+                    let _ = self
+                        .call_browser("Target.activateTarget", json!({"targetId": next_tid}))
+                        .await;
+                    if was_streaming {
+                        let _ = self
+                            .call(
+                                "Page.startScreencast",
+                                json!({
+                                    "format": "jpeg",
+                                    "quality": 65,
+                                    "maxWidth": self.viewport_w,
+                                    "maxHeight": self.viewport_h,
+                                    "everyNthFrame": 1
+                                }),
+                            )
+                            .await;
+                    }
+                }
+            }
+            "stream_start" => {
+                let quality = a
+                    .get("quality")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(65)
+                    .clamp(30, 85);
+                self.call(
+                    "Page.startScreencast",
+                    json!({
+                        "format": "jpeg",
+                        "quality": quality,
+                        "maxWidth": self.viewport_w,
+                        "maxHeight": self.viewport_h,
+                        "everyNthFrame": 1
+                    }),
+                )
+                .await?;
+                self.streaming = true;
+                let tabs = self.list_tabs_vec().await.unwrap_or_default();
+                return Ok(json!({
+                    "streaming": true,
+                    "activeTabId": self.active_tab,
+                    "tabs": tabs,
+                }));
+            }
+            "stream_stop" => {
+                self.stop_screencast().await;
+                return Ok(json!({
+                    "streaming": false,
+                    "activeTabId": self.active_tab,
+                }));
+            }
             "console_logs" => {
                 let st = self.shared.lock().await;
                 return Ok(json!({
@@ -859,7 +1301,7 @@ impl Browser {
             }
             "navigate" => {
                 let raw = field(a, "url")?;
-                let u = validate_nav_url(raw, self.mode, &self.allowed_origins)?;
+                let u = validate_nav_url_resolved(raw, self.mode, &self.allowed_origins).await?;
                 let nav = self.call("Page.navigate", json!({"url": u.as_str()})).await?;
                 ensure!(nav["errorText"].is_null(), "Navigation failed");
                 self.current_url = u.as_str().to_string();
@@ -1061,6 +1503,7 @@ impl Browser {
                 json!({"format": "jpeg", "quality": 70, "captureBeyondViewport": false}),
             )
             .await?;
+        let tabs = self.list_tabs_vec().await.unwrap_or_default();
         let st = self.shared.lock().await;
         out["image"] = shot["data"].clone();
         out["logs"] = json!(st.logs);
@@ -1068,6 +1511,9 @@ impl Browser {
         out["cursor"] = json!({ "x": self.cursor_x, "y": self.cursor_y });
         out["mode"] = json!(self.mode.as_str());
         out["profile"] = json!(self.profile_name);
+        out["tabs"] = json!(tabs);
+        out["activeTabId"] = json!(self.active_tab);
+        out["streaming"] = json!(self.streaming);
         Ok(out)
     }
 }
@@ -1125,5 +1571,46 @@ mod tests {
             BrowserMode::Dev,
             &[]
         ));
+    }
+
+    #[test]
+    fn blocked_ip_covers_cgnat_private_loopback_and_ipv6_mapped() {
+        assert!(is_blocked_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("10.0.0.5".parse().unwrap()));
+        assert!(is_blocked_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("::1".parse().unwrap()));
+        assert!(is_blocked_ip("fe80::1".parse().unwrap()));
+        assert!(is_blocked_ip("fc00::1".parse().unwrap()));
+        assert!(is_blocked_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!is_blocked_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_blocked_ip("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn resolved_ssrf_blocks_loopback_dns_and_unresolved_hosts() {
+        assert!(is_blocked_resolved_host("localhost", 80).await);
+        assert!(
+            validate_nav_url_resolved("http://127.0.0.1:7420/ws", BrowserMode::Standalone, &[])
+                .await
+                .is_err()
+        );
+        // Unresolvable invalid TLD fails closed in Standalone mode.
+        assert!(
+            validate_nav_url_resolved(
+                "https://nonexistent.invalid.prismrover.test/",
+                BrowserMode::Standalone,
+                &[]
+            )
+            .await
+            .is_err()
+        );
+        // Dev mode still allows localhost.
+        assert!(
+            validate_nav_url_resolved("http://127.0.0.1:5173/", BrowserMode::Dev, &[])
+                .await
+                .is_ok()
+        );
     }
 }

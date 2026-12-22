@@ -81,6 +81,7 @@ impl RacingOrchestrator {
                     base_branch: opts.base_branch.clone(),
                     target_id: "local".into(),
                     run_setup: false,
+                    trust_setup: false,
                 })
                 .await
                 .map_err(|e| format!("create racing worktree: {e}"))?;

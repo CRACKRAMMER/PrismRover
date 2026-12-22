@@ -14,9 +14,20 @@ interface TauriInternals {
   metadata?: { currentWindow?: { label?: string } };
 }
 
+export interface AndroidPushBridge {
+  getEndpoint(): string;
+  getDistributor(): string;
+  registerUnifiedPush(distributorPkg: string): void;
+  unregisterUnifiedPush(): void;
+  consumePendingWakeup(): string;
+  isKeepAliveEnabled(): boolean;
+  setKeepAlive(enabled: boolean): void;
+}
+
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternals;
+    AndroidPush?: AndroidPushBridge;
   }
 }
 

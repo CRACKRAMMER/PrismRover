@@ -1,6 +1,7 @@
 //! Ed25519-signed control-plane client for `prover-coord`:
-//! device heartbeat, zero-content blind push wakeup (`/api/v1/notify/blind`),
-//! and `/ws/signal` WebRTC Trickle ICE signaling loop.
+//! endpoint sync, zero-content blind push wakeup (`/api/v1/notify/blind`),
+//! and `/ws/signal` WebRTC Trickle ICE signaling loop (wire-aligned with
+//! `rover-coord-core` and `apps/native/src-tauri/src/rtc.rs`).
 
 use crate::p2p::HostP2pEngine;
 use futures_util::{SinkExt, StreamExt};
@@ -10,23 +11,26 @@ use rover_crypto::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
+/// Canonical wire envelope shared by `prover-coord`, `proverd`, and Tauri `rtc.rs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignalEnvelope {
     #[serde(rename = "type")]
-    pub kind: String, // "offer" | "answer" | "ice" | "peer_offline"
-    pub from_device_id: String,
-    pub to_device_id: String,
+    pub msg_type: String, // "offer" | "answer" | "ice_candidate" | "ping" | "pong" | "peers" | "peer_offline" | "error"
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sdp: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate: Option<Value>,
+    pub from: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub to: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dtls_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,31 +130,13 @@ impl CoordClient {
         serde_json::from_str(&text).or_else(|_| Ok(json!({ "ok": true, "raw": text })))
     }
 
+    /// Updates advertised endpoints and touches `last_seen_at` on `prover-coord`.
     pub async fn send_heartbeat(&self, advertised_endpoints: &[String]) -> Result<(), String> {
-        let path = "/api/v1/devices/heartbeat";
-        let summary = self.vault.identity_summary()?;
-        let body = serde_json::to_vec(&json!({
+        let path = format!("/api/v1/devices/{}/endpoints", self.device_id);
+        let body = json!({
             "advertisedEndpoints": advertised_endpoints,
-            "dtlsFingerprint": summary.dtls_fingerprint,
-        }))
-        .map_err(|e| e.to_string())?;
-        let (dev_id, ts, sig) =
-            self.vault
-                .sign_coord_headers(&self.device_id, "POST", path, &body)?;
-        let resp = self
-            .http
-            .post(format!("{}{}", self.coord_url, path))
-            .header(HEADER_DEVICE_ID, dev_id)
-            .header(HEADER_TIMESTAMP, ts)
-            .header(HEADER_SIGNATURE, sig)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| format!("coord heartbeat: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("coord heartbeat HTTP {}", resp.status()));
-        }
+        });
+        self.request_signed("POST", &path, Some(&body)).await?;
         Ok(())
     }
 
@@ -182,12 +168,46 @@ impl CoordClient {
         Ok(())
     }
 
-    /// Connects to `prover-coord` `/ws/signal` with Ed25519 query auth and handles
-    /// incoming WebRTC offers & Trickle ICE candidates until `shutdown` fires.
+    /// Maintains a resilient `/ws/signal` connection with exponential backoff and
+    /// handles incoming WebRTC offers & Trickle ICE candidates until `shutdown` fires.
     pub async fn run_signaling_loop(
         &self,
         p2p: Arc<HostP2pEngine>,
         mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let mut backoff_secs = 1u64;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            match self.run_signaling_once(p2p.clone(), &mut shutdown).await {
+                Ok(()) => {
+                    if *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    backoff_secs = 1;
+                }
+                Err(_) => {
+                    if *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
+            let wait = Duration::from_secs(backoff_secs);
+            backoff_secs = (backoff_secs * 2).min(30);
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() { return Ok(()); }
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    async fn run_signaling_once(
+        &self,
+        p2p: Arc<HostP2pEngine>,
+        shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), String> {
         let key = self.vault.load_or_create_signing_key()?;
         let (ts, sig) = sign_device_query(&key, "GET", "/ws/signal", chrono::Utc::now().timestamp());
@@ -216,54 +236,64 @@ impl CoordClient {
             }
         });
 
+        let mut keepalive = tokio::time::interval(Duration::from_secs(25));
         let my_id = self.device_id.clone();
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() { break; }
                 }
+                _ = keepalive.tick() => {
+                    let ping = json!({"type": "ping"}).to_string();
+                    if out_tx.try_send(ping).is_err() {
+                        break;
+                    }
+                }
                 msg = rx.next() => {
                     let Some(Ok(Message::Text(txt))) = msg else { break };
                     let Ok(env) = serde_json::from_str::<SignalEnvelope>(&txt) else { continue };
-                    match env.kind.as_str() {
+                    match env.msg_type.as_str() {
                         "offer" => {
-                            let peer = env.from_device_id.clone();
+                            let peer = env.from.clone();
+                            let Some(offer_sdp) = extract_offer_sdp(env.payload.as_ref()) else {
+                                continue;
+                            };
                             let out_ice = out_tx.clone();
                             let my_id_ice = my_id.clone();
                             let peer_ice = peer.clone();
                             let answer = p2p.handle_offer(
                                 &peer,
                                 &env.dtls_fingerprint,
-                                env.sdp,
+                                offer_sdp,
                                 move |cand: RTCIceCandidateInit| {
                                     let frame = serde_json::to_string(&SignalEnvelope {
-                                        kind: "ice".into(),
-                                        from_device_id: my_id_ice.clone(),
-                                        to_device_id: peer_ice.clone(),
-                                        sdp: String::new(),
-                                        candidate: serde_json::to_value(&cand).ok(),
+                                        msg_type: "ice_candidate".into(),
+                                        from: my_id_ice.clone(),
+                                        to: peer_ice.clone(),
                                         dtls_fingerprint: String::new(),
+                                        payload: serde_json::to_value(&cand).ok(),
                                     }).unwrap_or_default();
                                     let _ = out_ice.try_send(frame);
                                 },
                             ).await;
                             if let Ok(answer_sdp) = answer {
                                 let my_fp = self.vault.identity_summary().map(|s| s.dtls_fingerprint).unwrap_or_default();
-                                let reply = serde_json::to_string(&SignalEnvelope {
-                                    kind: "answer".into(),
-                                    from_device_id: my_id.clone(),
-                                    to_device_id: peer,
-                                    sdp: answer_sdp,
-                                    candidate: None,
-                                    dtls_fingerprint: my_fp,
-                                }).unwrap_or_default();
-                                let _ = out_tx.send(reply).await;
+                                if let Ok(desc) = RTCSessionDescription::answer(answer_sdp) {
+                                    let reply = serde_json::to_string(&SignalEnvelope {
+                                        msg_type: "answer".into(),
+                                        from: my_id.clone(),
+                                        to: peer,
+                                        dtls_fingerprint: my_fp,
+                                        payload: serde_json::to_value(&desc).ok(),
+                                    }).unwrap_or_default();
+                                    let _ = out_tx.send(reply).await;
+                                }
                             }
                         }
-                        "ice" => {
-                            if let Some(cval) = env.candidate {
+                        "ice_candidate" => {
+                            if let Some(cval) = env.payload {
                                 if let Ok(cand) = serde_json::from_value::<RTCIceCandidateInit>(cval) {
-                                    let _ = p2p.add_remote_ice_candidate(&env.from_device_id, cand).await;
+                                    let _ = p2p.add_remote_ice_candidate(&env.from, cand).await;
                                 }
                             }
                         }
@@ -277,15 +307,36 @@ impl CoordClient {
     }
 }
 
+fn extract_offer_sdp(payload: Option<&Value>) -> Option<String> {
+    let val = payload?;
+    if let Ok(desc) = serde_json::from_value::<RTCSessionDescription>(val.clone()) {
+        if !desc.sdp.is_empty() {
+            return Some(desc.sdp);
+        }
+    }
+    if let Some(sdp) = val.get("sdp").and_then(Value::as_str) {
+        if !sdp.is_empty() {
+            return Some(sdp.to_string());
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use crate::access::{ClientConn, ClientRole};
     use crate::engine_bridge::EngineBridge;
     use crate::eventbus::EventBus;
-    use crate::p2p::{validate_ice_servers, HostP2pEngine, P2pError};
+    use crate::p2p::{store_peer_authorizer, validate_ice_servers, HostP2pEngine, P2pError};
     use crate::server::{RpcServer, ServerOptions};
     use rover_crypto::DeviceVault;
     use rover_platform::Product;
+    use rover_protocol::PairedDevice;
     use rover_pty::{PtyCallbacks, PtyManager};
     use rover_store::Store;
     use serde_json::json;
@@ -316,12 +367,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn virtual_session_rpc_paired_view_vs_control_and_p2p_pin_rejection() {
+    async fn virtual_session_rpc_paired_view_vs_control_and_p2p_fail_closed() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let pty = Arc::new(PtyManager::new(64 * 1024, String::new(), PtyCallbacks::default()));
         let bus = Arc::new(EventBus::new(store.clone()));
         let srv = RpcServer::new(
-            store,
+            store.clone(),
             pty.clone(),
             bus,
             Product::embedded_prism_rover(),
@@ -369,21 +420,69 @@ mod tests {
         assert_eq!(bridge.status().await["build"], json!(20));
         assert_eq!(bridge.status().await["standby"], json!(10));
 
-        // P2P engine rejects relay offers and mismatched DTLS fingerprints before handshake.
+        // P2P engine with store_peer_authorizer rejects relay, empty pin, mismatched pin,
+        // unpaired peer, and pending peer before WebRTC handshake!
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(DeviceVault::open_host(dir.path().to_owned(), "host-box").unwrap());
-        let p2p = HostP2pEngine::new(vault, srv, pty, vec![], None, None).unwrap();
+        let p2p = HostP2pEngine::new(
+            vault.clone(),
+            srv.clone(),
+            pty.clone(),
+            vec![],
+            None,
+            Some(store_peer_authorizer(store.clone())),
+        )
+        .unwrap();
+
+        // 1. Rejects relay candidate
         assert!(matches!(
             p2p.handle_offer("peer1", "", "a=candidate:1 1 udp 1 1.2.3.4 9 typ relay".into(), |_| {})
                 .await,
             Err(P2pError::TurnForbidden(_))
         ));
-        let wrong_fp = "sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
-        let offer_with_other_fp = "v=0\r\na=fingerprint:sha-256 11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11\r\n";
+
+        let fp_a = "sha-256 11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11";
+        let fp_b = "sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
+        let offer_fp_a = format!("v=0\r\na=fingerprint:{fp_a}\r\n");
+
+        // 2. Rejects empty pinned fingerprint (compromised coord server bypass attempt!)
         assert!(matches!(
-            p2p.handle_offer("peer1", wrong_fp, offer_with_other_fp.into(), |_| {})
-                .await,
+            p2p.handle_offer("peer1", "", offer_fp_a.clone(), |_| {}).await,
             Err(P2pError::FingerprintMismatch { .. })
+        ));
+
+        // 3. Rejects mismatched fingerprint
+        assert!(matches!(
+            p2p.handle_offer("peer1", fp_b, offer_fp_a.clone(), |_| {}).await,
+            Err(P2pError::FingerprintMismatch { .. })
+        ));
+
+        // 4. Rejects unpaired peer even when SDP fingerprint matches pin
+        assert!(matches!(
+            p2p.handle_offer("peer1", fp_a, offer_fp_a.clone(), |_| {}).await,
+            Err(P2pError::DeviceNotPaired)
+        ));
+
+        // 5. Rejects pending (unapproved) paired peer
+        store
+            .save_device(&PairedDevice {
+                id: "dev_pending".into(),
+                name: "Pending Phone".into(),
+                digest: "deadbeef".into(),
+                fingerprint: fp_a.into(),
+                access: "pending".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            p2p.handle_offer("peer1", fp_a, offer_fp_a.clone(), |_| {}).await,
+            Err(P2pError::DeviceNotPaired)
+        ));
+
+        // 6. Fail-closed when authorizer is None (never grants LocalOwner!)
+        let p2p_no_auth = HostP2pEngine::new(vault, srv, pty, vec![], None, None).unwrap();
+        assert!(matches!(
+            p2p_no_auth.handle_offer("peer1", fp_a, offer_fp_a, |_| {}).await,
+            Err(P2pError::DeviceNotPaired)
         ));
     }
 }

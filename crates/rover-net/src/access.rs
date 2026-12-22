@@ -212,6 +212,13 @@ impl PtyControlRegistry {
             .unwrap_or(false)
     }
 
+    pub fn has_owner(&self, session_id: &str) -> bool {
+        self.owners
+            .lock()
+            .expect("pty owners lock poisoned")
+            .contains_key(session_id)
+    }
+
     pub fn release(&self, conn: &Arc<ClientConn>, session_id: &str) {
         let mut guard = self.owners.lock().expect("pty owners lock poisoned");
         if guard.get(session_id).map(|o| o.id == conn.id).unwrap_or(false) {
@@ -240,6 +247,9 @@ fn is_paired_read_method(method: &str) -> bool {
     matches!(
         method,
         "agent.listProviders"
+            | "agent.listCommands"
+            | "agent.listModels"
+            | "agent.probeDoctor"
             | "appearance.get"
             | "node.info"
             | "node.telemetry"
@@ -249,6 +259,7 @@ fn is_paired_read_method(method: &str) -> bool {
             | "worktree.list"
             | "git.status"
             | "git.diff"
+            | "git.branches"
             | "fs.listTree"
             | "fs.searchFiles"
             | "fs.readFile"
@@ -261,21 +272,26 @@ fn is_paired_read_method(method: &str) -> bool {
             | "thread.get"
             | "thread.events"
             | "permission.list"
+            | "question.list"
             | "port.list"
             | "port.discover"
             | "device.access"
             | "context.status"
-            | "telemetry.usage"
+            | "usage.summary"
             | "needsYou.list"
-            | "task.list"
+            | "orchestrator.listTasks"
             | "memory.list"
-            | "dag.get"
+            | "dag.tree"
             | "racing.list"
+            | "racing.get"
             | "verification.list"
-            | "connector.issues"
-            | "connector.prComments"
+            | "connectors.listIssues"
+            | "connectors.pullPrComments"
             | "automation.listTriggers"
             | "bot.list"
+            | "provider.listInstances"
+            | "provider.listProfiles"
+            | "session.listExternal"
             | "rover.overview"
             | "rover.contextHub"
     )
@@ -287,6 +303,7 @@ fn is_paired_control_method(method: &str) -> bool {
         "reference.preview"
             | "desk.edit"
             | "appearance.save"
+            | "repo.trustSetup"
             | "worktree.linkFolder"
             | "worktree.create"
             | "worktree.remove"
@@ -295,12 +312,14 @@ fn is_paired_control_method(method: &str) -> bool {
             | "git.stageHunk"
             | "git.unstageHunk"
             | "git.discardHunk"
+            | "git.discard"
             | "git.commit"
             | "git.draftCommit"
             | "git.push"
             | "git.operation"
             | "fs.createFile"
             | "fs.writeFile"
+            | "checkpoint.create"
             | "checkpoint.preview"
             | "checkpoint.rollback"
             | "pty.create"
@@ -308,6 +327,9 @@ fn is_paired_control_method(method: &str) -> bool {
             | "pty.resize"
             | "pty.kill"
             | "pty.takeControl"
+            | "port.forward"
+            | "port.remove"
+            | "port.unforward"
             | "thread.create"
             | "thread.fork"
             | "thread.promote"
@@ -317,13 +339,8 @@ fn is_paired_control_method(method: &str) -> bool {
             | "thread.setPolicy"
             | "thread.restart"
             | "thread.handoff"
-            | "agent.listCommands"
-            | "agent.listModels"
-            | "agent.probeDoctor"
-            | "provider.listInstances"
             | "provider.upsertInstance"
             | "provider.deleteInstance"
-            | "session.listExternal"
             | "session.adoptExternal"
             | "question.answer"
             | "review.sendInlineComments"
@@ -335,8 +352,8 @@ fn is_paired_control_method(method: &str) -> bool {
             | "racing.adopt"
             | "memory.upsert"
             | "memory.delete"
-            | "task.upsert"
-            | "connector.createPr"
+            | "orchestrator.upsertTask"
+            | "connectors.createPr"
             | "automation.upsertTrigger"
             | "automation.deleteTrigger"
             | "automation.run"
@@ -348,4 +365,122 @@ fn is_paired_control_method(method: &str) -> bool {
             | "rover.memory.delete"
             | "rover.thread"
     )
+}
+
+/// Returns all paired-device allowlisted RPC method names (for anti-drift verification tests).
+pub fn paired_allowlisted_methods() -> &'static [&'static str] {
+    &[
+        "agent.listProviders",
+        "agent.listCommands",
+        "agent.listModels",
+        "agent.probeDoctor",
+        "appearance.get",
+        "node.info",
+        "node.telemetry",
+        "sync.hello",
+        "sync.replay",
+        "repo.list",
+        "worktree.list",
+        "git.status",
+        "git.diff",
+        "git.branches",
+        "fs.listTree",
+        "fs.searchFiles",
+        "fs.readFile",
+        "checkpoint.list",
+        "checkpoint.diff",
+        "pty.list",
+        "pty.attach",
+        "pty.detach",
+        "thread.list",
+        "thread.get",
+        "thread.events",
+        "permission.list",
+        "question.list",
+        "port.list",
+        "port.discover",
+        "device.access",
+        "context.status",
+        "usage.summary",
+        "needsYou.list",
+        "orchestrator.listTasks",
+        "memory.list",
+        "dag.tree",
+        "racing.list",
+        "racing.get",
+        "verification.list",
+        "connectors.listIssues",
+        "connectors.pullPrComments",
+        "automation.listTriggers",
+        "bot.list",
+        "provider.listInstances",
+        "provider.listProfiles",
+        "session.listExternal",
+        "rover.overview",
+        "rover.contextHub",
+        "reference.preview",
+        "desk.edit",
+        "appearance.save",
+        "repo.trustSetup",
+        "worktree.linkFolder",
+        "worktree.create",
+        "worktree.remove",
+        "git.stage",
+        "git.unstage",
+        "git.stageHunk",
+        "git.unstageHunk",
+        "git.discardHunk",
+        "git.discard",
+        "git.commit",
+        "git.draftCommit",
+        "git.push",
+        "git.operation",
+        "fs.createFile",
+        "fs.writeFile",
+        "checkpoint.create",
+        "checkpoint.preview",
+        "checkpoint.rollback",
+        "pty.create",
+        "pty.input",
+        "pty.resize",
+        "pty.kill",
+        "pty.takeControl",
+        "port.forward",
+        "port.remove",
+        "port.unforward",
+        "thread.create",
+        "thread.fork",
+        "thread.promote",
+        "thread.prompt",
+        "thread.cancel",
+        "thread.handoffToTerminal",
+        "thread.setPolicy",
+        "thread.restart",
+        "thread.handoff",
+        "provider.upsertInstance",
+        "provider.deleteInstance",
+        "session.adoptExternal",
+        "question.answer",
+        "review.sendInlineComments",
+        "permission.resolve",
+        "context.compact",
+        "verification.run",
+        "racing.start",
+        "racing.judge",
+        "racing.adopt",
+        "memory.upsert",
+        "memory.delete",
+        "orchestrator.upsertTask",
+        "connectors.createPr",
+        "automation.upsertTrigger",
+        "automation.deleteTrigger",
+        "automation.run",
+        "wol.wake",
+        "bot.upsert",
+        "bot.delete",
+        "bot.run",
+        "rover.memory.upsert",
+        "rover.memory.delete",
+        "rover.thread",
+    ]
 }

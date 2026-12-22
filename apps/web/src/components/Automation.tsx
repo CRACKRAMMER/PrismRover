@@ -16,6 +16,8 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  Plus,
+  Radio,
   RefreshCw,
   RotateCw,
   ScanLine,
@@ -328,6 +330,19 @@ function Session({ docked = false }: { docked?: boolean }) {
   );
 
   useEffect(() => {
+    if (!live || !browser) return;
+    return transport.on("automation.frame", (frame) => {
+      if (frame?.image) {
+        show((prev) => ({
+          ...prev,
+          image: frame.image,
+          imageFormat: frame.format ?? "jpeg",
+        }));
+      }
+    });
+  }, [live, browser, transport]);
+
+  useEffect(() => {
     if (!live) return;
     let ended = false,
       inFlight = false;
@@ -433,6 +448,16 @@ function Session({ docked = false }: { docked?: boolean }) {
       if (op === "pause") {
         pause(true);
         ask(undefined);
+        show((prev) => ({ ...prev, streaming: false }));
+        return;
+      }
+      if (op === "stream_start" || op === "stream_stop") {
+        show((prev) => ({
+          ...prev,
+          streaming: !!r.streaming,
+          tabs: r.tabs ?? prev.tabs,
+          activeTabId: r.activeTabId ?? prev.activeTabId,
+        }));
         return;
       }
       if (op === "start") {
@@ -844,8 +869,8 @@ function Session({ docked = false }: { docked?: boolean }) {
                     <>
                       <p>
                         {t(
-                          "仅限本机 Linux 选定窗口的无障碍控件后台操作，不抢占前台焦点。",
-                          "Background A11y controls in one local Linux window without stealing focus.",
+                          "通过系统官方无障碍接口（Linux AT-SPI / macOS AXUIElement / Windows UIA）后台操作选定窗口，自动屏蔽密码管理器与高危快捷键。",
+                          "Background A11y controls via official OS APIs (Linux AT-SPI / macOS AXUIElement / Windows UIA) with password-manager & shortcut guards.",
                         )}
                       </p>
                       <Action
@@ -977,45 +1002,108 @@ function Session({ docked = false }: { docked?: boolean }) {
               </p>
 
               {browser && (
-                <div className="auto-row">
-                  <Action
-                    disabled={busy}
-                    aria-label={t("后退", "Back")}
-                    onClick={() => run("back")}
-                  >
-                    <ArrowLeft size={13} />
-                  </Action>
-                  <Action
-                    disabled={busy}
-                    aria-label={t("前进", "Forward")}
-                    onClick={() => run("forward")}
-                  >
-                    <ArrowRight size={13} />
-                  </Action>
-                  <Action
-                    disabled={busy}
-                    aria-label={t("刷新", "Reload")}
-                    onClick={() => run("reload")}
-                  >
-                    <RotateCw size={13} />
-                  </Action>
-                  <Field
-                    aria-label={t("地址栏", "Address")}
-                    value={navUrl}
-                    onChange={(e) => setNavUrl(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && navUrl.trim()) {
-                        void run("navigate", { url: navUrl.trim() });
-                      }
-                    }}
-                  />
-                  <Action
-                    disabled={busy || !navUrl.trim()}
-                    onClick={() => run("navigate", { url: navUrl.trim() })}
-                  >
-                    Go
-                  </Action>
-                </div>
+                <>
+                  {!!snap.tabs?.length && (
+                    <div className="auto-row overflow-x-auto pb-0.5">
+                      {snap.tabs.map((tb, idx) => (
+                        <div
+                          key={tb.id}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] ${
+                            tb.active
+                              ? "border-[var(--accent-sky)] bg-[var(--accent-sky)]/10 text-[var(--text-primary)]"
+                              : "border-[var(--border-subtle)] text-[var(--text-muted)]"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={busy}
+                            className="max-w-[120px] truncate text-left"
+                            title={tb.url || tb.title || `Tab ${idx + 1}`}
+                            onClick={() => void run("switch_tab", { tabId: tb.id })}
+                          >
+                            {tb.title || tb.url || `Tab ${idx + 1}`}
+                          </button>
+                          {snap.tabs && snap.tabs.length > 1 && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              aria-label={t("关闭标签页", "Close tab")}
+                              onClick={() => void run("close_tab", { tabId: tb.id })}
+                              className="opacity-70 hover:opacity-100"
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      <Action
+                        disabled={busy || paused}
+                        aria-label={t("新建标签页", "New tab")}
+                        title={t("新建标签页", "New tab")}
+                        onClick={() => void run("new_tab")}
+                      >
+                        <Plus size={12} />
+                      </Action>
+                      <Action
+                        disabled={busy || paused}
+                        aria-pressed={!!snap.streaming}
+                        title={
+                          snap.streaming
+                            ? t("停止实时画面流", "Stop live stream")
+                            : t("开启实时画面流 (Screencast)", "Start live stream (Screencast)")
+                        }
+                        onClick={() =>
+                          void run(snap.streaming ? "stream_stop" : "stream_start")
+                        }
+                      >
+                        <Radio
+                          size={12}
+                          className={snap.streaming ? "text-[var(--accent-emerald)]" : ""}
+                        />
+                        {snap.streaming ? t("实时中", "Live") : t("实时流", "Stream")}
+                      </Action>
+                    </div>
+                  )}
+                  <div className="auto-row">
+                    <Action
+                      disabled={busy}
+                      aria-label={t("后退", "Back")}
+                      onClick={() => run("back")}
+                    >
+                      <ArrowLeft size={13} />
+                    </Action>
+                    <Action
+                      disabled={busy}
+                      aria-label={t("前进", "Forward")}
+                      onClick={() => run("forward")}
+                    >
+                      <ArrowRight size={13} />
+                    </Action>
+                    <Action
+                      disabled={busy}
+                      aria-label={t("刷新", "Reload")}
+                      onClick={() => run("reload")}
+                    >
+                      <RotateCw size={13} />
+                    </Action>
+                    <Field
+                      aria-label={t("地址栏", "Address")}
+                      value={navUrl}
+                      onChange={(e) => setNavUrl(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && navUrl.trim()) {
+                          void run("navigate", { url: navUrl.trim() });
+                        }
+                      }}
+                    />
+                    <Action
+                      disabled={busy || !navUrl.trim()}
+                      onClick={() => run("navigate", { url: navUrl.trim() })}
+                    >
+                      Go
+                    </Action>
+                  </div>
+                </>
               )}
 
               {share && (

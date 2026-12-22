@@ -9,6 +9,7 @@ pub mod eventbus;
 pub mod netroute;
 pub mod p2p;
 pub mod server;
+pub mod telemetry;
 
 pub use access::{ClientConn, ClientRole, PtyControlRegistry};
 pub use coord_client::{BlindNotifyRequest, CoordClient, SignalEnvelope};
@@ -19,8 +20,8 @@ pub use netroute::{
     DiscoveryResult, Route, RouteKind,
 };
 pub use p2p::{
-    validate_ice_servers, HostP2pEngine, P2pError, CHANNEL_CONTROL, CHANNEL_PORT_PREFIX,
-    CHANNEL_PTY_PREFIX,
+    store_peer_authorizer, validate_ice_servers, HostP2pEngine, P2pError, CHANNEL_CONTROL,
+    CHANNEL_PORT_PREFIX, CHANNEL_PTY_PREFIX,
 };
 pub use server::{
     serve_http, serve_pinned_tls, CoordInviteInfo, MethodHandler, RpcContext, RpcServer,

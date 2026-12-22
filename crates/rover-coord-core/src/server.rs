@@ -51,6 +51,7 @@ pub struct CoordServerConfig {
     pub signaling_url: String,
     pub public_stun_addr: String,
     pub allowed_origins: Vec<String>,
+    pub trusted_proxies: Vec<String>,
     pub blind_push: BlindPushConfig,
     pub version: String,
 }
@@ -65,6 +66,7 @@ impl Default for CoordServerConfig {
             signaling_url: String::new(),
             public_stun_addr: String::new(),
             allowed_origins: Vec::new(),
+            trusted_proxies: vec!["127.0.0.1".into(), "::1".into()],
             blind_push: BlindPushConfig::default(),
             version: env!("CARGO_PKG_VERSION").into(),
         }
@@ -137,8 +139,22 @@ struct OnlinePeer {
     tx: mpsc::Sender<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HotReloadableConfig {
+    pub signaling_url: String,
+    pub public_stun_addr: String,
+    pub allowed_origins: Vec<String>,
+    pub trusted_proxies: Vec<String>,
+    pub blind_push: BlindPushConfig,
+}
+
+pub type ReloadConfigHook =
+    Arc<dyn Fn() -> Result<HotReloadableConfig, String> + Send + Sync>;
+
 pub struct CoordServer {
     pub cfg: CoordServerConfig,
+    runtime_cfg: RwLock<HotReloadableConfig>,
+    reload_hook: RwLock<Option<ReloadConfigHook>>,
     pub store: CoordStore,
     pub auth: Option<Arc<dyn AuthProvider>>,
     stun: RwLock<Option<Arc<StunServer>>>,
@@ -159,8 +175,17 @@ impl CoordServer {
             .timeout(Duration::from_secs(5))
             .build()
             .expect("reqwest client");
+        let runtime_cfg = HotReloadableConfig {
+            signaling_url: cfg.signaling_url.clone(),
+            public_stun_addr: cfg.public_stun_addr.clone(),
+            allowed_origins: cfg.allowed_origins.clone(),
+            trusted_proxies: cfg.trusted_proxies.clone(),
+            blind_push: cfg.blind_push.clone(),
+        };
         Arc::new(Self {
             cfg,
+            runtime_cfg: RwLock::new(runtime_cfg),
+            reload_hook: RwLock::new(None),
             store,
             auth,
             stun: RwLock::new(None),
@@ -170,6 +195,34 @@ impl CoordServer {
             peers_by_id: RwLock::new(HashMap::new()),
             peers_by_owner: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn runtime_config(&self) -> HotReloadableConfig {
+        self.runtime_cfg.read().expect("runtime_cfg lock").clone()
+    }
+
+    pub fn set_reload_hook(&self, hook: ReloadConfigHook) {
+        *self.reload_hook.write().expect("reload_hook lock") = Some(hook);
+    }
+
+    pub fn reload_config(&self) -> Result<Value, String> {
+        let hook = self
+            .reload_hook
+            .read()
+            .expect("reload_hook lock")
+            .clone()
+            .ok_or_else(|| "hot-reload not configured for this server instance".to_string())?;
+        let next = hook()?;
+        let summary = json!({
+            "reloaded": true,
+            "signalingUrl": next.signaling_url,
+            "publicStunAddr": next.public_stun_addr,
+            "allowedOriginsCount": next.allowed_origins.len(),
+            "trustedProxiesCount": next.trusted_proxies.len(),
+            "blindPushConfigured": !next.blind_push.webhook_url.trim().is_empty(),
+        });
+        *self.runtime_cfg.write().expect("runtime_cfg lock") = next;
+        Ok(summary)
     }
 
     pub fn attach_stun(&self, stun: Arc<StunServer>) {
@@ -186,8 +239,9 @@ impl CoordServer {
     }
 
     pub fn advertised_stun(&self) -> Vec<String> {
-        if !self.cfg.public_stun_addr.is_empty() {
-            let a = self.cfg.public_stun_addr.trim();
+        let rt = self.runtime_config();
+        if !rt.public_stun_addr.is_empty() {
+            let a = rt.public_stun_addr.trim();
             if a.starts_with("stun:") {
                 return vec![a.to_string()];
             }
@@ -201,6 +255,7 @@ impl CoordServer {
     }
 
     pub fn status(&self) -> StatusSnapshot {
+        let rt = self.runtime_config();
         let (served, dropped, listen) = self
             .stun
             .read()
@@ -220,7 +275,7 @@ impl CoordServer {
             version: self.cfg.version.clone(),
             uptime_seconds: self.started.elapsed().as_secs() as i64,
             turn_enabled: false,
-            signaling_url: self.cfg.signaling_url.clone(),
+            signaling_url: rt.signaling_url,
             stun_endpoints: self.advertised_stun(),
             stun_listening: listen,
             stun_served: served,
@@ -287,14 +342,25 @@ impl CoordServer {
     }
 
     fn check_rate(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
-        let ip = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or_else(|| peer.map(|a| a.ip().to_string()))
-            .unwrap_or_else(|| "unknown".into());
+        let rt = self.runtime_config();
+        let peer_ip = peer.map(|a| a.ip().to_string());
+        let trust_forwarded = peer_ip.as_deref().is_some_and(|ip| {
+            rt.trusted_proxies
+                .iter()
+                .any(|p| p.trim().eq_ignore_ascii_case(ip))
+        });
+        let ip = if trust_forwarded {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or(peer_ip)
+                .unwrap_or_else(|| "unknown".into())
+        } else {
+            peer_ip.unwrap_or_else(|| "unknown".into())
+        };
         self.limiter.allow(&ip)
     }
 
@@ -487,13 +553,13 @@ fn json_err(status: StatusCode, msg: &str) -> Response {
 
 fn with_cors(srv: &CoordServer, headers: &HeaderMap, mut resp: Response) -> Response {
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let rt = srv.runtime_config();
         let allowed = origin == "tauri://localhost"
             || origin == "http://tauri.localhost"
             || origin == "https://tauri.localhost"
             || origin.starts_with("http://localhost:")
             || origin.starts_with("http://127.0.0.1:")
-            || srv
-                .cfg
+            || rt
                 .allowed_origins
                 .iter()
                 .any(|o| o.trim().eq_ignore_ascii_case(origin));
@@ -541,13 +607,14 @@ async fn handle_auth_config(State(srv): State<Arc<CoordServer>>, headers: Header
             )
         })
         .unwrap_or(("none", String::new()));
+    let rt = srv.runtime_config();
     with_cors(
         &srv,
         &headers,
         Json(json!({
             "provider": provider,
             "authorizeSample": sample,
-            "signalingUrl": srv.cfg.signaling_url,
+            "signalingUrl": rt.signaling_url,
             "stunEndpoints": srv.advertised_stun(),
             "turnEnabled": false,
             "version": srv.cfg.version,
@@ -566,10 +633,11 @@ struct ExchangeReq {
 
 async fn handle_auth_exchange(
     State(srv): State<Arc<CoordServer>>,
+    connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<ExchangeReq>,
 ) -> Response {
-    if !srv.check_rate(&headers, None) {
+    if !srv.check_rate(&headers, connect_info.map(|axum::Extension(ConnectInfo(a))| a)) {
         return json_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
     let Some(auth) = &srv.auth else {
@@ -606,9 +674,13 @@ async fn handle_create_token(
         }
     };
     let req: CreateTokenReq = serde_json::from_slice(&body).unwrap_or_default();
+    let requested_role = req.role.trim();
+    if requested_role.eq_ignore_ascii_case("admin") && !id.is_admin() {
+        return json_err(StatusCode::FORBIDDEN, "admin role required to mint admin pairing token");
+    }
     match srv
         .store
-        .create_pairing_token(&id.user_id, &req.role, req.ttl_seconds)
+        .create_pairing_token(&id.user_id, requested_role, req.ttl_seconds)
     {
         Ok(tok) => with_cors(&srv, &headers, Json(tok).into_response()),
         Err(_) => json_err(
@@ -689,21 +761,25 @@ async fn handle_register_device(
         dtls_fingerprint: req.dtls_fingerprint.trim().to_string(),
         dtls_expires_at: req.dtls_expires_at.trim().to_string(),
         advertised_endpoints: sanitize_endpoints(&req.advertised_endpoints),
+        push_endpoint: String::new(),
         last_seen_at: String::new(),
         revoked: false,
         created_at: String::new(),
     }) {
-        Ok(dev) => with_cors(
-            &srv,
-            &headers,
-            Json(json!({
-                "device": dev,
-                "signalingUrl": srv.cfg.signaling_url,
-                "stunEndpoints": srv.advertised_stun(),
-                "turnEnabled": false,
-            }))
-            .into_response(),
-        ),
+        Ok(dev) => {
+            let rt = srv.runtime_config();
+            with_cors(
+                &srv,
+                &headers,
+                Json(json!({
+                    "device": dev,
+                    "signalingUrl": rt.signaling_url,
+                    "stunEndpoints": srv.advertised_stun(),
+                    "turnEnabled": false,
+                }))
+                .into_response(),
+            )
+        }
         Err(e) => json_err(StatusCode::CONFLICT, &e.to_string()),
     }
 }
@@ -823,6 +899,48 @@ async fn handle_device_action(
                 Err(_) => json_err(StatusCode::NOT_FOUND, "device not found"),
             }
         }
+        "push-endpoint" => {
+            let dev = match srv.authenticate_device("POST", &path, &headers, &body) {
+                Ok(d) => d,
+                Err((st, m)) => return json_err(st, m),
+            };
+            if dev.device_id != target_id {
+                return json_err(StatusCode::FORBIDDEN, "device id mismatch");
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return json_err(StatusCode::BAD_REQUEST, "invalid json");
+            };
+            let endpoint = v
+                .get("pushEndpoint")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !endpoint.is_empty() {
+                if let Err(reason) = validate_push_endpoint(endpoint) {
+                    return json_err(StatusCode::BAD_REQUEST, reason);
+                }
+            }
+            if srv
+                .store
+                .update_device_push_endpoint(&dev.device_id, endpoint)
+                .is_err()
+            {
+                return json_err(StatusCode::NOT_FOUND, "device not found");
+            }
+            if let Some(p) = srv
+                .peers_by_id
+                .write()
+                .expect("peers")
+                .get_mut(&dev.device_id)
+            {
+                p.device.push_endpoint = endpoint.to_string();
+            }
+            with_cors(
+                &srv,
+                &headers,
+                Json(json!({ "ok": true, "registered": !endpoint.is_empty() })).into_response(),
+            )
+        }
         "revoke" => {
             let id = match srv.authenticate_human(&headers).await {
                 Ok(id) => id,
@@ -872,7 +990,7 @@ async fn handle_blind_notify(
     };
     if !matches!(
         req.event_type.as_str(),
-        "approval_waiting" | "agent_blocked" | "agent_done"
+        "approval_waiting" | "agent_blocked" | "agent_done" | "quota_exhausted"
     ) {
         return json_err(StatusCode::BAD_REQUEST, "unsupported blind event_type");
     }
@@ -881,20 +999,55 @@ async fn handle_blind_notify(
         "event_type": req.event_type,
         "ts": Utc::now().to_rfc3339(),
     });
+    let rt = srv.runtime_config();
     let mut delivered = false;
-    if !srv.cfg.blind_push.webhook_url.trim().is_empty() {
+    if !rt.blind_push.webhook_url.trim().is_empty() {
         let mut hreq = srv
             .push_http
-            .post(srv.cfg.blind_push.webhook_url.trim())
+            .post(rt.blind_push.webhook_url.trim())
             .json(&payload);
-        if !srv.cfg.blind_push.auth_header.is_empty() {
-            hreq = hreq.header("Authorization", &srv.cfg.blind_push.auth_header);
+        if !rt.blind_push.auth_header.is_empty() {
+            hreq = hreq.header("Authorization", &rt.blind_push.auth_header);
         }
-        for (k, v) in &srv.cfg.blind_push.headers {
+        for (k, v) in &rt.blind_push.headers {
             hreq = hreq.header(k.as_str(), v.as_str());
         }
         if let Ok(resp) = hreq.send().await {
             delivered = resp.status().is_success();
+        }
+    }
+    // Fan out zero-content UnifiedPush / ntfy wakeups concurrently to sibling devices
+    // belonging to the same owner that registered a per-device push endpoint.
+    let mut device_push_sent = 0usize;
+    if let Ok(siblings) = srv.store.list_devices(&dev.owner_sub) {
+        let targets: Vec<String> = siblings
+            .into_iter()
+            .filter(|d| {
+                d.device_id != dev.device_id
+                    && !d.revoked
+                    && !d.push_endpoint.trim().is_empty()
+                    && validate_push_endpoint(d.push_endpoint.trim()).is_ok()
+            })
+            .map(|d| d.push_endpoint)
+            .take(16)
+            .collect();
+        let mut handles = Vec::with_capacity(targets.len());
+        for ep in targets {
+            let client = srv.push_http.clone();
+            let body_json = payload.clone();
+            handles.push(tokio::spawn(async move {
+                client
+                    .post(&ep)
+                    .json(&body_json)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+            }));
+        }
+        for h in handles {
+            if matches!(h.await, Ok(true)) {
+                device_push_sent += 1;
+            }
         }
     }
     srv.broadcast_owner(
@@ -914,7 +1067,12 @@ async fn handle_blind_notify(
     with_cors(
         &srv,
         &headers,
-        Json(json!({ "accepted": true, "webhookDelivered": delivered })).into_response(),
+        Json(json!({
+            "accepted": true,
+            "webhookDelivered": delivered,
+            "devicePushSent": device_push_sent,
+        }))
+        .into_response(),
     )
 }
 
@@ -1239,6 +1397,63 @@ fn sanitize_endpoints(eps: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Validates a per-device UnifiedPush / ntfy wakeup URL:
+/// strictly HTTPS, no credentials, max 512 chars, and blocks loopback/private/CGNAT/metadata hosts.
+pub fn validate_push_endpoint(raw: &str) -> Result<(), &'static str> {
+    if raw.len() > 512 {
+        return Err("pushEndpoint too long");
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| "invalid pushEndpoint URL")?;
+    if parsed.scheme() != "https" {
+        return Err("pushEndpoint must use https://");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("credentials in pushEndpoint URL are forbidden");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or("pushEndpoint missing host")?
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "metadata"
+        || host == "metadata.google.internal"
+    {
+        return Err("pushEndpoint host is not publicly routable");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                    })
+            }
+        };
+        if blocked {
+            return Err("pushEndpoint IP is private/loopback/metadata");
+        }
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]

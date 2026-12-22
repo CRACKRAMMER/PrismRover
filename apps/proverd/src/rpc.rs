@@ -16,7 +16,7 @@ use rover_git::{
     write_repo_memory_to_disk, CommitOptions, CreateWorktreeOptions, DiffOptions, GitManager,
     PushOptions,
 };
-use rover_net::{CoordClient, CoordInviteInfo, HostP2pEngine, RpcServer};
+use rover_net::{store_peer_authorizer, CoordClient, CoordInviteInfo, HostP2pEngine, RpcServer};
 use rover_orchestrator::{
     aggregate_needs_you, build_session_dag, create_pull_request, fetch_external_issues,
     fetch_pr_review_comments, CreatePrOptions, DeskEditRequest, OrchestratorDesk,
@@ -174,7 +174,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     ctx.server.pty.clone(),
                     ice,
                     Some(Arc::new(move |id| ports_res.resolve_target(id))),
-                    None,
+                    Some(store_peer_authorizer(ctx.server.store.clone())),
                 ) {
                     *h.p2p_engine.write().expect("p2p lock") = Some(p2p.clone());
                     let sd = h.shutdown_rx.clone();
@@ -292,6 +292,29 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let git = h.git.clone();
+        server.register_method("repo.trustSetup", move |_, raw| {
+            let git = git.clone();
+            async move {
+                let repo_id = raw
+                    .get("repoId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("repoId required"))?;
+                let sha256 = raw.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let worktree_id = raw.get("worktreeId").and_then(Value::as_str);
+                let (trusted_sha, setup_logs) = git
+                    .trust_repo_setup(repo_id, sha256, worktree_id)
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                Ok(json!({
+                    "trusted": true,
+                    "sha256": trusted_sha,
+                    "setupLogs": setup_logs,
+                }))
+            }
+        });
+    }
+    {
+        let git = h.git.clone();
         server.register_method("worktree.list", move |ctx, raw| {
             let git = git.clone();
             async move {
@@ -313,20 +336,34 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
         server.register_method("worktree.create", move |_, raw| {
             let git = git.clone();
             async move {
+                let run_setup = raw
+                    .get("runSetupCommands")
+                    .or_else(|| raw.get("runSetup"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let trust_setup = raw
+                    .get("trustSetup")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let opts = CreateWorktreeOptions {
                     repo_id: raw.get("repoId").and_then(Value::as_str).unwrap_or("").into(),
                     name: raw.get("name").and_then(Value::as_str).unwrap_or("").into(),
                     branch: raw.get("branch").and_then(Value::as_str).unwrap_or("").into(),
                     base_branch: raw.get("baseBranch").and_then(Value::as_str).unwrap_or("").into(),
                     target_id: raw.get("targetId").and_then(Value::as_str).unwrap_or("local").into(),
-                    run_setup: raw.get("runSetup").and_then(Value::as_bool).unwrap_or(true),
+                    run_setup,
+                    trust_setup,
                 };
-                let wt = git
-                    .create_worktree(opts)
+                let res = git
+                    .create_worktree_detailed(opts)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                let _ = git.watch_worktree(&wt.id);
-                Ok(json!({ "worktree": wt }))
+                let _ = git.watch_worktree(&res.worktree.id);
+                Ok(json!({
+                    "worktree": res.worktree,
+                    "setupLogs": res.setup_logs,
+                    "setupTrustRequired": res.setup_trust_required,
+                }))
             }
         });
     }
@@ -3419,5 +3456,108 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 Ok(json!({ "output": output }))
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rover_agent::{AgentManager, ProfileStore};
+    use rover_git::{DaemonConfig, GitManager};
+    use rover_net::{EventBus, RpcServer, ServerOptions};
+    use rover_orchestrator::{OrchestratorDesk, RacingOrchestrator};
+    use rover_platform::{Host as PlatformHost, Product};
+    use rover_pty::{PtyCallbacks, PtyManager};
+    use rover_ssh::{PortForwardManager, SshManager};
+    use rover_store::Store;
+
+    #[test]
+    fn paired_access_allowlist_has_no_unregistered_ghost_methods() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "proverd-rpc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        let pty = Arc::new(PtyManager::new(
+            1024 * 1024,
+            String::new(),
+            PtyCallbacks::default(),
+        ));
+        let bus = Arc::new(EventBus::new(store.clone()));
+        let product = Product::embedded_prism_rover();
+        let mut cfg = DaemonConfig::default_for_product("prism-rover").unwrap();
+        cfg.data_dir = tmp_dir.to_string_lossy().into_owned();
+        let vault = Arc::new(DeviceVault::open_host(tmp_dir.clone(), "test-node").unwrap());
+        let platform_host =
+            Arc::new(PlatformHost::new(product.clone(), tmp_dir.clone()).unwrap());
+        let git = Arc::new(GitManager::new(
+            store.clone(),
+            cfg.clone(),
+            product.clone(),
+            None,
+        ));
+        let profiles = Arc::new(ProfileStore::open(Some(&tmp_dir)).unwrap());
+        let agent = AgentManager::new(
+            store.clone(),
+            profiles,
+            git.clone(),
+            pty.clone(),
+            bus.clone(),
+            product.clone(),
+            cfg,
+        );
+        let ports = Arc::new(PortForwardManager::new());
+        let ssh = Arc::new(SshManager::new(
+            store.clone(),
+            pty.clone(),
+            ports.clone(),
+            None,
+        ));
+        let desk = Arc::new(OrchestratorDesk::load(store.clone()));
+        let racing = Arc::new(RacingOrchestrator::new(
+            store.clone(),
+            git.clone(),
+            agent.clone(),
+            bus.clone(),
+        ));
+        let server = RpcServer::new(
+            store,
+            pty,
+            bus,
+            product,
+            ServerOptions::default(),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handles = Arc::new(DaemonHandles {
+            instance_id: "inst_test".into(),
+            desktop_managed: false,
+            desktop_build: "test".into(),
+            vault,
+            platform_host,
+            coord_client: Arc::new(RwLock::new(None)),
+            p2p_engine: Arc::new(RwLock::new(None)),
+            ports,
+            git,
+            ssh,
+            agent,
+            desk,
+            racing,
+            shutdown_tx,
+            shutdown_rx,
+        });
+        register_all_methods(&server, handles);
+
+        let missing: Vec<&str> = rover_net::access::paired_allowlisted_methods()
+            .iter()
+            .copied()
+            .filter(|m| !server.has_method(m))
+            .collect();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            missing.is_empty(),
+            "rover_net::access allowlist contains unregistered ghost RPC methods: {missing:?}"
+        );
     }
 }

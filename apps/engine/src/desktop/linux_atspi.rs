@@ -82,6 +82,7 @@ fn windows_on(c: &Connection) -> Result<Vec<(String, Node, String)>> {
             let label = title(&p).unwrap_or_default();
             if label.trim().is_empty()
                 || sensitive_field_label(&label)
+                || super::safety::is_blocked_password_manager(&label)
                 || label.to_lowercase().contains("prismrover")
             {
                 continue;
@@ -122,8 +123,10 @@ impl Window {
         let root = proxy(&self.conn, &self.root, ACCESS)?;
         let current_title = title(&root)?;
         ensure!(
-            visible(flags(&root)?) && !sensitive_field_label(&current_title),
-            "Window changed or hidden. Start a new session"
+            visible(flags(&root)?)
+                && !sensitive_field_label(&current_title)
+                && !super::safety::is_blocked_password_manager(&current_title),
+            "Window changed, hidden, or protected. Start a new session"
         );
         let mut queue = vec![self.root.clone()];
         let mut items = vec![];

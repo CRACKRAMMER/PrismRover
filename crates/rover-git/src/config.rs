@@ -238,6 +238,13 @@ pub fn load_project_config(repo_root: &Path) -> Result<Option<ProverProjectConfi
     }
 }
 
+/// Computes the hex SHA-256 hash of `<repo_root>/prover.yaml` for setupCommands trust pinning.
+pub fn prover_yaml_sha256(repo_root: &Path) -> Option<String> {
+    let bytes = std::fs::read(repo_root.join(PROJECT_CONFIG_FILE)).ok()?;
+    use sha2::{Digest, Sha256};
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
 pub(crate) fn home_dir() -> Option<PathBuf> {
     if let Ok(h) = std::env::var("HOME") {
         if !h.is_empty() {

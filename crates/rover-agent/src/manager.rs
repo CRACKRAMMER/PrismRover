@@ -2566,6 +2566,29 @@ impl AgentManager {
             }),
         });
 
+        // 5. Device Vault Encryption Backend
+        let data_dir = PathBuf::from(self.cfg.lock().expect("cfg lock").data_dir.clone());
+        let vault_backend = rover_crypto::detect_vault_backend(&data_dir);
+        items.push(DoctorCheckItem {
+            id: "vault_encryption".into(),
+            category: "auth".into(),
+            title: "凭证保险库加密后端 (DeviceVault)".into(),
+            status: if vault_backend.is_os_protected() {
+                "ok".into()
+            } else {
+                "warn".into()
+            },
+            summary: format!("AES-256-GCM · 后端: {}", vault_backend.as_str()),
+            detail: if vault_backend.is_os_protected() {
+                "本地密钥与凭证由操作系统原生密钥库（Keychain / DPAPI / Secret Service / Android Keystore）保护。".into()
+            } else {
+                "当前为无头/未检测到系统 Keyring 环境，已降级为 0600 权限文件 KEK（file-fallback）。建议在桌面会话启用 Secret Service / Keychain。".into()
+            },
+            resolved_path: data_dir.join("secrets.enc.json").display().to_string(),
+            resolution_source: vault_backend.as_str().into(),
+            fix_action: None,
+        });
+
         DoctorReport {
             generated_at: Utc::now().to_rfc3339(),
             os: std::env::consts::OS.to_string(),

@@ -2580,7 +2580,6 @@ pub async fn run_claude_turn(
         .ok_or_else(|| format!("claude CLI not found ({})", res.diagnostic))?;
     let mut args = vec![
         "-p".to_string(),
-        prompt_text.to_string(),
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
@@ -2648,6 +2647,8 @@ pub async fn run_claude_turn(
             }
         }
     }
+    args.push("--".to_string());
+    args.push(prompt_text.to_string());
 
     let mut cmd = Command::new(&bin);
     cmd.args(&args)

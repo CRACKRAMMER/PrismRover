@@ -58,6 +58,10 @@ impl NativeVault {
         self.inner.secret_delete(key)
     }
 
+    pub fn security_backend(&self) -> &'static str {
+        self.inner.security_backend().as_str()
+    }
+
     pub fn pin_host(&self, host_id: &str, fingerprint: &str) -> Result<String, String> {
         self.inner.pin_host(host_id, fingerprint)
     }

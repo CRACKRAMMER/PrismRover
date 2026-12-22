@@ -539,6 +539,7 @@ pub async fn execute_rover_meta_tool(
                         base_branch: repo.default_branch.clone(),
                         target_id: "local".to_string(),
                         run_setup: true,
+                        trust_setup: false,
                     })
                     .await
                     .map_err(|e| e.to_string())?;

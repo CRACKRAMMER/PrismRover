@@ -318,7 +318,12 @@ interface WorkbenchState {
     baseBranch: string;
     targetId: string;
     runSetupCommands: boolean;
-  }) => Promise<void>;
+    trustSetup?: boolean;
+  }) => Promise<{
+    worktreeId: string;
+    setupTrustRequired?: { repoId: string; sha256: string; commands: string[] };
+  } | void>;
+  trustRepoSetup: (opts: { repoId: string; sha256: string; worktreeId?: string }) => Promise<void>;
   forkThread: (threadId:string, messageId?:string, opts?: { sideChat?: boolean; title?: string })=>Promise<Thread | null>;
   createThread: (worktreeId: string, provider?: AgentProvider, model?: string, profileId?: string, first?: {roleId?:string;text:string; doc?:import("@tiptap/core").JSONContent; attachments?:ContextAttachment[]; grillMe?:boolean; mode:"plan"|"execute"; policy?:PermissionPolicy}, reasoningEffort?: string, instanceId?: string) => Promise<boolean | void>;
   createPty: (opts?: { worktreeId?: string; targetId?: string; title?: string }) => Promise<PtySession>;
@@ -1776,15 +1781,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  createWorktree: async ({ repoId, branch, baseBranch, targetId, runSetupCommands }) => {
+  createWorktree: async ({ repoId, branch, baseBranch, targetId, runSetupCommands, trustSetup }) => {
     const { transport, access } = get();
     if (access === "view") return;
-    const { worktree, setupLogs } = await transport.call("worktree.create", {
+    const { worktree, setupLogs, setupTrustRequired } = await transport.call("worktree.create", {
       repoId,
       branch,
       baseBranch,
       targetId,
       runSetupCommands: runSetupCommands === true,
+      trustSetup: trustSetup === true,
     });
     if (get().transport !== transport) return;
     try {
@@ -1792,14 +1798,42 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (get().transport !== transport) return;
       await get().selectWorktree(worktree.id, true);
     } finally {
-      if (get().transport === transport) set({ newWorktreeOpen: false });
+      if (get().transport === transport && !setupTrustRequired) {
+        set({ newWorktreeOpen: false });
+      }
     }
     if (get().transport !== transport) return;
     const zh = get().locale === "zh";
+    if (setupTrustRequired) {
+      get().showToast(
+        zh
+          ? "工作树已创建；请确认信任 prover.yaml 初始化命令"
+          : "Worktree created; review & trust prover.yaml setup commands",
+        "info",
+      );
+      return { worktreeId: worktree.id, setupTrustRequired };
+    }
     const failed = setupLogs?.some(line => line.startsWith("[setup failed]"));
     get().showToast(failed
       ? (zh ? "工作树已创建，初始化脚本失败" : "Worktree created, setup failed")
       : (zh ? "已创建工作树 " : "Worktree created ") + branch, failed ? "error" : "success");
+    return { worktreeId: worktree.id };
+  },
+
+  trustRepoSetup: async ({ repoId, sha256, worktreeId }) => {
+    const { transport, access, locale } = get();
+    if (access === "view") return;
+    const res = await transport.call("repo.trustSetup", { repoId, sha256, worktreeId });
+    if (get().transport !== transport) return;
+    const zh = locale === "zh";
+    const failed = res.setupLogs?.some(line => line.startsWith("[setup failed]"));
+    set({ newWorktreeOpen: false });
+    get().showToast(
+      failed
+        ? (zh ? "已信任配置，但初始化脚本执行失败" : "Setup trusted, but a command failed")
+        : (zh ? "已信任 prover.yaml 并完成初始化" : "Trusted prover.yaml and completed setup"),
+      failed ? "error" : "success",
+    );
   },
 
   forkThread: async (threadId, messageId, opts) => {

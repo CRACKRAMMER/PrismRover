@@ -196,6 +196,19 @@ impl EngineBridge {
         Ok(true)
     }
 
+    pub async fn is_current_engine(&self, conn: &Arc<ClientConn>) -> bool {
+        let st = self.state.lock().await;
+        st.current
+            .conn
+            .as_ref()
+            .map(|c| c.id == conn.id)
+            .unwrap_or(false)
+    }
+
+    pub async fn owner_conn(&self) -> Option<Arc<ClientConn>> {
+        self.state.lock().await.owner.clone()
+    }
+
     pub async fn handle_reply(
         &self,
         conn: &Arc<ClientConn>,
@@ -374,7 +387,9 @@ impl EngineBridge {
                 "status" | "revoke" | "stop" | "pause" | "resume" | "approve" | "deny"
                 | "inspect" | "fill" | "click" | "hover" | "move" | "press_key" | "select"
                 | "scroll" | "navigate" | "back" | "forward" | "reload" | "set_viewport"
-                | "wait_for" | "assert" | "design_pick" | "console_logs" | "visual_snapshot" => {
+                | "wait_for" | "assert" | "design_pick" | "console_logs" | "visual_snapshot"
+                | "new_tab" | "list_tabs" | "switch_tab" | "close_tab" | "stream_start"
+                | "stream_stop" => {
                     if st.owner.is_none() {
                         if op == "stop" {
                             return Ok(json!({"stopped": true}));
@@ -483,14 +498,16 @@ impl EngineBridge {
             let grant_id = st.grant;
             let rx = match op.as_str() {
                 "inspect" | "assert" | "console_logs" | "visual_snapshot" | "design_pick"
-                | "wait_for" | "hover" | "move" => None,
+                | "wait_for" | "hover" | "move" | "list_tabs" => None,
                 "click" | "scroll" | "set_viewport" | "back" | "forward" | "reload"
+                | "switch_tab"
                     if st.allow_session_clicks && st.isolated_session =>
                 {
                     None
                 }
                 "click" | "fill" | "press_key" | "select" | "scroll" | "navigate" | "back"
-                | "forward" | "reload" | "set_viewport" => {
+                | "forward" | "reload" | "set_viewport" | "new_tab" | "switch_tab"
+                | "close_tab" => {
                     st.requests += 1;
                     let req_id = st.requests;
                     let (tx, rx) = oneshot::channel();

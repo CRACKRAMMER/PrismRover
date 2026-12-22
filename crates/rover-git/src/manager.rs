@@ -62,6 +62,25 @@ pub struct CreateWorktreeOptions {
     pub base_branch: String,
     pub target_id: String,
     pub run_setup: bool,
+    pub trust_setup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupTrustRequirement {
+    pub repo_id: String,
+    pub sha256: String,
+    pub commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorktreeResult {
+    pub worktree: Worktree,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_trust_required: Option<SetupTrustRequirement>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -469,7 +488,79 @@ impl GitManager {
     // Parallel Worktree Lifecycle + prover.yaml Shared Directories & Setup
     // ========================================================================
 
+    fn setup_trust_meta_key(repo_path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+        let hash = hex::encode(Sha256::digest(canon.to_string_lossy().as_bytes()));
+        format!("trusted_setup:{hash}")
+    }
+
+    pub fn is_repo_setup_trusted(&self, repo_path: &Path, yaml_sha256: &str) -> bool {
+        if yaml_sha256.trim().is_empty() {
+            return false;
+        }
+        let key = Self::setup_trust_meta_key(repo_path);
+        self.store
+            .get_meta(&key)
+            .ok()
+            .is_some_and(|saved| !saved.is_empty() && saved.eq_ignore_ascii_case(yaml_sha256.trim()))
+    }
+
+    /// Persists trust for `repo_id`'s current `prover.yaml` SHA-256 hash and optionally runs
+    /// its `worktree.setupCommands` inside `worktree_id`.
+    pub async fn trust_repo_setup(
+        &self,
+        repo_id: &str,
+        expected_sha256: &str,
+        worktree_id: Option<&str>,
+    ) -> GitResult<(String, Vec<String>)> {
+        let repo = self.store.get_repository(repo_id)?;
+        let repo_path = Path::new(&repo.path);
+        let actual_sha = crate::config::prover_yaml_sha256(repo_path)
+            .ok_or_else(|| GitError::NotFound("prover.yaml not found in repository".into()))?;
+        if !expected_sha256.trim().is_empty()
+            && !actual_sha.eq_ignore_ascii_case(expected_sha256.trim())
+        {
+            return Err(GitError::Conflict(
+                "prover.yaml changed since preview; please review again".into(),
+            ));
+        }
+        let key = Self::setup_trust_meta_key(repo_path);
+        self.store.set_meta(&key, &actual_sha)?;
+
+        let mut logs = Vec::new();
+        if let Some(wid) = worktree_id.filter(|s| !s.trim().is_empty()) {
+            let wt = self.get_worktree(wid)?;
+            if wt.repo_id != repo.id {
+                return Err(GitError::InvalidParams("worktree does not belong to repo".into()));
+            }
+            if let Ok(Some(pc)) = load_project_config(repo_path) {
+                if let Some(wt_cfg) = pc.worktree {
+                    let wt_path = Path::new(&wt.path);
+                    for setup_cmd in &wt_cfg.setup_commands {
+                        let trimmed = setup_cmd.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match run_shell_command(wt_path, trimmed, Duration::from_secs(300)).await {
+                            Ok(out) => logs.push(format!("$ {trimmed}\n{out}")),
+                            Err(err) => logs.push(format!("[setup failed] $ {trimmed}: {err}")),
+                        }
+                    }
+                }
+            }
+        }
+        Ok((actual_sha, logs))
+    }
+
     pub async fn create_worktree(&self, opts: CreateWorktreeOptions) -> GitResult<Worktree> {
+        Ok(self.create_worktree_detailed(opts).await?.worktree)
+    }
+
+    pub async fn create_worktree_detailed(
+        &self,
+        opts: CreateWorktreeOptions,
+    ) -> GitResult<CreateWorktreeResult> {
         let repo = self.store.get_repository(&opts.repo_id).map_err(|e| match e {
             StoreError::NotFound => GitError::NotFound(format!("repo {} not found", opts.repo_id)),
             other => GitError::Store(other),
@@ -555,7 +646,8 @@ impl GitManager {
 
         let canonical_wt = std::fs::canonicalize(&wt_dir).unwrap_or(wt_dir);
         let mut shared_links = Vec::new();
-        if let Some(wt_cfg) = project_cfg.as_ref().and_then(|c| c.worktree.as_ref()) {
+        let (setup_logs, setup_trust_required) =
+            if let Some(wt_cfg) = project_cfg.as_ref().and_then(|c| c.worktree.as_ref()) {
             for rel in &wt_cfg.shared_directories {
                 let clean = rel.trim().trim_matches('/');
                 if clean.is_empty() || clean.contains("..") {
@@ -579,16 +671,45 @@ impl GitManager {
                 }
             }
 
+            let mut setup_logs = Vec::new();
+            let mut setup_trust_required: Option<SetupTrustRequirement> = None;
             if opts.run_setup {
-                for setup_cmd in &wt_cfg.setup_commands {
-                    let trimmed = setup_cmd.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                let cmds: Vec<String> = wt_cfg
+                    .setup_commands
+                    .iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if !cmds.is_empty() {
+                    let repo_path = Path::new(&repo.path);
+                    let yaml_sha = crate::config::prover_yaml_sha256(repo_path).unwrap_or_default();
+                    let trusted = if opts.trust_setup && !yaml_sha.is_empty() {
+                        let key = Self::setup_trust_meta_key(repo_path);
+                        let _ = self.store.set_meta(&key, &yaml_sha);
+                        true
+                    } else {
+                        self.is_repo_setup_trusted(repo_path, &yaml_sha)
+                    };
+                    if trusted {
+                        for trimmed in &cmds {
+                            match run_shell_command(&canonical_wt, trimmed, Duration::from_secs(300)).await {
+                                Ok(out) => setup_logs.push(format!("$ {trimmed}\n{out}")),
+                                Err(err) => setup_logs.push(format!("[setup failed] $ {trimmed}: {err}")),
+                            }
+                        }
+                    } else {
+                        setup_trust_required = Some(SetupTrustRequirement {
+                            repo_id: repo.id.clone(),
+                            sha256: yaml_sha,
+                            commands: cmds,
+                        });
                     }
-                    let _ = run_shell_command(&canonical_wt, trimmed, Duration::from_secs(300)).await;
                 }
             }
-        }
+            (setup_logs, setup_trust_required)
+        } else {
+            (Vec::new(), None)
+        };
 
         let wt = Worktree {
             id: format!("wt_{}", rand_hex(6)),
@@ -613,7 +734,12 @@ impl GitManager {
             ..Default::default()
         };
         self.store.upsert_worktree(wt.clone())?;
-        self.get_worktree(&wt.id)
+        let worktree = self.get_worktree(&wt.id)?;
+        Ok(CreateWorktreeResult {
+            worktree,
+            setup_logs,
+            setup_trust_required,
+        })
     }
 
     pub async fn remove_worktree(
@@ -1502,4 +1628,139 @@ async fn run_shell_command(cwd: &Path, command: &str, timeout: Duration) -> GitR
         .map_err(|_| GitError::GitCommand(format!("setup command timed out: {command}")))?
         .map_err(|e| GitError::GitCommand(e.to_string()))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as StdCommand;
+
+    #[tokio::test]
+    async fn prover_yaml_setup_commands_require_sha256_trust_and_retrigger_on_tamper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@prismrover.local"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let st = StdCommand::new("git")
+                .args(&args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        }
+        std::fs::write(
+            repo_dir.join("prover.yaml"),
+            "worktree:\n  setupCommands:\n    - \"echo ran-v1 > setup_marker.txt\"\n",
+        )
+        .unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "."])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success());
+
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        let mut cfg = DaemonConfig::default_for_product("prism-rover").unwrap();
+        cfg.data_dir = tmp.path().to_string_lossy().into_owned();
+        let mgr = GitManager::new(
+            store.clone(),
+            cfg,
+            Product::embedded_prism_rover(),
+            None,
+        );
+        let repo = mgr
+            .open_workspace(repo_dir.to_str().unwrap(), "demo", "git")
+            .await
+            .unwrap();
+
+        // 1. Untrusted prover.yaml MUST NOT run setupCommands and must return setup_trust_required.
+        let res1 = mgr
+            .create_worktree_detailed(CreateWorktreeOptions {
+                repo_id: repo.id.clone(),
+                branch: "wt/untrusted".into(),
+                base_branch: "main".into(),
+                name: "wt-untrusted".into(),
+                target_id: "local".into(),
+                run_setup: true,
+                trust_setup: false,
+            })
+            .await
+            .unwrap();
+        let req1 = res1
+            .setup_trust_required
+            .expect("untrusted setupCommands must prompt");
+        assert_eq!(req1.repo_id, repo.id);
+        assert_eq!(req1.commands, vec!["echo ran-v1 > setup_marker.txt"]);
+        assert!(
+            !Path::new(&res1.worktree.path)
+                .join("setup_marker.txt")
+                .exists(),
+            "untrusted setup command must NEVER execute"
+        );
+
+        // 2. Trusting the exact SHA-256 allows running setupCommands on the worktree & future worktrees.
+        let (_trusted_sha, logs) = mgr
+            .trust_repo_setup(&repo.id, &req1.sha256, Some(&res1.worktree.id))
+            .await
+            .unwrap();
+        assert!(!logs.is_empty());
+        assert!(Path::new(&res1.worktree.path)
+            .join("setup_marker.txt")
+            .is_file());
+
+        let res2 = mgr
+            .create_worktree_detailed(CreateWorktreeOptions {
+                repo_id: repo.id.clone(),
+                branch: "wt/trusted".into(),
+                base_branch: "main".into(),
+                name: "wt-trusted".into(),
+                target_id: "local".into(),
+                run_setup: true,
+                trust_setup: false,
+            })
+            .await
+            .unwrap();
+        assert!(res2.setup_trust_required.is_none());
+        assert!(Path::new(&res2.worktree.path)
+            .join("setup_marker.txt")
+            .is_file());
+
+        // 3. Mutating prover.yaml changes its SHA-256 and MUST re-trigger the trust gate!
+        std::fs::write(
+            repo_dir.join("prover.yaml"),
+            "worktree:\n  setupCommands:\n    - \"echo tampered > pwned.txt\"\n",
+        )
+        .unwrap();
+        let res3 = mgr
+            .create_worktree_detailed(CreateWorktreeOptions {
+                repo_id: repo.id.clone(),
+                branch: "wt/tampered".into(),
+                base_branch: "main".into(),
+                name: "wt-tampered".into(),
+                target_id: "local".into(),
+                run_setup: true,
+                trust_setup: false,
+            })
+            .await
+            .unwrap();
+        let req3 = res3
+            .setup_trust_required
+            .expect("mutated prover.yaml must re-trigger trust gate");
+        assert_ne!(req3.sha256, req1.sha256);
+        assert!(
+            !Path::new(&res3.worktree.path).join("pwned.txt").exists(),
+            "tampered setup command must NEVER execute"
+        );
+    }
 }

@@ -185,10 +185,17 @@ async fn dispatch_admin(srv: &CoordServer, cmd: AdminCommand) -> AdminResponse {
                 },
             }
         }
-        "reload" => AdminResponse {
-            ok: true,
-            error: String::new(),
-            data: Some(json!({ "reloaded": true })),
+        "reload" => match srv.reload_config() {
+            Ok(summary) => AdminResponse {
+                ok: true,
+                error: String::new(),
+                data: Some(summary),
+            },
+            Err(e) => AdminResponse {
+                ok: false,
+                error: e,
+                data: None,
+            },
         },
         other => AdminResponse {
             ok: false,
