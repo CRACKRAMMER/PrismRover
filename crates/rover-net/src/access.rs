@@ -329,6 +329,7 @@ fn is_paired_control_method(method: &str) -> bool {
             | "connector.createPr"
             | "automation.upsertTrigger"
             | "automation.deleteTrigger"
+            | "automation.run"
             | "wol.wake"
     )
 }

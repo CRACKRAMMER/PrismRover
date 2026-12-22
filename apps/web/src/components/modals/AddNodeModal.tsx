@@ -24,6 +24,8 @@ export function AddNodeModal() {
   const [sshUser, setSshUser] = useState("ubuntu");
   const [sshPort, setSshPort] = useState("22");
   const [sshIdentity, setSshIdentity] = useState("~/.ssh/id_ed25519");
+  const [sshPrivateKeyPem, setSshPrivateKeyPem] = useState("");
+  const [sshPassword, setSshPassword] = useState("");
   const [sshProxyJump, setSshProxyJump] = useState("");
   const [autoBootstrap, setAutoBootstrap] = useState(true);
 
@@ -43,6 +45,34 @@ export function AddNodeModal() {
     setError(null);
     setLogs([]);
     try {
+      if (
+        tab === "ssh" &&
+        platform.kind === "tauri" &&
+        autoBootstrap &&
+        (sshPrivateKeyPem.trim() || sshPassword || !useWorkbenchStore.getState().activeNodeId)
+      ) {
+        const res = await platform.native.sshBootstrapHost({
+          hostname: sshHostname.trim(),
+          port: Number(sshPort) || 22,
+          user: sshUser.trim() || "root",
+          privateKeyPem: sshPrivateKeyPem.trim() || undefined,
+          identityFile: sshIdentity.trim() || undefined,
+          password: sshPassword || undefined,
+          trustOnFirstUse: true,
+        });
+        setLogs(res.logs);
+        if (res.remoteWsUrl) {
+          await addNode({
+            kind: "tailscale",
+            name: name.trim() || sshHost.trim() || sshHostname.trim(),
+            url: res.remoteWsUrl,
+            token: res.authToken || undefined,
+            pinnedFingerprint: res.dtlsFingerprint || undefined,
+          });
+        }
+        setTimeout(() => close(), 900);
+        return;
+      }
       const out = await addNode(
         tab === "tailscale"
           ? {
@@ -217,6 +247,34 @@ export function AddNodeModal() {
                 className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
               />
             </div>
+            {platform.kind === "tauri" && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    SSH Password (Optional · Direct Bare-Metal Bootstrap)
+                  </label>
+                  <Field
+                    type="password"
+                    value={sshPassword}
+                    onChange={(e) => setSshPassword(e.target.value)}
+                    placeholder="••••••"
+                    className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    OpenSSH Private Key PEM (Optional · Android / Mobile)
+                  </label>
+                  <Field
+                    type="password"
+                    value={sshPrivateKeyPem}
+                    onChange={(e) => setSshPrivateKeyPem(e.target.value)}
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
+                  />
+                </div>
+              </div>
+            )}
             <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
               <Checkbox wrapLabel={false}
                 checked={autoBootstrap}

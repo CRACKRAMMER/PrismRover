@@ -381,7 +381,23 @@ impl NativeTransportManager {
 
         let http_method = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .map_err(|e| format!("invalid http method: {e}"))?;
-        let mut req = self.http.request(http_method, &full_url);
+        let is_loopback = url::Url::parse(&full_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_lowercase))
+            .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"));
+        let local_client = if is_loopback {
+            Some(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| format!("build loopback http client: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let client_ref = local_client.as_ref().unwrap_or(&self.http);
+        let mut req = client_ref.request(http_method, &full_url);
         if !raw_body.is_empty() {
             req = req
                 .header("Content-Type", "application/json")

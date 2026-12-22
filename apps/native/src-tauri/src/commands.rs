@@ -1,5 +1,8 @@
 use crate::local_env::{LocalDaemonController, LocalDaemonStatus, LocalEnvReport};
-use crate::ssh_client::{parse_local_ssh_config, probe_ssh_host, ParsedSshHost, SshProbeResult};
+use crate::ssh_client::{
+    bootstrap_ssh_host, parse_local_ssh_config, probe_ssh_host, ParsedSshHost, SshBootstrapRequest,
+    SshBootstrapResult, SshProbeResult,
+};
 use crate::storage::{DeviceIdentitySummary, NativeVault};
 use crate::transport::{
     diagnose_network, probe_stun_udp, ConnectNodeParams, ConnectionSummary, NativeTransportManager,
@@ -229,6 +232,14 @@ pub fn prover_ssh_parse_config() -> Vec<ParsedSshHost> {
 #[tauri::command]
 pub async fn prover_ssh_probe_host(hostname: String, port: u16) -> Result<SshProbeResult, String> {
     Ok(probe_ssh_host(&hostname, port).await)
+}
+
+#[tauri::command]
+pub async fn prover_ssh_bootstrap_host(
+    state: State<'_, AppState>,
+    request: SshBootstrapRequest,
+) -> Result<SshBootstrapResult, String> {
+    bootstrap_ssh_host(state.vault.clone(), request).await
 }
 
 #[tauri::command]

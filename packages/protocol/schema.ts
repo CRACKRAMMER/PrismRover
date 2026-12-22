@@ -988,24 +988,85 @@ export interface StoredEvent {
 // ============================================================================
 
 export interface AutomationSnapshot {
-  login?:"signed_in"|"unconfirmed"|"unknown";
+  login?: "signed_in" | "unconfirmed" | "unknown";
   browser?: boolean;
+  browserModes?: string[];
+  browserProfiles?: string[];
   computer?: boolean;
+  desktop?: {
+    available?: boolean;
+    platform?: string;
+    isolatedVirtualDisplay?: boolean;
+    virtualDisplayBackend?: string | null;
+    backgroundA11y?: boolean;
+    foregroundTakeover?: boolean;
+  };
+  mode?: string;
+  profile?: string;
+  backend?: string;
+  display?: string;
+  isolated?: boolean;
+  allowSessionClicks?: boolean;
+  url?: string;
   image?: string;
+  imageBase64?: string;
+  imageFormat?: "jpeg" | "png";
+  cursor?: { x: number; y: number };
+  viewport?: { width: number; height: number };
   logs?: string[];
-  items?: { id:string; label:string; fill?:boolean; rect?:[number,number,number,number] }[];
-  authorized?:boolean; remainingSec?:number; revision?:number;
+  networkErrors?: Array<{ kind?: string; status?: number; url?: string; errorText?: string }>;
+  items?: {
+    id: string;
+    label: string;
+    role?: string;
+    fill?: boolean;
+    redacted?: boolean;
+    rect?: [number, number, number, number];
+    cx?: number;
+    cy?: number;
+  }[];
+  authorized?: boolean;
+  remainingSec?: number;
+  revision?: number;
+  kind?: string;
   text?: string;
-  title?:string;
-  sensitive?:boolean;
-  paused?:boolean;
-  passed?:boolean;
-  pending?:{id:number; action:{op:string;target?:string;text?:string}};
-  audit?:{time:number;op:string;ok:boolean;kind:string}[];
+  title?: string;
+  sensitive?: boolean;
+  hasSensitiveFields?: boolean;
+  paused?: boolean;
+  passed?: boolean;
+  pending?: { id: number; action: { op: string; target?: string; text?: string; url?: string; key?: string } };
+  audit?: { time: number; op: string; ok: boolean; kind: string }[];
 }
 export interface RpcMethodMap {
   "automation.run": {
-    params:{op:string;kind?:"browser"|"computer";target?:string;text?:string;threadId?:string;url?:string;id?:number};
+    params: {
+      op: string;
+      kind?: "browser" | "computer";
+      mode?: "dev" | "standalone" | "isolated" | "background";
+      desktopMode?: "isolated" | "background";
+      profile?: string;
+      allowedOrigins?: string[];
+      allowSessionClicks?: boolean;
+      command?: string;
+      args?: string[];
+      cwd?: string;
+      width?: number;
+      height?: number;
+      target?: string;
+      text?: string;
+      key?: string;
+      selector?: string;
+      x?: number;
+      y?: number;
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      deltaY?: number;
+      timeoutMs?: number;
+      threadId?: string;
+      url?: string;
+      id?: number;
+    };
     result: AutomationSnapshot;
   };
   // --- Sync & Reconnect Catch-Up ---

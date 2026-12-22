@@ -23,6 +23,6 @@ pub use p2p::{
     CHANNEL_PTY_PREFIX,
 };
 pub use server::{
-    serve_http, serve_pinned_tls, MethodHandler, RpcContext, RpcServer, ServerOptions,
-    VirtualSession,
+    serve_http, serve_pinned_tls, CoordInviteInfo, MethodHandler, RpcContext, RpcServer,
+    ServerOptions, VirtualSession,
 };

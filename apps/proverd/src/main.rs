@@ -15,10 +15,10 @@ use rover_crypto::{atomic, DeviceVault};
 use rover_git::{load_daemon_config, EventPublisher, GitManager};
 use rover_net::{
     build_advertised_endpoints, discover_routes, resolve_bind_addr, serve_http, serve_pinned_tls,
-    CoordClient, EventBus, HostP2pEngine, RpcServer, ServerOptions,
+    CoordClient, CoordInviteInfo, EventBus, HostP2pEngine, RpcServer, ServerOptions,
 };
 use rover_orchestrator::{OrchestratorDesk, RacingOrchestrator};
-use rover_platform::Product;
+use rover_platform::{Host as PlatformHost, Product};
 use rover_protocol::{StoredEvent, PROTOCOL_VERSION};
 use rover_pty::{PtyCallbacks, PtyManager};
 use rover_ssh::{PortForwardManager, SshManager};
@@ -85,9 +85,8 @@ impl EventPublisher for BusPublisher {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 2 && args[1] == "role-mcp" {
-        // Platform 1.4 role MCP stdio helper
-        eprintln!("proverd role-mcp ready");
+    if args.len() >= 2 && args[1] == "role-mcp" {
+        run_role_mcp_stdio().await;
         return;
     }
 
@@ -328,20 +327,17 @@ async fn main() {
         },
     );
 
+    let platform_host = Arc::new(
+        PlatformHost::new(product.clone(), data_dir.clone())
+            .expect("initialize Platform 1.4 host"),
+    );
+
     let instance_id = rand_hex(16);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handles = Arc::new(DaemonHandles {
-        instance_id: instance_id.clone(),
-        desktop_managed,
-        desktop_build: DESKTOP_BUILD.to_string(),
-        git: git.clone(),
-        ssh: ssh.clone(),
-        agent: agent.clone(),
-        desk: desk.clone(),
-        racing,
-        shutdown_tx: shutdown_tx.clone(),
-    });
-    register_all_methods(&server, handles);
+    let coord_slot: Arc<std::sync::RwLock<Option<Arc<CoordClient>>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let p2p_slot: Arc<std::sync::RwLock<Option<Arc<HostP2pEngine>>>> =
+        Arc::new(std::sync::RwLock::new(None));
 
     // Optional Fail-Closed No-TURN WebRTC P2P signaling loop when coord URL is configured.
     if p2p_enabled {
@@ -349,14 +345,18 @@ async fn main() {
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
-        let ice = if !stun_host.is_empty() {
-            vec![RTCIceServer {
-                urls: vec![format!("stun:{stun_host}:3478")],
-                ..Default::default()
-            }]
+        let stun_list = if !stun_host.is_empty() {
+            vec![format!("stun:{stun_host}:3478")]
         } else {
             Vec::new()
         };
+        let ice: Vec<RTCIceServer> = stun_list
+            .iter()
+            .map(|u| RTCIceServer {
+                urls: vec![u.clone()],
+                ..Default::default()
+            })
+            .collect();
         let ports_resolver = ports.clone();
         if let Ok(p2p_engine) = HostP2pEngine::new(
             vault.clone(),
@@ -366,17 +366,72 @@ async fn main() {
             Some(Arc::new(move |id| ports_resolver.resolve_target(id))),
             None,
         ) {
-            let client = CoordClient::new(
+            let client = Arc::new(CoordClient::new(
                 cfg.coord.url.clone(),
                 cfg.node_id.clone(),
                 vault.clone(),
-            );
+            ));
+            *coord_slot.write().expect("coord lock") = Some(client.clone());
+            *p2p_slot.write().expect("p2p lock") = Some(p2p_engine.clone());
+            server.set_coord_info(Some(CoordInviteInfo {
+                coord_url: cfg.coord.url.clone(),
+                device_id: cfg.node_id.clone(),
+                stun_endpoints: stun_list,
+            }));
             let sd = shutdown_rx.clone();
             tokio::spawn(async move {
                 let _ = client.run_signaling_loop(p2p_engine, sd).await;
             });
         }
     }
+
+    let handles = Arc::new(DaemonHandles {
+        instance_id: instance_id.clone(),
+        desktop_managed,
+        desktop_build: DESKTOP_BUILD.to_string(),
+        vault: vault.clone(),
+        platform_host: platform_host.clone(),
+        coord_client: coord_slot.clone(),
+        p2p_engine: p2p_slot,
+        ports: ports.clone(),
+        git: git.clone(),
+        ssh: ssh.clone(),
+        agent: agent.clone(),
+        desk: desk.clone(),
+        racing,
+        shutdown_tx: shutdown_tx.clone(),
+        shutdown_rx: shutdown_rx.clone(),
+    });
+    register_all_methods(&server, handles);
+
+    // Phase S3 Background Daemons:
+    // 1. Wire Android zero-content blind wakeup push when permissions/questions/quota pause a thread.
+    let coord_for_push = coord_slot.clone();
+    agent.set_blind_push_hook(Arc::new(move |event_type: String| {
+        if let Some(client) = coord_for_push.read().expect("coord lock").clone() {
+            tokio::spawn(async move {
+                let _ = client.send_blind_notify(&event_type).await;
+            });
+        }
+    }));
+
+    // 1b. Wire Browser Use v2 & Computer Use v2 tools into the built-in API Agent loop.
+    let engine_for_agent = server.engine.clone();
+    agent.set_automation_tool_hook(Arc::new(move |thread_id: String, tool: String, args: serde_json::Value| {
+        let eng = engine_for_agent.clone();
+        Box::pin(async move { eng.run_agent_tool(&thread_id, &tool, args).await })
+    }));
+
+    // 2. Start real-time file watchers (`fs.changed`) for all existing worktrees.
+    if let Ok(existing_wts) = git.list_worktrees("") {
+        for wt in existing_wts {
+            let _ = git.watch_worktree(&wt.id);
+        }
+    }
+
+    // 3. Start Desk / Cron background scheduler loop (15s tick, graceful shutdown).
+    desk.clone()
+        .spawn_scheduler_loop(agent.clone(), shutdown_rx.clone());
 
     let rt_info = RuntimeInfo {
         desktop_build: if desktop_managed {
@@ -447,6 +502,7 @@ async fn main() {
         serve_http(listener, router, shutdown_rx).await
     };
 
+    platform_host.close().await;
     git.stop_watchers();
     ports.close_all();
     pty.close_all();
@@ -481,4 +537,66 @@ fn normalize_arch(raw: &str) -> &'static str {
         "aarch64" => "arm64",
         _ => "unknown",
     }
+}
+
+/// Platform 1.4 Role MCP stdio server exposing verified service tools to role-scoped agents.
+async fn run_role_mcp_stdio() {
+    use rover_agent::{serve_local_mcp_stdio, McpHostBridge};
+    use rover_git::default_data_dir;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    let product = match std::env::var("PROVER_PRODUCT_JSON") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            Product::from_json(&raw).unwrap_or_else(|_| Product::embedded_prism_rover())
+        }
+        _ => Product::embedded_prism_rover(),
+    };
+    let data_dir = default_data_dir(&product.product_id)
+        .unwrap_or_else(|_| std::env::temp_dir().join("prism-rover"));
+    let Ok(host) = PlatformHost::new(product, data_dir) else {
+        return;
+    };
+    let host = Arc::new(host);
+
+    struct RoleMcpBridge {
+        host: Arc<PlatformHost>,
+    }
+    impl McpHostBridge for RoleMcpBridge {
+        fn call_tool<'a>(
+            &'a self,
+            tool_name: &'a str,
+            arguments: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+            let host = self.host.clone();
+            let name = tool_name.to_string();
+            Box::pin(async move {
+                let (svc_id, method) = name.split_once('.').unwrap_or((name.as_str(), "call"));
+                let svc = host
+                    .product()
+                    .services
+                    .iter()
+                    .find(|s| s.id == svc_id)
+                    .cloned()
+                    .ok_or_else(|| format!("service {svc_id} not registered in role manifest"))?;
+                let scope = rover_platform::Scope {
+                    workspace: std::env::var("PRISM_ROVER_WORKTREE_ID").unwrap_or_default(),
+                    thread: std::env::var("PRISM_ROVER_THREAD_ID").unwrap_or_default(),
+                    root: std::env::current_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    context: None,
+                };
+                let map = arguments.as_object().cloned().unwrap_or_default();
+                host.invoke_service(&scope, &svc, method, &map, Duration::from_secs(30))
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        }
+    }
+
+    let bridge = RoleMcpBridge { host: host.clone() };
+    let _ = serve_local_mcp_stdio(tokio::io::stdin(), tokio::io::stdout(), &bridge).await;
+    host.close().await;
 }

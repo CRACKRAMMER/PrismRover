@@ -86,6 +86,62 @@ pub fn local_mcp_tool_list() -> Value {
                     "paths": { "type": "array", "items": { "type": "string" } }
                 }
             }
+        },
+        {
+            "name": "request_approval",
+            "description": "Route a tool permission check to PrismRover's unified approval dock and wait for allow/deny decision.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["tool_name"],
+                "properties": {
+                    "tool_name": { "type": "string" },
+                    "input": { "type": "object" },
+                    "reason": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_use",
+            "description": "Drive the authorized Browser Use v2 session (Dev or Standalone Web) with an independent virtual cursor. Supports inspect, visual_snapshot (returns image), console_logs, design_pick, click, fill, press_key, select, hover, scroll, navigate, back, forward, reload, set_viewport, wait_for, and assert.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["op"],
+                "properties": {
+                    "op": { "type": "string" },
+                    "target": { "type": "string" },
+                    "text": { "type": "string" },
+                    "key": { "type": "string" },
+                    "url": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "button": { "type": "string" },
+                    "clickCount": { "type": "integer" },
+                    "deltaY": { "type": "number" },
+                    "timeoutMs": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "computer_use",
+            "description": "Drive the authorized Computer Use v2 session (Isolated Virtual Display with zero host interference, or Background A11y window). Supports inspect, visual_snapshot (returns image), move, click, fill, press_key, scroll, and assert.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["op"],
+                "properties": {
+                    "op": { "type": "string" },
+                    "target": { "type": "string" },
+                    "text": { "type": "string" },
+                    "key": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "button": { "type": "string" },
+                    "clickCount": { "type": "integer" },
+                    "deltaY": { "type": "number" }
+                }
+            }
         }
     ])
 }
@@ -141,14 +197,21 @@ where
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 match bridge.call_tool(name, args).await {
-                    Ok(val) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "result": {
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
-                            "isError": false
-                        }
-                    }),
+                    Ok(val) => {
+                        let content = if let Some(blocks) = val.get("_mcpContent").and_then(Value::as_array) {
+                            Value::Array(blocks.clone())
+                        } else {
+                            json!([{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }])
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": {
+                                "content": content,
+                                "isError": false
+                            }
+                        })
+                    }
                     Err(err) => json!({
                         "jsonrpc": "2.0",
                         "id": id_val,

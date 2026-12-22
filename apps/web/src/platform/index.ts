@@ -63,6 +63,35 @@ export interface SshProbeResult {
   error?: string;
 }
 
+export interface SshBootstrapRequest {
+  hostname: string;
+  port?: number;
+  user: string;
+  privateKeyPem?: string;
+  identityFile?: string;
+  passphrase?: string;
+  password?: string;
+  expectedHostKeySha256?: string;
+  trustOnFirstUse?: boolean;
+  remotePort?: number;
+  coordUrl?: string;
+  installUrl?: string;
+}
+
+export interface SshBootstrapResult {
+  ok: boolean;
+  hostKeyFingerprint: string;
+  remoteOs: string;
+  remoteArch: string;
+  proverdPath: string;
+  proverdVersion: string;
+  started: boolean;
+  remoteWsUrl?: string;
+  dtlsFingerprint?: string;
+  authToken?: string;
+  logs: string[];
+}
+
 export interface NativeConnectParams {
   rtc?: {coordUrl:string; hostId:string; clientId:string; stun:string[]};
   nodeId: string;
@@ -162,6 +191,7 @@ export interface PlatformBridge {
     diagnoseNetwork(stunAddr?: string): Promise<NetworkDiagnosis>;
     sshParseConfig(): Promise<ParsedSshHost[]>;
     sshProbeHost(hostname: string, port: number): Promise<SshProbeResult>;
+    sshBootstrapHost(request: SshBootstrapRequest): Promise<SshBootstrapResult>;
     listenTray?(handler: (action:string)=>void): Promise<() => void>;
     listenQuit?(handler: () => void): Promise<() => void>;
     exit?(): Promise<void>;
@@ -321,6 +351,9 @@ function createDevNativeFallback(): PlatformBridge["native"] {
       rttMs: 0,
       error: "Direct TCP SSH probe runs inside the Tauri v2 native shell",
     }),
+    sshBootstrapHost: async () => {
+      throw new Error("Bare-metal russh SSH bootstrap runs inside the Tauri v2 native shell");
+    },
     listenRpcEvents: async () => () => {},
   };
 }
@@ -422,6 +455,8 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
         invoke("prover_diagnose_network", { stunAddr: stunAddr ?? null }) as Promise<NetworkDiagnosis>,
       sshParseConfig: () => invoke("prover_ssh_parse_config") as Promise<ParsedSshHost[]>,
       sshProbeHost: (hostname, port) => invoke("prover_ssh_probe_host", { hostname, port }) as Promise<SshProbeResult>,
+      sshBootstrapHost: (request) =>
+        invoke("prover_ssh_bootstrap_host", { request }) as Promise<SshBootstrapResult>,
       exit: async () => { await invoke("prover_exit"); },
       listenTray: async (handler) => {
         if (!internals.transformCallback) return () => {};

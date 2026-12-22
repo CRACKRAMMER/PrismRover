@@ -154,12 +154,14 @@ impl RacingOrchestrator {
 
         let mut best_score = f64::NEG_INFINITY;
         let mut best_tid = String::new();
+        let mut diff_summaries: Vec<String> = Vec::new();
 
         for cand in &mut session.candidates {
             if let Ok(th) = self.store.get_thread(&cand.thread_id) {
                 cand.status = th.status;
                 cand.estimated_cost_usd = th.estimated_cost_usd.unwrap_or(0.0);
             }
+            let mut patch_preview = String::new();
             if let Ok(diff) = self
                 .git
                 .diff(DiffOptions {
@@ -170,6 +172,15 @@ impl RacingOrchestrator {
             {
                 cand.additions = diff.total_additions;
                 cand.deletions = diff.total_deletions;
+                for f in diff.files.iter().take(6) {
+                    patch_preview.push_str(&format!(
+                        "--- {} (+{} -{}) ---\n{}\n",
+                        f.path,
+                        f.additions,
+                        f.deletions,
+                        f.raw_patch.chars().take(1200).collect::<String>()
+                    ));
+                }
             }
             let ver_passed = self
                 .store
@@ -178,9 +189,20 @@ impl RacingOrchestrator {
                 .and_then(|r| r.first().map(|v| v.passed));
             cand.verification_passed = ver_passed;
 
-            // Transparent composite score (0..100):
-            // Base 50 for idle completion, +35 for passing verification gates (-30 if failed),
-            // +10 for non-empty focused diff, -penalty for bloated diff or high cost.
+            diff_summaries.push(format!(
+                "Candidate threadId={} provider={} model={} status={} verification={:?} diff=+{} -{} cost=${:.4}\n{}",
+                cand.thread_id,
+                cand.provider,
+                cand.model,
+                cand.status,
+                ver_passed,
+                cand.additions,
+                cand.deletions,
+                cand.estimated_cost_usd,
+                patch_preview
+            ));
+
+            // Deterministic baseline score (0..100), refined below if Judge LLM Profile is configured.
             let mut score = if cand.status == "idle" { 50.0 } else { 15.0 };
             let mut notes = Vec::new();
             match ver_passed {
@@ -210,6 +232,57 @@ impl RacingOrchestrator {
             if score > best_score {
                 best_score = score;
                 best_tid = cand.thread_id.clone();
+            }
+        }
+
+        // Optional LLM Auto-Judge using `telemetry.judge_profile_id`
+        let judge_pid = self
+            .agent
+            .cfg
+            .lock()
+            .expect("cfg lock")
+            .telemetry
+            .judge_profile_id
+            .clone();
+        if !judge_pid.is_empty() {
+            if let Some(prof) = self.agent.profiles.get_raw(&judge_pid) {
+                let eval_prompt = format!(
+                    "Original task prompt:\n{}\n\nCandidates:\n{}",
+                    session.prompt,
+                    diff_summaries.join("\n===\n")
+                );
+                if let Ok(raw) = rover_agent::run_llm_judge(&prof, &eval_prompt).await {
+                    let trimmed = raw
+                        .trim()
+                        .trim_start_matches("```json")
+                        .trim_start_matches("```")
+                        .trim_end_matches("```")
+                        .trim();
+                    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+                        best_score = f64::NEG_INFINITY;
+                        for cand in &mut session.candidates {
+                            if let Some(entry) = arr.iter().find(|v| {
+                                v.get("threadId").and_then(serde_json::Value::as_str)
+                                    == Some(cand.thread_id.as_str())
+                            }) {
+                                if let Some(s) = entry.get("score").and_then(serde_json::Value::as_f64) {
+                                    let clamped = s.clamp(0.0, 100.0);
+                                    cand.judge_score = Some((clamped * 10.0).round() / 10.0);
+                                }
+                                if let Some(n) = entry.get("notes").and_then(serde_json::Value::as_str) {
+                                    if !n.trim().is_empty() {
+                                        cand.judge_notes = format!("LLM Judge: {}", n.trim());
+                                    }
+                                }
+                            }
+                            let cur = cand.judge_score.unwrap_or(0.0);
+                            if cur > best_score {
+                                best_score = cur;
+                                best_tid = cand.thread_id.clone();
+                            }
+                        }
+                    }
+                }
             }
         }
 

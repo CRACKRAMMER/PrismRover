@@ -291,8 +291,12 @@ try {
     );
   }
   if (process.env.ROVER_ATSPI_FIXTURE) {
-    const list = await run("windows");
-    const target = list.items.find((i) => i.label === "Rover fixture");
+    let target;
+    await until(async () => {
+      const list = await run("windows");
+      target = list.items.find((i) => i.label === "Rover fixture");
+      return !!target;
+    });
     assert(target, "AT-SPI test window missing");
     const w = await run("start", { kind: "computer", target: target.id });
     await run("pause");

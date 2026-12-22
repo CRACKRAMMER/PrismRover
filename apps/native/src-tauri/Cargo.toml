@@ -43,6 +43,7 @@ chrono = { version = "0.4", features = ["serde"] }
 directories = "5"
 tempfile = "3"
 webrtc = { version = "0.14", features = ["pem"] }
+russh = "0.52"
 rover-crypto = { path = "../../../crates/rover-crypto" }
 rover-protocol = { path = "../../../crates/rover-protocol" }
 

@@ -2,43 +2,54 @@
 
 use rover_agent::{
     discover_providers, list_agent_commands, list_provider_models, AgentManager,
-    CreateThreadOptions, HandoffOptions, InlineCommentInput, PromptOptions, UpsertProfileInput,
+    CreateThreadOptions, CustomProviderConfig, HandoffOptions, InlineCommentInput, PromptOptions,
+    UpsertProfileInput,
 };
+use rover_crypto::DeviceVault;
 use rover_git::{
     load_project_config, load_repo_memories_from_disk, run_verification_gates,
     write_repo_memory_to_disk, CommitOptions, CreateWorktreeOptions, DiffOptions, GitManager,
     PushOptions,
 };
-use rover_net::RpcServer;
+use rover_net::{CoordClient, CoordInviteInfo, HostP2pEngine, RpcServer};
 use rover_orchestrator::{
     aggregate_needs_you, build_session_dag, create_pull_request, fetch_external_issues,
     fetch_pr_review_comments, CreatePrOptions, DeskEditRequest, OrchestratorDesk,
     RacingOrchestrator, StartRacingOptions,
 };
+use rover_platform::Host as PlatformHost;
 use rover_protocol::{
     AutomationTrigger, FolderLink, HistoryMessage, OrchestratorTask, PairedDevice, RepoMemoryEntry,
     RpcError, SshTargetConfig, Thread,
 };
 use rover_ssh::{
-    discover_listening_ports, wake_and_wait, BootstrapOptions, RemoteServiceAction, SshManager,
+    discover_listening_ports, wake_and_wait, BootstrapOptions, PortForwardManager,
+    RemoteServiceAction, SshManager,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
+use webrtc::ice_transport::ice_server::RTCIceServer;
 
 pub struct DaemonHandles {
     pub instance_id: String,
     pub desktop_managed: bool,
     pub desktop_build: String,
+    pub vault: Arc<DeviceVault>,
+    pub platform_host: Arc<PlatformHost>,
+    pub coord_client: Arc<RwLock<Option<Arc<CoordClient>>>>,
+    pub p2p_engine: Arc<RwLock<Option<Arc<HostP2pEngine>>>>,
+    pub ports: Arc<PortForwardManager>,
     pub git: Arc<GitManager>,
     pub ssh: Arc<SshManager>,
     pub agent: Arc<AgentManager>,
     pub desk: Arc<OrchestratorDesk>,
     pub racing: Arc<RacingOrchestrator>,
     pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_rx: watch::Receiver<bool>,
 }
 
 pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
@@ -62,9 +73,119 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     "build": h.desktop_build,
                     "desktopBuild": h.desktop_build,
                     "busy": busy,
-                    "remote": false,
+                    "remote": ctx.server.remote_enabled(),
                     "scheduled": scheduled,
                     "core": core,
+                }))
+            }
+        });
+    }
+    {
+        server.register_method("engine.setRemote", move |ctx, raw| async move {
+            if !ctx.conn.local {
+                return Err(RpcError::permission_denied("local desktop only"));
+            }
+            if !ctx.server.product.features.remote_access {
+                return Err(RpcError::permission_denied("remote access disabled by product profile"));
+            }
+            let enabled = raw.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            ctx.server.set_remote_enabled(enabled);
+            let _ = ctx
+                .server
+                .store
+                .set_meta("rover.remote_enabled", if enabled { "1" } else { "0" });
+            Ok(json!({ "remote": enabled }))
+        });
+    }
+    {
+        let h = h.clone();
+        server.register_method("engine.coordinate", move |ctx, raw| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let url = raw
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
+                if url.is_empty() || (!url.starts_with("https://") && !url.starts_with("http://127.0.0.1") && !url.starts_with("http://localhost")) {
+                    return Err(RpcError::invalid_params("valid HTTPS coordinator URL required"));
+                }
+                let pairing_token = raw.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let bearer = raw.get("bearer").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let opts = ctx.server.options_snapshot();
+                let identity = h.vault.identity_summary().map_err(RpcError::internal)?;
+                let client = Arc::new(CoordClient::new(url.clone(), opts.node_id.clone(), h.vault.clone()));
+                let reg_body = json!({
+                    "alias": opts.node_name,
+                    "role": "host",
+                    "ed25519Pubkey": identity.ed25519_pubkey,
+                    "dtlsFingerprint": identity.dtls_fingerprint,
+                    "dtlsExpiresAt": identity.dtls_expires_at,
+                    "advertisedEndpoints": opts.advertised_endpoints,
+                    "pairingToken": pairing_token,
+                });
+                let reg_resp = client
+                    .request_bearer("POST", "/api/v1/devices/register", &bearer, Some(&reg_body))
+                    .await
+                    .map_err(RpcError::internal)?;
+                let device_id = reg_resp
+                    .pointer("/device/deviceId")
+                    .or_else(|| reg_resp.pointer("/device/device_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&opts.node_id)
+                    .to_string();
+                let stun_host = url::Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default();
+                let stun_endpoints = if !stun_host.is_empty() {
+                    vec![format!("stun:{stun_host}:3478")]
+                } else {
+                    Vec::new()
+                };
+                let signed_client = Arc::new(CoordClient::new(url.clone(), device_id.clone(), h.vault.clone()));
+                *h.coord_client.write().expect("coord lock") = Some(signed_client.clone());
+                let ice: Vec<RTCIceServer> = stun_endpoints
+                    .iter()
+                    .map(|u| RTCIceServer {
+                        urls: vec![u.clone()],
+                        ..Default::default()
+                    })
+                    .collect();
+                let ports_res = h.ports.clone();
+                if let Ok(p2p) = HostP2pEngine::new(
+                    h.vault.clone(),
+                    ctx.server.clone(),
+                    ctx.server.pty.clone(),
+                    ice,
+                    Some(Arc::new(move |id| ports_res.resolve_target(id))),
+                    None,
+                ) {
+                    *h.p2p_engine.write().expect("p2p lock") = Some(p2p.clone());
+                    let sd = h.shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let _ = signed_client.run_signaling_loop(p2p, sd).await;
+                    });
+                }
+                ctx.server.set_coord_info(Some(CoordInviteInfo {
+                    coord_url: url.clone(),
+                    device_id: device_id.clone(),
+                    stun_endpoints: stun_endpoints.clone(),
+                }));
+                ctx.server.update_network_meta(
+                    identity.dtls_fingerprint,
+                    opts.advertised_endpoints,
+                    true,
+                );
+                Ok(json!({
+                    "coordUrl": url,
+                    "deviceId": device_id,
+                    "stunEndpoints": stun_endpoints,
                 }))
             }
         });
@@ -129,6 +250,11 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .open_workspace(path, name, kind)
                     .await
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if let Ok(wts) = git.list_worktrees(&repo.id) {
+                    for w in wts {
+                        let _ = git.watch_worktree(&w.id);
+                    }
+                }
                 Ok(json!({ "repository": repo }))
             }
         });
@@ -185,6 +311,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .create_worktree(opts)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
+                let _ = git.watch_worktree(&wt.id);
                 Ok(json!({ "worktree": wt }))
             }
         });
@@ -418,6 +545,30 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
         });
     }
     {
+        server.register_method("git.operation", move |ctx, raw| async move {
+            let op_id = raw
+                .get("operationId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if op_id.is_empty() {
+                return Err(RpcError::invalid_params("operationId required"));
+            }
+            let key = format!("git.operation.{op_id}");
+            let raw_meta = ctx
+                .server
+                .store
+                .get_meta(&key)
+                .map_err(|_| RpcError::not_found(format!("operation {op_id} not found")))?;
+            let val: Value = serde_json::from_str(&raw_meta)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({
+                "state": val.get("state").and_then(Value::as_str).unwrap_or("failed"),
+                "result": val.get("result").cloned().unwrap_or(Value::Null),
+                "error": val.get("error").and_then(Value::as_str).unwrap_or(""),
+            }))
+        });
+    }
+    {
         let git = h.git.clone();
         server.register_method("git.draftCommit", move |_, raw| {
             let git = git.clone();
@@ -603,6 +754,26 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             }
         });
     }
+    {
+        let git = h.git.clone();
+        server.register_method("checkpoint.create", move |_, raw| {
+            let git = git.clone();
+            async move {
+                let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
+                let summary = raw
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Manual checkpoint");
+                let turn = raw.get("turn").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let cp = git
+                    .create_checkpoint(tid, wid, turn, summary)
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                Ok(json!({ "checkpoint": cp }))
+            }
+        });
+    }
 
     // ========================================================================
     // SSH, Port Forwarding, Auto-Discovery & WOL
@@ -710,6 +881,43 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let ssh = h.ssh.clone();
+        server.register_method("ssh.manageRemote", move |_, raw| {
+            let ssh = ssh.clone();
+            async move {
+                let id = raw.get("targetId").and_then(Value::as_str).unwrap_or("");
+                let action_str = raw.get("action").and_then(Value::as_str).unwrap_or("status");
+                let action = match action_str {
+                    "start" => RemoteServiceAction::Start,
+                    "stop" => RemoteServiceAction::Stop,
+                    "upgrade" => RemoteServiceAction::Upgrade,
+                    "clean" => RemoteServiceAction::Clean,
+                    _ => RemoteServiceAction::Status,
+                };
+                match ssh.remote_service(id, action).await {
+                    Ok(out) => {
+                        let trimmed = out.trim().to_string();
+                        let running = trimmed.contains("running") || trimmed.contains("active");
+                        Ok(json!({
+                            "targetId": id,
+                            "action": action_str,
+                            "ok": true,
+                            "running": running,
+                            "output": trimmed,
+                        }))
+                    }
+                    Err(e) => Ok(json!({
+                        "targetId": id,
+                        "action": action_str,
+                        "ok": false,
+                        "running": false,
+                        "output": e.to_string(),
+                    })),
+                }
+            }
+        });
+    }
+    {
+        let ssh = h.ssh.clone();
         server.register_method("ssh.openPty", move |_, raw| {
             let ssh = ssh.clone();
             async move {
@@ -771,6 +979,20 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 Ok(json!({ "removed": ssh.ports().remove(id) }))
+            }
+        });
+    }
+    {
+        let ssh = h.ssh.clone();
+        server.register_method("port.unforward", move |_, raw| {
+            let ssh = ssh.clone();
+            async move {
+                let id = raw
+                    .get("id")
+                    .or_else(|| raw.get("forwardId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(json!({ "closed": ssh.ports().remove(id) }))
             }
         });
     }
@@ -844,11 +1066,81 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
-        server.register_method("agent.listProviders", move |_, _| {
+        server.register_method("provider.testProfile", move |_, raw| {
             let agent = agent.clone();
             async move {
-                let providers = discover_providers(&agent.product, &agent.profiles);
-                Ok(json!({ "providers": providers }))
+                let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
+                let protocol = raw.get("protocol").and_then(Value::as_str).unwrap_or("");
+                let base_url = raw.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+                let api_key = raw.get("apiKey").and_then(Value::as_str).unwrap_or("");
+                let model = raw.get("model").and_then(Value::as_str).unwrap_or("");
+                Ok(agent
+                    .test_api_profile(id, protocol, base_url, api_key, model)
+                    .await)
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("agent.listProviders", move |ctx, _| {
+            let agent = agent.clone();
+            async move {
+                let mut providers: Vec<Value> = discover_providers(&agent.product, &agent.profiles)
+                    .into_iter()
+                    .filter_map(|p| serde_json::to_value(p).ok())
+                    .collect();
+                for custom in agent.list_custom_providers() {
+                    let bin_path = rover_agent::providers::find_in_path(&custom.command);
+                    providers.push(json!({
+                        "id": custom.id,
+                        "label": custom.label,
+                        "protocol": custom.protocol,
+                        "available": bin_path.is_some(),
+                        "custom": true,
+                        "supportsModel": !custom.model_flag.is_empty() || !custom.models.is_empty(),
+                        "supportsPolicy": custom.protocol == "acp",
+                        "supportsMcp": custom.protocol == "acp",
+                        "path": bin_path.unwrap_or_default(),
+                        "config": custom,
+                    }));
+                }
+                Ok(json!({ "providers": providers, "canManage": ctx.conn.local }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("agent.saveProvider", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let cfg: CustomProviderConfig = serde_json::from_value(raw)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                agent
+                    .save_custom_provider(cfg)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                Ok(json!({ "saved": true }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("agent.deleteProvider", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let id = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("id required"))?;
+                let deleted = agent
+                    .delete_custom_provider(id)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                Ok(json!({ "deleted": deleted }))
             }
         });
     }
@@ -1024,6 +1316,104 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
+        server.register_method("thread.restart", move |_, raw| {
+            let agent = agent.clone();
+            async move {
+                let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let preserve = raw
+                    .get("preserveSummary")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let thread = agent
+                    .restart_thread(tid, preserve)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                Ok(json!({ "thread": thread }))
+            }
+        });
+    }
+    {
+        let plat = h.platform_host.clone();
+        server.register_method("extension.access", move |ctx, raw| {
+            let plat = plat.clone();
+            async move {
+                let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let tool_name = raw.get("tool").and_then(Value::as_str).unwrap_or("");
+                let action = raw.get("action").and_then(Value::as_str).unwrap_or("");
+                let meta_key = format!("rover.ext.access.{tid}");
+                let mut remembered: HashMap<String, String> = ctx
+                    .server
+                    .store
+                    .get_meta(&meta_key)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                if !tool_name.is_empty() && !action.is_empty() {
+                    if action == "remember" {
+                        remembered.insert(tool_name.to_string(), "remembered".to_string());
+                    } else if action == "revoke" {
+                        remembered.remove(tool_name);
+                    }
+                    let _ = ctx.server.store.set_meta(
+                        &meta_key,
+                        &serde_json::to_string(&remembered).unwrap_or_else(|_| "{}".into()),
+                    );
+                }
+                let mut items = Vec::new();
+                for svc in &plat.product().services {
+                    let mode = remembered
+                        .get(&svc.id)
+                        .cloned()
+                        .unwrap_or_else(|| "ask".to_string());
+                    items.push(json!({
+                        "tool": svc.id,
+                        "permission": "service",
+                        "risk": "medium",
+                        "mode": mode,
+                    }));
+                }
+                Ok(Value::Array(items))
+            }
+        });
+    }
+    {
+        let plat = h.platform_host.clone();
+        let git = h.git.clone();
+        server.register_method("extension.call", move |_, raw| {
+            let plat = plat.clone();
+            let git = git.clone();
+            async move {
+                let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
+                let tool_id = raw
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("tool required"))?;
+                let args = raw.get("args").cloned().unwrap_or_else(|| json!({}));
+                let wt = git
+                    .get_worktree(wid)
+                    .map_err(|e| RpcError::not_found(e.to_string()))?;
+                let scope = rover_platform::Scope {
+                    workspace: wt.id.clone(),
+                    thread: raw.get("threadId").and_then(Value::as_str).unwrap_or("").into(),
+                    root: wt.path.clone(),
+                    context: None,
+                };
+                let (svc_id, method) = tool_id.split_once('.').unwrap_or((tool_id, "call"));
+                let svc = plat
+                    .product()
+                    .services
+                    .iter()
+                    .find(|s| s.id == svc_id)
+                    .cloned()
+                    .ok_or_else(|| RpcError::not_found(format!("service {svc_id} not registered")))?;
+                let args_map = args.as_object().cloned().unwrap_or_default();
+                plat.invoke_service(&scope, &svc, method, &args_map, Duration::from_secs(30))
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
         server.register_method("thread.handoff", move |_, raw| {
             let agent = agent.clone();
             async move {
@@ -1159,6 +1549,67 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
+        server.register_method("permission.request", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local daemon only"));
+                }
+                let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let tool = raw.get("toolName").and_then(Value::as_str).unwrap_or("tool");
+                let input = raw.get("input").cloned().unwrap_or_else(|| json!({}));
+                let reason = raw.get("reason").and_then(Value::as_str).unwrap_or("");
+                let cmd_str = input.get("command").and_then(Value::as_str).unwrap_or("");
+                let path_str = input
+                    .get("file_path")
+                    .or_else(|| input.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let action_kind = if !cmd_str.is_empty() || tool.to_lowercase().contains("bash") || tool.to_lowercase().contains("exec") {
+                    "shell_command"
+                } else if !path_str.is_empty() || tool.to_lowercase().contains("edit") || tool.to_lowercase().contains("write") {
+                    "file_write"
+                } else {
+                    "mcp_tool"
+                };
+                let title = if !cmd_str.is_empty() {
+                    format!("{tool} · {}", cmd_str.chars().take(60).collect::<String>())
+                } else if !path_str.is_empty() {
+                    format!("{tool} · {path_str}")
+                } else {
+                    format!("Approve {tool}")
+                };
+                let (allowed, why) = agent
+                    .request_external_approval(tid, action_kind, &title, cmd_str, path_str, reason)
+                    .await;
+                Ok(json!({ "allowed": allowed, "reason": why }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("question.ask", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local daemon only"));
+                }
+                let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let title = raw.get("title").and_then(Value::as_str).unwrap_or("Question");
+                let questions: Vec<rover_protocol::QuestionItem> = serde_json::from_value(
+                    raw.get("questions").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let answers = agent
+                    .ask_question_and_wait(tid, title, questions)
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                Ok(json!({ "answers": answers }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
         server.register_method("question.list", move |_, _| {
             let agent = agent.clone();
             async move { Ok(json!({ "questions": agent.list_pending_questions() })) }
@@ -1197,19 +1648,361 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         server.register_method("appearance.get", move |ctx, _| async move {
-            let raw = ctx.server.store.get_meta("rover.appearance").unwrap_or_else(|_| "{}".into());
-            let val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-            Ok(val)
+            let raw = ctx
+                .server
+                .store
+                .get_meta("rover.appearance.v2")
+                .or_else(|_| ctx.server.store.get_meta("rover.appearance"))
+                .unwrap_or_else(|_| "{}".into());
+            let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            let rev = parsed
+                .get("revision")
+                .and_then(Value::as_str)
+                .unwrap_or("0")
+                .to_string();
+            let value = parsed
+                .get("value")
+                .cloned()
+                .unwrap_or_else(|| parsed.clone());
+            let devices = parsed.get("devices").cloned().unwrap_or_else(|| json!({}));
+            let writable = ctx.conn.local
+                || devices
+                    .get(ctx.conn.paired_id())
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            Ok(json!({
+                "revision": rev,
+                "value": value,
+                "devices": devices,
+                "writable": writable,
+            }))
+        });
+    }
+    {
+        server.register_method("appearance.configure", move |ctx, raw| async move {
+            if !ctx.conn.local {
+                return Err(RpcError::permission_denied("local desktop only"));
+            }
+            let prev_raw = ctx
+                .server
+                .store
+                .get_meta("rover.appearance.v2")
+                .unwrap_or_else(|_| "{}".into());
+            let mut doc: Value = serde_json::from_str(&prev_raw).unwrap_or_else(|_| json!({}));
+            let list: Vec<String> = raw
+                .get("devices")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let mut map = serde_json::Map::new();
+            for d in list {
+                map.insert(d, Value::Bool(true));
+            }
+            let next_rev = format!("{}", chrono::Utc::now().timestamp_millis());
+            doc["revision"] = json!(next_rev);
+            doc["devices"] = Value::Object(map.clone());
+            if doc.get("value").is_none() {
+                doc["value"] = json!({});
+            }
+            ctx.server
+                .store
+                .set_meta("rover.appearance.v2", &serde_json::to_string(&doc).unwrap_or_default())
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({
+                "revision": next_rev,
+                "value": doc["value"],
+                "devices": Value::Object(map),
+                "writable": true,
+            }))
         });
     }
     {
         server.register_method("appearance.save", move |ctx, raw| async move {
-            let encoded = serde_json::to_string(&raw).unwrap_or_else(|_| "{}".into());
+            let prev_raw = ctx
+                .server
+                .store
+                .get_meta("rover.appearance.v2")
+                .unwrap_or_else(|_| "{}".into());
+            let mut doc: Value = serde_json::from_str(&prev_raw).unwrap_or_else(|_| json!({}));
+            let devices = doc.get("devices").cloned().unwrap_or_else(|| json!({}));
+            let writable = ctx.conn.local
+                || devices
+                    .get(ctx.conn.paired_id())
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if !writable {
+                return Err(RpcError::permission_denied("device cannot write appearance"));
+            }
+            let value = raw.get("value").cloned().unwrap_or(raw);
+            let next_rev = format!("{}", chrono::Utc::now().timestamp_millis());
+            doc["revision"] = json!(next_rev);
+            doc["value"] = value.clone();
+            doc["devices"] = devices.clone();
+            let encoded = serde_json::to_string(&doc).unwrap_or_else(|_| "{}".into());
             ctx.server
                 .store
-                .set_meta("rover.appearance", &encoded)
+                .set_meta("rover.appearance.v2", &encoded)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            Ok(raw)
+            Ok(json!({
+                "revision": next_rev,
+                "value": value,
+                "devices": devices,
+                "writable": true,
+            }))
+        });
+    }
+    {
+        server.register_method("device.invite", move |ctx, _| async move {
+            if !ctx.conn.local {
+                return Err(RpcError::permission_denied("local desktop only"));
+            }
+            let (code, image) = ctx.server.create_pairing_invite();
+            Ok(json!({ "code": code, "image": image }))
+        });
+    }
+    {
+        server.register_method("device.list", move |ctx, _| async move {
+            if !ctx.conn.local {
+                return Err(RpcError::permission_denied("local desktop only"));
+            }
+            let devices: Vec<Value> = ctx
+                .server
+                .store
+                .devices()
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .into_iter()
+                .map(|d| json!({ "id": d.id, "name": d.name, "access": d.access }))
+                .collect();
+            let endpoints = ctx.server.options_snapshot().advertised_endpoints;
+            Ok(json!({ "devices": devices, "endpoints": endpoints }))
+        });
+    }
+    {
+        server.register_method("device.setAccess", move |ctx, raw| async move {
+            if !ctx.conn.local {
+                return Err(RpcError::permission_denied("local desktop only"));
+            }
+            let id = raw
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("id required"))?;
+            let access = raw
+                .get("access")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("access required"))?;
+            if !matches!(access, "control" | "view" | "revoke") {
+                return Err(RpcError::invalid_params("access must be control, view, or revoke"));
+            }
+            let existing = ctx
+                .server
+                .store
+                .devices()
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .into_iter()
+                .find(|d| d.id == id);
+            let mut dev = existing.unwrap_or(PairedDevice {
+                id: id.to_string(),
+                name: String::new(),
+                digest: String::new(),
+                fingerprint: String::new(),
+                access: access.to_string(),
+            });
+            dev.access = access.to_string();
+            ctx.server
+                .store
+                .save_device(&dev)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            ctx.server.device_changed(id);
+            Ok(json!({ "updated": true }))
+        });
+    }
+    // Coordinator proxy methods (`coord.*`)
+    {
+        let h = h.clone();
+        server.register_method("coord.auth.citadel", move |ctx, raw| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let client = h
+                    .coord_client
+                    .read()
+                    .expect("coord lock")
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
+                let token = raw.get("token").and_then(Value::as_str).unwrap_or("");
+                client
+                    .request_bearer("POST", "/api/v1/auth/citadel", token, Some(&raw))
+                    .await
+                    .map_err(RpcError::internal)
+            }
+        });
+    }
+    {
+        let h = h.clone();
+        server.register_method("coord.device.register", move |ctx, raw| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let client = h
+                    .coord_client
+                    .read()
+                    .expect("coord lock")
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
+                client
+                    .request_signed("POST", "/api/v1/devices/register", Some(&raw))
+                    .await
+                    .map_err(RpcError::internal)
+            }
+        });
+    }
+    {
+        let h = h.clone();
+        server.register_method("coord.device.list", move |ctx, _| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let client = h
+                    .coord_client
+                    .read()
+                    .expect("coord lock")
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
+                client
+                    .request_signed("GET", "/api/v1/devices", None)
+                    .await
+                    .map_err(RpcError::internal)
+            }
+        });
+    }
+    {
+        let h = h.clone();
+        server.register_method("coord.device.revoke", move |ctx, raw| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let dev_id = raw
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("deviceId required"))?;
+                let client = h
+                    .coord_client
+                    .read()
+                    .expect("coord lock")
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
+                let path = format!("/api/v1/admin/devices/{dev_id}/revoke");
+                let _ = client
+                    .request_signed("POST", &path, Some(&json!({})))
+                    .await
+                    .map_err(RpcError::internal)?;
+                Ok(json!({ "revoked": true }))
+            }
+        });
+    }
+    {
+        let h = h.clone();
+        server.register_method("coord.token.create", move |ctx, raw| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let client = h
+                    .coord_client
+                    .read()
+                    .expect("coord lock")
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
+                client
+                    .request_signed("POST", "/api/v1/admin/tokens", Some(&raw))
+                    .await
+                    .map_err(RpcError::internal)
+            }
+        });
+    }
+    {
+        let h = h.clone();
+        server.register_method("coord.notify.blind", move |ctx, raw| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let event_type = raw
+                    .get("eventType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("approval_waiting");
+                let client = h
+                    .coord_client
+                    .read()
+                    .expect("coord lock")
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
+                client
+                    .send_blind_notify(event_type)
+                    .await
+                    .map_err(RpcError::internal)?;
+                Ok(json!({ "delivered": true }))
+            }
+        });
+    }
+    for (sig_method, sig_kind) in [
+        ("coord.signal.offer", "offer"),
+        ("coord.signal.answer", "answer"),
+        ("coord.signal.ice", "ice"),
+    ] {
+        let h = h.clone();
+        server.register_method(sig_method, move |ctx, raw| {
+            let h = h.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let p2p = h
+                    .p2p_engine
+                    .read()
+                    .expect("p2p lock")
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("P2P engine not enabled"))?;
+                let target = raw
+                    .get("targetDeviceId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("targetDeviceId required"))?;
+                match sig_kind {
+                    "offer" => {
+                        let sdp = raw.get("sdp").and_then(Value::as_str).unwrap_or("").to_string();
+                        let pinned = raw
+                            .get("dtlsFingerprint")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let answer = p2p
+                            .handle_offer(target, pinned, sdp, |_| {})
+                            .await
+                            .map_err(|e| RpcError::internal(e.to_string()))?;
+                        Ok(json!({ "accepted": true, "sdp": answer }))
+                    }
+                    "ice" => {
+                        let cand_str = raw.get("candidate").and_then(Value::as_str).unwrap_or("");
+                        let cand = webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
+                            candidate: cand_str.to_string(),
+                            ..Default::default()
+                        };
+                        p2p.add_remote_ice_candidate(target, cand)
+                            .await
+                            .map_err(|e| RpcError::internal(e.to_string()))?;
+                        Ok(json!({ "accepted": true }))
+                    }
+                    _ => Ok(json!({ "accepted": true })),
+                }
+            }
         });
     }
     {
@@ -1800,6 +2593,25 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 .delete_automation_trigger(id)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(json!({ "deleted": deleted }))
+        });
+    }
+    {
+        // Local-only bridge invoked by `prover mcp` so Claude Code, Codex, and ACP
+        // agents can execute authorized Browser Use v2 / Computer Use v2 actions.
+        server.register_method("automation.agentTool", move |ctx, raw| async move {
+            if !ctx.conn.local {
+                return Err(RpcError::permission_denied("local MCP bridge only"));
+            }
+            let thread_id = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let tool = raw.get("tool").and_then(Value::as_str).unwrap_or("");
+            let args = raw.get("args").cloned().unwrap_or_else(|| json!({}));
+            let output = ctx
+                .server
+                .engine
+                .run_agent_tool(thread_id, tool, args)
+                .await
+                .map_err(RpcError::internal)?;
+            Ok(json!({ "output": output }))
         });
     }
 

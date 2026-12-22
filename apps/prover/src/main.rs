@@ -162,6 +162,15 @@ fn resolve_daemon(data_dir_override: &str) -> Result<DaemonEndpoint, String> {
 }
 
 async fn daemon_rpc(ep: &DaemonEndpoint, method: &str, params: Value) -> Result<Value, String> {
+    daemon_rpc_timeout(ep, method, params, Duration::from_secs(30)).await
+}
+
+async fn daemon_rpc_timeout(
+    ep: &DaemonEndpoint,
+    method: &str,
+    params: Value,
+    read_timeout: Duration,
+) -> Result<Value, String> {
     let url = if ep.token.is_empty() {
         ep.ws_url.clone()
     } else {
@@ -186,7 +195,7 @@ async fn daemon_rpc(ep: &DaemonEndpoint, method: &str, params: Value) -> Result<
         .await
         .map_err(|e| format!("send rpc: {e}"))?;
 
-    while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(30), ws.next())
+    while let Some(Ok(msg)) = tokio::time::timeout(read_timeout, ws.next())
         .await
         .map_err(|_| format!("rpc {method} timed out"))?
     {
@@ -220,6 +229,8 @@ impl McpHostBridge for ProverMcpBridge {
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
         Box::pin(async move {
             let ep = resolve_daemon(&self.data_dir)?;
+            let env_tid = std::env::var("PRISM_ROVER_THREAD_ID").unwrap_or_default();
+            let env_wid = std::env::var("PRISM_ROVER_WORKTREE_ID").unwrap_or_default();
             match tool_name {
                 "spawn_worktree_worker" => {
                     let repo = arguments.get("repoId").and_then(Value::as_str).unwrap_or("");
@@ -236,7 +247,12 @@ impl McpHostBridge for ProverMcpBridge {
                     let th = daemon_rpc(
                         &ep,
                         "thread.create",
-                        json!({ "worktreeId": wid, "title": name, "provider": provider }),
+                        json!({
+                            "worktreeId": wid,
+                            "title": name,
+                            "provider": provider,
+                            "parentThreadId": env_tid,
+                        }),
                     )
                     .await?;
                     let tid = th.pointer("/thread/id").and_then(Value::as_str).unwrap_or("");
@@ -248,14 +264,95 @@ impl McpHostBridge for ProverMcpBridge {
                     daemon_rpc(
                         &ep,
                         "port.forward",
-                        json!({ "remotePort": port, "label": label }),
+                        json!({ "worktreeId": env_wid, "remotePort": port, "label": label }),
                     )
                     .await
                 }
                 "read_repo_memory" => daemon_rpc(&ep, "memory.list", arguments).await,
                 "read_diff_comments" => daemon_rpc(&ep, "needsYou.list", json!({})).await,
-                "create_checkpoint" => daemon_rpc(&ep, "checkpoint.list", arguments).await,
-                "ask_user_question" => Ok(json!({ "queued": true, "args": arguments })),
+                "create_checkpoint" => {
+                    let summary = arguments.get("summary").and_then(Value::as_str).unwrap_or("MCP checkpoint");
+                    daemon_rpc(
+                        &ep,
+                        "checkpoint.create",
+                        json!({ "threadId": env_tid, "worktreeId": env_wid, "summary": summary }),
+                    )
+                    .await
+                }
+                "ask_user_question" => {
+                    let title = arguments.get("title").and_then(Value::as_str).unwrap_or("Question");
+                    let questions = arguments.get("questions").cloned().unwrap_or_else(|| json!([]));
+                    daemon_rpc_timeout(
+                        &ep,
+                        "question.ask",
+                        json!({ "threadId": env_tid, "title": title, "questions": questions }),
+                        Duration::from_secs(300),
+                    )
+                    .await
+                }
+                "request_approval" => {
+                    let tool = arguments.get("tool_name").and_then(Value::as_str).unwrap_or("tool");
+                    let input = arguments.get("input").cloned().unwrap_or_else(|| json!({}));
+                    let reason = arguments.get("reason").and_then(Value::as_str).unwrap_or("");
+                    let res = daemon_rpc_timeout(
+                        &ep,
+                        "permission.request",
+                        json!({
+                            "threadId": env_tid,
+                            "toolName": tool,
+                            "input": input,
+                            "reason": reason,
+                        }),
+                        Duration::from_secs(300),
+                    )
+                    .await?;
+                    let allowed = res.get("allowed").and_then(Value::as_bool).unwrap_or(false);
+                    if allowed {
+                        Ok(json!({ "behavior": "allow", "updatedInput": input }))
+                    } else {
+                        Ok(json!({
+                            "behavior": "deny",
+                            "message": res.get("reason").and_then(Value::as_str).unwrap_or("Denied by user in PrismRover")
+                        }))
+                    }
+                }
+                "browser_use" | "computer_use" => {
+                    let res = daemon_rpc_timeout(
+                        &ep,
+                        "automation.agentTool",
+                        json!({
+                            "threadId": env_tid,
+                            "tool": tool_name,
+                            "args": arguments,
+                        }),
+                        Duration::from_secs(120),
+                    )
+                    .await?;
+                    let payload_str = res
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}");
+                    if let Ok(mut parsed) = serde_json::from_str::<Value>(payload_str) {
+                        if let Some(img) = parsed
+                            .as_object_mut()
+                            .and_then(|o| o.remove("imageBase64"))
+                            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                        {
+                            let mime = match parsed.get("format").and_then(Value::as_str) {
+                                Some("jpeg" | "jpg") => "image/jpeg",
+                                _ => "image/png",
+                            };
+                            return Ok(json!({
+                                "_mcpContent": [
+                                    { "type": "image", "data": img, "mimeType": mime },
+                                    { "type": "text", "text": serde_json::to_string_pretty(&parsed).unwrap_or_default() }
+                                ]
+                            }));
+                        }
+                        return Ok(parsed);
+                    }
+                    Ok(json!({ "output": payload_str }))
+                }
                 other => Err(format!("unknown mcp tool: {other}")),
             }
         })

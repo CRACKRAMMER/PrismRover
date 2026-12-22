@@ -5,7 +5,7 @@ use crate::access::{ClientConn, ClientRole, PtyControlRegistry, RoleLookup};
 use crate::engine_bridge::{CoreReplyPayload, EngineBridge};
 use crate::eventbus::EventBus;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -30,7 +30,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -79,6 +81,13 @@ impl Default for ServerOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CoordInviteInfo {
+    pub coord_url: String,
+    pub device_id: String,
+    pub stun_endpoints: Vec<String>,
+}
+
 pub struct RpcServer {
     pub store: Arc<Store>,
     pub pty: Arc<PtyManager>,
@@ -90,6 +99,9 @@ pub struct RpcServer {
     options: RwLock<ServerOptions>,
     handlers: RwLock<HashMap<String, MethodHandler>>,
     conns: RwLock<HashMap<String, Arc<ClientConn>>>,
+    remote_enabled: AtomicBool,
+    pairing_invites: RwLock<HashMap<String, DateTime<Utc>>>,
+    coord_info: RwLock<Option<CoordInviteInfo>>,
 }
 
 impl RpcServer {
@@ -100,6 +112,9 @@ impl RpcServer {
         product: Product,
         options: ServerOptions,
     ) -> Arc<Self> {
+        let initial_remote = !options.listen_addr.starts_with("127.0.0.1:")
+            && !options.listen_addr.starts_with("[::1]:")
+            && !options.listen_addr.starts_with("localhost:");
         let srv = Arc::new(Self {
             store,
             pty,
@@ -111,9 +126,105 @@ impl RpcServer {
             options: RwLock::new(options),
             handlers: RwLock::new(HashMap::new()),
             conns: RwLock::new(HashMap::new()),
+            remote_enabled: AtomicBool::new(initial_remote),
+            pairing_invites: RwLock::new(HashMap::new()),
+            coord_info: RwLock::new(None),
         });
         srv.register_core_methods();
         srv
+    }
+
+    pub fn options_snapshot(&self) -> ServerOptions {
+        self.options.read().expect("options lock poisoned").clone()
+    }
+
+    pub fn remote_enabled(&self) -> bool {
+        self.remote_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_remote_enabled(&self, enabled: bool) {
+        self.remote_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_coord_info(&self, info: Option<CoordInviteInfo>) {
+        *self.coord_info.write().expect("coord_info lock poisoned") = info;
+    }
+
+    pub fn coord_info(&self) -> Option<CoordInviteInfo> {
+        self.coord_info.read().expect("coord_info lock poisoned").clone()
+    }
+
+    /// Creates a 5-minute single-use base32 pairing invitation matching `apps/web/src/transport/pairing.ts`.
+    pub fn create_pairing_invite(&self) -> (String, String) {
+        let opts = self.options_snapshot();
+        let invite = rand_base32_26();
+        let expires_dt = Utc::now() + chrono::Duration::minutes(5);
+        {
+            let mut map = self.pairing_invites.write().expect("invites lock poisoned");
+            let now = Utc::now();
+            map.retain(|_, exp| *exp > now);
+            map.insert(invite.clone(), expires_dt);
+        }
+        let mut urls: Vec<String> = opts
+            .advertised_endpoints
+            .iter()
+            .filter_map(|ep| {
+                if ep.starts_with("wss://") {
+                    Some(if ep.ends_with("/ws") { ep.clone() } else { format!("{}/ws", ep.trim_end_matches('/')) })
+                } else {
+                    ep.strip_prefix("ws://").map(|rest| format!("wss://{rest}"))
+                }
+            })
+            .collect();
+        if urls.is_empty() {
+            let port = opts.listen_addr.rsplit(':').next().unwrap_or("7420");
+            urls.push(format!("wss://127.0.0.1:{port}/ws"));
+        }
+        let mut payload = json!({
+            "host": opts.node_id,
+            "urls": urls,
+            "fingerprint": opts.dtls_fingerprint,
+            "invite": invite,
+            "expires": expires_dt.timestamp_millis(),
+        });
+        if let Some(ci) = self.coord_info() {
+            payload["coordinator"] = json!({
+                "coordUrl": ci.coord_url,
+                "deviceId": ci.device_id,
+                "stunEndpoints": ci.stun_endpoints,
+            });
+        }
+        let code = serde_json::to_string(&payload).unwrap_or_default();
+        let escaped_name = opts
+            .node_name
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;");
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256" rx="16" fill="#09090b"/><rect x="14" y="14" width="228" height="228" rx="12" fill="#111114" stroke="#38bdf8" stroke-width="2"/><text x="128" y="88" fill="#f4f4f5" font-family="monospace" font-size="16" font-weight="bold" text-anchor="middle">PrismRover Pair</text><text x="128" y="122" fill="#38bdf8" font-family="monospace" font-size="12" text-anchor="middle">{}</text><text x="128" y="154" fill="#a1a1aa" font-family="monospace" font-size="11" text-anchor="middle">Invite: {}</text><text x="128" y="188" fill="#10b981" font-family="monospace" font-size="10" text-anchor="middle">Valid 5 min · Copy code below</text></svg>"##,
+            escaped_name,
+            &invite[..8.min(invite.len())],
+        );
+        let image = format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg.as_bytes()));
+        (code, image)
+    }
+
+    fn consume_pairing_invite(&self, token: &str) -> bool {
+        let mut map = self.pairing_invites.write().expect("invites lock poisoned");
+        let now = Utc::now();
+        map.retain(|_, exp| *exp > now);
+        let matched = map
+            .keys()
+            .find(|k| constant_time_eq(k.as_bytes(), token.as_bytes()))
+            .cloned();
+        if let Some(key) = matched {
+            map.remove(&key);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn update_network_meta(
@@ -229,6 +340,7 @@ impl RpcServer {
             .route("/healthz", get(handle_healthz))
             .route("/api/info", get(handle_api_info))
             .route("/ws", get(handle_ws_upgrade))
+            .route("/pair", get(handle_pair_ws_upgrade))
             .with_state(self.clone());
         if let Some(ext) = extra {
             r = r.merge(ext);
@@ -576,9 +688,11 @@ impl RpcServer {
                 }
             });
 
+            let encoded = STANDARD.encode(&init_bytes);
             Ok(json!({
                 "session": handle.metadata(),
-                "historyBase64": STANDARD.encode(&init_bytes),
+                "snapshotBase64": encoded,
+                "historyBase64": encoded,
                 "seq": seq,
                 "droppedBytes": dropped,
                 "controlling": controlling,
@@ -725,6 +839,7 @@ async fn handle_api_info(State(srv): State<Arc<RpcServer>>) -> Json<NodeInfo> {
 
 async fn handle_ws_upgrade(
     State(srv): State<Arc<RpcServer>>,
+    connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Query(q): Query<WsQuery>,
     ws: WebSocketUpgrade,
@@ -741,19 +856,89 @@ async fn handle_ws_upgrade(
         q.token.unwrap_or_default()
     };
 
-    let host_hdr = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let is_local = host_hdr.starts_with("127.0.0.1")
-        || host_hdr.starts_with("localhost")
-        || host_hdr.starts_with("[::1]");
+    // Security: derive locality strictly from the TCP peer SocketAddr, NEVER the spoofable Host header.
+    let is_local = connect_info
+        .map(|axum::Extension(ConnectInfo(addr))| addr.ip().is_loopback())
+        .unwrap_or(false);
 
     let Some(role) = srv.authenticate_token(&token, is_local) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let srv_clone = srv.clone();
     ws.on_upgrade(move |socket| serve_ws_connection(srv_clone, socket, is_local, role))
+}
+
+/// Dedicated `/pair` WebSocket endpoint accepting a single-use 5-minute base32 invite token
+/// and handling strictly one `device.pair` RPC call before closing.
+async fn handle_pair_ws_upgrade(
+    State(srv): State<Arc<RpcServer>>,
+    headers: HeaderMap,
+    Query(q): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    let token = if !bearer.is_empty() {
+        bearer.to_string()
+    } else {
+        q.token.unwrap_or_default()
+    };
+    if token.is_empty() || !srv.consume_pairing_invite(&token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let srv_clone = srv.clone();
+    ws.on_upgrade(move |mut socket| async move {
+        if let Some(Ok(Message::Text(txt))) = socket.next().await {
+            if let Ok(req) = serde_json::from_str::<Request>(&txt) {
+                let req_id = req.id.unwrap_or(Value::Null);
+                let resp = if req.method == "device.pair" {
+                    let name = req
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Remote Device")
+                        .chars()
+                        .take(60)
+                        .collect::<String>();
+                    let fp = req
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("fingerprint"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let dev_id = format!("dev_{}", rand_hex(6));
+                    let raw_token = rand_hex(32);
+                    let digest = hex::encode(Sha256::digest(raw_token.as_bytes()));
+                    let dev = rover_protocol::PairedDevice {
+                        id: dev_id.clone(),
+                        name,
+                        digest,
+                        fingerprint: fp,
+                        access: "pending".to_string(),
+                    };
+                    match srv_clone.store.save_device(&dev) {
+                        Ok(()) => Response::ok(req_id, json!({ "id": dev_id, "token": raw_token })),
+                        Err(e) => Response::err(req_id, RpcError::internal(e.to_string())),
+                    }
+                } else {
+                    Response::err(
+                        req_id,
+                        RpcError::permission_denied("only device.pair is allowed on /pair"),
+                    )
+                };
+                if let Ok(encoded) = serde_json::to_string(&resp) {
+                    let _ = socket.send(Message::Text(encoded.into())).await;
+                }
+            }
+        }
+        let _ = socket.close().await;
+    })
 }
 
 async fn serve_ws_connection(
@@ -829,15 +1014,18 @@ pub async fn serve_http(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            while !*shutdown.borrow() {
-                if shutdown.changed().await.is_err() {
-                    break;
-                }
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        while !*shutdown.borrow() {
+            if shutdown.changed().await.is_err() {
+                break;
             }
-        })
-        .await
+        }
+    })
+    .await
 }
 
 /// Serves direct fingerprint-pinned HTTPS + WSS (LAN / Tailscale / ZeroTier)
@@ -861,7 +1049,7 @@ pub async fn serve_pinned_tls(
                 }
             }
             accepted = listener.accept() => {
-                let (tcp, _) = accepted?;
+                let (tcp, peer_addr) = accepted?;
                 let acceptor = acceptor.clone();
                 let router = router.clone();
                 tokio::spawn(async move {
@@ -872,7 +1060,8 @@ pub async fn serve_pinned_tls(
                     let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                         let router = router.clone();
                         async move {
-                            let axum_req = req.map(axum::body::Body::new);
+                            let mut axum_req = req.map(axum::body::Body::new);
+                            axum_req.extensions_mut().insert(ConnectInfo(peer_addr));
                             router.oneshot(axum_req).await
                         }
                     });
@@ -908,4 +1097,14 @@ fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+fn rand_base32_26() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut bytes = [0u8; 26];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect()
 }

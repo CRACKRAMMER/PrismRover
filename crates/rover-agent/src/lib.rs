@@ -20,8 +20,8 @@ pub use context_engine::{
     l2_build_structured_summary, ChatMessage, ContextStatus, QuotaFailure,
 };
 pub use manager::{
-    AgentError, AgentManager, AgentResult, CreateThreadOptions, HandoffOptions, InlineCommentInput,
-    PromptOptions,
+    AgentError, AgentManager, AgentResult, CreateThreadOptions, CustomProviderConfig,
+    HandoffOptions, InlineCommentInput, PromptOptions,
 };
 pub use mcp_server::{serve_local_mcp_stdio, McpHostBridge};
 pub use policy::{
@@ -31,6 +31,9 @@ pub use policy::{
     POLICY_REQUEST_REVIEW, POLICY_TURBO,
 };
 pub use profiles::{mask_api_key, resolve_api_key, ProfileStore, StoredApiProfile, UpsertProfileInput};
-pub use providers::{discover_providers, list_agent_commands, list_provider_models, ProviderInfo};
+pub use providers::{
+    discover_providers, list_agent_commands, list_provider_models, run_llm_judge,
+    AutomationToolHook, ProviderInfo,
+};
 pub use sandbox_tools::{execute_sandbox_tool, parse_grill_me_questions, sandbox_tool_definitions};
 pub use telemetry::{estimate_cost_usd, estimate_tokens};

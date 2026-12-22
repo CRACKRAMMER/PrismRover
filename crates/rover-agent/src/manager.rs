@@ -12,8 +12,8 @@ use crate::policy::{
 };
 use crate::profiles::ProfileStore;
 use crate::providers::{
-    run_api_turn, run_claude_turn, run_codex_turn, run_llm_compaction, ApprovalGateFn,
-    EmitDeltaFn, EmitToolFn,
+    run_acp_turn, run_api_turn, run_claude_turn, run_codex_turn, run_llm_compaction,
+    ApprovalGateFn, AutomationToolHook, EmitDeltaFn, EmitToolFn,
 };
 use crate::sandbox_tools::parse_grill_me_questions;
 use crate::telemetry::{check_daily_budget_exceeded, estimate_tokens, make_usage_entry};
@@ -95,6 +95,24 @@ pub struct PromptOptions {
     pub attachments: Vec<ContextAttachment>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProviderConfig {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub protocol: String, // "cli" | "acp" | "pi-rpc"
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub model_flag: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+const CUSTOM_PROVIDERS_META_KEY: &str = "rover.custom_providers.v1";
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffOptions {
@@ -128,6 +146,8 @@ struct PendingQuestionWaiter {
     tx: Option<oneshot::Sender<HashMap<String, Vec<String>>>>,
 }
 
+pub type BlindPushHook = Arc<dyn Fn(String) + Send + Sync>;
+
 pub struct AgentManager {
     pub store: Arc<Store>,
     pub profiles: Arc<ProfileStore>,
@@ -141,6 +161,8 @@ pub struct AgentManager {
     pending_perms: Mutex<HashMap<String, PendingPermWaiter>>,
     always_allowed: Mutex<HashSet<String>>, // "<threadId>:<actionKind>"
     pending_questions: Mutex<HashMap<String, PendingQuestionWaiter>>,
+    blind_push: Mutex<Option<BlindPushHook>>,
+    automation_hook: Mutex<Option<AutomationToolHook>>,
 }
 
 impl AgentManager {
@@ -166,7 +188,23 @@ impl AgentManager {
             pending_perms: Mutex::new(HashMap::new()),
             always_allowed: Mutex::new(HashSet::new()),
             pending_questions: Mutex::new(HashMap::new()),
+            blind_push: Mutex::new(None),
+            automation_hook: Mutex::new(None),
         })
+    }
+
+    pub fn set_blind_push_hook(&self, hook: BlindPushHook) {
+        *self.blind_push.lock().expect("blind_push lock") = Some(hook);
+    }
+
+    pub fn set_automation_tool_hook(&self, hook: AutomationToolHook) {
+        *self.automation_hook.lock().expect("automation_hook lock") = Some(hook);
+    }
+
+    fn fire_blind_push(&self, event_type: &str) {
+        if let Some(hook) = self.blind_push.lock().expect("blind_push lock").clone() {
+            hook(event_type.to_string());
+        }
     }
 
     pub fn has_active_work(&self) -> bool {
@@ -275,10 +313,27 @@ impl AgentManager {
         th.view_mode = next.to_string();
         if next == "raw_cli" && th.pty_session_id.is_empty() {
             if let Ok(wt) = self.git.get_worktree(&th.worktree_id) {
+                let (command, args) = match th.provider.as_str() {
+                    "codex" if !th.codex_thread_id.is_empty() => (
+                        "codex".to_string(),
+                        vec!["resume".to_string(), th.codex_thread_id.clone()],
+                    ),
+                    "claude_code" if !th.claude_session_id.is_empty() => (
+                        "claude".to_string(),
+                        vec!["--resume".to_string(), th.claude_session_id.clone()],
+                    ),
+                    _ => (String::new(), Vec::new()),
+                };
+                let mut env = self.passthrough_env(&th.profile_id);
+                env.insert("PRISM_ROVER_THREAD_ID".into(), th.id.clone());
+                env.insert("PRISM_ROVER_WORKTREE_ID".into(), wt.id.clone());
                 if let Ok(sess) = self.pty.create(PtyCreateOptions {
                     worktree_id: wt.id,
                     title: format!("{} · {}", th.provider, th.title),
                     cwd: wt.path,
+                    shell: command,
+                    args,
+                    env,
                     ..Default::default()
                 }) {
                     th.pty_session_id = sess.id().to_string();
@@ -301,10 +356,27 @@ impl AgentManager {
         if cfg_snap.telemetry.pause_on_budget_exceeded
             && check_daily_budget_exceeded(&self.store, cfg_snap.telemetry.daily_budget_usd)
         {
-            return Err(AgentError::BudgetExceeded(
-                "daily USD budget exceeded; raise limit in Telemetry & Policy settings to continue"
-                    .into(),
-            ));
+            let msg = "daily USD budget exceeded; raise limit in Telemetry & Policy settings to continue";
+            th.status = "blocked".to_string();
+            th.updated_at = Utc::now().to_rfc3339();
+            let _ = self.store.upsert_thread(th.clone());
+            self.emit_thread_event(&th.id, th.turn_count, "error", json!({ "message": msg }));
+            self.publish_thread_updated(&th);
+            self.bus.publish_ephemeral(
+                rover_protocol::EVENT_NODE_ALERT,
+                &json!({
+                    "alert": {
+                        "id": format!("al_{}", rand_hex(5)),
+                        "nodeId": cfg_snap.node_id,
+                        "severity": "warning",
+                        "title": "Daily Budget Limit Reached",
+                        "message": msg,
+                        "threadId": th.id,
+                        "createdAt": Utc::now().to_rfc3339(),
+                    }
+                }),
+            );
+            return Err(AgentError::BudgetExceeded(msg.into()));
         }
 
         th.turn_count += 1;
@@ -340,7 +412,8 @@ impl AgentManager {
 
         self.active_turns.fetch_add(1, Ordering::AcqRel);
         let handle = tokio::spawn(async move {
-            this.execute_turn(&tid, turn, prompt_text, attachments).await;
+            this.execute_turn(&tid, turn, prompt_text, attachments, 0)
+                .await;
             this.active_turns.fetch_sub(1, Ordering::AcqRel);
             this.running_tasks
                 .lock()
@@ -380,6 +453,7 @@ impl AgentManager {
         turn: i32,
         prompt_text: String,
         attachments: Vec<ContextAttachment>,
+        auto_fix_round: i32,
     ) {
         let started = std::time::Instant::now();
         let Ok(mut th) = self.get_thread(thread_id) else {
@@ -483,6 +557,10 @@ impl AgentManager {
         });
 
         let rules = project_cfg.as_ref().and_then(|c| c.policy.as_ref());
+        let custom_provider = self
+            .list_custom_providers()
+            .into_iter()
+            .find(|p| p.id == th.provider);
         let outcome_res = match th.provider.as_str() {
             "codex" => {
                 let history_ev = self.store.recent_conversation(&th.id).unwrap_or_default();
@@ -490,6 +568,8 @@ impl AgentManager {
                 let extra_env = self.passthrough_env(&th.profile_id);
                 run_codex_turn(
                     wt_path,
+                    &th.id,
+                    &th.worktree_id,
                     &th.model,
                     &th.policy,
                     &th.codex_thread_id,
@@ -497,6 +577,8 @@ impl AgentManager {
                     &fallback,
                     &extra_env,
                     on_delta.clone(),
+                    on_tool.clone(),
+                    approve.clone(),
                 )
                 .await
             }
@@ -504,12 +586,59 @@ impl AgentManager {
                 let extra_env = self.passthrough_env(&th.profile_id);
                 run_claude_turn(
                     wt_path,
+                    &th.id,
+                    &th.worktree_id,
                     &th.model,
                     &th.policy,
                     &th.claude_session_id,
                     &full_prompt,
                     &extra_env,
                     on_delta.clone(),
+                    on_tool.clone(),
+                )
+                .await
+            }
+            "opencode" | "pi" | "cursor" | "gemini" => {
+                let extra_env = self.passthrough_env(&th.profile_id);
+                let (bin, default_args): (&str, Vec<String>) = match th.provider.as_str() {
+                    "opencode" => ("opencode", vec!["acp".into()]),
+                    "pi" => ("pi", vec!["--acp".into()]),
+                    "cursor" => ("cursor-agent", vec!["acp".into()]),
+                    _ => ("gemini", vec!["--experimental-acp".into()]),
+                };
+                run_acp_turn(
+                    bin,
+                    &default_args,
+                    wt_path,
+                    &th.id,
+                    &th.worktree_id,
+                    &full_prompt,
+                    &extra_env,
+                    on_delta.clone(),
+                    on_tool.clone(),
+                    approve.clone(),
+                )
+                .await
+            }
+            _ if custom_provider.is_some() => {
+                let cp = custom_provider.unwrap();
+                let mut args = cp.args.clone();
+                if !cp.model_flag.is_empty() && !th.model.is_empty() {
+                    args.push(cp.model_flag.clone());
+                    args.push(th.model.clone());
+                }
+                let extra_env = self.passthrough_env(&th.profile_id);
+                run_acp_turn(
+                    &cp.command,
+                    &args,
+                    wt_path,
+                    &th.id,
+                    &th.worktree_id,
+                    &full_prompt,
+                    &extra_env,
+                    on_delta.clone(),
+                    on_tool.clone(),
+                    approve.clone(),
                 )
                 .await
             }
@@ -526,8 +655,14 @@ impl AgentManager {
                 match profile {
                     Some(prof) => {
                         let history = self.build_chat_history(&th, &full_prompt, turn);
+                        let auto_hook = self
+                            .automation_hook
+                            .lock()
+                            .expect("automation_hook lock")
+                            .clone();
                         run_api_turn(
                             &prof,
+                            &th.id,
                             wt_path,
                             &th.policy,
                             rules,
@@ -536,6 +671,7 @@ impl AgentManager {
                             on_delta.clone(),
                             on_tool.clone(),
                             approve.clone(),
+                            auto_hook,
                         )
                         .await
                     }
@@ -587,6 +723,7 @@ impl AgentManager {
                 }),
             );
             self.publish_thread_updated(&th);
+            self.fire_blind_push("quota_exhausted");
             return;
         }
 
@@ -649,10 +786,19 @@ impl AgentManager {
                 }
             }
 
-            // Optional post-turn Verification Gates from prover.yaml!
+            // Optional post-turn Verification Gates from prover.yaml (+ bounded Auto-Fix loop)!
             if let Some(ver_cfg) = project_cfg.as_ref().and_then(|c| c.verification.as_ref()) {
                 if ver_cfg.run_after_turn && !ver_cfg.checks.is_empty() {
-                    if let Ok(rep) = run_verification_gates(wt_path, &wt.id, &th.id, turn, 0, ver_cfg).await {
+                    if let Ok(rep) = run_verification_gates(
+                        wt_path,
+                        &wt.id,
+                        &th.id,
+                        turn,
+                        auto_fix_round,
+                        ver_cfg,
+                    )
+                    .await
+                    {
                         let _ = self.store.save_verification_report(rep.clone());
                         let _ = self.bus.publish_durable(
                             &format!("thread:{}", th.id),
@@ -667,6 +813,34 @@ impl AgentManager {
                                 "verification_failed",
                                 json!({ "report": rep, "suggestedPrompt": fix_prompt }),
                             );
+                            if ver_cfg.max_auto_fix_rounds > 0
+                                && auto_fix_round < ver_cfg.max_auto_fix_rounds
+                            {
+                                let next_round = auto_fix_round + 1;
+                                let next_turn = th.turn_count + 1;
+                                th.turn_count = next_turn;
+                                th.updated_at = Utc::now().to_rfc3339();
+                                let _ = self.store.upsert_thread(th.clone());
+                                self.emit_thread_event(
+                                    &th.id,
+                                    next_turn,
+                                    "user_message",
+                                    json!({
+                                        "text": fix_prompt,
+                                        "mode": "auto_fix",
+                                        "triggerProvenance": format!("Verification Auto-Fix (attempt {next_round}/{})", ver_cfg.max_auto_fix_rounds),
+                                    }),
+                                );
+                                Box::pin(self.execute_turn(
+                                    thread_id,
+                                    next_turn,
+                                    fix_prompt,
+                                    Vec::new(),
+                                    next_round,
+                                ))
+                                .await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -927,6 +1101,7 @@ impl AgentManager {
             EVENT_PERMISSION_REQUESTED,
             &req,
         );
+        self.fire_blind_push("approval_waiting");
 
         let (decision, reason) = rx.await.unwrap_or((DECISION_DENY.to_string(), "cancelled".into()));
         if decision == DECISION_ALLOW_ALWAYS {
@@ -1025,7 +1200,98 @@ impl AgentManager {
             EVENT_QUESTION_REQUESTED,
             &q,
         );
+        self.fire_blind_push("approval_waiting");
         q
+    }
+
+    /// Creates a structured QuestionRequest card (via `prover mcp` `ask_user_question`)
+    /// and awaits the user's answer (up to 5 minutes).
+    pub async fn ask_question_and_wait(
+        &self,
+        thread_id: &str,
+        title: &str,
+        questions: Vec<QuestionItem>,
+    ) -> AgentResult<HashMap<String, Vec<String>>> {
+        let th = self.get_thread(thread_id)?;
+        let total = questions.len() as i32;
+        let q = QuestionRequest {
+            id: format!("q_{}", rand_hex(6)),
+            thread_id: th.id.clone(),
+            worktree_id: th.worktree_id.clone(),
+            node_id: self.cfg.lock().expect("cfg lock").node_id.clone(),
+            source: "mcp".to_string(),
+            title: title.to_string(),
+            step_index: 0,
+            total_steps: total,
+            questions,
+            status: "pending".to_string(),
+            answers: HashMap::new(),
+            created_at: Utc::now().to_rfc3339(),
+            answered_at: String::new(),
+        };
+        let (tx, rx) = oneshot::channel();
+        self.pending_questions
+            .lock()
+            .expect("pending_questions poisoned")
+            .insert(
+                q.id.clone(),
+                PendingQuestionWaiter {
+                    req: q.clone(),
+                    tx: Some(tx),
+                },
+            );
+        let _ = self.bus.publish_durable(
+            &format!("thread:{}", th.id),
+            EVENT_QUESTION_REQUESTED,
+            &q,
+        );
+        self.fire_blind_push("approval_waiting");
+        match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+            Ok(Ok(answers)) => Ok(answers),
+            _ => {
+                self.pending_questions
+                    .lock()
+                    .expect("pending_questions poisoned")
+                    .remove(&q.id);
+                Err(AgentError::Internal("question timed out or cancelled".into()))
+            }
+        }
+    }
+
+    /// Public approval entry point used by `prover mcp` (`request_approval` for Claude Code
+    /// `--permission-prompt-tool` or external automation gates).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_external_approval(
+        &self,
+        thread_id: &str,
+        action_kind: &str,
+        title: &str,
+        command: &str,
+        file_path: &str,
+        description: &str,
+    ) -> (bool, String) {
+        let wid = self
+            .store
+            .get_thread(thread_id)
+            .map(|t| t.worktree_id)
+            .unwrap_or_default();
+        let node_id = self.cfg.lock().expect("cfg lock").node_id.clone();
+        match self
+            .request_permission(
+                thread_id,
+                &wid,
+                &node_id,
+                action_kind,
+                title,
+                command,
+                file_path,
+                description,
+            )
+            .await
+        {
+            Ok(()) => (true, "approved".to_string()),
+            Err(why) => (false, why),
+        }
     }
 
     pub fn list_pending_questions(&self) -> Vec<QuestionRequest> {
@@ -1060,6 +1326,176 @@ impl AgentManager {
             &waiter.req,
         );
         Ok(waiter.req)
+    }
+
+    pub fn restart_thread(&self, thread_id: &str, preserve_summary: bool) -> AgentResult<Thread> {
+        let _ = self.cancel_turn(thread_id);
+        let mut th = self.store.get_thread(thread_id)?;
+        if preserve_summary {
+            let events = self.store.list_thread_events(&th.id, 0, 200).unwrap_or_default();
+            let summary = l2_build_structured_summary(&th, &events, None, "Session restarted");
+            self.emit_thread_event(
+                &th.id,
+                th.turn_count,
+                "context_rebuilt",
+                json!({
+                    "reason": "Thread restarted with preserved summary",
+                    "summaryMarkdown": summary,
+                }),
+            );
+        }
+        th.codex_thread_id.clear();
+        th.claude_session_id.clear();
+        th.status = "idle".to_string();
+        th.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+        Ok(th)
+    }
+
+    pub fn list_custom_providers(&self) -> Vec<CustomProviderConfig> {
+        self.store
+            .get_meta(CUSTOM_PROVIDERS_META_KEY)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<CustomProviderConfig>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_custom_provider(&self, cfg: CustomProviderConfig) -> AgentResult<()> {
+        let id = cfg.id.trim().to_string();
+        if id.is_empty() || cfg.command.trim().is_empty() {
+            return Err(AgentError::InvalidParams("provider id and command are required".into()));
+        }
+        let mut list = self.list_custom_providers();
+        list.retain(|p| p.id != id);
+        list.push(cfg);
+        let encoded = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+        self.store.set_meta(CUSTOM_PROVIDERS_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    pub fn delete_custom_provider(&self, id: &str) -> AgentResult<bool> {
+        let mut list = self.list_custom_providers();
+        let before = list.len();
+        list.retain(|p| p.id != id);
+        let removed = list.len() != before;
+        if removed {
+            let encoded = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+            self.store.set_meta(CUSTOM_PROVIDERS_META_KEY, &encoded)?;
+        }
+        Ok(removed)
+    }
+
+    pub async fn test_api_profile(
+        &self,
+        id: &str,
+        protocol: &str,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Value {
+        let stored = if !id.is_empty() {
+            self.profiles.get_raw(id)
+        } else {
+            None
+        };
+        let proto = if !protocol.is_empty() {
+            protocol.to_string()
+        } else {
+            stored
+                .as_ref()
+                .map(|p| p.protocol.clone())
+                .unwrap_or_else(|| "openai_compat".into())
+        };
+        let base = if !base_url.is_empty() {
+            base_url.trim_end_matches('/').to_string()
+        } else {
+            stored
+                .as_ref()
+                .map(|p| p.base_url.trim_end_matches('/').to_string())
+                .unwrap_or_default()
+        };
+        let raw_key = if !api_key.is_empty() {
+            api_key.to_string()
+        } else {
+            stored.as_ref().map(|p| p.api_key.clone()).unwrap_or_default()
+        };
+        let key = crate::profiles::resolve_api_key(&raw_key);
+        let target_model = if !model.is_empty() {
+            model.to_string()
+        } else {
+            stored.as_ref().map(|p| p.model.clone()).unwrap_or_default()
+        };
+        if base.is_empty() {
+            return json!({
+                "ok": false,
+                "rttMs": 0,
+                "statusCode": 0,
+                "model": target_model,
+                "error": "baseUrl is required",
+            });
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let start = std::time::Instant::now();
+        let (url, req) = match proto.as_str() {
+            "anthropic" => {
+                let u = format!("{base}/v1/models");
+                let mut r = client.get(&u).header("anthropic-version", "2023-06-01");
+                if !key.is_empty() {
+                    r = r.header("x-api-key", &key);
+                }
+                (u, r)
+            }
+            "gemini" => {
+                let u = if key.is_empty() {
+                    format!("{base}/v1beta/models")
+                } else {
+                    format!("{base}/v1beta/models?key={key}")
+                };
+                (u.clone(), client.get(&u))
+            }
+            _ => {
+                let u = if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                };
+                let mut r = client.get(&u);
+                if !key.is_empty() {
+                    r = r.bearer_auth(&key);
+                }
+                (u, r)
+            }
+        };
+        let _ = url;
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                let rtt = start.elapsed().as_millis() as u64;
+                let ok = (200..300).contains(&status);
+                let listed = !target_model.is_empty() && body.contains(&target_model);
+                json!({
+                    "ok": ok,
+                    "rttMs": rtt,
+                    "statusCode": status,
+                    "modelListed": listed,
+                    "model": target_model,
+                    "error": if ok { Value::Null } else { json!(body.chars().take(240).collect::<String>()) },
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "rttMs": start.elapsed().as_millis() as u64,
+                "statusCode": 0,
+                "model": target_model,
+                "error": e.to_string(),
+            }),
+        }
     }
 
     fn build_chat_history(&self, th: &Thread, current_prompt: &str, turn: i32) -> Vec<ChatMessage> {
@@ -1301,10 +1737,69 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
+        assert!(lines[1]["result"]["tools"].as_array().unwrap().len() >= 7);
         assert!(lines[2]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("create_checkpoint"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_stdio_handshake_streaming_tool_and_permission_roundtrip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-acp.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method", "")
+    rid = req.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"acp_s1"}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"toolCall":{"title":"run tests","kind":"execute"}}}), flush=True)
+        perm_reply = json.loads(sys.stdin.readline())
+        opt = perm_reply["result"]["outcome"]["optionId"]
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","title":"cargo test","status":"completed","output":opt}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ACP OK: " + opt}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+        break
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let deltas = Arc::new(Mutex::new(String::new()));
+        let d_clone = deltas.clone();
+        let tools = Arc::new(Mutex::new(Vec::<String>::new()));
+        let t_clone = tools.clone();
+        let outcome = run_acp_turn(
+            script.to_str().unwrap(),
+            &[],
+            dir.path(),
+            "th_acp",
+            "wt_acp",
+            "hello acp",
+            &HashMap::new(),
+            Arc::new(move |chunk| d_clone.lock().unwrap().push_str(chunk)),
+            Arc::new(move |name, _, out, ok| {
+                t_clone.lock().unwrap().push(format!("{name}:{out}:{ok}"));
+            }),
+            Arc::new(|_k, _t, _c, _p, _d| Box::pin(async { Ok(()) })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.assistant_text, "ACP OK: allow_once");
+        assert_eq!(*deltas.lock().unwrap(), "ACP OK: allow_once");
+        assert_eq!(tools.lock().unwrap().as_slice(), &["cargo test:allow_once:true"]);
     }
 }

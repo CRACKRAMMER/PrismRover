@@ -59,6 +59,7 @@ pub fn run() {
                 commands::prover_diagnose_network,
                 commands::prover_ssh_parse_config,
                 commands::prover_ssh_probe_host,
+                commands::prover_ssh_bootstrap_host,
                 commands::prover_update_tray_pending,
                 commands::prover_send_approval_notification,
             ];

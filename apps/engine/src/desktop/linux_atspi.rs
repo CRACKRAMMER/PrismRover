@@ -1,6 +1,8 @@
-//! AT-SPI only. Never synthesize input on the global seat or switch focus.
-//! Pin the unique bus name, object path and window title for each grant.
-use crate::{field, sensitive};
+//! Linux Background A11y backend (AT-SPI2 over D-Bus).
+//! Never synthesizes input on the global seat or steals window focus.
+//! Pins the unique D-Bus name and object path for each session, with field-level sensitive checks.
+
+use crate::{field, sensitive_field_label};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -15,6 +17,8 @@ const SHOWING: u32 = 1 << 25;
 const VISIBLE: u32 = 1 << 30;
 const ENABLED: u32 = (1 << 8) | (1 << 24);
 const EDITABLE: u32 = 1 << 7;
+const MAX_VISITED_NODES: usize = 2000;
+
 fn bus() -> Result<Connection> {
     let session = Connection::session()?;
     let address: String = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")?
@@ -23,22 +27,32 @@ fn bus() -> Result<Connection> {
         .method_timeout(Duration::from_millis(900))
         .build()?)
 }
+
+pub fn available() -> bool {
+    bus().is_ok()
+}
+
 fn proxy<'a>(conn: &'a Connection, n: &'a Node, iface: &'static str) -> Result<Proxy<'a>> {
     Ok(Proxy::new(conn, n.0.as_str(), n.1.as_str(), iface)?)
 }
+
 fn children(p: &Proxy) -> Result<Vec<Node>> {
     Ok(p.call("GetChildren", &())?)
 }
+
 fn flags(p: &Proxy) -> Result<u32> {
     let states: Vec<u32> = p.call("GetState", &())?;
     Ok(*states.first().context("missing state")?)
 }
+
 fn visible(state: u32) -> bool {
     state & (VISIBLE | SHOWING) == VISIBLE | SHOWING
 }
+
 fn title(p: &Proxy) -> Result<String> {
     Ok(p.get_property("Name")?)
 }
+
 fn windows_on(c: &Connection) -> Result<Vec<(String, Node, String)>> {
     let root = Proxy::new(
         c,
@@ -48,24 +62,26 @@ fn windows_on(c: &Connection) -> Result<Vec<(String, Node, String)>> {
     )?;
     let mut out = vec![];
     let start = Instant::now();
-    for app in children(&root)?.into_iter().take(100) {
+    for app in children(&root)?.into_iter().take(120) {
         if start.elapsed().as_secs() > 4 {
             break;
         }
         let Ok(nodes) = proxy(c, &app, ACCESS).and_then(|p| children(&p)) else {
             continue;
         };
-        for node in nodes.into_iter().take(30) {
+        for node in nodes.into_iter().take(40) {
             if !node.0.starts_with(':') {
                 continue;
             }
-            let p = proxy(c, &node, ACCESS)?;
+            let Ok(p) = proxy(c, &node, ACCESS) else {
+                continue;
+            };
             if !visible(flags(&p).unwrap_or(0)) {
                 continue;
             }
             let label = title(&p).unwrap_or_default();
             if label.trim().is_empty()
-                || sensitive(&label)
+                || sensitive_field_label(&label)
                 || label.to_lowercase().contains("prismrover")
             {
                 continue;
@@ -76,13 +92,14 @@ fn windows_on(c: &Connection) -> Result<Vec<(String, Node, String)>> {
     }
     Ok(out)
 }
+
 pub fn windows() -> Result<Value> {
     let c = bus()?;
     let items: Vec<_> = windows_on(&c)?
         .into_iter()
-        .map(|(id, _, label)| json!({"id":id,"label":label}))
+        .map(|(id, _, label)| json!({ "id": id, "label": label, "mode": "background" }))
         .collect();
-    Ok(json!({"items":items}))
+    Ok(json!({ "items": items }))
 }
 
 pub struct Window {
@@ -90,6 +107,7 @@ pub struct Window {
     root: Node,
     label: String,
 }
+
 impl Window {
     pub fn open(id: &str) -> Result<Self> {
         let conn = bus()?;
@@ -99,47 +117,60 @@ impl Window {
             .context("window no longer available")?;
         Ok(Self { conn, root, label })
     }
+
     fn snapshot(&self, action: Option<&Value>) -> Result<Value> {
         let root = proxy(&self.conn, &self.root, ACCESS)?;
+        let current_title = title(&root)?;
         ensure!(
-            title(&root)? == self.label && visible(flags(&root)?),
+            visible(flags(&root)?) && !sensitive_field_label(&current_title),
             "Window changed or hidden. Start a new session"
         );
         let mut queue = vec![self.root.clone()];
         let mut items = vec![];
         let mut lines = vec![];
         let mut selected = None;
+        let mut sensitive_found = false;
         let start = Instant::now();
         let mut visited = 0;
+
         while let Some(n) = queue.pop() {
             visited += 1;
-            ensure!(
-                visited <= 500 && start.elapsed().as_secs() < 5,
-                "Window too complex. Select a smaller window"
-            );
+            if visited > MAX_VISITED_NODES || start.elapsed().as_secs() >= 6 {
+                break;
+            }
             if n.0 != self.root.0 {
                 continue;
             }
-            let p = proxy(&self.conn, &n, ACCESS)?;
-            let state = flags(&p)?;
+            let Ok(p) = proxy(&self.conn, &n, ACCESS) else {
+                continue;
+            };
+            let Ok(state) = flags(&p) else { continue };
             if !visible(state) {
                 continue;
             }
-            let role: String = p.call("GetRoleName", &())?;
-            let label = title(&p)?;
-            if sensitive(&role) || sensitive(&label) {
-                return Ok(json!({"sensitive":true}));
+            let role: String = p.call("GetRoleName", &()).unwrap_or_default();
+            let label = title(&p).unwrap_or_default();
+            let is_sensitive = role.eq_ignore_ascii_case("password text")
+                || sensitive_field_label(&role)
+                || sensitive_field_label(&label);
+            if is_sensitive {
+                sensitive_found = true;
+                lines.push(format!("{role} · [REDACTED]"));
+                continue;
             }
             if !label.is_empty() {
                 lines.push(format!(
                     "{} · {}",
                     role,
-                    label.chars().take(100).collect::<String>()
+                    label.chars().take(120).collect::<String>()
                 ));
             }
-            if state & ENABLED != 0 && items.len() < 100 {
-                let fill =
-                    state & EDITABLE != 0 && matches!(role.as_str(), "text" | "entry" | "edit bar");
+            if state & ENABLED != 0 && items.len() < 200 {
+                let fill = state & EDITABLE != 0
+                    && matches!(
+                        role.as_str(),
+                        "text" | "entry" | "edit bar" | "combo box" | "spin button"
+                    );
                 let click = matches!(
                     role.as_str(),
                     "push button"
@@ -150,31 +181,40 @@ impl Window {
                         | "link"
                         | "menu item"
                         | "page tab"
+                        | "list item"
+                        | "tree item"
                 );
                 if click || fill {
                     let id = serde_json::to_string(&(&n.1, &role, &label))?;
                     if action.is_some_and(|a| a["target"] == id) {
                         selected = Some((n.clone(), fill, role.clone(), label.clone()));
                     }
-                    items.push(
-                        json!({"id":id,"label":if label.is_empty(){role}else{label},"fill":fill}),
-                    );
+                    items.push(json!({
+                        "id": id,
+                        "label": if label.is_empty() { role } else { label },
+                        "fill": fill
+                    }));
                 }
             }
-            let mut nodes = children(&p)?;
-            nodes.reverse();
-            queue.extend(nodes);
+            if let Ok(mut nodes) = children(&p) {
+                nodes.reverse();
+                queue.extend(nodes);
+            }
         }
+
         if let Some(a) = action {
-            let (n, fill, role, label) = selected.context("Control unavailable. Refresh first")?;
+            if sensitive_found {
+                return Ok(json!({ "sensitive": true }));
+            }
+            let (n, fill, role, label) =
+                selected.context("Control unavailable. Refresh first")?;
             let p = proxy(&self.conn, &n, ACCESS)?;
             ensure!(
                 visible(flags(&p)?)
                     && flags(&p)? & ENABLED != 0
                     && title(&p)? == label
                     && p.call::<_, _, String>("GetRoleName", &())? == role
-                    && visible(flags(&root)?)
-                    && title(&root)? == self.label,
+                    && visible(flags(&root)?),
                 "window changed"
             );
             let ok: bool = match field(a, "op")? {
@@ -187,13 +227,19 @@ impl Window {
             };
             ensure!(ok, "application declined operation");
         }
-        Ok(
-            json!({"items":items,"text":lines.join("\n").chars().take(6000).collect::<String>(),"title":self.label}),
-        )
+
+        Ok(json!({
+            "items": items,
+            "text": lines.join("\n").chars().take(8000).collect::<String>(),
+            "title": if current_title.is_empty() { &self.label } else { &current_title },
+            "mode": "background",
+            "sensitive": sensitive_found,
+        }))
     }
+
     pub fn perform(&self, op: &str, a: &Value) -> Result<Value> {
         if op == "scroll" {
-            bail!("Scroll in the selected window")
+            bail!("Scroll requires Isolated Virtual Display mode")
         }
         if matches!(op, "fill" | "click") {
             let v = self.snapshot(Some(a))?;
@@ -202,7 +248,11 @@ impl Window {
             }
             std::thread::sleep(Duration::from_millis(100));
             return self.snapshot(None).or_else(|_| {
-                Ok(json!({"text":"Action accepted. Window closed or changed.","items":[]}))
+                Ok(json!({
+                    "text": "Action accepted. Window closed or changed.",
+                    "items": [],
+                    "mode": "background"
+                }))
             });
         }
         self.snapshot(None)

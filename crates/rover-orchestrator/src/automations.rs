@@ -270,6 +270,163 @@ impl OrchestratorDesk {
             .map_err(|e| e.to_string())?;
         Ok(st.clone())
     }
+
+    /// Evaluates due Desk schedules and enabled `cron` AutomationTriggers once,
+    /// firing prompts onto `agent` and advancing schedule timestamps atomically.
+    pub async fn tick_due(
+        &self,
+        agent: &Arc<rover_agent::AgentManager>,
+        last_fired_minute: &mut HashMap<String, i64>,
+    ) -> usize {
+        let now_dt = Utc::now();
+        let now_ts = now_dt.timestamp();
+        let cur_min = now_ts / 60;
+        let mut fired = 0usize;
+
+        // 1. Desk Schedules (`job.save`)
+        let due_jobs: Vec<(String, String, String, String)> = {
+            let mut st = self.state.lock().expect("desk lock poisoned");
+            let mut due = Vec::new();
+            let mut changed = false;
+            for job in &mut st.jobs {
+                if !job.enabled || job.running || job.next <= 0 || job.next > now_ts {
+                    continue;
+                }
+                due.push((
+                    job.id.clone(),
+                    job.name.clone(),
+                    job.thread_id.clone(),
+                    job.text.clone(),
+                ));
+                job.history.push(ScheduleExecution {
+                    at: now_ts,
+                    result: "dispatched".to_string(),
+                    thread_id: job.thread_id.clone(),
+                });
+                if job.history.len() > 25 {
+                    let drop_n = job.history.len() - 25;
+                    job.history.drain(0..drop_n);
+                }
+                match job.every.as_str() {
+                    "daily" => job.next += 86_400,
+                    "weekly" => job.next += 604_800,
+                    _ => job.enabled = false,
+                }
+                changed = true;
+            }
+            if changed {
+                st.version += 1;
+                let mut jobs_map = serde_json::Map::new();
+                for j in &st.jobs {
+                    if let Ok(v) = serde_json::to_value(j) {
+                        jobs_map.insert(j.id.clone(), v);
+                    }
+                }
+                let persisted = PersistedDeskData {
+                    sessions: st.sessions.clone(),
+                    retention: st.retention,
+                    jobs: Value::Object(jobs_map),
+                    power: st.power.clone(),
+                    version: st.version,
+                    folders: st.folders.clone(),
+                };
+                if let Ok(encoded) = serde_json::to_string(&persisted) {
+                    let _ = self.store.save_desk(DESK_META_KEY, &encoded, "");
+                }
+            }
+            due
+        };
+
+        for (_job_id, name, thread_id, text) in due_jobs {
+            if thread_id.is_empty() || text.trim().is_empty() {
+                continue;
+            }
+            if agent
+                .prompt(rover_agent::PromptOptions {
+                    thread_id,
+                    text,
+                    mode: "execute".into(),
+                    trigger_provenance: format!("Scheduled · {name}"),
+                    attachments: Vec::new(),
+                })
+                .await
+                .is_ok()
+            {
+                fired += 1;
+            }
+        }
+
+        // 2. Event-Driven Cron AutomationTriggers (`automation_triggers` table)
+        if let Ok(triggers) = self.store.list_automation_triggers("") {
+            for trig in triggers {
+                if !trig.enabled
+                    || trig.trigger_kind != "cron"
+                    || trig.schedule_or_pattern.trim().is_empty()
+                {
+                    continue;
+                }
+                if last_fired_minute.get(&trig.id).copied() == Some(cur_min) {
+                    continue;
+                }
+                if !cron_matches_now(&trig.schedule_or_pattern, now_dt) {
+                    continue;
+                }
+                last_fired_minute.insert(trig.id.clone(), cur_min);
+                if let Ok(threads) = self.store.list_threads("", "") {
+                    let target_tid = threads
+                        .iter()
+                        .find(|t| {
+                            !trig.owner_id.is_empty()
+                                && (t.role_id == trig.owner_id || t.repo_id == trig.owner_id)
+                        })
+                        .or_else(|| threads.first())
+                        .map(|t| t.id.clone());
+                    if let Some(tid) = target_tid {
+                        if agent
+                            .prompt(rover_agent::PromptOptions {
+                                thread_id: tid,
+                                text: trig.prompt.clone(),
+                                mode: "execute".into(),
+                                trigger_provenance: format!("Cron · {}", trig.name),
+                                attachments: Vec::new(),
+                            })
+                            .await
+                            .is_ok()
+                        {
+                            fired += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        fired
+    }
+
+    /// Spawns a graceful 15-second background scheduler loop that runs until `shutdown` fires.
+    pub fn spawn_scheduler_loop(
+        self: Arc<Self>,
+        agent: Arc<rover_agent::AgentManager>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_fired_minute: HashMap<String, i64> = HashMap::new();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = self.tick_due(&agent, &mut last_fired_minute).await;
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// Evaluates a standard 5-field cron expression (`min hour dom month dow`) against `dt`.

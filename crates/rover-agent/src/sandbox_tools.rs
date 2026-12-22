@@ -87,6 +87,55 @@ pub fn sandbox_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_use",
+                "description": "Control the authorized isolated Browser Use v2 session (Dev or Standalone Web) with an independent virtual cursor. Supports inspect, click, fill, press_key, select, hover, scroll, navigate, back, forward, reload, set_viewport, wait_for, assert, console_logs, visual_snapshot, and design_pick.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["op"],
+                    "properties": {
+                        "op": { "type": "string" },
+                        "target": { "type": "string" },
+                        "text": { "type": "string" },
+                        "key": { "type": "string" },
+                        "url": { "type": "string" },
+                        "selector": { "type": "string" },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" },
+                        "button": { "type": "string" },
+                        "clickCount": { "type": "integer" },
+                        "deltaY": { "type": "number" },
+                        "timeoutMs": { "type": "integer" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "computer_use",
+                "description": "Control the authorized Computer Use v2 session (Isolated Virtual Display with zero host interference, or pinned Background A11y window). Supports inspect, visual_snapshot, move, click, fill, press_key, scroll, and assert.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["op"],
+                    "properties": {
+                        "op": { "type": "string" },
+                        "target": { "type": "string" },
+                        "text": { "type": "string" },
+                        "key": { "type": "string" },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "button": { "type": "string" },
+                        "clickCount": { "type": "integer" },
+                        "deltaY": { "type": "number" }
+                    }
+                }
+            }
+        }),
     ]
 }
 

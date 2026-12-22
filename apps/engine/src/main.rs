@@ -1,18 +1,34 @@
 mod agents;
 mod browser;
-#[cfg(target_os = "linux")]
 mod desktop;
 
 use anyhow::{bail, ensure, Context, Result};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     env, fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tungstenite::{client::IntoClientRequest, connect, Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+};
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(res) = desktop::linux_virtual::maybe_run_virtual_launch_helper() {
+        return res;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let instance = args.next().context("missing session instance")?;
     for path in args {
@@ -23,12 +39,12 @@ fn main() -> Result<()> {
         if rt["instanceId"].as_str() != instance.to_str() || rt["desktopManaged"] != true {
             continue;
         }
-        return serve(rt, Path::new(&path));
+        return serve(rt, Path::new(&path)).await;
     }
     bail!("no matching managed host")
 }
 
-fn serve(rt: Value, path: &Path) -> Result<()> {
+async fn serve(rt: Value, path: &Path) -> Result<()> {
     let addr = rt["listenAddr"]
         .as_str()
         .context("missing address")?
@@ -48,36 +64,23 @@ fn serve(rt: Value, path: &Path) -> Result<()> {
         .headers_mut()
         .insert("Authorization", format!("Bearer {token}").parse()?);
     request.headers_mut().insert("X-Rover-Engine", "1".parse()?);
-    let (mut conn, _) = connect(request)?;
+
+    let (ws_stream, _) = connect_async(request).await?;
+    let (mut ws_sink, mut ws_rx) = ws_stream.split();
     let build = option_env!("ROVER_BUILD").unwrap_or("1").parse::<u64>()?;
-    conn.send(Message::text(
-        json!({"jsonrpc":"2.0","method":"core.register","params":{"build":build},"id":1})
-            .to_string(),
-    ))?;
+    ws_sink
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","method":"core.register","params":{"build":build},"id":1})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+
     let mut engine = Engine::default();
     let log = path.with_file_name("automation.jsonl");
-    loop {
-        // While a preview is open keep processing intercepted requests even
-        // between UI snapshots (e.g. lazy imports and async test results).
-        if let tungstenite::stream::MaybeTlsStream::Plain(t) = conn.get_mut() {
-            let timeout = matches!(engine.target, Some(Target::Browser(_)))
-                .then(|| std::time::Duration::from_millis(150));
-            t.set_read_timeout(timeout)?;
-        }
-        let message = match conn.read() {
-            Err(tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if let Some(Target::Browser(browser)) = &mut engine.target {
-                    browser.pump()?
-                }
-                continue;
-            }
-            other => other?,
-        };
+
+    while let Some(msg_res) = ws_rx.next().await {
+        let message = msg_res?;
         if message.is_close() {
             break;
         }
@@ -95,38 +98,42 @@ fn serve(rt: Value, path: &Path) -> Result<()> {
             continue;
         }
         let p = &frame["params"];
-        let mut result = json!({"id":p["id"]});
-        match engine.run(&p["action"], &log) {
+        let mut result = json!({ "id": p["id"] });
+        match engine.run(&p["action"], &log).await {
             Ok(r) => result["result"] = r,
             Err(e) => result["error"] = json!(e.to_string()),
         }
-        conn.send(Message::text(
-            json!({"jsonrpc":"2.0","method":"core.reply","params":result}).to_string(),
-        ))?;
+        ws_sink
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","method":"core.reply","params":result})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
     }
     Ok(())
 }
 
 enum Target {
     Browser(Box<browser::Browser>),
-    #[cfg(target_os = "linux")]
-    Computer(desktop::Window),
+    Computer(desktop::DesktopSession),
 }
+
 #[derive(Default)]
 struct Engine {
     target: Option<Target>,
     audit: Vec<Value>,
 }
+
 impl Engine {
-    fn run(&mut self, a: &Value, log: &Path) -> Result<Value> {
+    async fn run(&mut self, a: &Value, log: &Path) -> Result<Value> {
         let op = a["op"].as_str().context("operation required")?;
         let kind = match self.target {
             Some(Target::Browser(_)) => "browser",
-            #[cfg(target_os = "linux")]
             Some(Target::Computer(_)) => "computer",
             None => a["kind"].as_str().unwrap_or(""),
         };
-        let res = self.dispatch(op, a);
+        let res = self.dispatch(op, a).await;
         if matches!(
             op,
             "start"
@@ -135,12 +142,24 @@ impl Engine {
                 | "resume"
                 | "click"
                 | "fill"
+                | "press_key"
+                | "select"
                 | "scroll"
+                | "navigate"
+                | "back"
+                | "forward"
+                | "reload"
+                | "set_viewport"
                 | "assert"
                 | "design_pick"
                 | "visual_snapshot"
         ) {
-            let entry = json!({"time":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),"kind":kind,"op":op,"ok":res.as_ref().is_ok_and(|r|r["sensitive"]!=true && r["passed"]!=false)});
+            let entry = json!({
+                "time": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                "kind": kind,
+                "op": op,
+                "ok": res.as_ref().is_ok_and(|r| r["sensitive"] != true && r["passed"] != false)
+            });
             if self.audit.len() >= 30 {
                 self.audit.remove(0);
             }
@@ -163,49 +182,92 @@ impl Engine {
         out["audit"] = json!(self.audit);
         Ok(out)
     }
-    fn dispatch(&mut self, op: &str, a: &Value) -> Result<Value> {
+
+    async fn dispatch(&mut self, op: &str, a: &Value) -> Result<Value> {
         match op {
             "login" => return agents::login(field(a, "target")?),
             "capabilities" => {
-                return Ok(
-                    json!({"browser":browser::binary().is_some(),"computer":cfg!(target_os="linux")}),
-                )
+                let desk = desktop::capabilities();
+                return Ok(json!({
+                    "browser": browser::binary().is_some(),
+                    "browserModes": ["dev", "standalone"],
+                    "browserProfiles": browser::list_profiles(),
+                    "computer": desk["available"].as_bool().unwrap_or(false),
+                    "desktop": desk,
+                }));
             }
-            #[cfg(target_os = "linux")]
             "windows" => return desktop::windows(),
             "start" => {
                 ensure!(self.target.is_none(), "session already active");
                 self.target = Some(match a["kind"].as_str() {
                     Some("browser") => {
-                        Target::Browser(Box::new(browser::Browser::open(field(a, "url")?)?))
+                        let raw_url = field(a, "url")?;
+                        let mode = match a.get("mode").and_then(Value::as_str).unwrap_or("dev") {
+                            "standalone" | "web" => browser::BrowserMode::Standalone,
+                            _ => browser::BrowserMode::Dev,
+                        };
+                        let profile = a
+                            .get("profile")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ephemeral");
+                        let allowed_origins: Vec<String> = a
+                            .get("allowedOrigins")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let vw = a.get("width").and_then(Value::as_i64).unwrap_or(1280);
+                        let vh = a.get("height").and_then(Value::as_i64).unwrap_or(800);
+                        Target::Browser(Box::new(
+                            browser::Browser::open(raw_url, mode, profile, allowed_origins, (vw, vh))
+                                .await?,
+                        ))
                     }
-                    #[cfg(target_os = "linux")]
-                    Some("computer") => {
-                        Target::Computer(desktop::Window::open(field(a, "target")?)?)
-                    }
+                    Some("computer") => Target::Computer(desktop::DesktopSession::open(a)?),
                     _ => bail!("unsupported target"),
                 });
             }
             "stop" => {
                 self.target = None;
-                return Ok(json!({"stopped":true}));
+                return Ok(json!({ "stopped": true }));
             }
-            "pause" => return Ok(json!({"paused":true})),
+            "pause" => return Ok(json!({ "paused": true })),
             "inspect"
             | "resume"
             | "assert"
             | "fill"
             | "click"
+            | "hover"
+            | "move"
+            | "press_key"
+            | "select"
             | "scroll"
+            | "navigate"
+            | "back"
+            | "forward"
+            | "reload"
+            | "set_viewport"
+            | "wait_for"
             | "design_pick"
             | "console_logs"
             | "visual_snapshot" => {}
             _ => bail!("unsupported operation"),
         }
+
         let result = match self.target.as_mut().context("no session")? {
-            Target::Browser(b) => b.perform(op, a),
-            #[cfg(target_os = "linux")]
-            Target::Computer(w) => w.perform(op, a),
+            Target::Browser(b) => b.perform(op, a).await,
+            Target::Computer(w) => {
+                // AT-SPI blocking D-Bus & X11 calls run synchronously on this single-session engine.
+                let mut res = w.perform(op, a);
+                if let Ok(ref mut v) = res {
+                    v["isolated"] = json!(w.is_isolated());
+                }
+                res
+            }
         };
         if result.is_err() && op == "start" {
             self.target = None;
@@ -219,13 +281,16 @@ impl Engine {
     }
 }
 
-fn field<'a>(a: &'a Value, key: &str) -> Result<&'a str> {
+pub fn field<'a>(a: &'a Value, key: &str) -> Result<&'a str> {
     a[key]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 2048)
         .context("missing or too long parameter")
 }
-fn sensitive(s: &str) -> bool {
+
+/// Detects genuine credential/payment/OTP field labels (for AT-SPI & sensitive control checks)
+/// without false-positiving on normal developer terminology like "token" or "iframe".
+pub fn sensitive_field_label(s: &str) -> bool {
     let value = s.to_lowercase();
     [
         "password",
@@ -236,36 +301,66 @@ fn sensitive(s: &str) -> bool {
         "security code",
         "pin code",
         "cvv",
+        "cvc",
         "verification code",
-        "one-time",
-        "secret",
-        "token",
+        "one-time code",
+        "one-time password",
         "api key",
         "api_key",
+        "private key",
         "密码",
         "验证码",
         "银行卡",
-        "密钥",
+        "安全码",
+        "私钥",
     ]
     .iter()
     .any(|w| value.contains(w))
 }
+
+/// Redacts high-confidence live secret prefixes inside browser console logs without dropping
+/// normal developer logs mentioning words like "token".
+pub fn sensitive_secret_value(s: &str) -> bool {
+    let prefixes = [
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "AKIA",
+        "AIza",
+        "-----BEGIN ",
+        "Bearer eyJ",
+        "xoxb-",
+        "xoxp-",
+    ];
+    prefixes.iter().any(|p| s.contains(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn redact() {
-        assert!(sensitive("Password text"));
-        assert!(sensitive("输入验证码"));
-        assert!(!sensitive("Search"));
+    fn redact_real_credentials_without_false_positives() {
+        assert!(sensitive_field_label("Password text"));
+        assert!(sensitive_field_label("输入验证码"));
+        assert!(!sensitive_field_label("Search"));
+        assert!(!sensitive_field_label("Design Token Inspector"));
+        assert!(sensitive_secret_value("Authorization: Bearer eyJhbGciOi..."));
+        assert!(sensitive_secret_value("key=sk-proj-12345"));
+        assert!(!sensitive_secret_value("Rendered 14 design tokens in 2ms"));
     }
-    #[test]
-    fn audit_has_no_payload() {
+
+    #[tokio::test]
+    async fn audit_has_no_payload() {
         let mut e = Engine::default();
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("log");
         assert!(e
             .run(&json!({"op":"fill","text":"private message"}), &p)
+            .await
             .is_err());
         assert!(!fs::read_to_string(p).unwrap().contains("private message"));
     }

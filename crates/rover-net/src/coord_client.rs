@@ -52,6 +52,80 @@ impl CoordClient {
         }
     }
 
+    pub fn coord_url(&self) -> &str {
+        &self.coord_url
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Executes an Ed25519-signed JSON request against `prover-coord`.
+    pub async fn request_signed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        let body_bytes = match body {
+            Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        let (dev_id, ts, sig) =
+            self.vault
+                .sign_coord_headers(&self.device_id, method, path, &body_bytes)?;
+        let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let mut req = self
+            .http
+            .request(m, format!("{}{}", self.coord_url, path))
+            .header(HEADER_DEVICE_ID, dev_id)
+            .header(HEADER_TIMESTAMP, ts)
+            .header(HEADER_SIGNATURE, sig);
+        if !body_bytes.is_empty() {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(body_bytes);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("coord {method} {path}: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("coord {method} {path} HTTP {status}: {text}"));
+        }
+        serde_json::from_str(&text).or_else(|_| Ok(json!({ "ok": true, "raw": text })))
+    }
+
+    /// Executes a Citadel Bearer / unauthenticated JSON request against `prover-coord`.
+    pub async fn request_bearer(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let mut req = self.http.request(m, format!("{}{}", self.coord_url, path));
+        if !bearer.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", bearer.trim()));
+        }
+        if let Some(v) = body {
+            req = req.json(v);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("coord {method} {path}: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("coord {method} {path} HTTP {status}: {text}"));
+        }
+        serde_json::from_str(&text).or_else(|_| Ok(json!({ "ok": true, "raw": text })))
+    }
+
     pub async fn send_heartbeat(&self, advertised_endpoints: &[String]) -> Result<(), String> {
         let path = "/api/v1/devices/heartbeat";
         let summary = self.vault.identity_summary()?;

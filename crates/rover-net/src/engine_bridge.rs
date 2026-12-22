@@ -45,6 +45,9 @@ struct BridgeState {
     next: Generation,
     owner: Option<Arc<ClientConn>>,
     kind: String,
+    mode: String,
+    isolated_session: bool,
+    allow_session_clicks: bool,
     thread: String,
     paused: bool,
     sensitive: bool,
@@ -96,6 +99,9 @@ impl BridgeState {
         self.reject_pending();
         self.owner = None;
         self.kind.clear();
+        self.mode.clear();
+        self.isolated_session = false;
+        self.allow_session_clicks = false;
         self.thread.clear();
         self.paused = false;
         self.sensitive = false;
@@ -258,14 +264,17 @@ impl EngineBridge {
         outcome
     }
 
-    /// Executes a local desktop `automation.run` operation (including new Design Mode ops).
+    /// Executes an `automation.run` operation.
+    /// - Local desktop owns full access (Browser Use v2, Isolated Virtual Display, and host Background A11y).
+    /// - Remote paired `control` clients (e.g. Android / remote workstation) may drive headless Browser Use v2
+    ///   and Isolated Virtual Display sessions, but cannot enumerate or control host desktop windows.
     pub async fn run_automation(
         &self,
         conn: Arc<ClientConn>,
         action: Value,
     ) -> Result<Value, String> {
-        if !conn.local {
-            return Err("local desktop only".into());
+        if !conn.local && !conn.can_control() {
+            return Err("control permission required".into());
         }
         let op = action
             .get("op")
@@ -273,12 +282,32 @@ impl EngineBridge {
             .ok_or_else(|| "invalid operation".to_string())?
             .to_string();
 
+        if !conn.local {
+            if matches!(op.as_str(), "windows" | "login") {
+                return Err("host desktop enumeration is local desktop only".into());
+            }
+            if op == "start" && action.get("kind").and_then(Value::as_str) == Some("computer") {
+                let dmode = action
+                    .get("desktopMode")
+                    .or_else(|| action.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let has_cmd = action
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if dmode != "isolated" && dmode != "virtual" && !has_cmd {
+                    return Err("remote clients may only launch isolated virtual display apps".into());
+                }
+            }
+        }
+
         let _serial = self.serial.lock().await;
         {
             let mut st = self.state.lock().await;
             if let Some(ref owner) = st.owner {
                 if owner.id != conn.id {
-                    return Err("another desktop owns this session".into());
+                    return Err("another client owns this session".into());
                 }
             }
             st.expire_grant();
@@ -293,11 +322,32 @@ impl EngineBridge {
                     if st.owner.is_some() {
                         return Err("stop current session first".into());
                     }
-                    st.kind = action
+                    let kind = action
                         .get("kind")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    let mode = action
+                        .get("desktopMode")
+                        .or_else(|| action.get("mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(if kind == "browser" { "dev" } else { "background" })
+                        .to_string();
+                    let isolated = (kind == "browser" && mode == "dev")
+                        || (kind == "computer"
+                            && (mode == "isolated"
+                                || mode == "virtual"
+                                || action
+                                    .get("command")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())));
+                    st.kind = kind;
+                    st.mode = mode;
+                    st.isolated_session = isolated;
+                    st.allow_session_clicks = action
+                        .get("allowSessionClicks")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     st.owner = Some(conn.clone());
                     st.thread = action
                         .get("threadId")
@@ -322,8 +372,9 @@ impl EngineBridge {
                     return Ok(Value::Object(out));
                 }
                 "status" | "revoke" | "stop" | "pause" | "resume" | "approve" | "deny"
-                | "inspect" | "fill" | "click" | "scroll" | "assert" | "design_pick"
-                | "console_logs" | "visual_snapshot" => {
+                | "inspect" | "fill" | "click" | "hover" | "move" | "press_key" | "select"
+                | "scroll" | "navigate" | "back" | "forward" | "reload" | "set_viewport"
+                | "wait_for" | "assert" | "design_pick" | "console_logs" | "visual_snapshot" => {
                     if st.owner.is_none() {
                         if op == "stop" {
                             return Ok(json!({"stopped": true}));
@@ -364,6 +415,10 @@ impl EngineBridge {
                     "revision": st.updates,
                     "authorized": !st.thread.is_empty(),
                     "remainingSec": remaining,
+                    "kind": st.kind,
+                    "mode": st.mode,
+                    "isolated": st.isolated_session,
+                    "allowSessionClicks": st.allow_session_clicks,
                 }));
             }
             if op == "stop" || op == "pause" {
@@ -371,7 +426,10 @@ impl EngineBridge {
                 st.paused = true;
                 st.reject_pending();
             }
-            if matches!(op.as_str(), "fill" | "click" | "scroll") {
+            if matches!(
+                op.as_str(),
+                "fill" | "click" | "press_key" | "select" | "scroll" | "navigate"
+            ) {
                 st.grant += 1;
                 st.reject_pending();
             }
@@ -394,7 +452,7 @@ impl EngineBridge {
         Ok(Value::Object(out))
     }
 
-    /// Invoked by an authorized Agent tool (`browser_use` / `desktop_use`) during a turn.
+    /// Invoked by an authorized Agent tool (`browser_use` / `computer_use` / `desktop_use`) during a turn.
     pub async fn run_agent_tool(
         &self,
         thread_id: &str,
@@ -409,11 +467,13 @@ impl EngineBridge {
         let (owner_id, grant_id, approval_rx) = {
             let mut st = self.state.lock().await;
             st.expire_grant();
-            let expected_tool = format!("{}_use", st.kind);
+            let tool_matches = (st.kind == "browser" && tool == "browser_use")
+                || (st.kind == "computer"
+                    && matches!(tool, "computer_use" | "desktop_use"));
             if st.owner.is_none()
                 || thread_id.is_empty()
                 || st.thread != thread_id
-                || tool != expected_tool
+                || !tool_matches
                 || st.paused
                 || st.pending.is_some()
             {
@@ -422,8 +482,15 @@ impl EngineBridge {
             let owner_id = st.owner.as_ref().unwrap().id.clone();
             let grant_id = st.grant;
             let rx = match op.as_str() {
-                "inspect" | "assert" | "console_logs" | "visual_snapshot" => None,
-                "click" | "fill" | "scroll" => {
+                "inspect" | "assert" | "console_logs" | "visual_snapshot" | "design_pick"
+                | "wait_for" | "hover" | "move" => None,
+                "click" | "scroll" | "set_viewport" | "back" | "forward" | "reload"
+                    if st.allow_session_clicks && st.isolated_session =>
+                {
+                    None
+                }
+                "click" | "fill" | "press_key" | "select" | "scroll" | "navigate" | "back"
+                | "forward" | "reload" | "set_viewport" => {
                     st.requests += 1;
                     let req_id = st.requests;
                     let (tx, rx) = oneshot::channel();
@@ -475,11 +542,28 @@ impl EngineBridge {
             st.paused = true;
             return Err("sensitive input, paused".into());
         }
-        out.remove("logs");
-        out.remove("image");
         out.remove("audit");
+        if op == "visual_snapshot" {
+            out.remove("logs");
+            if out
+                .get("imageBase64")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.len() > 280_000)
+            {
+                out.remove("imageBase64");
+                out.insert("imageOmitted".into(), json!("screenshot exceeded 280KB agent budget"));
+            }
+            out.remove("image");
+        } else if op == "console_logs" {
+            out.remove("image");
+        } else {
+            out.remove("logs");
+            out.remove("image");
+            out.remove("imageBase64");
+        }
         let encoded = serde_json::to_string(&out).map_err(|e| e.to_string())?;
-        if encoded.len() > 64_000 {
+        let limit = if op == "visual_snapshot" { 320_000 } else { 64_000 };
+        if encoded.len() > limit {
             return Err("snapshot too large".into());
         }
         Ok(encoded)
