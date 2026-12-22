@@ -3772,6 +3772,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "webkit2gtk",

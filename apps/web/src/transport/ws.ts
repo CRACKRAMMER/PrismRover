@@ -67,6 +67,7 @@ class WsConnection {
   rttMs?: number;
 
   private ws?: WebSocket;
+  private probe?: AbortController;
   private opened = false;
   private queued?: JsonRpcNotification[];
   private seq = 0;
@@ -129,6 +130,7 @@ class WsConnection {
   }
 
   stop(): void {
+    this.probe?.abort();
     this.stopped = true;
     clearTimeout(this.reconnectTimer);
     clearInterval(this.heartbeat);
@@ -148,6 +150,8 @@ class WsConnection {
 
   private async open(): Promise<void> {
     if (this.stopped) return;
+    this.probe?.abort();
+    this.probe=undefined;
     this.attempt += 1;
     const opening = { phase: "connecting", attempt: this.attempt } as const;
     this.setState(opening);
@@ -166,7 +170,12 @@ class WsConnection {
     }
     this.ws = ws;
 
+    const deadline = setTimeout(() => {
+      if (this.ws === ws && !this.opened) ws.close(4000, "connection timed out");
+    }, 12000);
     ws.onopen = () => {
+      clearTimeout(deadline);
+      if (this.ws !== ws) return;
       this.opened = true;
       if (this.ws === ws) void this.handshake(ws);
     };
@@ -175,6 +184,7 @@ class WsConnection {
       /* onclose follows with details */
     };
     ws.onclose = (ev) => {
+      clearTimeout(deadline);
       if (this.ws !== ws) return;
       const wasOpened = this.opened;
       this.opened = false;
@@ -194,22 +204,24 @@ class WsConnection {
   }
 
   private async probeAuthThenReconnect(token: string | null, lastError: string): Promise<void> {
+    const probe = this.probe = new AbortController();
+    const timer = setTimeout(() => probe.abort(), 4000);
     try {
       const checkUrl = new URL(this.baseUrl, window.location.href);
       checkUrl.protocol = checkUrl.protocol === "wss:" ? "https:" : checkUrl.protocol === "ws:" ? "http:" : checkUrl.protocol;
       checkUrl.pathname = checkUrl.pathname.replace(/\/ws$/, "").replace(/\/$/, "") + "/api/auth/check";
       checkUrl.search = "";
       if (token) checkUrl.searchParams.set("token", token);
-      const res = await fetch(checkUrl.toString(), { method: "GET" });
-      if (this.stopped || this.ws) return;
+      const res = await fetch(checkUrl.toString(), { method: "GET", signal: probe.signal, cache: "no-store", redirect: "error" });
+      if (this.stopped || this.ws || this.probe !== probe) return;
       if (res.status === 401 || res.status === 403) {
         this.setState({ phase: "unauthorized", message: "Unauthorized: invalid or expired pairing token" });
         return;
       }
     } catch {
       // Daemon unreachable or restarting — fall back to standard reconnect loop.
-    }
-    if (!this.stopped && !this.ws) this.scheduleReconnect(lastError);
+    } finally { clearTimeout(timer); }
+    if (this.probe === probe && !this.stopped && !this.ws) this.scheduleReconnect(lastError);
   }
 
   private async handshake(ws: WebSocket) {
@@ -230,9 +242,6 @@ class WsConnection {
       if (hello.node.protocolVersion !== PROTOCOL_VERSION) {
         console.warn(`[ws] protocol mismatch: daemon ${hello.node.protocolVersion} vs client ${PROTOCOL_VERSION}`);
       }
-      this.attempt = 0;
-      this.setState({ phase: "open", latencyMs: this.rttMs });
-      for (const w of this.waiters.splice(0)) w();
       // Replay everything we missed while disconnected, in eventId order.
       for (const ev of hello.missedEvents) {
         this.dispatch({ jsonrpc: "2.0", method: ev.method, params: ev.payload as never, eventId: ev.eventId, timestamp: ev.createdAt });
@@ -249,6 +258,9 @@ class WsConnection {
       this.lastEventId = Math.max(hello.latestEventId,this.lastEventId);
       for (const msg of this.queued) this.dispatch(msg);
       this.queued = undefined;
+      this.attempt = 0;
+      this.setState({ phase: "open", latencyMs: this.rttMs });
+      for (const w of this.waiters.splice(0)) w();
       if (hello.truncated) this.events.emit("__resync", this.nodeId);
       void this.refreshMeta();
       clearInterval(this.heartbeat);
@@ -324,6 +336,7 @@ class WsConnection {
         if ("error" in msg) p.reject(new RpcCallError(msg.error.code, msg.error.message, msg.error.data));
         else p.resolve(msg.result);
       } else if (isJsonRpcNotification(msg)) {
+        if (this.queued && this.queued.length >= 4096) {this.ws?.close(4000,"resync"); return;}
         if (this.queued) this.queued.push(msg);
         else this.dispatch(msg);
       }
@@ -332,6 +345,10 @@ class WsConnection {
 
   private dispatch(msg: JsonRpcNotification) {
     if (msg.eventId && msg.eventId <= this.lastEventId) return;
+    if (msg.eventId && this.lastEventId && msg.eventId > this.lastEventId + 1 && !this.queued) {
+      this.ws?.close(4000,"resync");
+      return;
+    }
     if (msg.eventId) this.lastEventId = msg.eventId;
     if (msg.method === "node.telemetry") {
       this.telemetry = (msg.params as { telemetry: NodeTelemetry }).telemetry;

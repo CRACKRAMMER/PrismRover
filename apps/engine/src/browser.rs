@@ -436,7 +436,7 @@ impl Browser {
         profile_name: &str,
         allowed_origins: Vec<String>,
         viewport: (i64, i64),
-        event_tx: Option<mpsc::UnboundedSender<Value>>,
+        event_tx: Option<tokio::sync::watch::Sender<Value>>,
     ) -> Result<Self> {
         let url = validate_nav_url_resolved(raw_url, mode, &allowed_origins).await?;
         let backing = resolve_profile_backing(profile_name)?;

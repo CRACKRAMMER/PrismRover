@@ -967,7 +967,6 @@ async fn handle_device_action(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlindNotifyPayload {
-    #[allow(dead_code)]
     device_id: String,
     event_type: String,
 }
@@ -988,6 +987,9 @@ async fn handle_blind_notify(
             "blind payload must contain ONLY device_id and event_type",
         );
     };
+    if req.device_id != dev.device_id {
+        return json_err(StatusCode::FORBIDDEN, "device mismatch");
+    }
     if !matches!(
         req.event_type.as_str(),
         "approval_waiting" | "agent_blocked" | "agent_done" | "quota_exhausted"

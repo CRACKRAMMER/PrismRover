@@ -27,12 +27,30 @@ impl Store {
         method: &str,
         payload: &T,
     ) -> StoreResult<StoredEvent> {
+        self.append_with_thread(stream, method, payload, None)
+    }
+
+    pub fn accepted_prompt(&self, tid: &str, request_id: &str) -> StoreResult<Option<Value>> {
+        let raw:Option<String>=self.lock_conn().query_row("SELECT payload_json FROM thread_events WHERE thread_id=?1 AND kind='user_message' AND json_extract(payload_json,'$.requestId')=?2 LIMIT 1",params![tid,request_id],|row|row.get(0)).optional()?;
+        Ok(raw.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
+    pub fn append_with_thread<T: Serialize>(
+        &self,
+        stream: &str,
+        method: &str,
+        payload: &T,
+        thread: Option<Thread>,
+    ) -> StoreResult<StoredEvent> {
         let payload_val = serde_json::to_value(payload)?;
         let raw = serde_json::to_string(&payload_val)?;
         let ts = now_utc();
 
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        if let Some(th) = thread {
+            upsert_thread_exec(&tx, th)?;
+        }
         tx.execute(
             "INSERT INTO events (stream, method, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![stream, method, raw, ts],

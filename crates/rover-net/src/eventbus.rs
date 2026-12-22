@@ -10,13 +10,18 @@ use tokio::sync::broadcast;
 
 pub struct EventBus {
     store: Arc<Store>,
+    publish: std::sync::Mutex<()>,
     tx: broadcast::Sender<String>,
 }
 
 impl EventBus {
     pub fn new(store: Arc<Store>) -> Self {
         let (tx, _) = broadcast::channel(512);
-        Self { store, tx }
+        Self {
+            store,
+            tx,
+            publish: Default::default(),
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
@@ -31,9 +36,24 @@ impl EventBus {
         method: &str,
         payload: &T,
     ) -> Result<StoredEvent, String> {
+        self.publish_with_thread(stream, method, payload, None)
+    }
+
+    pub fn publish_with_thread<T: Serialize>(
+        &self,
+        stream: &str,
+        method: &str,
+        payload: &T,
+        thread: Option<rover_protocol::Thread>,
+    ) -> Result<StoredEvent, String> {
+        // Allocate the durable cursor and broadcast under the same ordering lock.
+        let _order = self
+            .publish
+            .lock()
+            .map_err(|_| "publication lock poisoned")?;
         let ev = self
             .store
-            .append_event(stream, method, payload)
+            .append_with_thread(stream, method, payload, thread)
             .map_err(|e| e.to_string())?;
         let notif = Notification {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -76,4 +96,40 @@ impl EventBus {
     ) -> Option<StoredEvent> {
         self.publish_durable(stream, method, &payload).ok()
     }
+}
+
+#[test]
+fn concurrent_durable_events_are_in_cursor_order_and_replayable() {
+    let store = Arc::new(Store::open(":memory:").unwrap());
+    let bus = Arc::new(EventBus::new(store.clone()));
+    let mut rx = bus.subscribe();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let bus = bus.clone();
+            scope.spawn(move || {
+                for i in 0..150 {
+                    bus.publish_durable("test", "event", &i).unwrap();
+                }
+            });
+        }
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Err(broadcast::error::TryRecvError::Lagged(_))
+    ));
+    let mut last = 0;
+    while let Ok(frame) = rx.try_recv() {
+        let v: Value = serde_json::from_str(&frame).unwrap();
+        let cursor = v["eventId"].as_i64().unwrap();
+        assert!(last == 0 || cursor == last + 1);
+        last = cursor;
+    }
+    assert_eq!(last, 600);
+    let (page, more) = store.list_events_after(0, 500).unwrap();
+    assert!(more);
+    let (tail, more) = store
+        .list_events_after(page.last().unwrap().event_id, 500)
+        .unwrap();
+    assert!(!more);
+    assert_eq!(tail.len(), 100);
 }

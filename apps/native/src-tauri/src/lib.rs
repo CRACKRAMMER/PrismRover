@@ -1,10 +1,11 @@
 #[cfg(target_os = "linux")]
 mod appimage;
-#[cfg(target_os = "linux")]
-mod file_portal;
+#[cfg(desktop)]
 mod atomic_file;
 pub mod commands;
 mod documents;
+#[cfg(target_os = "linux")]
+mod file_portal;
 pub mod local_env;
 mod rtc;
 pub mod ssh_client;
@@ -45,6 +46,8 @@ pub fn run() {
                 commands::prover_stage_engine_upgrade,
                 prover_exit,
                 commands::prover_pick_local_folder,
+                commands::prover_native_status,
+                commands::prover_allow_file_storage,
                 commands::prover_secure_get,
                 commands::prover_secure_set,
                 commands::prover_secure_delete,
@@ -92,7 +95,14 @@ pub fn run() {
                 local_daemon: Arc::new(LocalDaemonController::new()),
             });
             #[cfg(desktop)]
-            let _ = tray::desktop::setup_tray_and_shortcuts(app.handle());
+            {
+                let tray = tray::desktop::setup_tray(app.handle()).is_ok();
+                let shortcut = tray::desktop::setup_shortcut(app.handle()).is_ok();
+                if !tray || !shortcut {
+                    eprintln!("desktop integration: tray={tray} shortcut={shortcut}");
+                }
+                app.manage(commands::DesktopIntegrations { tray, shortcut });
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

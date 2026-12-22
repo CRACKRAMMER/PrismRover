@@ -4,7 +4,7 @@ import type { AddNodeRequest } from "./types";
 import { inferLinkKind, type LiveRoverTransport } from "./live";
 
 const key = "paired_hosts_v1";
-async function saved(): Promise<AddNodeRequest[]> {
+export async function saved(): Promise<AddNodeRequest[]> {
   return JSON.parse((await platform.secureStore.get(key)) || "[]");
 }
 
@@ -101,4 +101,5 @@ export async function redeem(text: string, name: string, coordToken = "") {
 export async function remember(route: AddNodeRequest) {
   const others = (await saved()).filter((r) => r.expectedHost !== route.expectedHost);
   await platform.secureStore.set(key, JSON.stringify([...others, route]));
+  window.dispatchEvent(new Event("prismrover-pairing-changed"));
 }

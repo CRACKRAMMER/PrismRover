@@ -76,14 +76,33 @@ async fn serve(rt: Value, path: &Path) -> Result<()> {
         ))
         .await?;
 
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (event_tx, mut event_rx) = tokio::sync::watch::channel(Value::Null);
     let mut engine = Engine::with_events(event_tx);
     let log = path.with_file_name("automation.jsonl");
 
+    let (commands, mut requests) = tokio::sync::mpsc::channel::<Value>(8);
+    let (results, mut replies) = tokio::sync::mpsc::channel(8);
+    let worker = async {
+        while let Some(p) = requests.recv().await {
+            let mut result = json!({"id":p["id"]});
+            match engine.run(&p["action"], &log).await {
+                Ok(r) => result["result"] = r,
+                Err(e) => result["error"] = json!(e.to_string()),
+            }
+            if results.send(result).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::pin!(worker);
     loop {
         tokio::select! {
-            biased;
-            Some(ev) = event_rx.recv() => {
+            _=&mut worker=>break,
+            Some(reply)=replies.recv()=>{
+                ws_sink.send(Message::Text(json!({"jsonrpc":"2.0","method":"core.reply","params":reply}).to_string().into())).await?;
+            }
+            Ok(()) = event_rx.changed() => {
+                let ev=event_rx.borrow_and_update().clone();
                 if ws_sink
                     .send(Message::Text(
                         json!({"jsonrpc":"2.0","method":"core.event","params":ev})
@@ -115,19 +134,10 @@ async fn serve(rt: Value, path: &Path) -> Result<()> {
                 if frame["method"] != "core.request" {
                     continue;
                 }
-                let p = &frame["params"];
-                let mut result = json!({ "id": p["id"] });
-                match engine.run(&p["action"], &log).await {
-                    Ok(r) => result["result"] = r,
-                    Err(e) => result["error"] = json!(e.to_string()),
+                let p=&frame["params"];
+                if commands.try_send(p.clone()).is_err(){
+                    ws_sink.send(Message::Text(json!({"jsonrpc":"2.0","method":"core.reply","params":{"id":p["id"],"error":"engine busy"}}).to_string().into())).await?;
                 }
-                ws_sink
-                    .send(Message::Text(
-                        json!({"jsonrpc":"2.0","method":"core.reply","params":result})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await?;
             }
         }
     }
@@ -143,12 +153,12 @@ enum Target {
 struct Engine {
     target: Option<Target>,
     paused: bool,
-    event_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    event_tx: Option<tokio::sync::watch::Sender<Value>>,
     audit: Vec<Value>,
 }
 
 impl Engine {
-    fn with_events(event_tx: tokio::sync::mpsc::UnboundedSender<Value>) -> Self {
+    fn with_events(event_tx: tokio::sync::watch::Sender<Value>) -> Self {
         Self {
             target: None,
             paused: false,

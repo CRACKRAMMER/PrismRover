@@ -740,24 +740,24 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
                 let path = raw.get("path").and_then(Value::as_str).unwrap_or("");
                 let content = raw.get("content").and_then(Value::as_str).unwrap_or("");
-                let encoding = raw.get("encoding").and_then(Value::as_str).unwrap_or("utf-8");
-                if let Some(expected) = raw
-                    .get("expectedRevision")
+                let encoding = raw
+                    .get("encoding")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Ok(cur) = git.read_file(wid, path) {
-                        if cur.revision != expected {
-                            return Err(RpcError::conflict(format!(
-                                "file revision conflict: expected {expected}, current {}",
-                                cur.revision
-                            )));
-                        }
-                    }
-                }
+                    .unwrap_or("utf-8");
+                let revision = raw
+                    .get("expectedRevision")
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| RpcError::invalid_params("invalid expectedRevision"))
+                    })
+                    .transpose()?;
                 let res = git
-                    .write_file(wid, path, content, encoding, false)
-                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                    .write_checked(wid, path, content, encoding, revision)
+                    .map_err(|e| match e {
+                        rover_git::GitError::Conflict(_) => RpcError::conflict(e.to_string()),
+                        _ => RpcError::internal(e.to_string()),
+                    })?;
                 serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
             }
         });
@@ -1500,14 +1500,39 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
-        server.register_method("thread.prompt", move |_, raw| {
+        let desk = h.desk.clone();
+        server.register_method("thread.prompt", move |ctx, raw| {
             let agent = agent.clone();
+            let desk = desk.clone();
             async move {
-                let opts: PromptOptions = serde_json::from_value(raw)
+                let opts: PromptOptions = serde_json::from_value(raw.clone())
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let id = raw.get("requestId").and_then(Value::as_str);
+                if raw.get("requestId").is_some()
+                    || raw.get("expectedNodeId").is_some()
+                    || raw.get("expectedWorktreeId").is_some()
+                {
+                    let th = agent
+                        .get_thread(&opts.thread_id)
+                        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                    if id.is_none()
+                        || raw["expectedNodeId"] != ctx.server.node_info().id
+                        || raw["expectedWorktreeId"] != th.worktree_id
+                        || desk
+                            .snapshot()
+                            .sessions
+                            .get(&opts.thread_id)
+                            .and_then(|s| s.get("state"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                    {
+                        return Err(RpcError::conflict(
+                            "queued prompt target no longer available",
+                        ));
+                    }
+                }
                 let thread = agent
-                    .prompt(opts)
-                    .await
+                    .prompt_once(opts, id)
                     .map_err(|e| RpcError::internal(e.to_string()))?;
                 let turn = thread.turn_count;
                 Ok(json!({ "turn": turn, "accepted": true, "thread": thread }))
@@ -1521,7 +1546,8 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             async move {
                 let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
                 let cancelled = agent
-                    .cancel_turn(tid)
+                    .cancel_and_wait(tid)
+                    .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
                 Ok(json!({ "cancelled": cancelled }))
             }

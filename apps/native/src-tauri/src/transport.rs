@@ -164,19 +164,7 @@ impl NativeTransportManager {
                 req.headers_mut().insert("Authorization", hdr);
             }
 
-            let connector = if let Some(fp) = params
-                .pinned_fingerprint
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                if params.ws_url.starts_with("wss://") {
-                    Some(Connector::Rustls(build_pinned_tls_config(fp)?))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let connector = direct_connector(&params.ws_url, params.pinned_fingerprint.as_deref())?;
 
             let (ws_stream, _) = timeout(
                 Duration::from_secs(10),
@@ -239,7 +227,9 @@ impl NativeTransportManager {
                 rtc.incoming.close();
                 let _ = timeout(Duration::from_secs(2), rtc.pc.close()).await;
             } else if let Some((mut ws_sink, mut ws_read)) = socket {
-                let mut heartbeat = tokio::time::interval(Duration::from_secs(8));
+                let period = Duration::from_secs(8);
+                let mut heartbeat =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                 let mut received = Instant::now();
                 loop {
                     tokio::select! {
@@ -798,4 +788,94 @@ mod tests {
         assert_eq!(parsed.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
         assert_eq!(parsed.port(), 54321);
     }
+}
+
+fn direct_connector(raw: &str, pin: Option<&str>) -> Result<Option<Connector>, String> {
+    let url = url::Url::parse(raw).map_err(|_| "invalid node URL")?;
+    let pin = pin.filter(|value| !value.trim().is_empty());
+    match url.scheme() {
+        "wss" => Ok(Some(Connector::Rustls(build_pinned_tls_config(
+            pin.ok_or("missing pinned host")?,
+        )?))),
+        "ws" if pin.is_none()
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) =>
+        {
+            Ok(None)
+        }
+        _ => Err("remote connections require pinned WSS".into()),
+    }
+}
+
+#[tokio::test]
+async fn native_pinned_wss_accepts_only_original_identity() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let host = rover_crypto::DeviceVault::open_host(dir.path().join("host"), "loopback").unwrap();
+    let fp = host.identity_summary().unwrap().dtls_fingerprint;
+    let client = NativeVault::open(dir.path().join("client")).unwrap();
+    client.pin_host("smoke", &fp).unwrap();
+    assert!(direct_connector("wss://127.0.0.1/ws", None).is_err());
+    assert!(direct_connector("ws://127.0.0.1/ws", Some(&fp)).is_err());
+    assert!(direct_connector("ws://192.0.2.1/ws", None).is_err());
+    for case in 0..3 {
+        if case == 2 {
+            host.rotate_dtls_cert().unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/ws", listener.local_addr().unwrap());
+        let tls = tokio_rustls::TlsAcceptor::from(host.server_tls_config().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let Ok(stream) = tls.accept(tcp).await else {
+                return false;
+            };
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                return false;
+            };
+            if socket.next().await.is_none() {
+                return false;
+            }
+            socket
+                .send(Message::Text("node.info".into()))
+                .await
+                .unwrap();
+            true
+        });
+        let pin = if case == 1 {
+            "00".repeat(32)
+        } else {
+            fp.clone()
+        };
+        let connector = direct_connector(&url, Some(&pin)).unwrap();
+        let result = timeout(
+            Duration::from_secs(4),
+            connect_async_tls_with_config(url, None, false, connector),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_ok(), case == 0);
+        if let Ok((mut socket, _)) = result {
+            socket
+                .send(Message::Text("node.info".into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                socket.next().await.unwrap().unwrap().to_text().unwrap(),
+                "node.info"
+            );
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(4), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            case == 0
+        );
+    }
+    let reopened = NativeVault::open(dir.path().join("client")).unwrap();
+    assert_eq!(
+        reopened.list_pinned_hosts().unwrap(),
+        client.list_pinned_hosts().unwrap()
+    );
 }

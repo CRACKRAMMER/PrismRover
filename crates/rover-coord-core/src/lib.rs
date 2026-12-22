@@ -298,7 +298,30 @@ mod tests {
             })
             .unwrap(),
         );
-        let srv = CoordServer::new(CoordServerConfig::default(), store.clone(), Some(auth));
+        // Capture the real signed request at its outbound webhook boundary, offline.
+        let hook = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_url = format!("http://{}/", hook.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let receiver = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(value): axum::Json<serde_json::Value>| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(value).await.unwrap();
+                }
+            }),
+        );
+        let capture = tokio::spawn(async move {
+            axum::serve(hook, receiver).await.unwrap();
+        });
+        let cfg = CoordServerConfig {
+            blind_push: BlindPushConfig {
+                webhook_url,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let srv = CoordServer::new(cfg, store.clone(), Some(auth));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = srv.clone().router();
@@ -410,6 +433,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let delivery = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.as_object().unwrap().len(), 3);
+        assert_eq!(delivery["device_id"], dev.device_id);
+        assert_eq!(delivery["event_type"], "quota_exhausted");
+        assert!(delivery["ts"].is_string());
 
         let leak_body =
             br#"{"device_id":"dev_host_1","event_type":"approval_waiting","repo":"secret"}"#;
@@ -431,6 +462,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(leak_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(rx.try_recv().is_err());
+        capture.abort();
 
         // 3. Hot reload updates runtime config atomically and preserves prior config on failure.
         let calls = std::sync::Arc::new(AtomicUsize::new(0));

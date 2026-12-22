@@ -554,3 +554,32 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
         "speech.setConfig",
     ]
 }
+
+#[test]
+fn paired_roles_fail_closed_and_recheck_every_request() {
+    let current = Arc::new(Mutex::new(String::from("pending")));
+    let lookup = current.clone();
+    let (client, _rx) = ClientConn::new(
+        "test".into(),
+        false,
+        ClientRole::Paired {
+            device_id: "test".into(),
+            role: Arc::new(move || lookup.lock().unwrap().clone()),
+        },
+    );
+    for role in ["pending", "control", "view", "revoked", "unknown"] {
+        *current.lock().unwrap() = role.to_owned();
+        assert!(!client.method_allowed("method.never.registered"));
+        for method in ["pty.input", "permission.resolve", "fs.writeFile"] {
+            assert_eq!(
+                client.method_allowed(method),
+                role == "control",
+                "{method} {role}"
+            );
+        }
+        assert_eq!(
+            client.method_allowed("question.list"),
+            matches!(role, "control" | "view")
+        );
+    }
+}

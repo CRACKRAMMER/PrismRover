@@ -36,6 +36,8 @@ pub enum VaultSecurityBackend {
     AndroidKeystore,
     #[serde(rename = "file-fallback")]
     FileFallback,
+    #[serde(rename = "session-only")]
+    SessionOnly,
 }
 
 impl VaultSecurityBackend {
@@ -45,6 +47,7 @@ impl VaultSecurityBackend {
             Self::Dpapi => "dpapi",
             Self::SecretService => "secret-service",
             Self::AndroidKeystore => "android-keystore",
+            Self::SessionOnly => "session-only",
             Self::FileFallback => "file-fallback",
         }
     }
@@ -55,12 +58,13 @@ impl VaultSecurityBackend {
             "dpapi" => Self::Dpapi,
             "secret-service" => Self::SecretService,
             "android-keystore" => Self::AndroidKeystore,
-            _ => Self::FileFallback,
+            "file-fallback" => Self::FileFallback,
+            _ => Self::SessionOnly,
         }
     }
 
     pub fn is_os_protected(&self) -> bool {
-        !matches!(self, Self::FileFallback)
+        !matches!(self, Self::FileFallback | Self::SessionOnly)
     }
 }
 
@@ -113,7 +117,7 @@ pub fn detect_vault_backend(dir: &Path) -> VaultSecurityBackend {
             return VaultSecurityBackend::SecretService;
         }
     }
-    VaultSecurityBackend::FileFallback
+    VaultSecurityBackend::SessionOnly
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,10 +155,31 @@ pub struct DeviceVault {
     common_name: String,
     strict_meta: bool,
     external_kek: ExternalKekSlot,
+    session: Arc<RwLock<HashMap<String, String>>>,
     active_backend: Arc<RwLock<Option<VaultSecurityBackend>>>,
 }
 
+const NO_KEYRING: &str = "OS credential store unavailable";
+
 impl DeviceVault {
+    pub fn allow_file_storage(&self) -> Result<(), String> {
+        let _lock = self.lock()?;
+        if self.secrets_enc_path().exists() {
+            return Err("existing vault cannot be downgraded".into());
+        }
+        let mut session = self.session.write().map_err(|_| "session lock")?;
+        let mut map = if self.secrets_path().exists() {
+            self.read_map(&self.secrets_path())?
+        } else {
+            HashMap::new()
+        };
+        map.extend(session.clone());
+        let (key, backend) = self.load_or_create_file_kek_locked()?;
+        self.persist_envelope(&map, key, backend)?;
+        session.clear();
+        Ok(())
+    }
+
     /// Opens a strict client vault (preserves NativeVault semantics: corrupted
     /// identity or incomplete metadata returns an error instead of rotating).
     pub fn open_client(
@@ -208,6 +233,7 @@ impl DeviceVault {
             common_name,
             strict_meta,
             external_kek: Arc::new(RwLock::new(None)),
+            session: Default::default(),
             active_backend: Arc::new(RwLock::new(None)),
         })
     }
@@ -475,6 +501,9 @@ impl DeviceVault {
 
     pub fn secret_get(&self, key: &str) -> Result<Option<String>, String> {
         let _g = self.lock()?;
+        if let Some(value) = self.session.read().map_err(|_| "session lock")?.get(key) {
+            return Ok(Some(value.clone()));
+        }
         let map = self.read_secrets_locked()?;
         Ok(map.get(key).cloned())
     }
@@ -483,14 +512,42 @@ impl DeviceVault {
         let _g = self.lock()?;
         let mut map = self.read_secrets_locked()?;
         map.insert(key.to_string(), value.to_string());
-        self.write_secrets_locked(&map)
+        match self.write_secrets_locked(&map) {
+            Err(e)
+                if e == NO_KEYRING
+                    && !self.secrets_enc_path().exists()
+                    && !self.secrets_path().exists() =>
+            {
+                self.session
+                    .write()
+                    .map_err(|_| "session lock")?
+                    .insert(key.into(), value.into());
+                *self.active_backend.write().map_err(|_| "backend lock")? =
+                    Some(VaultSecurityBackend::SessionOnly);
+                Ok(())
+            }
+            result => {
+                result?;
+                self.session
+                    .write()
+                    .map_err(|_| "session lock")?
+                    .remove(key);
+                Ok(())
+            }
+        }
     }
 
     pub fn secret_delete(&self, key: &str) -> Result<(), String> {
         let _g = self.lock()?;
         let mut map = self.read_secrets_locked()?;
-        map.remove(key);
-        self.write_secrets_locked(&map)
+        if map.remove(key).is_some() {
+            self.write_secrets_locked(&map)?;
+        }
+        self.session
+            .write()
+            .map_err(|_| "session lock")?
+            .remove(key);
+        Ok(())
     }
 
     fn secrets_aad(&self) -> String {
@@ -506,6 +563,9 @@ impl DeviceVault {
                 .map_err(|e| format!("parse {}: {e}", enc_path.display()))?;
             if env.version != 2 {
                 return Err(format!("unsupported vault envelope version: {}", env.version));
+            }
+            if env.backend == "file-fallback" && !self.file_kek_path().is_file() {
+                return Err("existing vault key missing".into());
             }
             let prefer_file_kek = env.backend == VaultSecurityBackend::FileFallback.as_str()
                 && self.file_kek_path().is_file();
@@ -546,6 +606,15 @@ impl DeviceVault {
                         && self.file_kek_path().is_file()
                 });
         let (kek, backend) = self.resolve_kek_locked(prefer_file_kek)?;
+        self.persist_envelope(map, kek, backend)
+    }
+
+    fn persist_envelope(
+        &self,
+        map: &HashMap<String, String>,
+        kek: [u8; 32],
+        backend: VaultSecurityBackend,
+    ) -> Result<(), String> {
         if let Ok(mut b) = self.active_backend.write() {
             *b = Some(backend);
         }
@@ -578,10 +647,9 @@ impl DeviceVault {
             return self.load_or_create_file_kek_locked();
         }
         if cfg!(test)
-            || std::env::var("PRISM_ROVER_VAULT_BACKEND")
-                .ok()
-                .as_deref()
-                == Some("file-fallback")
+            || !self.secrets_enc_path().exists()
+                && std::env::var("PRISM_ROVER_VAULT_BACKEND").ok().as_deref()
+                    == Some("file-fallback")
         {
             return self.load_or_create_file_kek_locked();
         }
@@ -590,7 +658,9 @@ impl DeviceVault {
         let account = vault_scope_account(&self.dir);
 
         #[cfg(target_os = "macos")]
-        if let Some(kek) = macos_keychain_load_or_create(&service, &account) {
+        if let Some(kek) =
+            macos_keychain_load_or_create(&service, &account, !self.secrets_enc_path().exists())
+        {
             return Ok((kek, VaultSecurityBackend::Keychain));
         }
 
@@ -601,13 +671,17 @@ impl DeviceVault {
 
         #[cfg(target_os = "linux")]
         if linux_secret_tool_available() {
-            if let Some(kek) = linux_secret_service_load_or_create(&service, &account) {
+            if let Some(kek) = linux_secret_service_load_or_create(
+                &service,
+                &account,
+                !self.secrets_enc_path().exists(),
+            ) {
                 return Ok((kek, VaultSecurityBackend::SecretService));
             }
         }
 
         let _ = (&service, &account);
-        self.load_or_create_file_kek_locked()
+        Err(NO_KEYRING.into())
     }
 
     fn load_or_create_file_kek_locked(&self) -> Result<([u8; 32], VaultSecurityBackend), String> {
@@ -738,7 +812,7 @@ fn vault_scope_account(dir: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_keychain_load_or_create(service: &str, account: &str) -> Option<[u8; 32]> {
+fn macos_keychain_load_or_create(service: &str, account: &str, create: bool) -> Option<[u8; 32]> {
     use std::process::Command;
     let out = Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service, "-a", account, "-w"])
@@ -749,6 +823,9 @@ fn macos_keychain_load_or_create(service: &str, account: &str) -> Option<[u8; 32
         if let Some(kek) = decode_kek_b64(raw.trim()) {
             return Some(kek);
         }
+    }
+    if !create {
+        return None;
     }
     let mut kek = [0u8; 32];
     OsRng.fill_bytes(&mut kek);
@@ -886,7 +963,11 @@ fn run_with_timeout(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_secret_service_load_or_create(service: &str, account: &str) -> Option<[u8; 32]> {
+fn linux_secret_service_load_or_create(
+    service: &str,
+    account: &str,
+    create: bool,
+) -> Option<[u8; 32]> {
     let mut lookup = std::process::Command::new("secret-tool");
     lookup.args(["lookup", "service", service, "account", account]);
     if let Some(out) = run_with_timeout(lookup, None, std::time::Duration::from_secs(2)) {
@@ -897,6 +978,9 @@ fn linux_secret_service_load_or_create(service: &str, account: &str) -> Option<[
         }
     }
 
+    if !create {
+        return None;
+    }
     let mut kek = [0u8; 32];
     OsRng.fill_bytes(&mut kek);
     let b64 = URL_SAFE_NO_PAD.encode(kek);

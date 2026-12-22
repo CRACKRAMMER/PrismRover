@@ -19,7 +19,8 @@ export interface AndroidPushBridge {
   getDistributor(): string;
   registerUnifiedPush(distributorPkg: string): void;
   unregisterUnifiedPush(): void;
-  consumePendingWakeup(): string;
+  pendingWakeups(): string;
+  acknowledgeWakeup(deviceId: string, id: string): void;
   isKeepAliveEnabled(): boolean;
   setKeepAlive(enabled: boolean): void;
   hasNotificationPermission?(): boolean;
@@ -172,6 +173,8 @@ export interface PlatformBridge {
   notify(title: string, body: string): Promise<boolean>;
   updateTray(status: {count:number;running:number;zh:boolean;online:boolean}): Promise<void>;
   secureStore: {
+    status?():Promise<NativeStatus>;
+    allowFile?():Promise<void>;
     get(key: string): Promise<string | null>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
@@ -409,6 +412,8 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
       }
     },
     secureStore: {
+      status: () => invoke("prover_native_status") as Promise<NativeStatus>,
+      allowFile: () => invoke("prover_allow_file_storage") as Promise<void>,
       get: (key) => invoke("prover_secure_get", { key }) as Promise<string | null>,
       set: async (key,value) => {await invoke("prover_secure_set",{key,value});},
       delete: async (key) => {await invoke("prover_secure_delete",{key});},
@@ -530,3 +535,5 @@ function createDevBridge(kind: PlatformKind): PlatformBridge {
 const kind = detectKind();
 export const platform: PlatformBridge =
   kind === "tauri" && window.__TAURI_INTERNALS__ ? createTauriBridge(window.__TAURI_INTERNALS__) : createDevBridge(kind);
+
+export type NativeStatus = {storage:string; integrations?:{tray:boolean;shortcut:boolean}};

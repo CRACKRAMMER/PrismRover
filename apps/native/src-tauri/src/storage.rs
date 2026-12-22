@@ -58,6 +58,10 @@ impl NativeVault {
         self.inner.secret_delete(key)
     }
 
+    pub fn allow_file_storage(&self) -> Result<(), String> {
+        self.inner.allow_file_storage()
+    }
+
     pub fn security_backend(&self) -> &'static str {
         self.inner.security_backend().as_str()
     }

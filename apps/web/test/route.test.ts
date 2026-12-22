@@ -4,6 +4,7 @@ import { LiveRoverTransport } from "../src/transport/live";
 
 const api = vi.hoisted(() => ({
   connectNode: vi.fn(),
+  pinHostFingerprint: vi.fn(),
   disconnectNode: vi.fn(),
   listPinnedHosts: async () => ({}),
   listenRpcEvents: vi.fn(async () => () => {}),
@@ -12,13 +13,14 @@ const api = vi.hoisted(() => ({
 vi.mock("@/platform", () => ({ platform: { kind: "tauri", native: api } }));
 beforeEach(() => {
   vi.clearAllMocks();
+  api.rpcCall.mockReset();
   vi.stubGlobal("window", { location: new URL("http://localhost") });
 });
 async function pool() {
   const transport = new LiveRoverTransport();
   for (const id of ["A", "B"]) {
     api.rpcCall.mockResolvedValueOnce({ id });
-    await transport.addNode({ name: id, kind: "local", url: "https://" + id });
+    await transport.addNode({ name: id, kind: "tailscale", pinnedFingerprint: "AA".repeat(32), url: "https://" + id });
   }
   return transport;
 }
@@ -73,7 +75,7 @@ it("rejects a pinned endpoint presenting a different host id", async () => {
   const transport = new LiveRoverTransport();
   api.rpcCall.mockResolvedValueOnce({ id: "wrong" });
   await expect(
-    transport.addNode({ name: "test", kind: "tailscale", expectedHost: "wanted", url: "wss://host/ws" }),
+    transport.addNode({ name: "test", kind: "tailscale", pinnedFingerprint:"AA".repeat(32), expectedHost: "wanted", url: "wss://host/ws" }),
   ).rejects.toThrow(/identity/);
   expect(transport.listNodes()).toEqual([]);
   expect(api.disconnectNode).toHaveBeenCalledOnce();
@@ -129,4 +131,10 @@ it("rediscovers the new local port and token and resumes from the last cursor", 
     transport.disconnect();
     vi.useRealTimers();
   }
+});
+
+it("refuses a remote connection with no pin before sharing a credential", async()=>{
+  const transport=new LiveRoverTransport();
+  await expect(transport.addNode({kind:"tailscale",name:"untrusted",url:"wss://host/ws",token:"dummy"})).rejects.toThrow(/fingerprint/);
+  expect(api.connectNode).not.toHaveBeenCalled();
 });

@@ -1,3 +1,4 @@
+import {platform, type NativeStatus} from "@/platform";
 import { Action, Field } from "@/components/ui/Controls";
 import { useEffect, useState } from "react";
 import { AlertTriangle, Plus, RefreshCw, ShieldCheck, Smartphone, Wifi } from "lucide-react";
@@ -13,6 +14,12 @@ export function NetworkDiagnosticsModal() {
   const runNetworkDiagnostics = useWorkbenchStore((s) => s.runNetworkDiagnostics);
 
   const [stunAddr, setStunAddr] = useState("stun.example.com:3478");
+  const [native, setNative] = useState<NativeStatus>();
+  const zh = useWorkbenchStore(s=>s.locale==="zh");
+  const report = (err:unknown) => useWorkbenchStore.getState().showToast(String(err),"error");
+  useEffect(() => {
+    if (open) void platform.secureStore.status?.().then(setNative).catch(report);
+  },[open]);
   const [running, setRunning] = useState(false);
 
   const run = async () => {
@@ -39,6 +46,15 @@ export function NetworkDiagnosticsModal() {
       subtitle={t("diag.subtitle")}
       maxWidthClass="max-w-[580px]"
     >
+      {native && <section className="space-y-2 px-3 py-2 text-xs">
+        {native.integrations && <div>{[["托盘","Tray",native.integrations.tray],["全局快捷键","Shortcut",native.integrations.shortcut]].map(([cn,en,ok]) =>
+          <span key={String(en)} className="mr-4">{zh ? cn : en} · {ok ? "✓" : zh ? "不可用" : "Unavailable"}</span>)}</div>}
+        <div>{zh ? "客户端凭据存储" : "Client credential storage"} · {native.storage}</div>
+        {native.integrations && native.storage==="session-only" && <>
+          <p>{zh ? "系统密钥环不可用。新凭据默认仅本次有效。启用文件存储会将密钥与加密文件保存在本机同一目录。" : "Only this session is retained. File storage keeps the key beside the encrypted file on this device."}</p>
+          <Action onClick={async()=>{try{await platform.secureStore.allowFile?.();setNative(await platform.secureStore.status?.());}catch(e){report(e);}}}>{zh ? "允许使用加密文件存储" : "Allow encrypted file storage"}</Action>
+        </>}
+      </section>}
       <div className="space-y-4">
         {/* Strict Zero-Relay Policy Banner */}
         <div className="flex items-start gap-2.5 rounded-lg border border-[var(--accent-emerald)]/35 bg-[var(--accent-emerald)]/10 p-3 text-[12px] text-[var(--text-primary)]">

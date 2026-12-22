@@ -57,7 +57,7 @@ pub mod desktop {
         quit: MenuItem<Wry>,
     }
 
-    pub fn setup_tray_and_shortcuts(app: &AppHandle) -> tauri::Result<()> {
+    pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         let item = |id: &str, title: &str| MenuItem::with_id(app, id, title, true, None::<&str>);
         let items = TrayItems {
             show: item("show", env!("PRODUCT_NAME"))?,
@@ -118,15 +118,17 @@ pub mod desktop {
         }
         builder.build(app)?;
 
+        Ok(())
+    }
+    pub fn setup_shortcut(app: &AppHandle) -> Result<(), tauri_plugin_global_shortcut::Error> {
         // Global shortcut CmdOrControl+Shift+P toggles the PrismRover window.
         let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyP);
-        let _ = app
-            .global_shortcut()
+        app.global_shortcut()
             .on_shortcut(shortcut, |app, _sc, event| {
                 if event.state() == ShortcutState::Pressed {
                     toggle_main_window(app, false);
                 }
-            });
+            })?;
         Ok(())
     }
 

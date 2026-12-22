@@ -1,14 +1,12 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
-vi.mock("./useWorkbenchStore", () => ({
-  useWorkbenchStore: {
-    getState: () => ({
-      locale: "en",
-      connectionState: { phase: "closed" },
-      transport: { call: vi.fn() },
-      showToast: vi.fn(),
-    }),
-  },
+const state=vi.hoisted(()=>({
+      locale: "en", activeNodeId:"a", access:"control",
+      threads:[{id:"t",worktreeId:"w"}],
+      connectionState:{phase:"closed"},
+      transport:{call:vi.fn()},
+      showToast:vi.fn(),
 }));
+vi.mock("./useWorkbenchStore", () => ({useWorkbenchStore:{getState:()=>state}}));
 import { useV2Store } from "./useV2Store";
 
 describe("useV2Store", () => {
@@ -81,4 +79,24 @@ describe("useV2Store", () => {
     useV2Store.getState().removeOfflineItem(list[0].id);
     expect(useV2Store.getState().offlineQueue).toHaveLength(0);
   });
+});
+
+it("sends offline prompts once to the original host without selecting the active tab", async()=>{
+  useV2Store.setState({offlineQueue:[]});
+  const {enqueueOffline,flushOfflineQueue}=useV2Store.getState();
+  const base={text:"hello",kind:"prompt" as const,threadId:"t"};
+  enqueueOffline(base);
+  const id=enqueueOffline({...base,mode:"execute",worktreeId:"w",nodeId:"a"});
+  state.activeNodeId="b";
+  state.connectionState.phase="open";
+  expect(await flushOfflineQueue()).toBe(0);
+  state.activeNodeId="a";
+  state.transport.call.mockRejectedValueOnce(new Error("lost ack")).mockResolvedValue({accepted:true});
+  expect(await flushOfflineQueue()).toBe(0);
+  expect(await Promise.all([flushOfflineQueue(),flushOfflineQueue()])).toEqual([1,0]);
+  expect(state.transport.call).toHaveBeenCalledTimes(2);
+  expect(state.transport.call).toHaveBeenLastCalledWith("thread.prompt",expect.objectContaining({
+    expectedWorktreeId:"w",expectedNodeId:"a",threadId:"t",requestId:id,
+  }),{nodeId:"a"});
+  expect(useV2Store.getState().offlineQueue).toHaveLength(1);
 });

@@ -6,11 +6,11 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use rover_crypto::atomic;
 use rover_protocol::{Worktree, EVENT_FS_CHANGED};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -308,7 +308,31 @@ impl GitManager {
         create_only: bool,
     ) -> GitResult<FsWriteFileResult> {
         let wt = self.get_worktree(worktree_id)?;
-        let (full, clean) = resolve_write(&wt, rel_path)?;
+        self.commit_file(&wt, rel_path, content, encoding, create_only, None)
+    }
+
+    pub fn write_checked(
+        &self,
+        worktree_id: &str,
+        path: &str,
+        content: &str,
+        encoding: &str,
+        revision: Option<&str>,
+    ) -> GitResult<FsWriteFileResult> {
+        let wt = self.get_worktree(worktree_id)?;
+        self.commit_file(&wt, path, content, encoding, false, revision)
+    }
+
+    fn commit_file(
+        &self,
+        wt: &Worktree,
+        rel_path: &str,
+        content: &str,
+        encoding: &str,
+        create_only: bool,
+        revision: Option<&str>,
+    ) -> GitResult<FsWriteFileResult> {
+        let (full, clean) = resolve_write(wt, rel_path)?;
         if create_only && full.exists() {
             return Err(GitError::Conflict(format!(
                 "file already exists: {}",
@@ -326,13 +350,56 @@ impl GitManager {
             return Err(GitError::InvalidParams("file exceeds 16 MiB limit".into()));
         }
         if let Some(parent) = full.parent() {
+            if revision.is_some() && !parent.is_dir() {
+                return Err(GitError::Conflict(
+                    "file revision conflict: missing parent".into(),
+                ));
+            }
             std::fs::create_dir_all(parent).map_err(|e| GitError::Fs(e.to_string()))?;
         }
-        atomic::replace(&full, &bytes).map_err(|e| GitError::Fs(e.to_string()))?;
+        let io_error = |e: std::io::Error| GitError::Fs(e.to_string());
+        let mut temp = tempfile::NamedTempFile::new_in(full.parent().unwrap()).map_err(io_error)?;
+        temp.write_all(&bytes).map_err(io_error)?;
+        temp.as_file().sync_all().map_err(io_error)?;
+        // Stage outside the critical section. Serialize compare + publish across
+        // worktrees, including links that refer to the same physical file.
+        static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = COMMIT
+            .lock()
+            .map_err(|_| GitError::Fs("file commit lock poisoned".into()))?;
+        if resolve_write(wt, rel_path)?.0 != full {
+            return Err(GitError::Conflict("file path changed".into()));
+        }
+        if create_only {
+            temp.persist_noclobber(&full)
+                .map_err(|e| GitError::Conflict(e.error.to_string()))?;
+        } else {
+            if let Some(expected) = revision {
+                let current = self.read_file(&wt.id, rel_path).map_err(|_| {
+                    GitError::Conflict("file revision conflict: missing or unreadable".into())
+                })?;
+                if expected != current.revision {
+                    return Err(GitError::Conflict(
+                        "file revision conflict: file changed".into(),
+                    ));
+                }
+            }
+            #[cfg(unix)]
+            if let Ok(meta) = full.metadata() {
+                use std::os::unix::fs::PermissionsExt;
+                temp.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(
+                        meta.permissions().mode() & 0o777,
+                    ))
+                    .map_err(io_error)?;
+            }
+            temp.persist(&full).map_err(|e| io_error(e.error))?;
+        }
+        drop(guard);
         let sha256 = hex::encode(Sha256::digest(&bytes));
         let len = bytes.len() as u64;
         Ok(FsWriteFileResult {
-            worktree_id: wt.id,
+            worktree_id: wt.id.clone(),
             path: clean.to_string_lossy().replace('\\', "/"),
             size: len,
             bytes_written: len,

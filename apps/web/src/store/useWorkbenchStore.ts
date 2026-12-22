@@ -587,6 +587,11 @@ function attachTransportListeners(
     }),
   );
 
+  unsubs.push(transport.on("pty.changed", ({session},meta) => {
+    if (meta.nodeId !== get().activeNodeId || !product.features.terminal) return;
+    if (session.status === "exited" && session.exitCode === 0) forgetTerminal(transport, session.id);
+    set(s => terminalTabs(s, [...s.ptySessions.filter(p=>p.id!==session.id),session],transport));
+  }));
   unsubs.push(
     transport.on("pty.exit", ({ sessionId, exitCode, exitedAt }, meta) => {
       if (meta.nodeId !== get().activeNodeId) return;
@@ -984,13 +989,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const local = initialTransport.localId;
       if (local) void initialTransport.call("engine.status", undefined, {nodeId:local})
         .then(status => set({remoteControlEnabled:status.remote})).catch(() => {});
-      const [repoRes, wtRes, sessions, permRes, ptyRes, portRes] = await Promise.all([
+      const before = get();
+      const [repoRes, wtRes, sessions, permRes, ptyRes, portRes, questionRes] = await Promise.all([
         transport.call("repo.list", undefined),
         transport.call("worktree.list", undefined),
         transport.call("thread.list", undefined),
         transport.call("permission.list", { status: "all" }),
         product.features.terminal ? transport.call("pty.list", undefined) : {sessions:[]},
         product.features.remoteAccess ? transport.call("port.list", undefined) : {forwards:[]},
+        transport.call("question.list", undefined).catch(() => null),
       ]);
       if (!current()) return;
       // A desk.changed event can overtake this response. Retry only this
@@ -1050,7 +1057,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         threads,
         activeThreadId: activeThread?.id ?? null,
         activeWorktreeId,
-        permissions: permRes.permissions,
+        ...(get().permissions === before.permissions ? {permissions: permRes.permissions} : {}),
+        ...(Array.isArray(questionRes?.questions) && get().questions === before.questions ? {questions: questionRes.questions} : {}),
         ...terminalTabs(get(),ptyRes.sessions,transport),
         portForwards: portRes.forwards,
         activePortId,

@@ -36,10 +36,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 private const val PUSH_PREFS = "prismrover_push_prefs"
+private const val REGISTRATION = "push_registration_v2"
+private const val WAKE_PREFIX = "pending_host_v2."
+private val wakeLock = Any()
 private const val PREF_PUSH_ENDPOINT = "unifiedpush_endpoint"
 private const val PREF_KEEP_ALIVE = "foreground_keep_alive"
 private const val PREF_DISTRIBUTOR = "unifiedpush_distributor"
-private const val PREF_PENDING_WAKEUP = "pending_blind_wakeup"
+private const val RECENT_WAKEUPS = "recent_host_events"
 private const val APPROVAL_CHANNEL_ID = "prismrover_approvals"
 private const val KEEPALIVE_CHANNEL_ID = "prismrover_keepalive"
 private const val EXTRA_WAKEUP_DEVICE_ID = "prismrover_wakeup_device_id"
@@ -113,9 +116,12 @@ private object AndroidVaultKeystore {
 class UnifiedPushReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val prefs = context.getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+    val token = prefs.getString(REGISTRATION, null) ?: return
+    if (intent.getStringExtra("token") != token) return
     when (intent.action) {
       "org.unifiedpush.android.connector.NEW_ENDPOINT" -> {
         val endpoint = intent.getStringExtra("endpoint")?.trim().orEmpty()
+        if (!endpoint.startsWith("https://") || endpoint.length > 4096) return
         prefs.edit().putString(PREF_PUSH_ENDPOINT, endpoint).apply()
         MainActivity.dispatchPushEndpoint(endpoint)
       }
@@ -127,22 +133,29 @@ class UnifiedPushReceiver : BroadcastReceiver() {
         val rawBytes = intent.getByteArrayExtra("bytesMessage")
         val rawStr = rawBytes?.toString(Charsets.UTF_8)
           ?: intent.getStringExtra("message").orEmpty()
-        var deviceId = ""
-        var eventType = "approval_waiting"
-        try {
-          val obj = JSONObject(rawStr)
-          deviceId = obj.optString("device_id", "")
-          val et = obj.optString("event_type", "")
-          if (et.isNotEmpty()) eventType = et
-        } catch (_: Throwable) {
-          // Still wake the user even if distributor wrapped/truncated the blind ping.
+        if (rawStr.length > 2048) return
+        val obj = runCatching { JSONObject(rawStr) }.getOrNull() ?: return
+        val deviceId = obj.optString("device_id", "")
+        val eventType = obj.optString("event_type", "")
+        if (!deviceId.matches(Regex("[A-Za-z0-9._:-]{1,128}")) ||
+            eventType !in setOf("approval_waiting", "quota_exhausted", "agent_blocked", "agent_done")) return
+        val key = WAKE_PREFIX + deviceId
+        synchronized(wakeLock) {
+          val ts = obj.optString("ts", "")
+          val prior = prefs.getString(key, null)
+          val recent = org.json.JSONArray(prefs.getString(RECENT_WAKEUPS, "[]")!!)
+          val eventKey = "$deviceId/$eventType/$ts"
+          if (ts.isNotEmpty() && (0 until recent.length()).any { recent.optString(it) == eventKey }) return
+          if (prior == null && prefs.all.keys.count { it.startsWith(WAKE_PREFIX) } >= 64) return
+          if (ts.isNotEmpty()) {
+            if (recent.length() >= 64) recent.remove(0)
+            recent.put(eventKey)
+          }
+          prefs.edit().putString(RECENT_WAKEUPS, recent.toString())
+            .putString(key, JSONObject().put("deviceId", deviceId)
+            .put("clicked", prior != null && JSONObject(prior).optBoolean("clicked"))
+            .put("ts", ts).put("id", java.util.UUID.randomUUID().toString()).toString()).apply()
         }
-        val wakeupJson = JSONObject()
-          .put("deviceId", deviceId)
-          .put("eventType", eventType)
-          .put("ts", System.currentTimeMillis())
-          .toString()
-        prefs.edit().putString(PREF_PENDING_WAKEUP, wakeupJson).apply()
         MainActivity.dispatchBlindWakeup(deviceId, eventType)
         postBlindWakeupNotification(context, deviceId, eventType)
       }
@@ -166,23 +179,26 @@ class UnifiedPushReceiver : BroadcastReceiver() {
       }
       nm.createNotificationChannel(channel)
     }
+    if (Build.VERSION.SDK_INT >= 33 &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
     val launch = Intent(context, MainActivity::class.java).apply {
+      action = "com.crackrammer.prismrover.WAKE.$deviceId"
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      val prefs = context.getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+      val nonce = java.util.UUID.randomUUID().toString()
+      prefs.edit().putString("notification." + deviceId, nonce).apply()
+      putExtra("wake_nonce", nonce)
       putExtra(EXTRA_WAKEUP_DEVICE_ID, deviceId)
       putExtra(EXTRA_WAKEUP_EVENT_TYPE, eventType)
     }
     val pi = PendingIntent.getActivity(
       context,
-      1001,
+      deviceId.hashCode(),
       launch,
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
-    val title = when (eventType) {
-      "quota_exhausted" -> "PrismRover · Agent 额度耗尽"
-      "agent_done" -> "PrismRover · 任务已完成"
-      else -> "PrismRover · 宿主机等待审批"
-    }
-    val body = "点按直连宿主机 P2P 查看并处理（零业务内容经中转服务器）"
+    val title = "PrismRover · 主机状态更新"
+    val body = "点按直连已配对主机，查看最新状态"
     val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       Notification.Builder(context, APPROVAL_CHANNEL_ID)
     } else {
@@ -197,7 +213,7 @@ class UnifiedPushReceiver : BroadcastReceiver() {
       .setContentIntent(pi)
       .build()
     try {
-      nm.notify(2042, notif)
+      nm.notify(deviceId, 2042, notif)
     } catch (e: SecurityException) {
       Log.w("PrismRoverPush", "POST_NOTIFICATIONS not granted yet", e)
     }
@@ -375,14 +391,22 @@ class MainActivity : TauriActivity() {
     fun registerUnifiedPush(distributorPkg: String) {
       ensureNotificationPermission()
       val pkg = distributorPkg.trim().ifEmpty { "io.heckel.ntfy" }
-      getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
-        .edit()
+      val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+      val token = if (pkg == getDistributor()) prefs.getString(REGISTRATION, null) else null
+      val registration = token ?: java.util.UUID.randomUUID().toString()
+      if (token == null) {
+        prefs.edit().remove(PREF_PUSH_ENDPOINT).apply()
+        dispatchPushEndpoint("")
+      }
+      prefs.edit()
+        .putString(REGISTRATION, registration)
         .putString(PREF_DISTRIBUTOR, pkg)
         .apply()
       val reg = Intent("org.unifiedpush.android.distributor.REGISTER").apply {
         setPackage(pkg)
+        addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
         putExtra("application", packageName)
-        putExtra("token", "prismrover-default")
+        putExtra("token", registration)
       }
       sendBroadcast(reg)
     }
@@ -390,26 +414,37 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun unregisterUnifiedPush() {
       val pkg = getDistributor()
+      val registration = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE).getString(REGISTRATION, null) ?: return
       val unreg = Intent("org.unifiedpush.android.distributor.UNREGISTER").apply {
         if (pkg.isNotEmpty()) setPackage(pkg)
-        putExtra("token", "prismrover-default")
+        putExtra("token", registration)
       }
       sendBroadcast(unreg)
       getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
         .edit()
-        .remove(PREF_PUSH_ENDPOINT)
+        .remove(PREF_PUSH_ENDPOINT).remove(REGISTRATION)
         .apply()
       dispatchPushEndpoint("")
     }
 
     @JavascriptInterface
-    fun consumePendingWakeup(): String {
+    fun pendingWakeups(): String = synchronized(wakeLock) {
       val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
-      val raw = prefs.getString(PREF_PENDING_WAKEUP, "").orEmpty()
-      if (raw.isNotEmpty()) {
-        prefs.edit().remove(PREF_PENDING_WAKEUP).apply()
+      val entries = org.json.JSONArray()
+      prefs.all.filterKeys { it.startsWith(WAKE_PREFIX) }.values.forEach {
+        if (it is String) entries.put(JSONObject(it))
       }
-      return raw
+      entries.toString()
+    }
+
+    @JavascriptInterface
+    fun acknowledgeWakeup(deviceId: String, id: String) {
+      synchronized(wakeLock) {
+        val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+        val key = WAKE_PREFIX + deviceId
+        val raw = prefs.getString(key, null) ?: return
+        if (JSONObject(raw).optString("id") == id) prefs.edit().remove(key).apply()
+      }
     }
 
     @JavascriptInterface
@@ -462,8 +497,22 @@ class MainActivity : TauriActivity() {
   private fun handleWakeupIntent(intent: Intent?) {
     val devId = intent?.getStringExtra(EXTRA_WAKEUP_DEVICE_ID).orEmpty()
     val evType = intent?.getStringExtra(EXTRA_WAKEUP_EVENT_TYPE).orEmpty()
-    if (devId.isNotEmpty() || evType.isNotEmpty()) {
-      dispatchBlindWakeup(devId, evType.ifEmpty { "approval_waiting" })
+    if (devId.isNotEmpty()) {
+      val nonce = intent?.getStringExtra("wake_nonce") ?: return
+      val notifications = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+      if (notifications.getString("notification." + devId, null) != nonce) return
+      notifications.edit().remove("notification." + devId).apply()
+      synchronized(wakeLock) {
+        val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+        val key = WAKE_PREFIX + devId
+        val entry = JSONObject(prefs.getString(key, "{}")!!)
+          .put("deviceId", devId).put("clicked", true)
+          .put("id", java.util.UUID.randomUUID().toString())
+        prefs.edit().putString(key, entry.toString()).apply()
+      }
+      intent?.removeExtra(EXTRA_WAKEUP_DEVICE_ID)
+      intent?.removeExtra(EXTRA_WAKEUP_EVENT_TYPE)
+      dispatchBlindWakeup(devId, evType)
     }
   }
 

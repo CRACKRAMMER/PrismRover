@@ -134,7 +134,7 @@ pub struct PtySessionHandle {
     ring: Arc<RingBuffer>,
     notify: Arc<Notify>,
     state: RwLock<SessionState>,
-    backend: PtyBackend,
+    backend: Mutex<Option<Arc<PtyBackend>>>,
     done_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
 }
@@ -142,6 +142,14 @@ pub struct PtySessionHandle {
 impl PtySessionHandle {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    fn live_backend(&self) -> PtyResult<Arc<PtyBackend>> {
+        self.backend
+            .lock()
+            .expect("pty backend poisoned")
+            .clone()
+            .ok_or_else(|| PtyError::Exited(self.id.clone()))
     }
 
     pub fn metadata(&self) -> PtySession {
@@ -169,7 +177,7 @@ impl PtySessionHandle {
             }
             st.user_input = true;
         }
-        self.backend.write_input(data)
+        self.live_backend()?.write_input(data)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
@@ -183,11 +191,11 @@ impl PtySessionHandle {
             st.meta.cols = cols as i32;
             st.meta.rows = rows as i32;
         }
-        self.backend.resize(cols, rows)
+        self.live_backend()?.resize(cols, rows)
     }
 
     pub fn kill(&self) -> PtyResult<()> {
-        self.backend.kill()
+        self.live_backend()?.kill()
     }
 
     pub async fn wait_done(&self) {
@@ -207,6 +215,7 @@ impl PtySessionHandle {
         since_seq: u64,
     ) -> (Vec<u8>, u64, u64, mpsc::Receiver<OutputChunk>, String) {
         let cid = client_id.unwrap_or_else(|| format!("sub_{}", rand_hex(6)));
+        let mut state = self.state.write().expect("pty session state lock poisoned");
         let (initial_data, start_seq, initial_dropped) = if since_seq == 0 {
             self.ring.snapshot()
         } else {
@@ -215,15 +224,11 @@ impl PtySessionHandle {
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let (chunk_tx, chunk_rx) = mpsc::channel::<OutputChunk>(64);
-        let is_closed = {
-            let mut st = self.state.write().expect("pty session state lock poisoned");
-            if let Some(prev) = st.subscribers.insert(cid.clone(), stop_tx) {
+        if !state.closed {
+            if let Some(prev) = state.subscribers.insert(cid.clone(), stop_tx) {
                 let _ = prev.send(true);
             }
-            st.closed
-        };
-
-        if !is_closed {
+            drop(state);
             let session_id = self.id.clone();
             let ring = self.ring.clone();
             let notify = self.notify.clone();
@@ -231,6 +236,12 @@ impl PtySessionHandle {
             tokio::spawn(async move {
                 let mut cursor = start_seq;
                 loop {
+                    // Observe completion before draining, and register before reading.
+                    let notified = notify.notified();
+                    let finished = *done_rx.borrow_and_update();
+                    if *stop_rx.borrow() {
+                        break;
+                    }
                     loop {
                         let (data, end_seq, dropped) = ring.read_since_limited(cursor, 32 * 1024);
                         if data.is_empty() {
@@ -247,11 +258,11 @@ impl PtySessionHandle {
                         }
                         cursor = end_seq;
                     }
-                    if *done_rx.borrow() || *stop_rx.borrow() {
+                    if finished || *stop_rx.borrow() {
                         break;
                     }
                     tokio::select! {
-                        _ = notify.notified() => {}
+                        _ = notified => {}
                         _ = done_rx.changed() => {}
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() {
@@ -283,15 +294,18 @@ impl PtySessionHandle {
             st.meta.status = "exited".to_string();
             st.meta.exit_code = Some(exit_code);
             st.meta.exited_at = exited_at.clone();
-            for (_, stop_tx) in st.subscribers.drain() {
-                let _ = stop_tx.send(true);
-            }
             let mut m = st.meta.clone();
             m.attached_clients = 0;
             m.buffer_bytes = self.ring.len() as i32;
             m
         };
+        self.backend.lock().expect("pty backend poisoned").take();
         let _ = self.done_tx.send(true);
+        self.state
+            .write()
+            .expect("pty state poisoned")
+            .subscribers
+            .clear();
         self.notify.notify_waiters();
         let ev = ExitEvent {
             session_id: self.id.clone(),
@@ -304,7 +318,7 @@ impl PtySessionHandle {
 }
 
 pub struct PtyManager {
-    sessions: RwLock<HashMap<String, Arc<PtySessionHandle>>>,
+    sessions: Arc<SessionMap>,
     buffer_bytes: usize,
     default_shell: String,
     callbacks: PtyCallbacks,
@@ -313,7 +327,7 @@ pub struct PtyManager {
 impl PtyManager {
     pub fn new(buffer_bytes: usize, default_shell: String, callbacks: PtyCallbacks) -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
             buffer_bytes: if buffer_bytes == 0 {
                 DEFAULT_RING_BUFFER_BYTES
             } else {
@@ -431,11 +445,11 @@ impl PtyManager {
                 subscribers: HashMap::new(),
                 closed: false,
             }),
-            backend: PtyBackend::Local {
+            backend: Mutex::new(Some(Arc::new(PtyBackend::Local {
                 master: Mutex::new(pair.master),
                 writer: Mutex::new(writer),
                 killer: Mutex::new(killer),
-            },
+            }))),
             done_tx,
             done_rx,
         });
@@ -449,6 +463,7 @@ impl PtyManager {
             cb(meta);
         }
 
+        let sessions = Arc::downgrade(&self.sessions);
         let on_exit = self.callbacks.on_exit.clone();
         let h_clone = handle.clone();
         std::thread::Builder::new()
@@ -463,6 +478,9 @@ impl PtyManager {
                     Err(_) => (-1, String::new()),
                 };
                 let (final_meta, ev) = h_clone.finish(code, sig);
+                if let Some(map) = sessions.upgrade() {
+                    trim_exited(&map);
+                }
                 if let Some(cb) = on_exit {
                     cb(final_meta, ev);
                 }
@@ -528,7 +546,7 @@ impl PtyManager {
                 subscribers: HashMap::new(),
                 closed: false,
             }),
-            backend: PtyBackend::Custom(custom.clone()),
+            backend: Mutex::new(Some(Arc::new(PtyBackend::Custom(custom.clone())))),
             done_tx,
             done_rx,
         });
@@ -542,6 +560,7 @@ impl PtyManager {
             cb(meta);
         }
 
+        let sessions = Arc::downgrade(&self.sessions);
         let on_exit = self.callbacks.on_exit.clone();
         let h_clone = handle.clone();
         std::thread::Builder::new()
@@ -550,6 +569,9 @@ impl PtyManager {
                 pump_reader(reader, &h_clone.ring, &h_clone.notify);
                 let (code, sig) = custom.wait_exit();
                 let (final_meta, ev) = h_clone.finish(code, sig);
+                if let Some(map) = sessions.upgrade() {
+                    trim_exited(&map);
+                }
                 if let Some(cb) = on_exit {
                     cb(final_meta, ev);
                 }
@@ -612,6 +634,29 @@ impl PtyManager {
         for h in handles {
             let _ = h.kill();
         }
+    }
+}
+
+type SessionMap = RwLock<HashMap<String, Arc<PtySessionHandle>>>;
+fn trim_exited(map: &SessionMap) {
+    const RETAIN: usize = 16;
+    let mut sessions = map.write().expect("pty manager lock poisoned");
+    if sessions.len() <= RETAIN {
+        return;
+    }
+    let mut retired: Vec<_> = sessions
+        .iter()
+        .filter_map(|(id, session)| {
+            let state = session.state.read().ok()?;
+            state
+                .closed
+                .then(|| (state.meta.exited_at.clone(), id.clone()))
+        })
+        .collect();
+    retired.sort_unstable();
+    let count = retired.len().saturating_sub(RETAIN);
+    for (_, id) in retired.into_iter().take(count) {
+        sessions.remove(&id);
     }
 }
 
@@ -682,6 +727,38 @@ fn now_utc() -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drains_final_bytes_and_bounds_retired_sessions() {
+        let manager = PtyManager::new(4096, "/bin/sh".into(), PtyCallbacks::default());
+        for _ in 0..24 {
+            let session = manager
+                .create(CreateOptions {
+                    shell: "/bin/sh".into(),
+                    args: vec!["-c".into(), "printf tail".into()],
+                    ..Default::default()
+                })
+                .unwrap();
+            let (mut bytes, _, _, mut rx, _) = session.attach(None, 0);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(chunk) = rx.recv().await {
+                    bytes.extend(chunk.data);
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(bytes, b"tail");
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.list("").len() > 16 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.active_count(), 0);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

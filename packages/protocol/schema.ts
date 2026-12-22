@@ -1797,6 +1797,9 @@ export interface RpcMethodMap {
   "extension.call": {params:{worktreeId:string;threadId?:string;tool:string;args:Record<string,unknown>};result:unknown};
   "thread.prompt": {
     params: {
+      requestId?: string;
+      expectedNodeId?: string;
+      expectedWorktreeId?: string;
       context?:{workspaceId:string;threadId?:string;values:Record<string,Record<string,unknown>>};
       grillMe?: boolean;
       threadId: string;
@@ -1901,6 +1904,7 @@ export interface RpcMethodMap {
       commands: AgentCommandItem[];
     };
   };
+  "question.list": { params: undefined; result: { questions: QuestionRequest[] } };
   "question.answer": {
     params: {
       questionId: string;
@@ -2314,6 +2318,7 @@ export interface PushEventMap {
     seq: number;
     droppedBytes?: number;
   };
+  "pty.changed": { session: PtySession };
   "pty.exit": {
     sessionId: string;
     exitCode: number;
@@ -2459,6 +2464,7 @@ export const RpcMethods = {
   AgentDeleteProvider: "agent.deleteProvider",
   AgentSetCliOverride: "agent.setCliOverride",
   AgentListCommands: "agent.listCommands",
+  QuestionList: "question.list",
   QuestionAnswer: "question.answer",
   ReviewSendInlineComments: "review.sendInlineComments",
   PermissionList: "permission.list",
@@ -2539,6 +2545,7 @@ export const RpcMethods = {
 
 export const PushEvents = {
   PtyOutput: "pty.output",
+  PtyChanged: "pty.changed",
   PtyExit: "pty.exit",
   ThreadEvent: "thread.event",
   PermissionRequested: "permission.requested",

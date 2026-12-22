@@ -195,6 +195,7 @@ pub struct AgentManager {
     pub vault_indexer: Arc<crate::vault_indexer::VaultIndexer>,
     pub speech: Arc<crate::speech::SpeechService>,
     active_turns: AtomicI64,
+    admission: Mutex<()>,
     running_tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pending_perms: Mutex<HashMap<String, PendingPermWaiter>>,
     always_allowed: Mutex<HashSet<String>>, // "<threadId>:<actionKind>"
@@ -244,6 +245,7 @@ impl AgentManager {
             vault_indexer,
             speech,
             active_turns: AtomicI64::new(0),
+            admission: Mutex::new(()),
             running_tasks: Mutex::new(HashMap::new()),
             pending_perms: Mutex::new(HashMap::new()),
             always_allowed: Mutex::new(HashSet::new()),
@@ -545,9 +547,13 @@ impl AgentManager {
 
     /// Cancels all running turns & releases pending approval/question waiters (used on forced quit).
     pub fn cancel_all(&self) {
+        let _admission = self.admission.lock().expect("turn admission poisoned");
         let handles: Vec<(String, tokio::task::AbortHandle)> = {
-            let mut guard = self.running_tasks.lock().expect("tasks lock poisoned");
-            guard.drain().collect()
+            let guard = self.running_tasks.lock().expect("tasks lock poisoned");
+            guard
+                .iter()
+                .map(|(id, h)| (id.clone(), h.clone()))
+                .collect()
         };
         for (tid, h) in handles {
             h.abort();
@@ -559,13 +565,13 @@ impl AgentManager {
                 }
             }
         }
-        if let Ok(mut perms) = self.pending_perms.lock() {
-            for (_, w) in perms.drain() {
-                let _ = w.tx.send((DECISION_DENY.to_string(), "daemon shutting down".into()));
+        if let Ok(perms) = self.store.list_permissions("", "pending") {
+            for p in perms {
+                let _ = self.resolve_permission(&p.id, DECISION_DENY, "daemon shutting down");
             }
         }
-        if let Ok(mut qs) = self.pending_questions.lock() {
-            qs.clear();
+        for q in self.list_pending_questions() {
+            self.end_question(&q.id, "cancelled");
         }
     }
 
@@ -931,13 +937,42 @@ impl AgentManager {
 
     /// Dispatches a user prompt asynchronously (non-blocking RPC return so live events stream cleanly).
     pub async fn prompt(self: &Arc<Self>, opts: PromptOptions) -> AgentResult<Thread> {
+        self.prompt_once(opts, None)
+    }
+
+    pub fn prompt_once(
+        self: &Arc<Self>,
+        opts: PromptOptions,
+        request_id: Option<&str>,
+    ) -> AgentResult<Thread> {
         if opts.text.trim().is_empty() {
             return Err(AgentError::InvalidParams("prompt text is required".into()));
         }
         if let Err(lock_msg) = self.peer_handoff.check_writable(&opts.thread_id) {
             return Err(AgentError::InvalidParams(lock_msg));
         }
+        let _admission = self.admission.lock().expect("turn admission poisoned");
         let mut th = self.get_thread(&opts.thread_id)?;
+        let payload = json!({
+            "text":opts.text, "mode":opts.mode, "triggerProvenance":opts.trigger_provenance,
+            "attachments":opts.attachments, "requestId":request_id,
+        });
+        if let Some(id) = request_id {
+            if id.is_empty() || id.len() > 128 {
+                return Err(AgentError::InvalidParams("invalid request ID".into()));
+            }
+            if let Some(saved) = self.store.accepted_prompt(&th.id, id)? {
+                if saved != payload {
+                    return Err(AgentError::InvalidParams("request ID already used".into()));
+                }
+                return Ok(th);
+            }
+        }
+        if self.is_thread_running(&th.id) {
+            return Err(AgentError::InvalidParams(
+                "thread already has an active turn; cancel or queue instead".into(),
+            ));
+        }
         let cfg_snap = self.cfg.lock().expect("cfg lock poisoned").clone();
         if cfg_snap.telemetry.pause_on_budget_exceeded
             && check_daily_budget_exceeded(&self.store, cfg_snap.telemetry.daily_budget_usd)
@@ -975,27 +1010,27 @@ impl AgentManager {
         }
         th.status = "working".to_string();
         th.updated_at = Utc::now().to_rfc3339();
-        self.store.upsert_thread(th.clone())?;
+        // No reader may repair working -> idle between the commit and task registration.
+        let mut tasks = self.running_tasks.lock().expect("tasks lock poisoned");
+        self.bus
+            .publish_with_thread(
+                &format!("thread:{}", th.id),
+                EVENT_THREAD_EVENT,
+                &ThreadEventNotification {
+                    event: ThreadEvent {
+                        id: format!("tev_{}", rand_hex(8)),
+                        event_id: 0,
+                        thread_id: th.id.clone(),
+                        turn,
+                        kind: "user_message".into(),
+                        timestamp: th.updated_at.clone(),
+                        payload,
+                    },
+                },
+                Some(th.clone()),
+            )
+            .map_err(AgentError::Internal)?;
         self.publish_thread_updated(&th);
-
-        // Persist user_message event (with optional Trigger provenance & attachments).
-        self.emit_thread_event(
-            &th.id,
-            turn,
-            "user_message",
-            json!({
-                "text": opts.text,
-                "mode": opts.mode,
-                "triggerProvenance": opts.trigger_provenance,
-                "attachments": opts.attachments,
-            }),
-        );
-
-        if self.is_thread_running(&th.id) {
-            return Err(AgentError::InvalidParams(
-                "thread already has an active turn; cancel or queue instead".into(),
-            ));
-        }
 
         let this = self.clone();
         let tid = th.id.clone();
@@ -1017,22 +1052,41 @@ impl AgentManager {
             this.execute_turn(&tid, turn, prompt_text, attachments, 0)
                 .await;
         });
-        self.running_tasks
-            .lock()
-            .expect("tasks lock poisoned")
-            .insert(th.id.clone(), handle.abort_handle());
-
+        tasks.insert(th.id.clone(), handle.abort_handle());
         Ok(th)
     }
 
+    pub async fn cancel_and_wait(&self, thread_id: &str) -> AgentResult<bool> {
+        let Some(handle) = self.abort_turn(thread_id) else {
+            return Ok(false);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !handle.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| AgentError::Internal("turn still stopping".into()))?;
+        Ok(true)
+    }
+
     pub fn cancel_turn(&self, thread_id: &str) -> AgentResult<bool> {
-        let aborted = self
+        Ok(self.abort_turn(thread_id).is_some())
+    }
+
+    fn abort_turn(&self, thread_id: &str) -> Option<tokio::task::AbortHandle> {
+        let _admission = self.admission.lock().expect("turn admission poisoned");
+        // Only the owning guard releases the slot, after the future is dropped.
+        let handle = self
             .running_tasks
             .lock()
             .expect("tasks lock poisoned")
-            .remove(thread_id)
-            .map(|h| h.abort())
-            .is_some();
+            .get(thread_id)
+            .cloned();
+        if let Some(h) = &handle {
+            h.abort();
+        }
+        self.cancel_waiters(thread_id);
         if let Ok(mut th) = self.get_thread(thread_id) {
             if th.status == "working" || th.status == "blocked" {
                 th.status = "idle".to_string();
@@ -1041,7 +1095,7 @@ impl AgentManager {
                 self.publish_thread_updated(&th);
             }
         }
-        Ok(aborted)
+        handle
     }
 
     async fn execute_turn(
@@ -1956,12 +2010,53 @@ impl AgentManager {
         }
     }
 
+    fn cancel_waiters(&self, thread_id: &str) {
+        for q in self
+            .list_pending_questions()
+            .into_iter()
+            .filter(|q| q.thread_id == thread_id)
+        {
+            self.end_question(&q.id, "cancelled");
+        }
+        if let Ok(perms) = self.store.list_permissions(thread_id, "pending") {
+            for p in perms.into_iter().filter(|p| p.thread_id == thread_id) {
+                let _ = self.resolve_permission(&p.id, DECISION_DENY, "cancelled");
+            }
+        }
+    }
+
+    fn end_question(&self, id: &str, status: &str) {
+        if let Some(mut w) = self
+            .pending_questions
+            .lock()
+            .expect("pending_questions poisoned")
+            .remove(id)
+        {
+            w.req.status = status.into();
+            w.req.answered_at = Utc::now().to_rfc3339();
+            let _ = self.bus.publish_durable(
+                &format!("thread:{}", w.req.thread_id),
+                EVENT_QUESTION_RESOLVED,
+                &json!({"question":w.req}),
+            );
+        }
+    }
+
     pub fn resolve_permission(
         &self,
         permission_id: &str,
         decision: &str,
         reason: &str,
     ) -> AgentResult<PermissionRequest> {
+        if !matches!(
+            decision,
+            DECISION_DENY | DECISION_ALLOW_ONCE | DECISION_ALLOW_ALWAYS
+        ) {
+            return Err(AgentError::InvalidParams(
+                "unknown permission decision".into(),
+            ));
+        }
+        let mut waiters = self.pending_perms.lock().expect("pending_perms poisoned");
         let perms = self.store.list_permissions("", "pending")?;
         let mut perm = perms
             .into_iter()
@@ -1977,12 +2072,7 @@ impl AgentManager {
         perm.resolved_at = Utc::now().to_rfc3339();
         self.store.upsert_permission(perm.clone())?;
 
-        if let Some(waiter) = self
-            .pending_perms
-            .lock()
-            .expect("pending_perms poisoned")
-            .remove(permission_id)
-        {
+        if let Some(waiter) = waiters.remove(permission_id) {
             let _ = waiter.tx.send((decision.to_string(), reason.to_string()));
         }
         let _ = self.bus.publish_durable(
@@ -2079,11 +2169,10 @@ impl AgentManager {
         match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
             Ok(Ok(answers)) => Ok(answers),
             _ => {
-                self.pending_questions
-                    .lock()
-                    .expect("pending_questions poisoned")
-                    .remove(&q.id);
-                Err(AgentError::Internal("question timed out or cancelled".into()))
+                self.end_question(&q.id, "timed_out");
+                Err(AgentError::Internal(
+                    "question timed out or cancelled".into(),
+                ))
             }
         }
     }
@@ -3209,6 +3298,11 @@ for line in sys.stdin:
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         assert_eq!(pty.active_count(), 0);
 
+        let question = mgr.create_question_card(&th, "pending", vec![]);
+        assert!(mgr
+            .list_pending_questions()
+            .iter()
+            .any(|q| q.id == question.id));
         // 3. ActiveTurnGuard decrements active_turns even when aborted.
         mgr.active_turns.fetch_add(1, Ordering::AcqRel);
         let guard = ActiveTurnGuard {
@@ -3224,8 +3318,11 @@ for line in sys.stdin:
             .unwrap()
             .insert(th.id.clone(), handle.abort_handle());
         assert_eq!(mgr.active_turn_count(), 1);
-        let _ = mgr.cancel_turn(&th.id).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(mgr.cancel_and_wait(&th.id).await.unwrap());
+        assert!(!mgr
+            .list_pending_questions()
+            .iter()
+            .any(|q| q.id == question.id));
         assert_eq!(mgr.active_turn_count(), 0);
         assert!(!mgr.has_active_work());
 

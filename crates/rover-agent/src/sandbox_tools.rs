@@ -451,13 +451,43 @@ pub async fn execute_sandbox_tool(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let out = tokio::time::timeout(Duration::from_secs(timeout_sec), cmd.output())
-                .await
-                .map_err(|_| format!("command timed out after {timeout_sec}s"))?
-                .map_err(|e| format!("spawn shell: {e}"))?;
-            let code = out.status.code().unwrap_or(-1);
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut wrapped = process_wrap::tokio::TokioCommandWrap::from(cmd);
+            wrapped.wrap(process_wrap::tokio::KillOnDrop);
+            #[cfg(unix)]
+            wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+            #[cfg(windows)]
+            wrapped.wrap(process_wrap::tokio::JobObject);
+            let mut child = OwnedShell(Some(
+                wrapped.spawn().map_err(|e| format!("spawn shell: {e}"))?,
+            ));
+            let proc = child.0.as_mut().unwrap();
+            let stdout = proc.stdout().take().unwrap();
+            let stderr = proc.stderr().take().unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(timeout_sec), async {
+                tokio::try_join!(
+                    drain_pipe(stdout),
+                    drain_pipe(stderr),
+                    std::pin::Pin::from(proc.wait())
+                )
+            })
+            .await;
+            let (stdout, stderr, status) = match result {
+                Ok(Ok(result)) => result,
+                other => {
+                    if let Some(mut proc) = child.0.take() {
+                        let _ = proc.start_kill();
+                        let _ = std::pin::Pin::from(proc.wait()).await;
+                    }
+                    return Err(match other {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => format!("command timed out after {timeout_sec}s"),
+                    });
+                }
+            };
+            child.0.take();
+            let code = status.code().unwrap_or(-1);
+            let mut text = String::from_utf8_lossy(&stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&stderr);
             if !stderr.is_empty() {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
@@ -465,12 +495,44 @@ pub async fn execute_sandbox_tool(
                 text.push_str(&stderr);
             }
             if text.len() > 24 * 1024 {
-                text.truncate(24 * 1024);
+                let mut cut = 24 * 1024;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
                 text.push_str("\n...[truncated]");
             }
             Ok(format!("exit_code={code}\n{text}"))
         }
         other => Err(format!("unknown sandbox tool: {other}")),
+    }
+}
+
+// A cancelled turn drops this future without traversing the timeout branch.
+struct OwnedShell(Option<Box<dyn process_wrap::tokio::TokioChildWrapper>>);
+impl Drop for OwnedShell {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.start_kill();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = std::pin::Pin::from(child.wait()).await;
+                });
+            }
+        }
+    }
+}
+
+async fn drain_pipe(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut result = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(result);
+        }
+        result.extend_from_slice(&buf[..n.min(24 * 1024 + 1 - result.len())]);
     }
 }
 
@@ -657,6 +719,43 @@ pub fn parse_rover_memories(text: &str) -> Vec<(String, String, String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_bounds_output_and_stops_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let out=execute_sandbox_tool(&path,"run_shell",&serde_json::json!({"command":"printf x; yes 中文 | head -c 80000; yes stderr | head -c 80000 >&2"})).await.unwrap();
+        assert!(out.ends_with("[truncated]") && out.len() < 25000);
+        let cancelled = path.clone();
+        let job = tokio::spawn(async move {
+            execute_sandbox_tool(
+                &cancelled,
+                "run_shell",
+                &serde_json::json!({"command":"touch ready; (sleep 1; touch orphan) & wait"}),
+            )
+            .await
+        });
+        for _ in 0..100 {
+            if path.join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(path.join("ready").exists());
+        job.abort();
+        let _ = job.await;
+        assert!(execute_sandbox_tool(
+            &path,
+            "run_shell",
+            &serde_json::json!({"command":"(sleep 1.2; touch late) & wait","timeoutSec":1})
+        )
+        .await
+        .unwrap_err()
+        .contains("timed out"));
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        assert!(!path.join("late").exists() && !path.join("orphan").exists());
+    }
 
     #[test]
     fn parses_rover_memory_fences() {

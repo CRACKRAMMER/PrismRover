@@ -275,3 +275,35 @@ pub fn prover_send_approval_notification(
         .show()
         .map_err(|e| format!("send notification: {e}"))
 }
+
+#[cfg(desktop)]
+pub struct DesktopIntegrations {
+    pub tray: bool,
+    pub shortcut: bool,
+}
+
+#[tauri::command]
+pub fn prover_native_status(state: State<'_, AppState>, app: AppHandle) -> serde_json::Value {
+    #[cfg(desktop)]
+    let integrations = {
+        use tauri::Manager;
+        let flags = app.state::<DesktopIntegrations>();
+        serde_json::json!({"tray":flags.tray,"shortcut":flags.shortcut})
+    };
+    #[cfg(mobile)]
+    let _ = app;
+    #[cfg(mobile)]
+    let integrations = serde_json::Value::Null;
+    serde_json::json!({"integrations":integrations,"storage":state.vault.security_backend()})
+}
+
+#[tauri::command]
+pub fn prover_allow_file_storage(state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    return state.vault.allow_file_storage();
+    #[cfg(mobile)]
+    {
+        let _ = state;
+        Err("requires desktop".into())
+    }
+}

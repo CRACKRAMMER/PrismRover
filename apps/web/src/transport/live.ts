@@ -54,11 +54,26 @@ export class LiveRoverTransport implements RoverTransport {
   private deliver(event: NativeRpcEventEnvelope) {
     const nodeId = this.handles.get(event.nodeId);
     if (!nodeId) {
-      this.handshakes.get(event.nodeId)?.push(event);
+      const queue = this.handshakes.get(event.nodeId);
+      if (queue && queue.length >= 4096) {
+        this.handshakes.delete(event.nodeId);
+        void platform.native.disconnectNode(event.nodeId);
+      } else queue?.push(event);
       return;
     }
     if (event.eventId) {
       if (event.eventId <= (this.cursors.get(nodeId) ?? 0)) return;
+      const cursor = this.cursors.get(nodeId);
+      if (cursor !== undefined && event.eventId !== cursor + 1) {
+        const route = this.routes.get(nodeId);
+        this.handles.delete(event.nodeId);
+        const node = this.nativeNodes.get(nodeId);
+        if (node) node.status = "offline";
+        this.emitNodes();
+        void platform.native.disconnectNode(event.nodeId);
+        if (route) void this.retry(nodeId, route);
+        return;
+      }
       this.cursors.set(nodeId, event.eventId);
     }
     this.ev.emit(event.method, event.params, { nodeId, eventId: event.eventId, timestamp: event.timestamp });
@@ -260,7 +275,10 @@ export class LiveRoverTransport implements RoverTransport {
     const rtc = url === "rtc" ? req.rtc : undefined;
     const linkKind = rtc ? "webrtc" : inferLinkKind(url);
     const start = performance.now();
-    const pinnedFingerprint = req.pinnedFingerprint ?? (await platform.native.listPinnedHosts())[url];
+    const managed = linkKind === "local" && req.kind === "local" && !platform.isMobileOS;
+    const pinnedFingerprint = managed && !url.startsWith("wss:") ? undefined :
+      req.pinnedFingerprint ?? (await platform.native.listPinnedHosts())[url];
+    if (!managed && !pinnedFingerprint) throw new Error("Confirm the host fingerprint before connecting");
     const queued: NativeRpcEventEnvelope[] = [];
     this.handshakes.set(handle, queued);
     try {

@@ -418,8 +418,8 @@ impl RpcServer {
                     }
                     msg = bus_rx.recv() => {
                         match msg {
-                            Ok(frame) => { let _ = conn_for_bus.send_raw(frame); }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Ok(frame) => { if !conn_for_bus.send_raw(frame){conn_for_bus.close();break;} }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {conn_for_bus.close();break;},
                             Err(_) => break,
                         }
                     }
@@ -939,7 +939,11 @@ impl VirtualSession {
     }
 
     pub async fn next_outgoing(&mut self) -> Option<String> {
-        self.out_rx.recv().await
+        let mut closed = self.conn.closed_signal();
+        if *closed.borrow() {
+            return None;
+        }
+        tokio::select! { _=closed.changed()=>None, frame=self.out_rx.recv()=>frame }
     }
 
     pub fn close(self) {
@@ -958,12 +962,18 @@ async fn handle_healthz() -> Json<Value> {
 
 fn loopback_cors_origin(headers: &HeaderMap) -> Option<axum::http::HeaderValue> {
     let origin = headers.get(axum::http::header::ORIGIN)?.to_str().ok()?;
-    let allowed = origin.starts_with("http://127.0.0.1:")
-        || origin == "http://127.0.0.1"
-        || origin.starts_with("http://localhost:")
-        || origin == "http://localhost"
-        || origin == "tauri://localhost"
-        || origin == "https://tauri.localhost";
+    let allowed = matches!(origin, "tauri://localhost" | "https://tauri.localhost")
+        || ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+            .iter()
+            .any(|base| {
+                origin == *base
+                    || origin
+                        .strip_prefix(base)
+                        .and_then(|tail| tail.strip_prefix(':'))
+                        .is_some_and(|port| {
+                            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+                        })
+            });
     if allowed {
         axum::http::HeaderValue::from_str(origin).ok()
     } else {
@@ -1039,6 +1049,10 @@ async fn handle_ws_upgrade(
     Query(q): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    if headers.contains_key(axum::http::header::ORIGIN) && loopback_cors_origin(&headers).is_none()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1071,6 +1085,10 @@ async fn handle_pair_ws_upgrade(
     Query(q): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    if headers.contains_key(axum::http::header::ORIGIN) && loopback_cors_origin(&headers).is_none()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1087,7 +1105,20 @@ async fn handle_pair_ws_upgrade(
     }
     let srv_clone = srv.clone();
     ws.on_upgrade(move |mut socket| async move {
-        if let Some(Ok(Message::Text(txt))) = socket.next().await {
+        // Older native clients ping immediately after the TLS upgrade.
+        // Only an application frame consumes the single pairing request.
+        let request = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(Ok(frame)) = socket.next().await {
+                match frame {
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Text(text) => return Some(text),
+                    _ => break,
+                }
+            }
+            None
+        })
+        .await;
+        if let Ok(Some(txt)) = request {
             if let Ok(req) = serde_json::from_str::<Request>(&txt) {
                 let req_id = req.id.unwrap_or(Value::Null);
                 let resp = if req.method == "device.pair" {
@@ -1153,7 +1184,7 @@ async fn serve_ws_connection(
     let mut bus_rx = srv.bus.subscribe();
     let mut closed = conn.closed_signal();
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = closed.changed() => {
@@ -1176,7 +1207,7 @@ async fn serve_ws_connection(
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {let _=ws_tx.send(Message::Close(None)).await;break;},
                         Err(_) => break,
                     }
                 }
@@ -1184,7 +1215,7 @@ async fn serve_ws_connection(
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    while let Some(Ok(msg)) = tokio::select! { _=&mut writer=>None, msg=ws_rx.next()=>msg } {
         match msg {
             Message::Text(txt) => {
                 let srv_c = srv.clone();
@@ -1355,9 +1386,40 @@ mod tests {
             .await;
         });
 
-        let ws_err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={pending_tok}"))
+        use tokio_tungstenite::tungstenite::Message as WsFrame;
+        let (invite, _) = srv.create_pairing_invite();
+        let token = serde_json::from_str::<Value>(&invite).unwrap()["invite"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let url = format!("ws://{addr}/pair?token={token}");
+        let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        socket.send(WsFrame::Ping(vec![1].into())).await.unwrap();
+        socket
+            .send(WsFrame::Text(
+                json!({"jsonrpc":"2.0","id":42,"method":"device.pair","params":{"name":"phone"}})
+                    .to_string()
+                    .into(),
+            ))
             .await
-            .expect_err("pending device WS upgrade must be rejected with 401");
+            .unwrap();
+        let paired = timeout(Duration::from_secs(3), async {
+            while let Some(Ok(frame)) = socket.next().await {
+                if let WsFrame::Text(text) = frame {
+                    return serde_json::from_str::<Value>(&text).unwrap();
+                }
+            }
+            panic!("connection closed before pairing")
+        })
+        .await
+        .unwrap();
+        assert!(paired["result"]["id"].as_str().is_some());
+        assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+
+        let ws_err =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={pending_tok}"))
+                .await
+                .expect_err("pending device WS upgrade must be rejected with 401");
         match ws_err {
             tokio_tungstenite::tungstenite::Error::Http(resp) => {
                 assert_eq!(resp.status().as_u16(), 401);
@@ -1495,5 +1557,21 @@ mod tests {
         s1.close();
         s2.close();
         srv_task.abort();
+    }
+}
+
+#[test]
+fn origin_policy_matches_complete_local_authority() {
+    for (origin, allowed) in [
+        ("http://127.0.0.1:5173", true),
+        ("tauri://localhost", true),
+        ("https://tauri.localhost", true),
+        ("http://localhost:wrong", false),
+        ("https://example.invalid", false),
+        ("null", false),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+        assert_eq!(loopback_cors_origin(&h).is_some(), allowed);
     }
 }

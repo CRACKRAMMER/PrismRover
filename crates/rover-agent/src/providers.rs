@@ -1996,7 +1996,9 @@ async fn call_openai_compat(
         .to_ascii_lowercase();
 
     if content_type.contains("text/event-stream") {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
+        let mut finished = false;
+        let mut done = false;
         let mut text = String::new();
         let mut pending_calls: std::collections::BTreeMap<usize, (String, String, String)> =
             std::collections::BTreeMap::new();
@@ -2005,18 +2007,34 @@ async fn call_openai_compat(
         let mut output_tokens: Option<i64> = None;
         let mut emitted = false;
 
-        let mut handle_line = |line: &str| {
-            let trimmed = line.trim();
+        let mut handle_line = |line: &[u8]| -> Result<bool, String> {
+            let trimmed = std::str::from_utf8(line)
+                .map_err(|_| "invalid SSE UTF-8")?
+                .trim();
             let Some(data) = trimmed.strip_prefix("data:") else {
-                return;
+                return Ok(false);
             };
             let payload = data.trim();
-            if payload.is_empty() || payload == "[DONE]" {
-                return;
+            if payload.is_empty() {
+                return Ok(false);
             }
-            let Ok(val) = serde_json::from_str::<Value>(payload) else {
-                return;
-            };
+            if payload == "[DONE]" {
+                return Ok(true);
+            }
+            let val = serde_json::from_str::<Value>(payload)
+                .map_err(|_| "invalid JSON in SSE response")?;
+            if val.get("error").is_some_and(|e| !e.is_null()) {
+                return Err("provider stream failed".into());
+            }
+            if let Some(reason) = val
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+            {
+                if !matches!(reason, "stop" | "tool_calls" | "function_call") {
+                    return Err(format!("incomplete provider stream: {reason}"));
+                }
+                finished = true;
+            }
             if let Some(u) = val.get("usage").filter(|u| !u.is_null()) {
                 if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_i64) {
                     input_tokens = Some(pt);
@@ -2061,35 +2079,57 @@ async fn call_openai_compat(
                     }
                 }
             }
+            Ok(false)
         };
 
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].to_string();
-                buf.drain(..=pos);
-                handle_line(&line);
+        let mut total = 0usize;
+        'stream: while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            total += chunk.len();
+            if total > 32 * 1024 * 1024 {
+                return Err("SSE response too large".into());
+            }
+            for piece in chunk.split_inclusive(|b| *b == b'\n') {
+                if buf.len() + piece.len() > 4 * 1024 * 1024 {
+                    return Err("SSE line too large".into());
+                }
+                buf.extend_from_slice(piece);
+                if piece.ends_with(b"\n") {
+                    if handle_line(&buf)? {
+                        done = true;
+                        break 'stream;
+                    }
+                    buf.clear();
+                }
             }
         }
-        if !buf.trim().is_empty() {
-            let tail = std::mem::take(&mut buf);
-            handle_line(&tail);
+        if !done && !buf.is_empty() {
+            done = handle_line(&buf)?;
+        }
+        if !done && !finished {
+            return Err("incomplete SSE response".into());
         }
 
         let tool_calls = pending_calls
             .into_iter()
-            .filter_map(|(i, (id, name, args_raw))| {
+            .map(|(i, (id, name, args_raw))| {
                 if name.is_empty() {
-                    return None;
+                    return Err("missing streamed tool name".to_string());
                 }
-                let args = serde_json::from_str::<Value>(&args_raw).unwrap_or_else(|_| json!({}));
-                Some(ApiStepToolCall {
-                    id: if id.is_empty() { format!("call_{i}") } else { id },
+                let args = serde_json::from_str::<Value>(&args_raw)
+                    .ok()
+                    .filter(Value::is_object)
+                    .ok_or("invalid streamed tool arguments")?;
+                Ok(ApiStepToolCall {
+                    id: if id.is_empty() {
+                        format!("call_{i}")
+                    } else {
+                        id
+                    },
                     name,
                     args,
                 })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
 
         return Ok(ApiStepResponse {
             input_tokens: input_tokens
@@ -3166,6 +3206,37 @@ pub fn find_in_path(bin: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_truncated_stream_and_malformed_tool_arguments() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (body,expected) in [
+            ("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n", "incomplete SSE response"),
+            ("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"write_file\",\"arguments\":\"{\"}}]}}]}\n\ndata: [DONE]\n\n","invalid streamed tool arguments"),
+        ] {
+            let socket=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base=format!("http://{}",socket.local_addr().unwrap());
+            let responder=tokio::spawn(async move {
+                let (mut client,_)=socket.accept().await.unwrap();
+                let mut input=Vec::new();
+                let mut buf=[0u8;4096];
+                loop {
+                    let n=client.read(&mut buf).await.unwrap();
+                    assert!(n>0 && input.len()<1024*1024);
+                    input.extend_from_slice(&buf[..n]);
+                    if let Some(start)=input.windows(4).position(|w|w==b"\r\n\r\n"){
+                        if serde_json::from_slice::<Value>(&input[start+4..]).is_ok(){break;}
+                    }
+                }
+                client.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            });
+            let profile=serde_json::from_value(json!({"id":"fake","name":"test","baseUrl":base,"protocol":"openai_compat","model":"test","createdAt":"","updatedAt":""})).unwrap();
+            let http=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+            let result=call_openai_compat(&http,&profile,"",&[],None).await;
+            assert_eq!(result.err().as_deref(),Some(expected));
+            responder.await.unwrap();
+        }
+    }
 
     #[test]
     fn parses_codex_config_toml_active_model_and_effort() {

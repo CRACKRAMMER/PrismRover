@@ -22,7 +22,12 @@ import type {
 } from "@prism-rover/protocol";
 import { useWorkbenchStore } from "./useWorkbenchStore";
 
+const sending = new Set<string>();
 export interface OfflineQueueItem {
+  // Absent on legacy entries. Never infer their owner from the current tab.
+  nodeId?: string;
+  worktreeId?: string;
+  mode?: "plan" | "execute";
   id: string;
   threadId: string;
   kind: "prompt" | "inline_comment";
@@ -131,9 +136,9 @@ interface V2State {
   setLastDesignPick: (pick: DesignPickResult | null) => void;
   setBeforeSnapshot: (img: string | null) => void;
   setAfterSnapshot: (img: string | null) => void;
-  enqueueOffline: (item: Omit<OfflineQueueItem, "id" | "createdAt">) => void;
+  enqueueOffline: (item: Omit<OfflineQueueItem, "id" | "createdAt">) => string;
   removeOfflineItem: (id: string) => void;
-  flushOfflineQueue: () => Promise<number>;
+  flushOfflineQueue: (onlyId?: string) => Promise<number>;
 
   // First-Class Bots & Rover Chief-of-Staff Unified Context Hub
   refreshBots: () => Promise<void>;
@@ -642,12 +647,13 @@ export const useV2Store = create<V2State>((set, get) => ({
   enqueueOffline: (item) => {
     const entry: OfflineQueueItem = {
       ...item,
-      id: "oq_" + Math.random().toString(36).slice(2, 10),
+      id: "oq_" + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,"0")).join(""),
       createdAt: new Date().toISOString(),
     };
     const next = [...get().offlineQueue, entry];
     saveOfflineQueue(next);
     set({ offlineQueue: next });
+    return entry.id;
   },
 
   removeOfflineItem: (id) => {
@@ -656,20 +662,30 @@ export const useV2Store = create<V2State>((set, get) => ({
     set({ offlineQueue: next });
   },
 
-  flushOfflineQueue: async () => {
-    const items = [...get().offlineQueue];
-    if (!items.length || wb().connectionState.phase !== "open") return 0;
+  flushOfflineQueue: async (onlyId) => {
     let sent = 0;
-    for (const item of items) {
+    for (const item of get().offlineQueue) {
+      const state = wb();
+      if ((onlyId && item.id !== onlyId) || sending.has(item.id) ||
+          !get().offlineQueue.includes(item) || item.kind !== "prompt" ||
+          !item.nodeId || !item.worktreeId || !item.mode ||
+          state.connectionState.phase !== "open" || state.access !== "control" ||
+          state.activeNodeId !== item.nodeId || state.desk?.sessions[item.threadId]?.state ||
+          !state.threads.some(t => t.id === item.threadId && t.worktreeId === item.worktreeId)) continue;
+      sending.add(item.id);
       try {
-        await wb().selectThread(item.threadId);
-        const ok = await wb().sendPrompt(item.text, "execute");
-        if (ok) {
+        const result = await state.transport.call("thread.prompt", {
+          requestId: item.id, expectedNodeId: item.nodeId, expectedWorktreeId: item.worktreeId,
+          threadId: item.threadId, text: item.text, mode: item.mode,
+        }, {nodeId: item.nodeId});
+        if (result.accepted) {
           get().removeOfflineItem(item.id);
           sent++;
         }
       } catch {
-        break;
+        state.showToast(state.locale === "zh" ? "任务未确认，已保留在队列中" : "No confirmation. Task kept in queue.", "info");
+      } finally {
+        sending.delete(item.id);
       }
     }
     return sent;

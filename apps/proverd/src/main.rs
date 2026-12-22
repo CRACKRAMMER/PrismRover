@@ -261,6 +261,8 @@ async fn main() {
     let _ = store.mark_orphan_ptys_exited();
 
     let bus = Arc::new(EventBus::new(store.clone()));
+    let pty_created = bus.clone();
+    let pty_exited = bus.clone();
     let store_for_pty_create = store.clone();
     let store_for_pty_exit = store.clone();
     let pty = Arc::new(PtyManager::new(
@@ -269,9 +271,11 @@ async fn main() {
         PtyCallbacks {
             on_create: Some(Arc::new(move |sess| {
                 let _ = store_for_pty_create.save_pty_session(&sess);
+                pty_created.publish_ephemeral("pty.changed", &serde_json::json!({"session":sess}));
             })),
             on_exit: Some(Arc::new(move |sess, _| {
                 let _ = store_for_pty_exit.save_pty_session(&sess);
+                pty_exited.publish_ephemeral("pty.changed", &serde_json::json!({"session":sess}));
             })),
         },
     ));

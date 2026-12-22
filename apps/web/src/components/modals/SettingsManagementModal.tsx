@@ -137,6 +137,7 @@ export function SettingsManagementModal() {
   const [sshOutput, setSshOutput] = useState<Record<string, string>>({});
 
   // Android UnifiedPush & optional foreground keep-alive state
+  const [pushStatus, setPushStatus] = useState(document.documentElement.dataset.pushSync);
   const [androidPushEndpoint, setAndroidPushEndpoint] = useState(() =>
     typeof window !== "undefined" ? window.AndroidPush?.getEndpoint() ?? "" : "",
   );
@@ -158,6 +159,8 @@ export function SettingsManagementModal() {
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.AndroidPush) return;
+    const status = () => setPushStatus(document.documentElement.dataset.pushSync);
+    window.addEventListener("prismrover-push-status", status);
     const onEp = (e: Event) => {
       setAndroidPushEndpoint(
         (e as CustomEvent<{ endpoint?: string }>).detail?.endpoint ?? "",
@@ -171,6 +174,7 @@ export function SettingsManagementModal() {
     window.addEventListener("prismrover-push-endpoint", onEp);
     window.addEventListener("prismrover-notification-permission", onPerm);
     return () => {
+      window.removeEventListener("prismrover-push-status", status);
       window.removeEventListener("prismrover-push-endpoint", onEp);
       window.removeEventListener("prismrover-notification-permission", onPerm);
     };
@@ -908,7 +912,7 @@ export function SettingsManagementModal() {
                       </div>
                       <p className="text-[11px] text-[var(--text-muted)]">
                         {zh
-                          ? "锁屏/杀后台后仅通过 UnifiedPush (兼容自建 ntfy) 发送空载荷唤醒通知，点开后 P2P 直连宿主机拉取真实审批卡片。"
+                          ? "UnifiedPush 只发送主机标识和事件类型。点按通知后，应用会直连已配对主机读取最新审批。"
                           : "Sends zero-content wakeup pings via UnifiedPush (ntfy/NextPush compatible) when backgrounded; tapping reconnects P2P to fetch the approval card."}
                       </p>
                       {!androidNotifGranted && (
@@ -964,7 +968,7 @@ export function SettingsManagementModal() {
                       </div>
                       {androidPushEndpoint && (
                         <div className="font-mono-num truncate rounded border border-[var(--accent-emerald)]/35 bg-[var(--accent-emerald)]/10 px-2.5 py-1 text-[10.5px] text-[var(--accent-emerald)]">
-                          Endpoint: {androidPushEndpoint}
+                          {pushStatus === "synced" ? (locale==="zh" ? "已同步" : "Synced") : pushStatus === "failed" ? (locale==="zh" ? "同步失败，正在重试" : "Sync failed, retrying") : (locale==="zh" ? "仅本机注册" : "Registered locally")}
                         </div>
                       )}
                       <label className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px] text-[var(--text-primary)]">
