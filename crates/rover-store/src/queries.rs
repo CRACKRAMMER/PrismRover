@@ -517,7 +517,7 @@ impl Store {
     pub fn get_thread(&self, id: &str) -> StoreResult<Thread> {
         let conn = self.lock_conn();
         conn.query_row(
-            "SELECT id, worktree_id, repo_id, target_id, parent_thread_id, title, provider, role_id, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, claude_session_id, turn_count, additions, deletions, input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd, created_at, updated_at
+            "SELECT id, worktree_id, repo_id, target_id, parent_thread_id, title, provider, role_id, profile_id, instance_id, side_chat_parent_id, adopted_source, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, claude_session_id, turn_count, additions, deletions, input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd, created_at, updated_at
              FROM threads WHERE id = ?1",
             params![id],
             scan_thread,
@@ -529,7 +529,7 @@ impl Store {
     pub fn list_threads(&self, worktree_id: &str, repo_id: &str) -> StoreResult<Vec<Thread>> {
         let conn = self.lock_conn();
         let mut query = String::from(
-            "SELECT id, worktree_id, repo_id, target_id, parent_thread_id, title, provider, role_id, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, claude_session_id, turn_count, additions, deletions, input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd, created_at, updated_at FROM threads",
+            "SELECT id, worktree_id, repo_id, target_id, parent_thread_id, title, provider, role_id, profile_id, instance_id, side_chat_parent_id, adopted_source, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, claude_session_id, turn_count, additions, deletions, input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd, created_at, updated_at FROM threads",
         );
         let mut clauses = Vec::new();
         let mut bind_vals: Vec<String> = Vec::new();
@@ -1250,14 +1250,17 @@ fn upsert_thread_exec(conn: &rusqlite::Connection, mut th: Thread) -> StoreResul
         th.updated_at = now;
     }
     conn.execute(
-        "INSERT INTO threads (id, worktree_id, repo_id, target_id, parent_thread_id, title, provider, role_id, profile_id, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, claude_session_id, turn_count, additions, deletions, input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+        "INSERT INTO threads (id, worktree_id, repo_id, target_id, parent_thread_id, title, provider, role_id, profile_id, instance_id, side_chat_parent_id, adopted_source, model, reasoning_effort, status, view_mode, policy, pty_session_id, codex_thread_id, claude_session_id, turn_count, additions, deletions, input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
          ON CONFLICT(id) DO UPDATE SET
            parent_thread_id = excluded.parent_thread_id,
            title = excluded.title,
            provider = excluded.provider,
            role_id = excluded.role_id,
            profile_id = excluded.profile_id,
+           instance_id = excluded.instance_id,
+           side_chat_parent_id = excluded.side_chat_parent_id,
+           adopted_source = excluded.adopted_source,
            model = excluded.model,
            reasoning_effort = excluded.reasoning_effort,
            status = excluded.status,
@@ -1284,6 +1287,9 @@ fn upsert_thread_exec(conn: &rusqlite::Connection, mut th: Thread) -> StoreResul
             th.provider,
             th.role_id,
             th.profile_id,
+            th.instance_id,
+            th.side_chat_parent_id,
+            th.adopted_source,
             th.model,
             th.reasoning_effort,
             th.status,
@@ -1321,22 +1327,25 @@ fn scan_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         provider: r.get(6)?,
         role_id: r.get(7)?,
         profile_id: r.get(8)?,
-        model: r.get(9)?,
-        reasoning_effort: r.get(10)?,
-        status: r.get(11)?,
-        view_mode: r.get(12)?,
-        policy: r.get(13)?,
-        pty_session_id: r.get(14)?,
-        codex_thread_id: r.get(15)?,
-        claude_session_id: r.get(16)?,
-        turn_count: r.get(17)?,
-        additions: r.get(18)?,
-        deletions: r.get(19)?,
-        input_tokens: r.get(20)?,
-        cached_input_tokens: r.get(21)?,
-        output_tokens: r.get(22)?,
-        estimated_cost_usd: r.get(23)?,
-        created_at: r.get(24)?,
-        updated_at: r.get(25)?,
+        instance_id: r.get(9)?,
+        side_chat_parent_id: r.get(10)?,
+        adopted_source: r.get(11)?,
+        model: r.get(12)?,
+        reasoning_effort: r.get(13)?,
+        status: r.get(14)?,
+        view_mode: r.get(15)?,
+        policy: r.get(16)?,
+        pty_session_id: r.get(17)?,
+        codex_thread_id: r.get(18)?,
+        claude_session_id: r.get(19)?,
+        turn_count: r.get(20)?,
+        additions: r.get(21)?,
+        deletions: r.get(22)?,
+        input_tokens: r.get(23)?,
+        cached_input_tokens: r.get(24)?,
+        output_tokens: r.get(25)?,
+        estimated_cost_usd: r.get(26)?,
+        created_at: r.get(27)?,
+        updated_at: r.get(28)?,
     })
 }

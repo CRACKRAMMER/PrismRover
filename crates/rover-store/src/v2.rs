@@ -1,8 +1,8 @@
 use crate::{bool_to_i64, now_utc, Store, StoreError, StoreResult};
 use rover_protocol::{
     AutomationTrigger, BotConfig, ContextCompactionRecord, DagEdge, GlobalMemoryEntry,
-    OrchestratorTask, ProviderUsageBreakdown, RacingCandidate, RacingSession, RepoMemoryEntry,
-    UsageEntry, UsageSummary, VerificationCheckOutcome, VerificationReport,
+    OrchestratorTask, ProviderInstance, ProviderUsageBreakdown, RacingCandidate, RacingSession,
+    RepoMemoryEntry, UsageEntry, UsageSummary, VerificationCheckOutcome, VerificationReport,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeMap;
@@ -742,6 +742,122 @@ impl Store {
         let n = conn.execute("DELETE FROM global_memories WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
+
+    // ========================================================================
+    // Provider Instances (SQLite v11 — Multi-Instance Driver Registry)
+    // ========================================================================
+
+    pub fn upsert_provider_instance(
+        &self,
+        mut inst: ProviderInstance,
+    ) -> StoreResult<ProviderInstance> {
+        if inst.id.trim().is_empty() {
+            return Err(StoreError::Invalid("provider instance id is required".into()));
+        }
+        if inst.driver.trim().is_empty() {
+            return Err(StoreError::Invalid("provider instance driver is required".into()));
+        }
+        if inst.name.trim().is_empty() {
+            return Err(StoreError::Invalid("provider instance name is required".into()));
+        }
+        let now = now_utc();
+        if inst.created_at.is_empty() {
+            inst.created_at = now.clone();
+        }
+        inst.updated_at = now;
+        let env_json = serde_json::to_string(&inst.env)?;
+        let custom_models_json = serde_json::to_string(&inst.custom_models)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO provider_instances (id, driver, name, enabled, accent_color, binary_override, config_home, env_json, api_profile_id, default_model, custom_models, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+               driver = excluded.driver,
+               name = excluded.name,
+               enabled = excluded.enabled,
+               accent_color = excluded.accent_color,
+               binary_override = excluded.binary_override,
+               config_home = excluded.config_home,
+               env_json = excluded.env_json,
+               api_profile_id = excluded.api_profile_id,
+               default_model = excluded.default_model,
+               custom_models = excluded.custom_models,
+               updated_at = excluded.updated_at",
+            params![
+                inst.id,
+                inst.driver,
+                inst.name,
+                bool_to_i64(inst.enabled),
+                inst.accent_color,
+                inst.binary_override,
+                inst.config_home,
+                env_json,
+                inst.api_profile_id,
+                inst.default_model,
+                custom_models_json,
+                inst.created_at,
+                inst.updated_at,
+            ],
+        )?;
+        Ok(inst)
+    }
+
+    pub fn get_provider_instance(&self, id: &str) -> StoreResult<ProviderInstance> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT id, driver, name, enabled, accent_color, binary_override, config_home, env_json, api_profile_id, default_model, custom_models, created_at, updated_at
+             FROM provider_instances WHERE id = ?1",
+            params![id],
+            scan_provider_instance,
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub fn list_provider_instances(&self, driver: &str) -> StoreResult<Vec<ProviderInstance>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, driver, name, enabled, accent_color, binary_override, config_home, env_json, api_profile_id, default_model, custom_models, created_at, updated_at
+             FROM provider_instances
+             WHERE (?1 = '' OR driver = ?1)
+             ORDER BY created_at ASC, name ASC",
+        )?;
+        let rows = stmt.query_map(params![driver], scan_provider_instance)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_provider_instance(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.lock_conn();
+        let n = conn.execute("DELETE FROM provider_instances WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+}
+
+fn scan_provider_instance(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderInstance> {
+    let enabled: i64 = r.get(3)?;
+    let env_json: String = r.get(7)?;
+    let custom_models_json: String = r.get(10)?;
+    let env: BTreeMap<String, String> = serde_json::from_str(&env_json).unwrap_or_default();
+    let custom_models: Vec<String> = serde_json::from_str(&custom_models_json).unwrap_or_default();
+    Ok(ProviderInstance {
+        id: r.get(0)?,
+        driver: r.get(1)?,
+        name: r.get(2)?,
+        enabled: enabled != 0,
+        accent_color: r.get(4)?,
+        binary_override: r.get(5)?,
+        config_home: r.get(6)?,
+        env,
+        api_profile_id: r.get(8)?,
+        default_model: r.get(9)?,
+        custom_models,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
 }
 
 #[cfg(test)]
@@ -1052,5 +1168,75 @@ INSERT INTO remote_listener VALUES (41123);
             .unwrap();
         assert_eq!(s.list_global_memories().unwrap().len(), 1);
         assert!(s.delete_global_memory(&gm.id).unwrap());
+    }
+
+    #[test]
+    fn upgrade_to_v11_preserves_existing_data_resets_raw_cli_and_supports_provider_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v8.sqlite");
+        // Seed a legacy DB containing a thread stuck in raw_cli with an old pty_session_id.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+CREATE TABLE kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE events (event_id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, method TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE repositories (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, default_branch TEXT NOT NULL DEFAULT 'main', remote_url TEXT NOT NULL DEFAULT '', added_at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'git');
+CREATE TABLE worktrees (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL, base_branch TEXT NOT NULL DEFAULT '', path TEXT NOT NULL UNIQUE, target_id TEXT NOT NULL DEFAULT 'local', is_main INTEGER NOT NULL DEFAULT 0, shared_links_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'ready', created_at TEXT NOT NULL);
+CREATE TABLE ssh_targets (id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, hostname TEXT NOT NULL, user_name TEXT NOT NULL, port INTEGER NOT NULL DEFAULT 22, identity_file TEXT NOT NULL DEFAULT '', proxy_jump TEXT NOT NULL DEFAULT '', control_master INTEGER NOT NULL DEFAULT 1, auto_bootstrap INTEGER NOT NULL DEFAULT 1, remote_bin_path TEXT NOT NULL DEFAULT '~/.prover/bin/proverd', source TEXT NOT NULL DEFAULT 'manual', updated_at TEXT NOT NULL);
+CREATE TABLE pty_sessions (id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT 'local', title TEXT NOT NULL, shell TEXT NOT NULL, cwd TEXT NOT NULL, cols INTEGER NOT NULL, rows INTEGER NOT NULL, pid INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'running', exit_code INTEGER, created_at TEXT NOT NULL, exited_at TEXT NOT NULL DEFAULT '');
+CREATE TABLE threads (id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, repo_id TEXT NOT NULL, target_id TEXT NOT NULL DEFAULT 'local', title TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', view_mode TEXT NOT NULL DEFAULT 'chat', policy TEXT NOT NULL DEFAULT 'supervised', pty_session_id TEXT NOT NULL DEFAULT '', turn_count INTEGER NOT NULL DEFAULT 0, additions INTEGER NOT NULL DEFAULT 0, deletions INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT '', reasoning_effort TEXT NOT NULL DEFAULT '', codex_thread_id TEXT NOT NULL DEFAULT '', role_id TEXT NOT NULL DEFAULT '');
+CREATE TABLE thread_events (id TEXT PRIMARY KEY, event_id INTEGER NOT NULL DEFAULT 0, thread_id TEXT NOT NULL, turn INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE permissions (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, worktree_id TEXT NOT NULL, node_id TEXT NOT NULL, action_kind TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', command TEXT NOT NULL DEFAULT '', file_path TEXT NOT NULL DEFAULT '', diff_preview TEXT NOT NULL DEFAULT '', tool_name TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'native', status TEXT NOT NULL DEFAULT 'pending', decision TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, resolved_at TEXT NOT NULL DEFAULT '');
+CREATE TABLE checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, worktree_id TEXT NOT NULL, turn INTEGER NOT NULL, ref TEXT NOT NULL, commit_sha TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', files_changed INTEGER NOT NULL DEFAULT 0, additions INTEGER NOT NULL DEFAULT 0, deletions INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE remote_listener (port INTEGER PRIMARY KEY CHECK(port BETWEEN 1 AND 65535));
+CREATE TABLE paired_devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, access TEXT NOT NULL CHECK(access IN ('view','control')));
+CREATE TABLE folder_links (repo_id TEXT NOT NULL, thread_id TEXT, target_id TEXT NOT NULL);
+INSERT INTO schema_migrations VALUES (1,'initial_schema','2026-01-01T00:00:00Z'),(2,'add_thread_profile_id','2026-01-01T00:00:00Z'),(3,'paired_devices','2026-01-01T00:00:00Z'),(4,'thread_reasoning_effort','2026-01-01T00:00:00Z'),(5,'codex_thread_binding','2026-01-01T00:00:00Z'),(6,'workspace_kind','2026-01-01T00:00:00Z'),(7,'thread_role','2026-01-01T00:00:00Z'),(8,'folder_links','2026-01-01T00:00:00Z');
+INSERT INTO repositories VALUES ('r1','PrismRover','/tmp/r1','main','','2026-01-01T00:00:00Z','git');
+INSERT INTO threads (id,worktree_id,repo_id,title,provider,view_mode,pty_session_id,codex_thread_id,created_at,updated_at) VALUES ('th_raw','wt1','r1','Old Raw CLI','codex','raw_cli','pty_stale','codex_123','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+"#,
+            )
+            .unwrap();
+        }
+
+        let s = Store::open(&db_path).unwrap();
+        // Verify legacy raw_cli thread was preserved AND migrated cleanly to chat with empty pty_session_id.
+        let th = s.get_thread("th_raw").unwrap();
+        assert_eq!(th.title, "Old Raw CLI");
+        assert_eq!(th.codex_thread_id, "codex_123");
+        assert_eq!(th.view_mode, "chat");
+        assert_eq!(th.pty_session_id, "");
+        assert_eq!(th.instance_id, "");
+        assert_eq!(th.side_chat_parent_id, "");
+        assert_eq!(th.adopted_source, "");
+
+        // Verify ProviderInstance CRUD.
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_ORG_ID".into(), "org_work".into());
+        let saved = s
+            .upsert_provider_instance(ProviderInstance {
+                id: "inst_codex_work".into(),
+                driver: "codex".into(),
+                name: "Work Codex".into(),
+                enabled: true,
+                accent_color: "#38BDF8".into(),
+                binary_override: "/opt/homebrew/bin/codex".into(),
+                config_home: "~/.codex-work".into(),
+                env,
+                default_model: "gpt-5.3-codex".into(),
+                custom_models: vec!["gpt-5.3-codex".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.name, "Work Codex");
+        assert_eq!(s.list_provider_instances("codex").unwrap().len(), 1);
+        assert_eq!(
+            s.get_provider_instance("inst_codex_work").unwrap().config_home,
+            "~/.codex-work"
+        );
+        assert!(s.delete_provider_instance("inst_codex_work").unwrap());
+        assert!(s.list_provider_instances("").unwrap().is_empty());
     }
 }

@@ -172,31 +172,10 @@ async fn check_upgrade_once(old: &RuntimeInfo, request_quit: bool) -> Result<(bo
 
     let threads_res = rpc_call(&mut ws, 2, "thread.list", json!({})).await?;
     if let Some(threads) = threads_res.get("threads").and_then(Value::as_array) {
-        let mut pty_exited: Option<std::collections::HashMap<String, bool>> = None;
         for th in threads {
             let st = th.get("status").and_then(Value::as_str).unwrap_or("");
             if st == "working" || st == "blocked" {
                 return Ok((false, false));
-            }
-            let vm = th.get("viewMode").and_then(Value::as_str).unwrap_or("");
-            let sid = th.get("ptySessionId").and_then(Value::as_str).unwrap_or("");
-            if vm == "raw_cli" && !sid.is_empty() {
-                if pty_exited.is_none() {
-                    let ptys = rpc_call(&mut ws, 3, "pty.list", json!({})).await?;
-                    let mut map = std::collections::HashMap::new();
-                    if let Some(arr) = ptys.get("sessions").and_then(Value::as_array) {
-                        for s in arr {
-                            if let Some(id) = s.get("id").and_then(Value::as_str) {
-                                let exited = s.get("status").and_then(Value::as_str) == Some("exited");
-                                map.insert(id.to_string(), exited);
-                            }
-                        }
-                    }
-                    pty_exited = Some(map);
-                }
-                if !pty_exited.as_ref().and_then(|m| m.get(sid)).copied().unwrap_or(false) {
-                    return Ok((false, false));
-                }
             }
         }
     }

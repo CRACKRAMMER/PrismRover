@@ -5,10 +5,10 @@ use crate::rover_hub::{
     remove_global_memory_file,
 };
 use rover_agent::{
-    discover_provider_models, discover_providers, is_rover_write_tool, list_agent_commands,
-    normalize_policy, AgentManager, CreateThreadOptions, CustomProviderConfig, HandoffOptions,
-    InlineCommentInput, PromptOptions, UpsertProfileInput, ACTION_MCP_TOOL, POLICY_AUTO,
-    POLICY_TURBO,
+    compute_input_stamp, invalidate_model_cache, is_rover_write_tool, list_agent_commands,
+    load_disk_status_cache, normalize_policy, AgentManager, CreateThreadOptions,
+    CustomProviderConfig, HandoffOptions, InlineCommentInput, PromptOptions, UpsertProfileInput,
+    ACTION_MCP_TOOL, POLICY_AUTO, POLICY_TURBO,
 };
 use rover_crypto::DeviceVault;
 use rover_git::{
@@ -25,7 +25,7 @@ use rover_orchestrator::{
 use rover_platform::Host as PlatformHost;
 use rover_protocol::{
     AutomationTrigger, BotConfig, FolderLink, GlobalMemoryEntry, HistoryMessage, OrchestratorTask,
-    PairedDevice, RepoMemoryEntry, RpcError, SshTargetConfig, Thread,
+    PairedDevice, ProviderInstance, RepoMemoryEntry, RpcError, SshTargetConfig, Thread,
 };
 use rover_ssh::{
     discover_listening_ports, wake_and_wait, BootstrapOptions, PortForwardManager,
@@ -1071,6 +1071,9 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .profiles
                     .upsert(input)
                     .map_err(RpcError::invalid_params)?;
+                let _ = agent.list_provider_instances("api");
+                invalidate_model_cache();
+                agent.publish_providers_updated("profile_upsert", false, "");
                 Ok(json!({ "profile": profile }))
             }
         });
@@ -1089,6 +1092,61 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .profiles
                     .delete(id)
                     .map_err(RpcError::internal)?;
+                if deleted {
+                    let _ = agent.list_provider_instances("api");
+                    invalidate_model_cache();
+                    agent.publish_providers_updated("profile_delete", false, "");
+                }
+                Ok(json!({ "deleted": deleted }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("provider.listInstances", move |_, raw| {
+            let agent = agent.clone();
+            async move {
+                let driver = raw.get("driver").and_then(Value::as_str).unwrap_or("");
+                let instances = agent.list_provider_instances(driver);
+                Ok(json!({ "instances": instances }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("provider.upsertInstance", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let inst: ProviderInstance = serde_json::from_value(
+                    raw.get("instance").cloned().unwrap_or(raw),
+                )
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let (saved, catalog_only) = agent
+                    .upsert_provider_instance(inst)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                Ok(json!({ "instance": saved, "catalogOnly": catalog_only }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("provider.deleteInstance", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let id = raw
+                    .get("instanceId")
+                    .or_else(|| raw.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("instanceId required"))?;
+                let deleted = agent
+                    .delete_provider_instance(id)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
                 Ok(json!({ "deleted": deleted }))
             }
         });
@@ -1111,29 +1169,110 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
-        server.register_method("agent.listProviders", move |ctx, _| {
+        server.register_method("provider.probeProfileModels", move |_, raw| {
             let agent = agent.clone();
             async move {
-                let mut providers: Vec<Value> = discover_providers(&agent.product, &agent.profiles)
+                let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
+                let protocol = raw.get("protocol").and_then(Value::as_str).unwrap_or("");
+                let base_url = raw.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+                let api_key = raw.get("apiKey").and_then(Value::as_str).unwrap_or("");
+                let res = agent
+                    .probe_api_profile_models(id, protocol, base_url, api_key)
+                    .await;
+                Ok(serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false, "models": [] })))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("agent.listProviders", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                let refresh = raw.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+                let instances = agent.list_provider_instances("");
+                let data_dir = agent.data_dir_path();
+                let current_stamp =
+                    compute_input_stamp(Some(&data_dir), &instances, &agent.profiles.list(), &[]);
+                let (builtin_list, stale) = if !refresh {
+                    if let Some(cached) = load_disk_status_cache(&data_dir)
+                        .filter(|c| !c.providers.is_empty())
+                    {
+                        let is_stale = cached.stamp != current_stamp;
+                        if is_stale {
+                            let agent_bg = agent.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = agent_bg.refresh_disk_status_cache(false);
+                                agent_bg.publish_providers_updated("cache_refresh", true, "");
+                            });
+                        }
+                        (cached.providers, is_stale)
+                    } else {
+                        (agent.refresh_disk_status_cache(false), false)
+                    }
+                } else {
+                    (agent.refresh_disk_status_cache(true), false)
+                };
+                let mut providers: Vec<Value> = builtin_list
                     .into_iter()
                     .filter_map(|p| serde_json::to_value(p).ok())
                     .collect();
                 for custom in agent.list_custom_providers() {
-                    let bin_path = rover_agent::providers::find_in_path(&custom.command);
+                    let res = rover_platform::cli_env::resolve_binary(&custom.command, None, false);
                     providers.push(json!({
                         "id": custom.id,
                         "label": custom.label,
                         "protocol": custom.protocol,
-                        "available": bin_path.is_some(),
+                        "available": res.path.is_some(),
                         "custom": true,
                         "supportsModel": !custom.model_flag.is_empty() || !custom.models.is_empty(),
                         "supportsPolicy": custom.protocol == "acp",
                         "supportsMcp": custom.protocol == "acp",
-                        "path": bin_path.unwrap_or_default(),
+                        "path": res.path.unwrap_or_default(),
+                        "resolutionSource": res.source,
+                        "probeDiagnostic": res.diagnostic,
                         "config": custom,
                     }));
                 }
-                Ok(json!({ "providers": providers, "canManage": ctx.conn.local }))
+                Ok(json!({
+                    "providers": providers,
+                    "instances": instances,
+                    "stale": stale,
+                    "canManage": ctx.conn.local,
+                }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("agent.probeDoctor", move |_, raw| {
+            let agent = agent.clone();
+            async move {
+                let refresh = raw.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+                let report = tokio::task::spawn_blocking(move || agent.probe_doctor(refresh))
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                serde_json::to_value(report).map_err(|e| RpcError::internal(e.to_string()))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("agent.setCliOverride", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local desktop only"));
+                }
+                let provider_id = raw
+                    .get("providerId")
+                    .or_else(|| raw.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("providerId required"))?;
+                let path = raw.get("path").and_then(Value::as_str).unwrap_or("");
+                let overrides = agent
+                    .set_cli_override(provider_id, path)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                Ok(json!({ "saved": true, "overrides": overrides }))
             }
         });
     }
@@ -1150,6 +1289,8 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 agent
                     .save_custom_provider(cfg)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                invalidate_model_cache();
+                agent.publish_providers_updated("custom_provider_save", false, "");
                 Ok(json!({ "saved": true }))
             }
         });
@@ -1169,6 +1310,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let deleted = agent
                     .delete_custom_provider(id)
                     .map_err(|e| RpcError::internal(e.to_string()))?;
+                if deleted {
+                    invalidate_model_cache();
+                    agent.publish_providers_updated("custom_provider_delete", false, "");
+                }
                 Ok(json!({ "deleted": deleted }))
             }
         });
@@ -1179,10 +1324,11 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let agent = agent.clone();
             async move {
                 let provider = raw.get("provider").and_then(Value::as_str).unwrap_or("api");
+                let instance_id = raw.get("instanceId").and_then(Value::as_str).unwrap_or("");
                 let refresh = raw.get("refresh").and_then(Value::as_bool).unwrap_or(false);
-                let custom = agent.list_custom_providers();
-                let catalog =
-                    discover_provider_models(provider, &agent.profiles, &custom, refresh).await;
+                let catalog = agent
+                    .discover_models_stamped(provider, instance_id, refresh)
+                    .await;
                 Ok(json!({
                     "models": catalog.models,
                     "currentModel": catalog.current_model,
@@ -1325,15 +1471,14 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
-        server.register_method("thread.setViewMode", move |_, raw| {
+        server.register_method("thread.handoffToTerminal", move |_, raw| {
             let agent = agent.clone();
             async move {
                 let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
-                let mode = raw.get("viewMode").and_then(Value::as_str).unwrap_or("chat");
-                let thread = agent
-                    .set_view_mode(tid, mode)
+                let (session, command) = agent
+                    .handoff_to_terminal(tid)
                     .map_err(|e| RpcError::internal(e.to_string()))?;
-                Ok(json!({ "thread": thread }))
+                Ok(json!({ "session": session, "command": command }))
             }
         });
     }
@@ -1466,7 +1611,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
-        server.register_method("thread.fork", move |ctx, raw| {
+        server.register_method("thread.fork", move |_, raw| {
             let agent = agent.clone();
             async move {
                 let parent_id = raw
@@ -1477,35 +1622,97 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let message_id = raw
                     .get("messageId")
                     .or_else(|| raw.get("eventId"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| RpcError::invalid_params("messageId required"))?;
-                let parent = agent
-                    .get_thread(parent_id)
-                    .map_err(|e| RpcError::not_found(e.to_string()))?;
-                let mut child = Thread {
-                    id: format!("th_{:012x}", rand::random::<u64>()),
-                    worktree_id: parent.worktree_id.clone(),
-                    repo_id: parent.repo_id.clone(),
-                    target_id: parent.target_id.clone(),
-                    title: raw
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&parent.title)
-                        .to_string(),
-                    provider: parent.provider,
-                    role_id: parent.role_id,
-                    profile_id: parent.profile_id,
-                    model: parent.model,
-                    status: "idle".into(),
-                    view_mode: "chat".into(),
-                    policy: parent.policy,
-                    ..Default::default()
-                };
-                ctx.server
-                    .store
-                    .fork_conversation(&mut child, parent_id, message_id)
+                    .and_then(Value::as_str);
+                let side_chat = raw.get("sideChat").and_then(Value::as_bool).unwrap_or(false);
+                let title = raw.get("title").and_then(Value::as_str);
+                let child = agent
+                    .fork_thread(parent_id, message_id, side_chat, title)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 Ok(json!({ "thread": child }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("thread.promote", move |_, raw| {
+            let agent = agent.clone();
+            async move {
+                let tid = raw
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("threadId required"))?;
+                let thread = agent
+                    .promote_side_chat(tid)
+                    .map_err(|e| RpcError::not_found(e.to_string()))?;
+                Ok(json!({ "thread": thread }))
+            }
+        });
+    }
+    {
+        server.register_method("session.listExternal", move |_, raw| async move {
+            let worktree_path = raw
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let provider = raw
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let limit = raw.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
+            let sessions = tokio::task::spawn_blocking(move || {
+                rover_agent::session_adopt::list_external_sessions(
+                    worktree_path.as_deref(),
+                    provider.as_deref(),
+                    limit,
+                )
+            })
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({ "sessions": sessions }))
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("session.adoptExternal", move |_, raw| {
+            let agent = agent.clone();
+            async move {
+                let provider = raw
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("provider required"))?
+                    .to_string();
+                let external_session_id = raw
+                    .get("externalSessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let file_path = raw
+                    .get("filePath")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let worktree_id = raw
+                    .get("worktreeId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("worktreeId required"))?
+                    .to_string();
+                let title = raw.get("title").and_then(Value::as_str).map(str::to_string);
+                let (thread, imported_messages) = tokio::task::spawn_blocking(move || {
+                    rover_agent::session_adopt::adopt_external_session(
+                        &agent,
+                        &provider,
+                        &external_session_id,
+                        file_path.as_deref(),
+                        &worktree_id,
+                        title.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                Ok(json!({
+                    "thread": thread,
+                    "importedMessages": imported_messages,
+                }))
             }
         });
     }

@@ -1,7 +1,7 @@
 import { agentAvailable, agentNotice } from "@/store/agentAvailability";
 import { useEffect, useState, type FormEvent } from "react";
-import { Plus, RefreshCw, Pencil, Trash2, Bot } from "lucide-react";
-import type { CustomProvider } from "@prism-rover/protocol";
+import { Plus, RefreshCw, Pencil, Trash2, Bot, FolderSearch, Layers, Stethoscope } from "lucide-react";
+import type { CustomProvider, ProviderInstance } from "@prism-rover/protocol";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { platform } from "@/platform";
@@ -59,15 +59,115 @@ export function AgentSettings() {
     }
   };
   const [editing, setEditing] = useState<CustomProvider>();
+  const [overrideTarget, setOverrideTarget] = useState<string>("");
+  const [overridePathInput, setOverridePathInput] = useState<string>("");
   const [draft, setDraft] = useState(blank);
   const [models, setModels] = useState("");
   const [args, setArgs] = useState("");
   const [remove, setRemove] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const providerInstances = useWorkbenchStore((s) => s.providerInstances);
+  const refreshProviderInstances = useWorkbenchStore((s) => s.refreshProviderInstances);
+  const upsertProviderInstance = useWorkbenchStore((s) => s.upsertProviderInstance);
+  const deleteProviderInstance = useWorkbenchStore((s) => s.deleteProviderInstance);
+  const showToast = useWorkbenchStore((s) => s.showToast);
+
+  const [showInstanceForm, setShowInstanceForm] = useState(false);
+  const [instId, setInstId] = useState("");
+  const [instDriver, setInstDriver] = useState("codex");
+  const [instName, setInstName] = useState("");
+  const [instConfigHome, setInstConfigHome] = useState("");
+  const [instBinOverride, setInstBinOverride] = useState("");
+  const [instDefaultModel, setInstDefaultModel] = useState("");
+  const [instEnvText, setInstEnvText] = useState("");
+  const [instBusy, setInstBusy] = useState(false);
+
+  const namedCliInstances = providerInstances.filter(
+    (i) =>
+      i.driver !== "api" &&
+      !i.id.startsWith("inst_api_") &&
+      !i.id.startsWith("inst_default_"),
+  );
+
+  const openInstanceEditor = (inst?: ProviderInstance, defaultDriver = "codex") => {
+    if (inst) {
+      setInstId(inst.id);
+      setInstDriver(inst.driver);
+      setInstName(inst.name);
+      setInstConfigHome(inst.configHome ?? "");
+      setInstBinOverride(inst.binaryOverride ?? "");
+      setInstDefaultModel(inst.defaultModel ?? "");
+      setInstEnvText(
+        Object.entries(inst.env ?? {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join("\n"),
+      );
+    } else {
+      setInstId("");
+      setInstDriver(defaultDriver);
+      setInstName("");
+      setInstConfigHome("");
+      setInstBinOverride("");
+      setInstDefaultModel("");
+      setInstEnvText("");
+    }
+    setShowInstanceForm(true);
+    setError("");
+  };
+
+  const saveInstance = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!instName.trim()) {
+      setError(zh ? "请输入实例名称" : "Instance name is required");
+      return;
+    }
+    const env: Record<string, string> = {};
+    for (const rawLine of instEnvText.split("\n")) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq > 0) {
+        const k = line.slice(0, eq).trim();
+        const v = line.slice(eq + 1).trim();
+        if (k) env[k] = v;
+      }
+    }
+    setInstBusy(true);
+    setError("");
+    try {
+      const res = await upsertProviderInstance({
+        id: instId || undefined,
+        driver: instDriver,
+        name: instName.trim(),
+        enabled: true,
+        configHome: instConfigHome.trim() || undefined,
+        binaryOverride: instBinOverride.trim() || undefined,
+        defaultModel: instDefaultModel.trim() || undefined,
+        env: Object.keys(env).length > 0 ? env : undefined,
+      });
+      setShowInstanceForm(false);
+      showToast(
+        res.catalogOnly
+          ? zh
+            ? `已热更新实例「${res.instance.name}」（不中断运行中会话）`
+            : `Hot-reloaded instance "${res.instance.name}" without interrupting active turns`
+          : zh
+            ? `已保存实例「${res.instance.name}」（新环境变量将于下轮生效）`
+            : `Saved instance "${res.instance.name}" (runtime changes apply on next turn)`,
+        "success",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstBusy(false);
+    }
+  };
+
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+    void refreshProviderInstances();
+  }, [refresh, refreshProviderInstances]);
   const edit = (value: CustomProvider) => {
     setDraft(value);
     setModels(value.models?.join(", ") ?? "");
@@ -82,8 +182,9 @@ export function AgentSettings() {
     try {
       await action();
       setEditing(undefined);
+      setOverrideTarget("");
       setRemove("");
-      if (transport === useWorkbenchStore.getState().transport) await refresh();
+      if (transport === useWorkbenchStore.getState().transport) await refresh(true);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -112,6 +213,22 @@ export function AgentSettings() {
       }),
     );
   };
+  const sourceBadge = (src?: string) => {
+    if (!src || src === "missing") return "";
+    const map: Record<string, [string, string]> = {
+      override: ["手动覆盖", "Override"],
+      explicit_path: ["绝对路径", "Explicit path"],
+      inherited_path: ["进程 PATH", "Process PATH"],
+      login_shell: ["登录 Shell", "Login shell"],
+      launchctl: ["launchctl", "launchctl"],
+      version_manager: ["版本管理器", "Version mgr"],
+      package_manager: ["全局包目录", "Global bin"],
+      system_dir: ["系统目录", "System dir"],
+      app_bundle: ["应用内置", "App bundle"],
+    };
+    const hit = map[src];
+    return hit ? (zh ? hit[0] : hit[1]) : src;
+  };
   const manage = useWorkbenchStore((s) => s.setSettingsTab);
   return (
     <section className="space-y-3 text-xs">
@@ -131,8 +248,18 @@ export function AgentSettings() {
           <Action
             type="button"
             className={button}
+            onClick={() => manage("doctor")}
+          >
+            <Stethoscope size={13} />
+            {zh ? "环境医生" : "Doctor"}
+          </Action>
+        )}
+        {host && (
+          <Action
+            type="button"
+            className={button}
             disabled={scanning}
-            onClick={() => void refresh()}
+            onClick={() => void refresh(true)}
           >
             <RefreshCw size={13} className={scanning ? "animate-spin" : ""} />
             {zh ? "重新检测" : "Rescan"}
@@ -392,12 +519,76 @@ export function AgentSettings() {
                 </div>
               )}
               {(a.path || a.config) && (
-                <code
-                  className="block truncate text-[11px] text-[var(--text-muted)]"
-                  title={a.path}
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                  <code className="max-w-full truncate" title={a.path}>
+                    {a.path || a.config?.command}
+                  </code>
+                  {a.resolutionSource && sourceBadge(a.resolutionSource) && (
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-px text-[10px] text-[var(--text-secondary)]">
+                      {sourceBadge(a.resolutionSource)}
+                    </span>
+                  )}
+                </div>
+              )}
+              {a.probeDiagnostic && (!usable(a) || a.probeDiagnostic.includes("override not executable")) && (
+                <p
+                  className="font-mono-num text-[10.5px] leading-relaxed text-[var(--text-muted)] wrap-anywhere"
+                  title={a.probeDiagnostic}
                 >
-                  {a.path || a.config?.command}
-                </code>
+                  {a.probeDiagnostic}
+                </p>
+              )}
+              {overrideTarget === a.id && canManage && (
+                <form
+                  className="mt-2 flex flex-wrap items-center gap-1.5"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void run(() =>
+                      transport.call("agent.setCliOverride", {
+                        providerId: a.id,
+                        path: overridePathInput.trim(),
+                      }),
+                    );
+                  }}
+                >
+                  <Field
+                    className="prism-focus font-mono-num min-w-[200px] flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px]"
+                    value={overridePathInput}
+                    placeholder={
+                      zh
+                        ? "输入绝对路径（如 /opt/homebrew/bin/claude，留空恢复自动检测）"
+                        : "Absolute CLI path (leave empty to auto-detect)"
+                    }
+                    onChange={(e) => setOverridePathInput(e.target.value)}
+                  />
+                  <Action type="submit" disabled={busy} className={primary}>
+                    {zh ? "应用" : "Apply"}
+                  </Action>
+                  {a.overridePath && (
+                    <Action
+                      type="button"
+                      disabled={busy}
+                      className={button}
+                      onClick={() =>
+                        void run(() =>
+                          transport.call("agent.setCliOverride", {
+                            providerId: a.id,
+                            path: "",
+                          }),
+                        )
+                      }
+                    >
+                      {zh ? "清除覆盖" : "Clear"}
+                    </Action>
+                  )}
+                  <Action
+                    type="button"
+                    className={button}
+                    onClick={() => setOverrideTarget("")}
+                  >
+                    {zh ? "取消" : "Cancel"}
+                  </Action>
+                </form>
               )}
             </div>
             {a.id === "api" && canManage && (
@@ -405,6 +596,24 @@ export function AgentSettings() {
                 {zh ? "配置 API" : "API profiles"}
               </Action>
             )}
+            {!a.custom &&
+              a.id !== "api" &&
+              canManage &&
+              overrideTarget !== a.id && (
+                <Action
+                  type="button"
+                  className={button}
+                  title={zh ? "覆盖内置 CLI 可执行路径" : "Override built-in CLI binary path"}
+                  onClick={() => {
+                    setOverrideTarget(a.id);
+                    setOverridePathInput(a.overridePath || a.path || "");
+                    setError("");
+                  }}
+                >
+                  <FolderSearch size={13} />
+                  <span>{a.overridePath ? (zh ? "修改路径" : "Edit path") : (zh ? "自定义路径" : "Path")}</span>
+                </Action>
+              )}
             {a.config &&
               !editing &&
               (remove === a.id ? (
@@ -454,6 +663,182 @@ export function AgentSettings() {
           </div>
         ))}
       </div>
+
+      {/* Multi-Instance Named CLI Registry (M3) */}
+      {canManage && (
+        <div className="space-y-2.5 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+              <Layers size={14} className="text-[var(--accent-sky)]" />
+              <span>
+                {zh
+                  ? "命名 CLI 实例（多账号 / 独立配置目录）"
+                  : "Named CLI Instances (Multi-Account / Isolated Home)"}
+              </span>
+            </div>
+            {!showInstanceForm && (
+              <Action
+                type="button"
+                className={button}
+                onClick={() => openInstanceEditor(undefined, "codex")}
+              >
+                <Plus size={13} />
+                {zh ? "新增实例" : "Add instance"}
+              </Action>
+            )}
+          </div>
+          <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+            {zh
+              ? "为同一个内置 CLI（如 Codex 或 Claude Code）配置多套独立账号/配置目录（CODEX_HOME / CLAUDE_CONFIG_DIR）。仅修改名称或默认模型将热更新，绝不中断运行中会话。"
+              : "Configure multiple named instances per CLI driver with isolated CODEX_HOME / CLAUDE_CONFIG_DIR. Display/model edits hot-reload without disrupting active turns."}
+          </p>
+
+          {showInstanceForm && (
+            <form
+              onSubmit={(e) => void saveInstance(e)}
+              className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5"
+            >
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label>
+                  {zh ? "CLI 驱动" : "CLI driver"}
+                  <Choice
+                    className={input}
+                    value={instDriver}
+                    disabled={!!instId}
+                    onChange={(e) => setInstDriver(e.target.value)}
+                  >
+                    <option value="codex">codex (OpenAI Codex)</option>
+                    <option value="claude_code">claude_code (Claude Code)</option>
+                    <option value="opencode">opencode (OpenCode)</option>
+                    <option value="gemini_cli">gemini_cli (Gemini CLI)</option>
+                  </Choice>
+                </label>
+                <label>
+                  {zh ? "实例名称（展示为 driver/名称/模型）" : "Instance name"}
+                  <Field
+                    required
+                    className={input}
+                    value={instName}
+                    placeholder={zh ? "如：公司、个人" : "e.g. Work, Personal"}
+                    onChange={(e) => setInstName(e.target.value)}
+                  />
+                </label>
+                <label>
+                  {zh
+                    ? "独立配置目录（自动映射 CODEX_HOME / CLAUDE_CONFIG_DIR）"
+                    : "Config home (CODEX_HOME / CLAUDE_CONFIG_DIR)"}
+                  <Field
+                    className={input + " font-mono-num"}
+                    value={instConfigHome}
+                    placeholder={
+                      instDriver === "claude_code"
+                        ? "~/.claude-work"
+                        : "~/.codex-work"
+                    }
+                    onChange={(e) => setInstConfigHome(e.target.value)}
+                  />
+                </label>
+                <label>
+                  {zh ? "默认模型（可选）" : "Default model (optional)"}
+                  <Field
+                    className={input + " font-mono-num"}
+                    value={instDefaultModel}
+                    placeholder={
+                      instDriver === "claude_code"
+                        ? "claude-sonnet-4-6"
+                        : "gpt-5.3-codex"
+                    }
+                    onChange={(e) => setInstDefaultModel(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="block">
+                {zh ? "自定义二进制路径（可选）" : "Binary path override (optional)"}
+                <Field
+                  className={input + " font-mono-num"}
+                  value={instBinOverride}
+                  placeholder="/opt/homebrew/bin/codex"
+                  onChange={(e) => setInstBinOverride(e.target.value)}
+                />
+              </label>
+              <label className="block">
+                {zh ? "附加环境变量（每行 KEY=VALUE，可选）" : "Extra env vars (KEY=VALUE per line, optional)"}
+                <TextField
+                  rows={2}
+                  className={input + " font-mono-num"}
+                  value={instEnvText}
+                  placeholder="OPENAI_BASE_URL=https://..."
+                  onChange={(e) => setInstEnvText(e.target.value)}
+                />
+              </label>
+              <div className="flex justify-end gap-2">
+                <Action
+                  type="button"
+                  className={button}
+                  onClick={() => setShowInstanceForm(false)}
+                >
+                  {zh ? "取消" : "Cancel"}
+                </Action>
+                <Action type="submit" disabled={instBusy} className={primary}>
+                  {zh ? "保存实例" : "Save instance"}
+                </Action>
+              </div>
+            </form>
+          )}
+
+          {namedCliInstances.length > 0 && (
+            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
+              {namedCliInstances.map((inst) => (
+                <div
+                  key={inst.id}
+                  className="flex flex-wrap items-center justify-between gap-2 p-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <strong className="font-mono-num text-[var(--text-primary)]">
+                        {inst.driver}/{inst.name}
+                      </strong>
+                      {inst.defaultModel && (
+                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-px font-mono-num text-[10px] text-[var(--text-secondary)]">
+                          {inst.defaultModel}
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono-num truncate text-[10.5px] text-[var(--text-muted)]">
+                      {[
+                        inst.configHome && `HOME=${inst.configHome}`,
+                        inst.binaryOverride && `BIN=${inst.binaryOverride}`,
+                        Object.keys(inst.env ?? {}).length > 0 &&
+                          `${Object.keys(inst.env ?? {}).length} env`,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || (zh ? "继承默认环境" : "Inherits default env")}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Action
+                      type="button"
+                      className={button}
+                      aria-label={zh ? "编辑实例" : "Edit instance"}
+                      onClick={() => openInstanceEditor(inst)}
+                    >
+                      <Pencil size={13} />
+                    </Action>
+                    <Action
+                      type="button"
+                      className={button}
+                      aria-label={zh ? "删除实例" : "Delete instance"}
+                      onClick={() => void deleteProviderInstance(inst.id)}
+                    >
+                      <Trash2 size={13} />
+                    </Action>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

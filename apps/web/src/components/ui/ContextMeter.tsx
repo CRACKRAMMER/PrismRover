@@ -20,7 +20,7 @@ export function ContextMeter({
   const events = useWorkbenchStore((s) => thread && s.threadEvents[thread.id]);
   const profile = useWorkbenchStore((s) =>
     s.apiProfiles.find(
-      (p) => p.id === profileId && (!model || model === p.model),
+      (p) => p.id === profileId && (!model || !p.model || model === p.model),
     ),
   );
   const [menu, show] = useState<{ anchor: HTMLElement; page: string } | null>(

@@ -360,6 +360,35 @@ CREATE TABLE IF NOT EXISTS global_memories (
 CREATE INDEX IF NOT EXISTS idx_global_memories_updated ON global_memories(updated_at);
 "#,
     },
+    Migration {
+        version: 11,
+        name: "provider_instances_and_adoption",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS provider_instances (
+  id               TEXT PRIMARY KEY,
+  driver           TEXT NOT NULL,
+  name             TEXT NOT NULL,
+  enabled          INTEGER NOT NULL DEFAULT 1,
+  accent_color     TEXT NOT NULL DEFAULT '',
+  binary_override  TEXT NOT NULL DEFAULT '',
+  config_home      TEXT NOT NULL DEFAULT '',
+  env_json         TEXT NOT NULL DEFAULT '{}',
+  api_profile_id   TEXT NOT NULL DEFAULT '',
+  default_model    TEXT NOT NULL DEFAULT '',
+  custom_models    TEXT NOT NULL DEFAULT '[]',
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_provider_instances_driver ON provider_instances(driver);
+
+ALTER TABLE threads ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE threads ADD COLUMN side_chat_parent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE threads ADD COLUMN adopted_source TEXT NOT NULL DEFAULT '';
+
+UPDATE threads SET view_mode = 'chat', pty_session_id = ''
+WHERE view_mode != 'chat' OR pty_session_id != '';
+"#,
+    },
 ];
 
 impl Store {

@@ -106,6 +106,7 @@ pub struct UpsertProfileInput {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub max_tokens: i32,
@@ -206,8 +207,8 @@ impl ProfileStore {
         ) {
             return Err(format!("unsupported API protocol: {proto:?}"));
         }
-        if input.name.trim().is_empty() || input.model.trim().is_empty() {
-            return Err("profile name and model are required".into());
+        if input.name.trim().is_empty() {
+            return Err("profile name is required".into());
         }
 
         let now = Utc::now().to_rfc3339();

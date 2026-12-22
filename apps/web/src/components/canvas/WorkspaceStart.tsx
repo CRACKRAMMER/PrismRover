@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { PolicyPicker } from "../ui/PolicyPicker";
 import type { PermissionPolicy, Worktree } from "@prism-rover/protocol";
+import { useTerminalDrawer } from "@/store/terminalDrawer";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { Action, Choice } from "@/components/ui/Controls";
 import { ModelPicker, type Selection } from "@/components/ui/ModelPicker";
@@ -44,7 +45,17 @@ export function WorkspaceTools() {
           ["pty", Terminal, zh ? "终端" : "Terminal"],
         ] as const
       ).filter(([id])=>allowed(id,git)).map(([key, Icon, label]) => (
-        <Action key={key} type="button" onClick={() => inspect(key)}>
+        <Action
+          key={key}
+          type="button"
+          onClick={() =>
+            key === "pty"
+              ? window.innerWidth < 768
+                ? useWorkbenchStore.getState().setMobileTab("pty")
+                : useTerminalDrawer.getState().toggle()
+              : inspect(key)
+          }
+        >
           <Icon size={17} />
           {label}
         </Action>
@@ -164,6 +175,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
             policy: agent.supportsPolicy && !agent.readOnly ? policy : "auto",
           },
           selection.reasoningEffort,
+          selection.instanceId,
         )
       ) {
         drafts.delete(key);
@@ -311,7 +323,11 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           ) : features.terminal && (
             <Action
               className="wb-secondary"
-              onClick={() => store().toggleInspectorTab("pty")}
+              onClick={() =>
+                window.innerWidth < 768
+                  ? store().setMobileTab("pty")
+                  : useTerminalDrawer.getState().toggle()
+              }
             >
               <Terminal size={18} />
               {t("inspector.pty")}

@@ -3753,6 +3753,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rover-crypto",
+ "rover-platform",
  "rover-protocol",
  "russh",
  "rustix",
@@ -4205,6 +4206,19 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "rover-platform"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

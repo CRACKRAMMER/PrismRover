@@ -366,6 +366,7 @@ impl LocalDaemonController {
         }
         let mut cmd = std::process::Command::new(bin);
         cmd.env("PRISM_ROVER_DESKTOP_LAUNCH", "1")
+            .env("PATH", rover_platform::cli_env::hydrated_path(false))
             .args(LOCAL_ARGS)
             .arg("--desktop-upgrade-from")
             .arg(rt.instance_id)
@@ -414,6 +415,7 @@ impl LocalDaemonController {
 
             let mut cmd = std::process::Command::new(&bin);
             cmd.env("PRISM_ROVER_DESKTOP_LAUNCH", "1")
+                .env("PATH", rover_platform::cli_env::hydrated_path(false))
                 .args(LOCAL_ARGS)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -510,35 +512,14 @@ fn home_dir() -> Option<PathBuf> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn which_binary(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    #[cfg(target_os = "windows")]
-    let candidates = [
-        format!("{name}.exe"),
-        format!("{name}.cmd"),
-        name.to_string(),
-    ];
-    #[cfg(not(target_os = "windows"))]
-    let candidates = [name.to_string()];
-
-    for dir in std::env::split_paths(&path_var).filter(|dir| dir.is_absolute()) {
-        for cand in &candidates {
-            let full = dir.join(cand);
-            if full.is_file() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if !full
-                        .metadata()
-                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-                    {
-                        continue;
-                    }
-                }
-                return Some(full);
-            }
+    if let Some(first_daemon_json) = daemon_json_candidates().first() {
+        if let Some(parent) = first_daemon_json.parent() {
+            rover_platform::cli_env::init_cache_dir(parent);
         }
     }
-    None
+    rover_platform::cli_env::resolve_binary(name, None, false)
+        .path
+        .map(PathBuf::from)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -620,6 +601,10 @@ fn command_version_with_timeout(
     let mut log = tempfile::tempfile().ok()?;
     let mut cmd = Command::new(bin);
     cmd.arg(arg)
+        .env(
+            "PATH",
+            rover_platform::cli_env::child_path_for_binary(bin.to_str(), false),
+        )
         .stdin(Stdio::null())
         .stdout(log.try_clone().ok()?)
         .stderr(log.try_clone().ok()?);

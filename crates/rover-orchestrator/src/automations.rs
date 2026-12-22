@@ -322,6 +322,75 @@ impl OrchestratorDesk {
                         .or_insert_with(|| Value::Bool(false));
                 }
             }
+            "update_queue" | "queue.update" => {
+                if req.thread_id.is_empty() || req.id.is_empty() {
+                    return Err("threadId and id required".into());
+                }
+                let qtext = req
+                    .prompt
+                    .as_ref()
+                    .and_then(|p| p.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&req.text)
+                    .trim()
+                    .to_string();
+                if qtext.is_empty() {
+                    return Err("prompt text required".into());
+                }
+                let Some(arr) = st
+                    .sessions
+                    .get_mut(&req.thread_id)
+                    .and_then(Value::as_object_mut)
+                    .and_then(|o| o.get_mut("queue"))
+                    .and_then(Value::as_array_mut)
+                else {
+                    return Err("queue item not found".into());
+                };
+                let Some(item) = arr
+                    .iter_mut()
+                    .find(|x| x.get("id").and_then(Value::as_str) == Some(req.id.as_str()))
+                else {
+                    return Err("queue item not found".into());
+                };
+                if item.get("sending").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err("queued message is already sending".into());
+                }
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("text".into(), Value::String(qtext));
+                    if let Some(prompt_val) = req.prompt {
+                        obj.insert("prompt".into(), prompt_val);
+                    }
+                }
+            }
+            "move_queue_top" | "queue.promote" => {
+                if let Some(arr) = st
+                    .sessions
+                    .get_mut(&req.thread_id)
+                    .and_then(Value::as_object_mut)
+                    .and_then(|o| o.get_mut("queue"))
+                    .and_then(Value::as_array_mut)
+                {
+                    if let Some(pos) = arr
+                        .iter()
+                        .position(|x| x.get("id").and_then(Value::as_str) == Some(req.id.as_str()))
+                    {
+                        let is_sending = arr[pos]
+                            .get("sending")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !is_sending {
+                            let target_idx = arr
+                                .iter()
+                                .position(|x| !x.get("sending").and_then(Value::as_bool).unwrap_or(false))
+                                .unwrap_or(0);
+                            if pos > target_idx {
+                                let item = arr.remove(pos);
+                                arr.insert(target_idx, item);
+                            }
+                        }
+                    }
+                }
+            }
             "withdraw" => {
                 if let Some(obj) = st
                     .sessions
@@ -650,4 +719,79 @@ fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desk_queue_supports_in_place_update_and_promote_while_protecting_sending_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("desk.db")).unwrap());
+        let desk = OrchestratorDesk::load(store);
+
+        desk.edit(DeskEditRequest {
+            action: "queue".into(),
+            id: "q1".into(),
+            thread_id: "th_1".into(),
+            text: "first".into(),
+            prompt: Some(serde_json::json!({ "text": "first", "mode": "execute" })),
+            ..Default::default()
+        })
+        .unwrap();
+        desk.edit(DeskEditRequest {
+            action: "queue".into(),
+            id: "q2".into(),
+            thread_id: "th_1".into(),
+            text: "second".into(),
+            prompt: Some(serde_json::json!({ "text": "second", "mode": "plan" })),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Update q2 in place.
+        let st = desk
+            .edit(DeskEditRequest {
+                action: "update_queue".into(),
+                id: "q2".into(),
+                thread_id: "th_1".into(),
+                text: "second updated".into(),
+                prompt: Some(serde_json::json!({ "text": "second updated", "mode": "execute" })),
+                ..Default::default()
+            })
+            .unwrap();
+        let q = st.sessions["th_1"]["queue"].as_array().unwrap();
+        assert_eq!(q[1]["id"], "q2");
+        assert_eq!(q[1]["text"], "second updated");
+
+        // Promote q2 to the front.
+        let st = desk
+            .edit(DeskEditRequest {
+                action: "move_queue_top".into(),
+                id: "q2".into(),
+                thread_id: "th_1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let q = st.sessions["th_1"]["queue"].as_array().unwrap();
+        assert_eq!(q[0]["id"], "q2");
+        assert_eq!(q[1]["id"], "q1");
+
+        // Mark q2 as sending and verify update_queue is rejected.
+        {
+            let mut guard = desk.state.lock().unwrap();
+            if let Some(sess) = guard.sessions.get_mut("th_1") {
+                sess["queue"][0]["sending"] = Value::Bool(true);
+            }
+        }
+        let err = desk.edit(DeskEditRequest {
+            action: "update_queue".into(),
+            id: "q2".into(),
+            thread_id: "th_1".into(),
+            text: "should fail".into(),
+            ..Default::default()
+        });
+        assert!(err.is_err());
+    }
 }

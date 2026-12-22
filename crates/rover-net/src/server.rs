@@ -596,12 +596,32 @@ impl RpcServer {
         });
 
         self.register_method("pty.create", |ctx, raw| async move {
+            let worktree_id = raw
+                .get("worktreeId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut cwd = raw
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if cwd.is_empty() && !worktree_id.is_empty() {
+                if let Ok(wt) = ctx.server.store.get_worktree(&worktree_id, true) {
+                    cwd = wt.path;
+                }
+            }
+            let mut env = std::collections::HashMap::new();
+            env.insert("PATH".into(), rover_platform::cli_env::hydrated_path(false));
+            if let Some(obj) = raw.get("env").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(sv) = v.as_str() {
+                        env.insert(k.clone(), sv.to_string());
+                    }
+                }
+            }
             let opts = CreateOptions {
-                worktree_id: raw
-                    .get("worktreeId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                worktree_id,
                 target_id: raw
                     .get("targetId")
                     .and_then(Value::as_str)
@@ -617,11 +637,8 @@ impl RpcServer {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                cwd: raw
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                cwd,
+                env,
                 cols: raw.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16,
                 rows: raw.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16,
                 ..Default::default()

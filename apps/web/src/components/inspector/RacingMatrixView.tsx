@@ -15,6 +15,7 @@ import { Checkbox, Tag } from "@crackrammer/prism-design-react";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { useV2Store } from "@/store/useV2Store";
+import { formatApiModelLabel } from "@/components/ui/modelPickerFormat";
 
 interface RaceSlot {
   slotId: string;
@@ -160,11 +161,13 @@ export function RacingMatrixView() {
     if (provider === "api") {
       const merged: ModelOption[] = [];
       for (const p of apiProfiles) {
-        merged.push({
-          id: p.model,
-          profileId: p.id,
-          profileName: p.name,
-        });
+        if (p.model.trim()) {
+          merged.push({
+            id: p.model,
+            profileId: p.id,
+            profileName: p.name,
+          });
+        }
       }
       for (const m of fetched) {
         if (
@@ -367,9 +370,12 @@ export function RacingMatrixView() {
                       const val = m.profileId
                         ? `profile:${m.profileId}:${m.id}`
                         : m.id;
-                      const text = m.profileName
-                        ? `${m.profileName} · ${m.id}`
-                        : m.id;
+                      const text =
+                        slot.provider === "api"
+                          ? formatApiModelLabel(m.profileName, m.id)
+                          : m.profileName
+                            ? `${m.profileName} · ${m.id}`
+                            : m.id;
                       return (
                         <option key={val} value={val}>
                           {text}

@@ -13,6 +13,7 @@ import {
   Archive,
   ArchiveRestore,
   Bot,
+  Download,
   FolderMinus,
   ChevronDown,
   ChevronRight,
@@ -45,6 +46,7 @@ import {
   ThreadStatusDot,
 } from "@/components/ui/Badges";
 import { platform } from "@/platform";
+import { AdoptCliSessionModal } from "../modals/AdoptCliSessionModal";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import type { ThemePreference } from "@/theme/useTheme";
 
@@ -90,6 +92,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const refreshAutomationTriggers = useV2Store((s) => s.refreshAutomationTriggers);
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
   const [needsOpen, setNeedsOpen] = useState(true);
+  const [adoptOpen, setAdoptOpen] = useState(false);
 
   useEffect(() => {
     if (!activeNodeId) return;
@@ -456,6 +459,26 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
             </Action>}
             {supportsLocal && (
               <Action
+                title={
+                  locale === "zh"
+                    ? "导入本机 Codex / Claude CLI 历史会话"
+                    : "Adopt local Codex / Claude CLI session"
+                }
+                aria-label={
+                  locale === "zh"
+                    ? "导入本机 CLI 会话"
+                    : "Adopt local CLI session"
+                }
+                onClick={() => {
+                  setAdoptOpen(true);
+                  onNavigate?.();
+                }}
+              >
+                <Download size={16} />
+              </Action>
+            )}
+            {supportsLocal && (
+              <Action
                 title={t("sidebar.openRepo")}
                 onClick={() => {
                   setOnboardingDismissed(false);
@@ -530,6 +553,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                     const repoThreads = threads.filter(
                       (th) =>
                         th.id !== "rover_main" &&
+                        !th.sideChatParentId &&
                         repoWts.some((w) => w.id === th.worktreeId),
                     );
                     const idSet = new Set(repoThreads.map((t) => t.id));
@@ -686,6 +710,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           )}
         </div>
       </div>
+      <AdoptCliSessionModal open={adoptOpen} onClose={() => setAdoptOpen(false)} />
     </aside>
   );
 }

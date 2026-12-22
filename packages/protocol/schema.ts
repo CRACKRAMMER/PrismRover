@@ -402,6 +402,9 @@ export interface AgentInfo {
   readOnly?: boolean;
   supportsMcp: boolean;
   path?: string;
+  overridePath?: string;
+  resolutionSource?: string;
+  probeDiagnostic?: string;
   config?: CustomProvider;
 }
 
@@ -428,7 +431,6 @@ export type ThreadStatus =
   | "idle"
   | "error"
   | "quota_exhausted";
-export type ThreadViewMode = "chat" | "raw_cli";
 /**
  * 3-tier Agent Access Modes (mapped cleanly to Codex / Claude Code / Native API):
  * - "request_review": strict approval for edits, shell commands, MCP writes & git push (legacy alias: "supervised")
@@ -490,7 +492,7 @@ export interface QuestionRequest {
 }
 
 export type Schedule={id:string;threadId:string;name:string;text:string;mode:"session"|"reuse"|"tree";every:"once"|"daily"|"weekly";next:number;enabled:boolean;running?:boolean;catchUp:boolean;history?:Array<{at:number;result:string;threadId?:string}>};
-export type SessionInfo={title?:string; state?:"archived"|"archiving"|"removing"|"trash";removed?:number;queue:Array<{id:string;text:string;sending:boolean}>;paused:boolean};
+export type SessionInfo={title?:string; state?:"archived"|"archiving"|"removing"|"trash";removed?:number;queue:Array<{id:string;text:string;sending:boolean;prompt?:RpcMethodMap["thread.prompt"]["params"]}>;paused:boolean};
 export type Desk={version:number;sessions:Record<string,SessionInfo>;jobs:Schedule[];retention:number;power:string;awake:boolean;powerFailed:boolean};
 export type DeskEdit={action:string;threadId?:string;confirm?:boolean;id?:string;text?:string;job?:Schedule;days?:number;prompt?:RpcMethodMap["thread.prompt"]["params"]};
 export interface ContextAttachment {
@@ -503,7 +505,7 @@ export interface ContextAttachment {
   sourceEvents?:string[];
 
   extension?: { workspaceId: string; key: string; value: Record<string, unknown> };
-  type: "extension" | "file" | "terminal" | "diff_comment" | "mcp" | "project" | "external" | "grant" | "image";
+  type: "extension" | "file" | "terminal" | "diff_comment" | "thread_ref" | "mcp" | "project" | "external" | "grant" | "image";
   label: string;
   path?: string;
   lineStart?: number;
@@ -558,9 +560,10 @@ export interface Thread {
   model: string;
   reasoningEffort?: string;
   status: ThreadStatus;
-  viewMode: ThreadViewMode;
   policy: PermissionPolicy;
-  ptySessionId?: string;
+  instanceId?: string;
+  sideChatParentId?: string;
+  adoptedSource?: string;
   turnCount: number;
   additions: number;
   deletions: number;
@@ -791,6 +794,64 @@ export interface DiscoveredContextFile {
   kind: "agents_md" | "claude_md" | "cursorrules" | "prover_yaml" | "memory" | string;
   preview: string;
   sizeBytes: number;
+}
+
+export interface ProviderInstance {
+  id: string;
+  driver: string;
+  name: string;
+  enabled: boolean;
+  accentColor?: string;
+  binaryOverride?: string;
+  configHome?: string;
+  env?: Record<string, string>;
+  apiProfileId?: string;
+  defaultModel?: string;
+  customModels?: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface DoctorFixAction {
+  kind: "run_terminal" | "set_cli_override" | "open_settings" | "refresh" | string;
+  label: string;
+  command?: string;
+  providerId?: string;
+}
+
+export interface DoctorCheckItem {
+  id: string;
+  category: "path" | "cli" | "git" | "auth" | "network" | string;
+  title: string;
+  status: "ok" | "warn" | "error";
+  summary: string;
+  detail?: string;
+  resolvedPath?: string;
+  resolutionSource?: string;
+  fixAction?: DoctorFixAction;
+}
+
+export interface DoctorReport {
+  generatedAt: string;
+  os: string;
+  arch: string;
+  hydratedPathDirs: number;
+  loginShellStatus: string;
+  loginShellElapsedMs: number;
+  loginShellUsed?: string;
+  items: DoctorCheckItem[];
+}
+
+export interface ExternalCliSessionSummary {
+  provider: "codex" | "claude_code" | string;
+  externalSessionId: string;
+  filePath: string;
+  cwd?: string;
+  title: string;
+  model?: string;
+  messageCount: number;
+  updatedAt: string;
+  matchedWorktree: boolean;
 }
 
 export interface RoverOverview {
@@ -1612,7 +1673,7 @@ export interface RpcMethodMap {
       protocol: ApiProfileProtocol;
       baseUrl: string;
       apiKey?: string;
-      model: string;
+      model?: string;
       maxTokens?: number;
       contextWindow?: number;
       cliPassthrough?: boolean;
@@ -1640,9 +1701,43 @@ export interface RpcMethodMap {
       message: string;
     };
   };
+  "provider.probeProfileModels": {
+    params: {
+      id?: string;
+      protocol?: ApiProfileProtocol;
+      baseUrl?: string;
+      apiKey?: string;
+    };
+    result: {
+      ok: boolean;
+      models: string[];
+      message: string;
+      rttMs: number;
+      endpoint?: string;
+    };
+  };
+  "provider.listInstances": {
+    params: { driver?: string } | undefined;
+    result: { instances: ProviderInstance[] };
+  };
+  "provider.upsertInstance": {
+    params: { instance: Omit<ProviderInstance, "id"> & { id?: string } } | (Omit<ProviderInstance, "id"> & { id?: string });
+    result: { instance: ProviderInstance; catalogOnly: boolean };
+  };
+  "provider.deleteInstance": {
+    params: { instanceId?: string; id?: string };
+    result: { deleted: boolean };
+  };
 
   // --- Multi-Agent Threads, Inline Review & Permissions ---
-  "thread.fork": { params: {threadId:string;messageId:string}; result: {thread:Thread} };
+  "thread.fork": {
+    params: { threadId: string; messageId?: string; sideChat?: boolean; title?: string };
+    result: { thread: Thread };
+  };
+  "thread.promote": {
+    params: { threadId: string };
+    result: { thread: Thread };
+  };
   "thread.create": {
     params: {
       history?: {role:"user"|"assistant"; text:string}[];
@@ -1654,7 +1749,8 @@ export interface RpcMethodMap {
       model?: string;
       reasoningEffort?: string;
       policy?: PermissionPolicy;
-      viewMode?: ThreadViewMode;
+      instanceId?: string;
+      sideChatParentId?: string;
     };
     result: { thread: Thread };
   };
@@ -1702,14 +1798,11 @@ export interface RpcMethodMap {
     params: { threadId: string };
     result: { cancelled: boolean };
   };
-  "thread.setViewMode": {
-    params: {
-      threadId: string;
-      viewMode: ThreadViewMode;
-    };
+  "thread.handoffToTerminal": {
+    params: { threadId: string };
     result: {
-      thread: Thread;
-      ptySessionId?: string;
+      session: PtySession;
+      command: string;
     };
   };
   "thread.setPolicy": {
@@ -1733,13 +1826,15 @@ export interface RpcMethodMap {
     };
   };
   "agent.listModels": {
-    params: { provider: AgentProvider; threadId?: string; refresh?: boolean };
+    params: { provider: AgentProvider; instanceId?: string; threadId?: string; refresh?: boolean };
     result: {
       models: {
         id: string;
         name?: string;
         profileId?: string;
         profileName?: string;
+        instanceId?: string;
+        instanceName?: string;
         reasoningEfforts?: string[];
         isDefault?: boolean;
       }[];
@@ -1749,11 +1844,38 @@ export interface RpcMethodMap {
     };
   };
   "agent.listProviders": {
-    params: undefined;
-    result: { providers: AgentInfo[]; canManage: boolean };
+    params: { refresh?: boolean } | undefined;
+    result: {
+      providers: AgentInfo[];
+      instances?: ProviderInstance[];
+      stale?: boolean;
+      canManage: boolean;
+    };
+  };
+  "agent.probeDoctor": {
+    params: { refresh?: boolean } | undefined;
+    result: DoctorReport;
+  };
+  "session.listExternal": {
+    params: { worktreePath?: string; provider?: string; limit?: number } | undefined;
+    result: { sessions: ExternalCliSessionSummary[] };
+  };
+  "session.adoptExternal": {
+    params: {
+      provider: string;
+      externalSessionId: string;
+      filePath?: string;
+      worktreeId: string;
+      title?: string;
+    };
+    result: { thread: Thread; importedMessages: number };
   };
   "agent.saveProvider": { params: CustomProvider; result: { saved: boolean } };
   "agent.deleteProvider": { params: { id: string }; result: { deleted: boolean } };
+  "agent.setCliOverride": {
+    params: { providerId: string; path: string };
+    result: { saved: boolean; overrides: Record<string, string> };
+  };
   "agent.listCommands": {
     params: {
       threadId?: string;
@@ -1780,6 +1902,7 @@ export interface RpcMethodMap {
       toProvider: AgentProvider;
       toRoleId?: string;
       toProfileId?: string;
+      toInstanceId?: string;
       toModel?: string;
       toReasoningEffort?: string;
       instructions?: string;
@@ -2042,6 +2165,12 @@ export interface PushEventMap {
   "verification.updated": VerificationReport;
   "racing.updated": RacingSession;
   "port.discovered": { ports: DiscoveredPort[] };
+  "providers.updated": {
+    reason: string;
+    catalogOnly?: boolean;
+    instanceId?: string;
+    timestamp?: string;
+  };
 }
 
 export type PushEventName = keyof PushEventMap;
@@ -2106,14 +2235,22 @@ export const RpcMethods = {
   ProviderUpsertProfile: "provider.upsertProfile",
   ProviderDeleteProfile: "provider.deleteProfile",
   ProviderTestProfile: "provider.testProfile",
+  ProviderProbeProfileModels: "provider.probeProfileModels",
+  ProviderListInstances: "provider.listInstances",
+  ProviderUpsertInstance: "provider.upsertInstance",
+  ProviderDeleteInstance: "provider.deleteInstance",
+  AgentProbeDoctor: "agent.probeDoctor",
+  SessionListExternal: "session.listExternal",
+  SessionAdoptExternal: "session.adoptExternal",
   ThreadFork: "thread.fork",
+  ThreadPromote: "thread.promote",
   ThreadCreate: "thread.create",
   ThreadList: "thread.list",
   ThreadGet: "thread.get",
   ThreadEvents: "thread.events",
   ThreadPrompt: "thread.prompt",
   ThreadCancel: "thread.cancel",
-  ThreadSetViewMode: "thread.setViewMode",
+  ThreadHandoffToTerminal: "thread.handoffToTerminal",
   ThreadSetPolicy: "thread.setPolicy",
   ThreadRestart: "thread.restart",
   ThreadHandoff: "thread.handoff",
@@ -2121,6 +2258,7 @@ export const RpcMethods = {
   AgentListProviders: "agent.listProviders",
   AgentSaveProvider: "agent.saveProvider",
   AgentDeleteProvider: "agent.deleteProvider",
+  AgentSetCliOverride: "agent.setCliOverride",
   AgentListCommands: "agent.listCommands",
   QuestionAnswer: "question.answer",
   ReviewSendInlineComments: "review.sendInlineComments",
@@ -2183,6 +2321,7 @@ export const PushEvents = {
   VerificationUpdated: "verification.updated",
   RacingUpdated: "racing.updated",
   PortDiscovered: "port.discovered",
+  ProvidersUpdated: "providers.updated",
 } as const satisfies Record<string, PushEventName>;
 
 export function isJsonRpcResponse(

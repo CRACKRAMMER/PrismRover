@@ -53,3 +53,25 @@ it("keeps dollar amounts as text next to Codex skill mentions", () => {
   expect(parts.filter((part) => part.type === "roverRef").map((part) => part.attrs?.raw)).toEqual(["$plan"]);
   expect(serialize(doc, new Map()).text).toBe(text);
 });
+
+it("round-trips terminal, diff_comment, and thread_ref inline atomic chips", () => {
+  const input: Message = {
+    text: "Fix [[ref:t1]] based on [[ref:d1]] and [[ref:th1]]",
+    attachments: [
+      { type: "terminal", label: "zsh (10L)", refId: "t1", snippet: "panic" },
+      { type: "diff_comment", label: "main.rs:42", refId: "d1", snippet: "fix lock" },
+      { type: "thread_ref", label: "Prev thread", refId: "th1", sourceThread: "th_0" },
+    ],
+  };
+  const doc = restoreMessage(input).doc!;
+  const out = serialize(
+    doc,
+    new Map(input.attachments.map((a) => [a.refId!, a])),
+  );
+  expect(out.text).toBe(input.text);
+  expect(out.attachments.map((a) => a.type)).toEqual([
+    "terminal",
+    "diff_comment",
+    "thread_ref",
+  ]);
+});

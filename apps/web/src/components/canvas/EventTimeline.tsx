@@ -7,7 +7,7 @@ import { restoreMessage } from "./PromptExtras";
 import { platform } from "@/platform";
 import type {ContextAttachment} from "@prism-rover/protocol";
 import { Action } from "@/components/ui/Controls";
-import { createElement, type ReactNode, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createElement, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -16,9 +16,11 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   FileCode2,
   FileDiff,
   Layers,
+  Play,
   ShieldAlert,
   Sparkles,
   Terminal,
@@ -26,6 +28,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
+import { stripAnsi, useTerminalDrawer } from "@/store/terminalDrawer";
 import { Tag } from "@crackrammer/prism-design-react";
 import type {
   Checkpoint,
@@ -43,6 +46,13 @@ import { PlanCard, PlanLink, conversationPlans, stripQuestionBlock } from "../in
 type Expansion = { open: boolean; toggle: () => void };
 
 import { LiveStatus, MessageActions, ProgressNote, Reply, streamingText } from "./ChatParts";
+import { TimelineMinimap } from "./TimelineMinimap";
+import { ThreadFindBar } from "./ThreadFindBar";
+import {
+  buildMinimapTicks,
+  cycleMatchIndex,
+  findTimelineMatches,
+} from "./timelineNavigation";
 
 function ToolCallRow({
   callEv,
@@ -54,11 +64,45 @@ function ToolCallRow({
   resultEv?: ThreadEvent<"tool_result">;
 } & Expansion) {
   const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
+  const showToast = useWorkbenchStore((s) => s.showToast);
+  const openAndRunCommand = useTerminalDrawer((s) => s.openAndRunCommand);
+  const [traceMode, setTraceMode] = useState<"output" | "raw">("output");
 
-  const zh=useWorkbenchStore(s=>s.locale==="zh");
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
   const tool = callEv.payload.toolName;
   const label = zh && toolLabel(tool);
-  const names: Record<string,string>={read:"读取文件",list:"列出目录",search:"搜索",exec:"执行命令",patch:"编辑文件",webSearch:"搜索网页"};
+  const names: Record<string, string> = {
+    read: "读取文件",
+    list: "列出目录",
+    search: "搜索",
+    exec: "执行命令",
+    patch: "编辑文件",
+    webSearch: "搜索网页",
+  };
+  const cleanOutput = resultEv?.payload.output
+    ? stripAnsi(resultEv.payload.output)
+    : "";
+  const rawTraceJson = open
+    ? JSON.stringify(
+        {
+          tool: callEv.payload.toolName,
+          source: callEv.payload.source,
+          callId: callEv.payload.callId,
+          command: callEv.payload.command,
+          filePath: callEv.payload.filePath,
+          input: callEv.payload.input,
+          result: resultEv
+            ? {
+                ok: resultEv.payload.ok,
+                durationMs: resultEv.payload.durationMs,
+                outputLength: resultEv.payload.output?.length ?? 0,
+              }
+            : undefined,
+        },
+        null,
+        2,
+      )
+    : "";
   return (
     <div className="chat-call">
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[12px]">
@@ -73,9 +117,17 @@ function ToolCallRow({
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           )}
-          {callEv.payload.source==="native"?<Terminal size={14} className="shrink-0 text-[var(--text-muted)]"/>:<ToolSourceBadge source={callEv.payload.source} />}
-          <span className="font-mono-num shrink-0 font-medium text-[var(--text-primary)]">{label || (zh ? names[tool]??tool : tool)}</span>
-          <span className="truncate text-[var(--text-secondary)]">{label ? tool : callEv.payload.summary===tool?"":callEv.payload.summary}</span>
+          {callEv.payload.source === "native" ? (
+            <Terminal size={14} className="shrink-0 text-[var(--text-muted)]" />
+          ) : (
+            <ToolSourceBadge source={callEv.payload.source} />
+          )}
+          <span className="font-mono-num shrink-0 font-medium text-[var(--text-primary)]">
+            {label || (zh ? names[tool] ?? tool : tool)}
+          </span>
+          <span className="truncate text-[var(--text-secondary)]">
+            {label ? tool : callEv.payload.summary === tool ? "" : callEv.payload.summary}
+          </span>
         </Action>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -107,17 +159,93 @@ function ToolCallRow({
 
       {open && (
         <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2.5 text-[11.5px]">
-          {!callEv.payload.command&&!resultEv?.payload.output&&<p>{callEv.payload.summary||callEv.payload.toolName} · {resultEv?(resultEv.payload.ok?(zh?"已完成":"Completed"):(zh?"失败":"Failed")):(zh?"等待结果":"Waiting for result")}</p>}
-          {callEv.payload.command && (
-            <div className="font-mono-num flex items-center gap-1.5 rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 text-[var(--text-primary)]">
-              <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
-              <span>$ {callEv.payload.command}</span>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[10.5px]">
+              <Action
+                type="button"
+                onClick={() => setTraceMode("output")}
+                className={`rounded px-2 py-0.5 font-medium ${
+                  traceMode === "output"
+                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {zh ? "输出" : "Output"}
+              </Action>
+              <Action
+                type="button"
+                onClick={() => setTraceMode("raw")}
+                className={`rounded px-2 py-0.5 font-medium ${
+                  traceMode === "raw"
+                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {zh ? "原始帧" : "Raw Trace"}
+              </Action>
             </div>
-          )}
-          {resultEv?.payload.output && (
-            <pre className="font-mono-num max-h-52 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
-              {resultEv.payload.output}
+            <div className="flex items-center gap-1.5">
+              {callEv.payload.command && (
+                <Action
+                  type="button"
+                  onClick={() => openAndRunCommand(callEv.payload.command!)}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--accent-emerald)]/50 hover:text-[var(--accent-emerald)]"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  <span>{zh ? "终端重跑" : "Run in terminal"}</span>
+                </Action>
+              )}
+              {(cleanOutput || rawTraceJson) && (
+                <Action
+                  type="button"
+                  onClick={() => {
+                    void platform.clipboard.writeText(
+                      traceMode === "raw" ? rawTraceJson : cleanOutput || callEv.payload.command || "",
+                    );
+                    showToast(zh ? "已复制" : "Copied", "success");
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <Copy className="h-2.5 w-2.5" />
+                  <span>{zh ? "复制" : "Copy"}</span>
+                </Action>
+              )}
+            </div>
+          </div>
+          {traceMode === "raw" ? (
+            <pre className="font-mono-num max-h-60 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 text-[10.5px] whitespace-pre-wrap text-[var(--text-secondary)]">
+              {rawTraceJson}
             </pre>
+          ) : (
+            <>
+              {!callEv.payload.command && !cleanOutput && (
+                <p>
+                  {callEv.payload.summary || callEv.payload.toolName} ·{" "}
+                  {resultEv
+                    ? resultEv.payload.ok
+                      ? zh
+                        ? "已完成"
+                        : "Completed"
+                      : zh
+                        ? "失败"
+                        : "Failed"
+                    : zh
+                      ? "等待结果"
+                      : "Waiting for result"}
+                </p>
+              )}
+              {callEv.payload.command && (
+                <div className="font-mono-num flex items-center gap-1.5 rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 text-[var(--text-primary)]">
+                  <Terminal className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  <span className="break-all">$ {callEv.payload.command}</span>
+                </div>
+              )}
+              {cleanOutput && (
+                <pre className="font-mono-num max-h-56 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
+                  {cleanOutput}
+                </pre>
+              )}
+            </>
           )}
         </div>
       )}
@@ -297,6 +425,58 @@ export function EventTimeline({ thread }: { thread: Thread }) {
   const viewport = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [expanded, setExpanded] = useState(() => new Set<string>());
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findIdx, setFindIdx] = useState(0);
+
+  const minimapTicks = useMemo(() => buildMinimapTicks(events), [events]);
+  const findMatches = useMemo(
+    () => (findOpen ? findTimelineMatches(events, findQuery) : []),
+    [events, findOpen, findQuery],
+  );
+  const activeMatchEventId =
+    findMatches.length > 0
+      ? findMatches[Math.min(findIdx, findMatches.length - 1)]?.eventId ?? ""
+      : "";
+
+  const jumpToEvent = useCallback((eventId: string) => {
+    const view = viewport.current;
+    if (!view || !eventId) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(eventId)
+        : eventId.replace(/"/g, '\\"');
+    const el = view.querySelector<HTMLElement>(`[data-event-id="${escaped}"]`);
+    if (el) {
+      following.current = false;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, []);
+
+  useEffect(() => {
+    setFindIdx(0);
+  }, [findQuery, thread.id]);
+
+  useEffect(() => {
+    if (findOpen && activeMatchEventId) {
+      jumpToEvent(activeMatchEventId);
+    }
+  }, [findOpen, activeMatchEventId, jumpToEvent]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl?.closest(".terminal-drawer, [role='dialog'], .monaco-editor")) {
+          return;
+        }
+        e.preventDefault();
+        setFindOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   function expansion(id: string): Expansion {
     return {
       open: expanded.has(id),
@@ -402,20 +582,45 @@ export function EventTimeline({ thread }: { thread: Thread }) {
     </section></div>
   }
 
+  const matchRing = (id: string) =>
+    activeMatchEventId === id
+      ? "rounded-xl ring-1 ring-[var(--accent-sky)] ring-offset-2 ring-offset-[var(--bg-canvas)]"
+      : "";
+
   return (
-    <div
-      ref={viewport}
-      onScroll={({ currentTarget: view }) => {
-        following.current = view.scrollHeight - view.clientHeight - view.scrollTop <= 2;
-      }}
-      className="thread-events bg-[var(--bg-canvas)] flex-1 overflow-y-auto px-4 py-5 sm:px-6"
-    >
+    <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      {findOpen && (
+        <ThreadFindBar
+          zh={zh}
+          query={findQuery}
+          onQueryChange={setFindQuery}
+          matchCount={findMatches.length}
+          activeIndex={findIdx}
+          onNext={() =>
+            setFindIdx((idx) => cycleMatchIndex(idx, findMatches.length, 1))
+          }
+          onPrev={() =>
+            setFindIdx((idx) => cycleMatchIndex(idx, findMatches.length, -1))
+          }
+          onClose={() => {
+            setFindOpen(false);
+            setFindQuery("");
+          }}
+        />
+      )}
+      <div
+        ref={viewport}
+        onScroll={({ currentTarget: view }) => {
+          following.current = view.scrollHeight - view.clientHeight - view.scrollTop <= 2;
+        }}
+        className="thread-events bg-[var(--bg-canvas)] flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+      >
       <div className="mx-auto flex max-w-[760px] flex-col gap-3.5">
         {events.map((ev) => {
           switch (ev.kind) {
             case "user_message":
               return (
-                <div key={ev.id} className="sent-prompt flex flex-col items-end">
+                <div key={ev.id} data-event-id={ev.id} className={`sent-prompt flex flex-col items-end ${matchRing(ev.id)}`}>
                   {ev.payload.triggerProvenance && (
                     <div className="mb-1 flex w-full items-center gap-1.5 px-1 text-[11px] text-[var(--text-muted)]">
                       <Zap className="h-3 w-3 text-[var(--accent-sky)]" />
@@ -431,7 +636,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                             type="button"
                             onClick={() => {
                               if (att.type === "file" && att.path) openFileInEditor(att.path, att.lineStart);
-                              else if (att.type === "terminal") toggleInspectorTab("pty");
+                              else if (att.type === "terminal") useTerminalDrawer.getState().setOpen(true);
                               else if (att.type === "diff_comment") toggleInspectorTab("diff");
                             }}
                             className="font-mono-num inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--accent-sky)]"
@@ -462,7 +667,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               const compact=items.length>1&&!live;
               const cp = turnCheckpoints.get(ev.turn);
               const workedStr = formatWorked(turnDurations.get(ev.turn) ?? 0);
-              return <section className="chat-process" key={ev.id}>
+              return <section className={`chat-process ${matchRing(ev.id)}`} key={ev.id} data-event-id={ev.id}>
                 {compact&&<Action className="process-summary" type="button" aria-expanded={group.open} onClick={group.toggle}>
                   <ListChecks size={15}/>
                   <span>
@@ -517,7 +722,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               if (!cleanText) return null;
               if(/─{12,}/.test(cleanText)&&/Waiting\s*for\s*startup|prover-question|EnterinteractiveGrill/i.test(cleanText))return <details key={ev.id} className="wb-note"><summary>{zh?"旧版终端回显":"Legacy terminal echo"}</summary><pre className="whitespace-pre-wrap">{cleanText}</pre></details>;
               return (
-                <div key={ev.id} className="space-y-1.5 px-1">
+                <div key={ev.id} data-event-id={ev.id} className={`space-y-1.5 px-1 ${matchRing(ev.id)}`}>
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
                     <div className="flex items-center gap-2">
                       <ProviderBadge provider={thread.provider} />
@@ -644,7 +849,8 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               return (
                 <div
                   key={ev.id}
-                  className={`rounded-xl border px-3.5 py-2.5 text-[12.5px] ${
+                  data-event-id={ev.id}
+                  className={`rounded-xl border px-3.5 py-2.5 text-[12.5px] ${matchRing(ev.id)} ${
                     ev.payload.quotaExhausted
                       ? "border-[var(--accent-amber)]/45 bg-[var(--accent-amber)]/10 text-[var(--text-primary)]"
                       : "border-[var(--accent-rose)]/45 bg-[var(--accent-rose)]/10 text-[var(--accent-rose)]"
@@ -694,6 +900,12 @@ export function EventTimeline({ thread }: { thread: Thread }) {
         {thread.status==="working"&&<LiveStatus threadId={thread.id}/>}
         <StreamingMessages threadId={thread.id} worktreeId={thread.worktreeId} follow={follow} />
       </div>
+      </div>
+      <TimelineMinimap
+        ticks={minimapTicks}
+        viewportRef={viewport}
+        onJump={jumpToEvent}
+      />
     </div>
   );
 }

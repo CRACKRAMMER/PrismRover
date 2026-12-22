@@ -34,6 +34,7 @@ import { NetworkDiagnosticsModal } from "@/components/modals/NetworkDiagnosticsM
 import { PrismLogo } from "@/components/ui/PrismLogo";
 import { useResolvedTheme } from "@/theme/useTheme";
 import { platform } from "@/platform";
+import { useTerminalDrawer } from "@/store/terminalDrawer";
 import {
   initialTransport,
   useT,
@@ -177,6 +178,13 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
         e.preventDefault();
         openSettings("general");
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "`") {
+        e.preventDefault();
+        if (window.innerWidth < 768) {
+          useWorkbenchStore.getState().setMobileTab("pty");
+        } else {
+          useTerminalDrawer.getState().toggle();
+        }
       }
     };
     window.addEventListener("keydown", onKey);

@@ -27,6 +27,28 @@ export const Reference = Node.create({
   },
   renderHTML({ node }) {
     const a = node.attrs;
+    const prefixMap: Record<string, string> = {
+      terminal: "⌘ ",
+      diff_comment: "✎ ",
+      thread_ref: "↗ ",
+      file: "@ ",
+      skill: "$ ",
+      workbench: "! ",
+    };
+    const prefix = prefixMap[String(a.kind)] ?? "";
+    const children: unknown[] = [["span", {}, `${prefix}${a.label}`]];
+    if (a.refId) {
+      children.push([
+        "span",
+        {
+          "data-rover-ref-remove": a.refId,
+          role: "button",
+          "aria-label": `Remove ${a.label}`,
+          style: "margin-left:4px;opacity:0.65;cursor:pointer;",
+        },
+        "×",
+      ]);
+    }
     return [
       "span",
       {
@@ -35,7 +57,7 @@ export const Reference = Node.create({
         contenteditable: "false",
         title: a.raw || a.label,
       },
-      ["span", {}, a.label],
+      ...children,
     ];
   },
 });

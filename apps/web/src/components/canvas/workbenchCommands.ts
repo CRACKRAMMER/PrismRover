@@ -19,18 +19,6 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
     descEn: "Hand off this worktree to another Agent or model",
   },
   {
-    id: "raw",
-    name: "raw",
-    descZh: "切换到 Raw CLI 原生 PTY 终端视图",
-    descEn: "Switch to Raw CLI PTY terminal view",
-  },
-  {
-    id: "chat",
-    name: "chat",
-    descZh: "切换回结构化 Chat 视图",
-    descEn: "Switch back to structured Chat view",
-  },
-  {
     id: "diff",
     name: "diff",
     descZh: "展开或收起右侧 Diff 审阅抽屉",
@@ -45,8 +33,8 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
   {
     id: "terminal",
     name: "terminal",
-    descZh: "打开右侧持久化 PTY 终端",
-    descEn: "Open persistent PTY terminal drawer",
+    descZh: "展开或收起主画布下方工作区终端抽屉",
+    descEn: "Toggle bottom workspace terminal drawer",
   },
   {
     id: "ports",
@@ -77,5 +65,11 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
     name: "settings",
     descZh: "打开左下角设置与控制面",
     descEn: "Open Settings & Appearance modal",
+  },
+  {
+    id: "doctor",
+    name: "doctor",
+    descZh: "打开环境医生诊断 PATH、CLI 登录态与 Git 健康度",
+    descEn: "Open Environment Doctor for PATH, CLI auth, and Git health",
   },
 ];

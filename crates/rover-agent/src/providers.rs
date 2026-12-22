@@ -47,9 +47,15 @@ pub struct ProviderInfo {
     pub default_model: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub override_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution_source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub probe_diagnostic: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     pub id: String,
@@ -59,6 +65,10 @@ pub struct ModelInfo {
     pub profile_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -77,6 +87,19 @@ pub struct ModelCatalogResult {
     pub current_reasoning_effort: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeModelsResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    pub rtt_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,6 +138,27 @@ struct BuiltinProviderSpec {
 }
 
 pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<ProviderInfo> {
+    discover_providers_with_overrides(product, profiles, &HashMap::new(), false)
+}
+
+pub fn resolve_provider_binary(
+    provider_id: &str,
+    bin: &str,
+    cli_overrides: &HashMap<String, String>,
+) -> rover_platform::cli_env::CliResolution {
+    let override_path = cli_overrides.get(provider_id).map(String::as_str);
+    rover_platform::cli_env::resolve_binary(bin, override_path, false)
+}
+
+pub fn discover_providers_with_overrides(
+    product: &Product,
+    profiles: &ProfileStore,
+    cli_overrides: &HashMap<String, String>,
+    force_refresh: bool,
+) -> Vec<ProviderInfo> {
+    if force_refresh {
+        rover_platform::cli_env::invalidate_cache();
+    }
     let mut out = Vec::new();
     let specs: &[BuiltinProviderSpec] = &[
         BuiltinProviderSpec {
@@ -191,7 +235,17 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
                 def_model,
                 efforts,
             } = *s;
-            let resolved = find_in_path(bin).unwrap_or_default();
+            let res = resolve_provider_binary(id, bin, cli_overrides);
+            let resolved = res.path.clone().unwrap_or_default();
+            if force_refresh || matches!(id, "claude_code" | "codex") {
+                eprintln!(
+                    "[agent] probe provider={id} bin={bin} available={} source={} path={:?} diag={}",
+                    !resolved.is_empty(),
+                    res.source,
+                    resolved,
+                    res.diagnostic
+                );
+            }
             let detected_model = match id {
                 "codex" => codex_local.model.clone().unwrap_or_default(),
                 "claude_code" => claude_local
@@ -223,6 +277,9 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
                 supports_native_compact: native_compact,
                 default_model: detected_model,
                 reasoning_efforts: efforts.iter().map(|s| (*s).to_string()).collect(),
+                override_path: res.override_path,
+                resolution_source: res.source,
+                probe_diagnostic: res.diagnostic,
             });
         }
     }
@@ -245,10 +302,14 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
         supports_raw_cli: false,
         supports_native_compact: false,
         default_model: api_profiles
-            .first()
+            .iter()
+            .find(|p| !p.model.trim().is_empty())
             .map(|p| p.model.clone())
             .unwrap_or_default(),
         reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+        override_path: String::new(),
+        resolution_source: String::new(),
+        probe_diagnostic: String::new(),
     });
     out
 }
@@ -268,6 +329,8 @@ fn fallback_provider_models(
         provider: prov.into(),
         profile_id: String::new(),
         profile_name: String::new(),
+        instance_id: String::new(),
+        instance_name: String::new(),
         protocol: String::new(),
         reasoning_efforts: efforts.iter().map(|s| (*s).to_string()).collect(),
         is_default,
@@ -284,12 +347,15 @@ fn fallback_provider_models(
         "api" => profiles
             .list()
             .into_iter()
+            .filter(|p| !p.model.trim().is_empty())
             .map(|p| ModelInfo {
                 id: p.model.clone(),
                 name: format!("{} ({})", p.name, p.model),
                 provider: "api".to_string(),
-                profile_id: p.id,
-                profile_name: p.name,
+                profile_id: p.id.clone(),
+                profile_name: p.name.clone(),
+                instance_id: format!("{}{}", crate::instances::API_INSTANCE_PREFIX, p.id),
+                instance_name: p.name,
                 protocol: p.protocol,
                 reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
                 is_default: true,
@@ -629,6 +695,8 @@ fn read_opencode_local_config() -> (Option<String>, Vec<ModelInfo>) {
                                 provider: "opencode".to_string(),
                                 profile_id: String::new(),
                                 profile_name: prov_name.to_string(),
+                                instance_id: String::new(),
+                                instance_name: String::new(),
                                 protocol: "acp".to_string(),
                                 reasoning_efforts: Vec::new(),
                                 is_default: current.as_deref() == Some(full_id.as_str()),
@@ -679,10 +747,26 @@ fn model_cache() -> &'static std::sync::Mutex<HashMap<String, (std::time::Instan
     MODEL_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-async fn probe_codex_live_models() -> Result<ModelCatalogResult, String> {
-    let bin = find_in_path("codex").ok_or_else(|| "codex not in PATH".to_string())?;
-    let mut cmd = Command::new(bin);
+pub fn invalidate_model_cache() {
+    if let Ok(mut guard) = model_cache().lock() {
+        guard.clear();
+    }
+    crate::catalog_cache::invalidate_stamped_cache();
+}
+
+async fn probe_codex_live_models(
+    cli_overrides: &HashMap<String, String>,
+) -> Result<ModelCatalogResult, String> {
+    let res = resolve_provider_binary("codex", "codex", cli_overrides);
+    let bin = res
+        .path
+        .ok_or_else(|| format!("codex CLI unavailable: {}", res.diagnostic))?;
+    let mut cmd = Command::new(&bin);
     cmd.args(["app-server", "--listen", "stdio://"])
+        .env(
+            "PATH",
+            rover_platform::cli_env::child_path_for_binary(Some(&bin), false),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -783,6 +867,8 @@ async fn probe_codex_live_models() -> Result<ModelCatalogResult, String> {
                             provider: "codex".to_string(),
                             profile_id: String::new(),
                             profile_name: String::new(),
+                            instance_id: String::new(),
+                            instance_name: String::new(),
                             protocol: "cli".to_string(),
                             reasoning_efforts: effs,
                             is_default: item_default || id == current_model,
@@ -816,6 +902,8 @@ async fn probe_codex_live_models() -> Result<ModelCatalogResult, String> {
                         provider: "codex".to_string(),
                         profile_id: String::new(),
                         profile_name: String::new(),
+                        instance_id: String::new(),
+                        instance_name: String::new(),
                         protocol: "cli".to_string(),
                         reasoning_efforts: vec![
                             "low".into(),
@@ -848,128 +936,311 @@ async fn probe_codex_live_models() -> Result<ModelCatalogResult, String> {
     }
 }
 
-async fn fetch_profile_live_models(profile: StoredApiProfile) -> Vec<ModelInfo> {
-    let mut out = vec![ModelInfo {
-        id: profile.model.clone(),
-        name: format!("{} ({})", profile.name, profile.model),
-        provider: "api".to_string(),
-        profile_id: profile.id.clone(),
-        profile_name: profile.name.clone(),
-        protocol: profile.protocol.clone(),
-        reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
-        is_default: true,
-    }];
-    let base = profile.base_url.trim_end_matches('/');
-    if base.is_empty() {
+pub(crate) fn parse_endpoint_models_payload(protocol: &str, val: &Value) -> Vec<String> {
+    fn push_unique(out: &mut Vec<String>, raw: &str) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    if protocol == API_PROTOCOL_GEMINI {
+        if let Some(arr) = val.get("models").and_then(Value::as_array) {
+            for item in arr.iter().take(120) {
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    push_unique(&mut out, name.strip_prefix("models/").unwrap_or(name));
+                }
+            }
+        }
         return out;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(4))
-        .build()
-    else {
-        return out;
+    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        for item in arr.iter().take(120) {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+            {
+                push_unique(&mut out, id);
+            }
+        }
+    }
+    // Ollama / compatible gateways sometimes return `{ "models": [{ "name" | "model": ... }] }`.
+    if out.is_empty() {
+        if let Some(arr) = val.get("models").and_then(Value::as_array) {
+            for item in arr.iter().take(120) {
+                if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("model"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    push_unique(&mut out, id.strip_prefix("models/").unwrap_or(id));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Probes an OpenAI-compatible, Anthropic, or Gemini endpoint's `/models` API to
+/// discover available Model IDs (non-fatal when gateways restrict or omit `/models`).
+pub async fn probe_endpoint_models(
+    protocol: &str,
+    base_url: &str,
+    raw_api_key: &str,
+) -> ProbeModelsResult {
+    let proto = if protocol.trim().is_empty() {
+        "openai_compat"
+    } else {
+        protocol.trim()
     };
-    let discovered: Vec<String> = match profile.protocol.as_str() {
+    let effective_base = if base_url.trim().is_empty() {
+        crate::profiles::default_base_url(proto).to_string()
+    } else {
+        base_url.trim().trim_end_matches('/').to_string()
+    };
+    let api_key = crate::profiles::resolve_api_key(raw_api_key);
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ProbeModelsResult {
+                ok: false,
+                models: Vec::new(),
+                message: format!("HTTP client error: {e}"),
+                rtt_ms: 0,
+                endpoint: effective_base,
+            };
+        }
+    };
+
+    let start = std::time::Instant::now();
+    match proto {
         API_PROTOCOL_ANTHROPIC => {
-            let url = format!("{base}/v1/models");
-            let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
-            if !profile.api_key.is_empty() {
-                req = req.header("x-api-key", &profile.api_key);
+            let endpoint = if effective_base.ends_with("/v1") {
+                format!("{effective_base}/models")
+            } else {
+                format!("{effective_base}/v1/models")
+            };
+            let mut req = client.get(&endpoint).header("anthropic-version", "2023-06-01");
+            if !api_key.is_empty() {
+                req = req.header("x-api-key", &api_key);
             }
             match req.send().await {
-                Ok(resp) if resp.status().is_success() => resp
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("data").and_then(Value::as_array).map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                                .take(80)
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default(),
-                _ => Vec::new(),
+                Ok(resp) => {
+                    let status = resp.status();
+                    let rtt_ms = start.elapsed().as_millis() as u64;
+                    if !status.is_success() {
+                        return ProbeModelsResult {
+                            ok: false,
+                            models: Vec::new(),
+                            message: format!(
+                                "HTTP {} from /models (gateway may not expose model listing; enter Model ID manually)",
+                                status.as_u16()
+                            ),
+                            rtt_ms,
+                            endpoint,
+                        };
+                    }
+                    let models = resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .map(|v| parse_endpoint_models_payload(proto, &v))
+                        .unwrap_or_default();
+                    let count = models.len();
+                    ProbeModelsResult {
+                        ok: true,
+                        models,
+                        message: if count > 0 {
+                            format!("Detected {count} models")
+                        } else {
+                            "Endpoint reachable, but returned an empty model list; enter Model ID manually".to_string()
+                        },
+                        rtt_ms,
+                        endpoint,
+                    }
+                }
+                Err(e) => ProbeModelsResult {
+                    ok: false,
+                    models: Vec::new(),
+                    message: format!("Request failed: {e}"),
+                    rtt_ms: start.elapsed().as_millis() as u64,
+                    endpoint,
+                },
             }
         }
         API_PROTOCOL_GEMINI => {
-            let url = if profile.api_key.is_empty() {
-                format!("{base}/v1beta/models")
-            } else {
-                format!("{base}/v1beta/models?key={}", profile.api_key)
+            let endpoint = format!("{effective_base}/v1beta/models");
+            let mut req = client.get(&endpoint);
+            if !api_key.is_empty() {
+                req = req.header("x-goog-api-key", &api_key);
+            }
+            let res = match req.send().await {
+                Ok(r) if r.status().is_success() => Ok(r),
+                Ok(r) if !api_key.is_empty() && (r.status().as_u16() == 401 || r.status().as_u16() == 403) => {
+                    client
+                        .get(format!("{endpoint}?key={api_key}"))
+                        .send()
+                        .await
+                }
+                other => other,
             };
-            match client.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => resp
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("models").and_then(Value::as_array).map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| {
-                                    m.get("name")
-                                        .and_then(Value::as_str)
-                                        .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
-                                })
-                                .take(80)
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default(),
-                _ => Vec::new(),
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let rtt_ms = start.elapsed().as_millis() as u64;
+                    if !status.is_success() {
+                        return ProbeModelsResult {
+                            ok: false,
+                            models: Vec::new(),
+                            message: format!(
+                                "HTTP {} from /v1beta/models (enter Model ID manually)",
+                                status.as_u16()
+                            ),
+                            rtt_ms,
+                            endpoint,
+                        };
+                    }
+                    let models = resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .map(|v| parse_endpoint_models_payload(proto, &v))
+                        .unwrap_or_default();
+                    let count = models.len();
+                    ProbeModelsResult {
+                        ok: true,
+                        models,
+                        message: if count > 0 {
+                            format!("Detected {count} models")
+                        } else {
+                            "Endpoint reachable, but returned an empty model list; enter Model ID manually".to_string()
+                        },
+                        rtt_ms,
+                        endpoint,
+                    }
+                }
+                Err(e) => ProbeModelsResult {
+                    ok: false,
+                    models: Vec::new(),
+                    message: format!("Request failed: {e}"),
+                    rtt_ms: start.elapsed().as_millis() as u64,
+                    endpoint,
+                },
             }
         }
         _ => {
-            let url = if base.ends_with("/v1") {
-                format!("{base}/models")
+            let primary_endpoint = if effective_base.ends_with("/v1") {
+                format!("{effective_base}/models")
             } else {
-                format!("{base}/v1/models")
+                format!("{effective_base}/v1/models")
             };
-            let mut req = client.get(&url);
-            if !profile.api_key.is_empty() {
-                req = req.bearer_auth(&profile.api_key);
+            let mut req = client.get(&primary_endpoint);
+            if !api_key.is_empty() {
+                req = req.bearer_auth(&api_key);
             }
-            let resp = match req.send().await {
-                Ok(r) if r.status().is_success() => Some(r),
-                _ if !base.ends_with("/v1") => {
-                    let mut fallback_req = client.get(format!("{base}/models"));
-                    if !profile.api_key.is_empty() {
-                        fallback_req = fallback_req.bearer_auth(&profile.api_key);
+            let mut used_endpoint = primary_endpoint.clone();
+            let resp_res = match req.send().await {
+                Ok(r) if r.status().is_success() => Ok(r),
+                first if !effective_base.ends_with("/v1") => {
+                    let fallback = format!("{effective_base}/models");
+                    let mut freq = client.get(&fallback);
+                    if !api_key.is_empty() {
+                        freq = freq.bearer_auth(&api_key);
                     }
-                    fallback_req.send().await.ok().filter(|r| r.status().is_success())
+                    match freq.send().await {
+                        Ok(fr) if fr.status().is_success() => {
+                            used_endpoint = fallback;
+                            Ok(fr)
+                        }
+                        _ => first,
+                    }
                 }
-                _ => None,
+                other => other,
             };
-            if let Some(r) = resp {
-                r.json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("data").and_then(Value::as_array).map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                                .take(80)
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+            match resp_res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let rtt_ms = start.elapsed().as_millis() as u64;
+                    if !status.is_success() {
+                        return ProbeModelsResult {
+                            ok: false,
+                            models: Vec::new(),
+                            message: format!(
+                                "HTTP {} from /models (gateway may not expose model listing; enter Model ID manually)",
+                                status.as_u16()
+                            ),
+                            rtt_ms,
+                            endpoint: used_endpoint,
+                        };
+                    }
+                    let models = resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .map(|v| parse_endpoint_models_payload(proto, &v))
+                        .unwrap_or_default();
+                    let count = models.len();
+                    ProbeModelsResult {
+                        ok: true,
+                        models,
+                        message: if count > 0 {
+                            format!("Detected {count} models")
+                        } else {
+                            "Endpoint reachable, but returned an empty model list; enter Model ID manually".to_string()
+                        },
+                        rtt_ms,
+                        endpoint: used_endpoint,
+                    }
+                }
+                Err(e) => ProbeModelsResult {
+                    ok: false,
+                    models: Vec::new(),
+                    message: format!("Request failed: {e}"),
+                    rtt_ms: start.elapsed().as_millis() as u64,
+                    endpoint: used_endpoint,
+                },
             }
         }
-    };
-    for mid in discovered {
+    }
+}
+
+async fn fetch_profile_live_models(profile: StoredApiProfile) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    let trimmed_default = profile.model.trim();
+    if !trimmed_default.is_empty() {
+        out.push(ModelInfo {
+            id: trimmed_default.to_string(),
+            name: format!("{} ({})", profile.name, trimmed_default),
+            provider: "api".to_string(),
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            instance_id: format!("{}{}", crate::instances::API_INSTANCE_PREFIX, profile.id),
+            instance_name: profile.name.clone(),
+            protocol: profile.protocol.clone(),
+            reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            is_default: true,
+        });
+    }
+    let probed = probe_endpoint_models(&profile.protocol, &profile.base_url, &profile.api_key).await;
+    for mid in probed.models {
         if !mid.is_empty() && !out.iter().any(|m| m.id == mid && m.profile_id == profile.id) {
+            let is_default = out.is_empty();
             out.push(ModelInfo {
                 id: mid.clone(),
                 name: format!("{} ({mid})", profile.name),
                 provider: "api".to_string(),
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
+                instance_id: format!("{}{}", crate::instances::API_INSTANCE_PREFIX, profile.id),
+                instance_name: profile.name.clone(),
                 protocol: profile.protocol.clone(),
                 reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
-                is_default: false,
+                is_default,
             });
         }
     }
@@ -984,6 +1255,7 @@ pub async fn discover_provider_models(
     provider: &str,
     profiles: &ProfileStore,
     custom_providers: &[crate::CustomProviderConfig],
+    cli_overrides: &HashMap<String, String>,
     force_refresh: bool,
 ) -> ModelCatalogResult {
     let cache_key = if provider == "api" {
@@ -994,7 +1266,8 @@ pub async fn discover_provider_models(
             .collect();
         format!("api:{}", sig.join("|"))
     } else {
-        provider.to_string()
+        let ov = cli_overrides.get(provider).map(String::as_str).unwrap_or("");
+        format!("{provider}:{ov}")
     };
     if !force_refresh {
         if let Ok(guard) = model_cache().lock() {
@@ -1007,7 +1280,7 @@ pub async fn discover_provider_models(
     }
 
     let result = match provider {
-        "codex" => match probe_codex_live_models().await {
+        "codex" => match probe_codex_live_models(cli_overrides).await {
             Ok(mut cat) => {
                 let local = read_codex_local_config();
                 if cat.current_model.is_empty() {
@@ -1086,6 +1359,8 @@ pub async fn discover_provider_models(
                                                 provider: "claude_code".to_string(),
                                                 profile_id: String::new(),
                                                 profile_name: String::new(),
+                                                instance_id: String::new(),
+                                                instance_name: String::new(),
                                                 protocol: "cli".to_string(),
                                                 reasoning_efforts: vec![
                                                     "low".into(),
@@ -1115,9 +1390,13 @@ pub async fn discover_provider_models(
         "opencode" => {
             let (cur, mut models) = read_opencode_local_config();
             let mut source = "local_config".to_string();
-            if let Some(bin) = find_in_path("opencode") {
-                let mut cmd = Command::new(bin);
+            if let Some(bin) = resolve_provider_binary("opencode", "opencode", cli_overrides).path {
+                let mut cmd = Command::new(&bin);
                 cmd.arg("models")
+                    .env(
+                        "PATH",
+                        rover_platform::cli_env::child_path_for_binary(Some(&bin), false),
+                    )
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -1141,6 +1420,8 @@ pub async fn discover_provider_models(
                                     provider: "opencode".to_string(),
                                     profile_id: String::new(),
                                     profile_name: String::new(),
+                                    instance_id: String::new(),
+                                    instance_name: String::new(),
                                     protocol: "acp".to_string(),
                                     reasoning_efforts: Vec::new(),
                                     is_default: cur.as_deref() == Some(id),
@@ -1234,6 +1515,14 @@ pub fn list_agent_commands(worktree_path: &Path, provider: &str) -> Vec<AgentCom
             provider: "prismrover".into(),
             category: "builtin".into(),
             description: "Launch parallel multi-agent racing across isolated worktrees".into(),
+            source_path: String::new(),
+            server_name: String::new(),
+        },
+        AgentCommandItem {
+            name: "!doctor".into(),
+            provider: "prismrover".into(),
+            category: "builtin".into(),
+            description: "Open Environment Doctor to inspect PATH, CLI auth, and workspace health".into(),
             source_path: String::new(),
             server_name: String::new(),
         },
@@ -1892,12 +2181,16 @@ pub async fn run_codex_turn(
     prompt_text: &str,
     fallback_context: &str,
     extra_env: &HashMap<String, String>,
+    bin_override: Option<&str>,
     on_delta: EmitDeltaFn,
     on_tool: EmitToolFn,
     approve: ApprovalGateFn,
 ) -> Result<TurnOutcome, String> {
-    let bin = find_in_path("codex").ok_or_else(|| "codex CLI not found in PATH".to_string())?;
-    let mut cmd = Command::new(bin);
+    let res = rover_platform::cli_env::resolve_binary("codex", bin_override, false);
+    let bin = res
+        .path
+        .ok_or_else(|| format!("codex CLI not found ({})", res.diagnostic))?;
+    let mut cmd = Command::new(&bin);
     cmd.args(["app-server", "--listen", "stdio://"]);
     if let Some(prover_bin) = resolve_prover_binary() {
         cmd.args([
@@ -1908,6 +2201,10 @@ pub async fn run_codex_turn(
         ]);
     }
     cmd.current_dir(cwd)
+        .env(
+            "PATH",
+            rover_platform::cli_env::child_path_for_binary(Some(&bin), false),
+        )
         .env("PRISM_ROVER_THREAD_ID", thread_id)
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::piped())
@@ -2273,10 +2570,14 @@ pub async fn run_claude_turn(
     existing_claude_session_id: &str,
     prompt_text: &str,
     extra_env: &HashMap<String, String>,
+    bin_override: Option<&str>,
     on_delta: EmitDeltaFn,
     on_tool: EmitToolFn,
 ) -> Result<TurnOutcome, String> {
-    let bin = find_in_path("claude").ok_or_else(|| "claude CLI not found in PATH".to_string())?;
+    let res = rover_platform::cli_env::resolve_binary("claude", bin_override, false);
+    let bin = res
+        .path
+        .ok_or_else(|| format!("claude CLI not found ({})", res.diagnostic))?;
     let mut args = vec![
         "-p".to_string(),
         prompt_text.to_string(),
@@ -2348,9 +2649,13 @@ pub async fn run_claude_turn(
         }
     }
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     cmd.args(&args)
         .current_dir(cwd)
+        .env(
+            "PATH",
+            rover_platform::cli_env::child_path_for_binary(Some(&bin), false),
+        )
         .env("PRISM_ROVER_THREAD_ID", thread_id)
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::null())
@@ -2474,18 +2779,22 @@ pub async fn run_acp_turn(
     worktree_id: &str,
     prompt_text: &str,
     extra_env: &HashMap<String, String>,
+    bin_override: Option<&str>,
     on_delta: EmitDeltaFn,
     on_tool: EmitToolFn,
     approve: ApprovalGateFn,
 ) -> Result<TurnOutcome, String> {
-    let bin = if Path::new(command).is_file() {
-        command.to_string()
-    } else {
-        find_in_path(command).ok_or_else(|| format!("ACP CLI '{command}' not found in PATH"))?
-    };
-    let mut cmd = Command::new(bin);
+    let res = rover_platform::cli_env::resolve_binary(command, bin_override, false);
+    let bin = res
+        .path
+        .ok_or_else(|| format!("ACP CLI '{command}' not found ({})", res.diagnostic))?;
+    let mut cmd = Command::new(&bin);
     cmd.args(extra_args)
         .current_dir(cwd)
+        .env(
+            "PATH",
+            rover_platform::cli_env::child_path_for_binary(Some(&bin), false),
+        )
         .env("PRISM_ROVER_THREAD_ID", thread_id)
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::piped())
@@ -2700,23 +3009,7 @@ async fn read_rpc_reply(
 }
 
 pub fn find_in_path(bin: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand: PathBuf = dir.join(bin);
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().into_owned());
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{bin}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    None
+    rover_platform::cli_env::resolve_binary(bin, None, false).path
 }
 
 #[cfg(test)]
@@ -2769,5 +3062,75 @@ model = "gpt-6-luna"
             "thread 01a2971e-075b-71b1-8eb2-b60806226fd0 already has an active writer"
         ));
         assert!(!is_codex_active_writer_error("rate limit exceeded"));
+    }
+
+    #[test]
+    fn parses_openai_anthropic_gemini_and_ollama_model_payloads() {
+        let openai = json!({
+            "data": [
+                { "id": "deepseek-chat" },
+                { "id": "deepseek-reasoner" },
+                { "id": "deepseek-chat" }
+            ]
+        });
+        assert_eq!(
+            parse_endpoint_models_payload("openai_compat", &openai),
+            vec!["deepseek-chat", "deepseek-reasoner"]
+        );
+
+        let ollama = json!({
+            "models": [
+                { "name": "qwen2.5-coder:32b" },
+                { "model": "llama3.3:70b" }
+            ]
+        });
+        assert_eq!(
+            parse_endpoint_models_payload("openai_compat", &ollama),
+            vec!["qwen2.5-coder:32b", "llama3.3:70b"]
+        );
+
+        let gemini = json!({
+            "models": [
+                { "name": "models/gemini-2.5-pro" },
+                { "name": "models/gemini-2.5-flash" }
+            ]
+        });
+        assert_eq!(
+            parse_endpoint_models_payload(API_PROTOCOL_GEMINI, &gemini),
+            vec!["gemini-2.5-pro", "gemini-2.5-flash"]
+        );
+    }
+
+    #[test]
+    fn profile_store_requires_name_but_allows_optional_model_and_skips_empty_fallback_rows() {
+        let td = tempfile::tempdir().unwrap();
+        let store = ProfileStore::open(Some(td.path())).unwrap();
+
+        // Empty name must be rejected.
+        let bad = store.upsert(crate::UpsertProfileInput {
+            name: "   ".into(),
+            protocol: "openai_compat".into(),
+            base_url: "https://api.deepseek.com".into(),
+            model: "deepseek-chat".into(),
+            ..Default::default()
+        });
+        assert!(bad.is_err());
+
+        // Non-empty name with empty model must succeed.
+        let ok = store
+            .upsert(crate::UpsertProfileInput {
+                name: "DeepSeek".into(),
+                protocol: "openai_compat".into(),
+                base_url: "https://api.deepseek.com".into(),
+                model: "".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ok.name, "DeepSeek");
+        assert!(ok.model.is_empty());
+
+        // Fallback model list must NOT emit an empty `id: ""` row.
+        let rows = fallback_provider_models("api", &store, &[]);
+        assert!(rows.is_empty());
     }
 }

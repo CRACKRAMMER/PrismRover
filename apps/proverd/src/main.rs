@@ -4,6 +4,7 @@
 //! adding the Native Context Engine, Orca-fusion Orchestrator, Verification
 //! Gates, Parallel Racing, Session DAG, Repo Memory, and Fail-Closed WebRTC P2P.
 
+mod provider_watcher;
 mod rover_hub;
 mod rpc;
 mod upgrade;
@@ -170,6 +171,13 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // Configure disk shell-env cache and warm up login-shell PATH hydration in the background
+    // so GUI-launched macOS/Linux daemons discover Homebrew/nvm/fnm CLIs without slowing startup.
+    rover_platform::cli_env::init_cache_dir(&data_dir);
+    tokio::task::spawn_blocking(|| {
+        let _ = rover_platform::cli_env::hydrated_env_snapshot(false);
+    });
+
     if !cli.desktop_upgrade_from.is_empty() {
         match wait_for_upgrade(
             &data_dir,
@@ -286,6 +294,14 @@ async fn main() {
         product.clone(),
         cfg.clone(),
     );
+    // Warm up disk provider status cache and start host CLI/config watcher.
+    {
+        let agent_warm = agent.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = agent_warm.refresh_disk_status_cache(false);
+        });
+    }
+    provider_watcher::spawn_provider_watcher(&data_dir, agent.clone());
     let desk = Arc::new(OrchestratorDesk::load(store.clone()));
     let racing = Arc::new(RacingOrchestrator::new(
         store.clone(),

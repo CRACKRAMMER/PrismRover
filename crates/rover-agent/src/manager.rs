@@ -12,8 +12,9 @@ use crate::policy::{
 };
 use crate::profiles::ProfileStore;
 use crate::providers::{
-    discover_providers, run_acp_turn, run_api_turn, run_claude_turn, run_codex_turn,
-    run_llm_compaction, ApprovalGateFn, AutomationToolHook, EmitDeltaFn, EmitToolFn, MetaToolHook,
+    discover_providers_with_overrides, invalidate_model_cache, resolve_provider_binary,
+    run_acp_turn, run_api_turn, run_claude_turn, run_codex_turn, run_llm_compaction,
+    ApprovalGateFn, AutomationToolHook, EmitDeltaFn, EmitToolFn, MetaToolHook,
 };
 use crate::sandbox_tools::{parse_grill_me_questions, parse_rover_memories};
 use crate::telemetry::{check_daily_budget_exceeded, estimate_tokens, make_usage_entry};
@@ -26,11 +27,12 @@ use rover_git::{
 use rover_net::EventBus;
 use rover_platform::Product;
 use rover_protocol::{
-    BotConfig, ContextAttachment, ContextCompactionRecord, GlobalMemoryEntry, PermissionRequest,
-    QuestionItem, QuestionRequest, Thread, ThreadEvent, ThreadEventNotification, Worktree,
+    BotConfig, ContextAttachment, ContextCompactionRecord, DoctorCheckItem, DoctorFixAction,
+    DoctorReport, GlobalMemoryEntry, PermissionRequest, ProviderInstance, QuestionItem,
+    QuestionRequest, Thread, ThreadEvent, ThreadEventNotification, Worktree,
     EVENT_CONTEXT_COMPACTED, EVENT_PERMISSION_REQUESTED, EVENT_PERMISSION_RESOLVED,
-    EVENT_QUESTION_REQUESTED, EVENT_QUESTION_RESOLVED, EVENT_THREAD_EVENT,
-    EVENT_VERIFICATION_UPDATED,
+    EVENT_PROVIDERS_UPDATED, EVENT_QUESTION_REQUESTED, EVENT_QUESTION_RESOLVED,
+    EVENT_THREAD_EVENT, EVENT_VERIFICATION_UPDATED,
 };
 use rover_pty::{CreateOptions as PtyCreateOptions, PtyManager};
 use rover_store::{Store, StoreError};
@@ -71,6 +73,8 @@ pub struct CreateThreadOptions {
     pub role_id: String,
     #[serde(default)]
     pub profile_id: String,
+    #[serde(default)]
+    pub instance_id: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -113,6 +117,8 @@ pub struct CustomProviderConfig {
 }
 
 const CUSTOM_PROVIDERS_META_KEY: &str = "rover.custom_providers.v1";
+const CLI_OVERRIDES_META_KEY: &str = "rover.cli_overrides.v1";
+const BUILTIN_CLI_OVERRIDE_IDS: &[&str] = &["claude_code", "codex", "opencode", "pi", "gemini_cli"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +129,8 @@ pub struct HandoffOptions {
     pub to_model: Option<String>,
     #[serde(default)]
     pub to_profile_id: Option<String>,
+    #[serde(default)]
+    pub to_instance_id: Option<String>,
     #[serde(default)]
     pub to_reasoning_effort: Option<String>,
     #[serde(default)]
@@ -280,7 +288,9 @@ impl AgentManager {
 
     fn pick_default_provider(&self) -> (String, String, String) {
         let profiles = self.profiles.list();
-        let providers = discover_providers(&self.product, &self.profiles);
+        let cli_overrides = self.list_cli_overrides();
+        let providers =
+            discover_providers_with_overrides(&self.product, &self.profiles, &cli_overrides, false);
         if let Some(p) = providers
             .iter()
             .find(|p| p.available && p.id == "codex")
@@ -581,9 +591,30 @@ impl AgentManager {
         } else {
             "api".to_string()
         };
+        let instance_id = opts.instance_id.trim().to_string();
+        let inst_opt = if !instance_id.is_empty() {
+            self.store.get_provider_instance(&instance_id).ok()
+        } else {
+            None
+        };
+        let mut profile_id = opts.profile_id.trim().to_string();
+        if profile_id.is_empty() {
+            if let Some(ref inst) = inst_opt {
+                if !inst.api_profile_id.is_empty() {
+                    profile_id = inst.api_profile_id.clone();
+                }
+            }
+        }
         let mut model = opts.model.trim().to_string();
-        if provider == "api" && model.is_empty() && !opts.profile_id.is_empty() {
-            if let Some(p) = self.profiles.get_raw(&opts.profile_id) {
+        if model.is_empty() {
+            if let Some(ref inst) = inst_opt {
+                if !inst.default_model.is_empty() {
+                    model = inst.default_model.clone();
+                }
+            }
+        }
+        if provider == "api" && model.is_empty() && !profile_id.is_empty() {
+            if let Some(p) = self.profiles.get_raw(&profile_id) {
                 model = p.model;
             }
         }
@@ -605,15 +636,12 @@ impl AgentManager {
             } else {
                 opts.role_id
             },
-            profile_id: opts.profile_id,
+            profile_id,
+            instance_id,
             model,
             reasoning_effort: opts.reasoning_effort,
             status: "idle".to_string(),
-            view_mode: if opts.view_mode == "raw_cli" {
-                "raw_cli".to_string()
-            } else {
-                "chat".to_string()
-            },
+            view_mode: "chat".to_string(),
             policy: normalize_policy(if opts.policy.is_empty() {
                 POLICY_AUTO
             } else {
@@ -665,72 +693,213 @@ impl AgentManager {
         Ok(th)
     }
 
-    /// Switches seamlessly between `chat` and `raw_cli` view modes without leaking locks or PTYs.
-    pub fn set_view_mode(&self, thread_id: &str, mode: &str) -> AgentResult<Thread> {
-        let mut th = self.get_thread(thread_id)?;
-        let next = if mode == "raw_cli" { "raw_cli" } else { "chat" };
-        if next == "chat" {
-            // Release any active raw_cli PTY immediately so Codex/Claude drops its exclusive
-            // rollout writer lock and `pty.active_count()` returns to 0 for clean exit!
-            if !th.pty_session_id.is_empty() {
-                let _ = self.pty.kill(&th.pty_session_id);
-                th.pty_session_id.clear();
-            }
-            th.view_mode = "chat".to_string();
+    /// Forks a thread at a given assistant message (or latest turn when `side_chat` is true
+    /// and `message_id` is empty). Side-chat threads carry `side_chat_parent_id` so they stay
+    /// out of the primary sidebar while sharing the parent's worktree & context snapshot.
+    pub fn fork_thread(
+        &self,
+        parent_id: &str,
+        message_id: Option<&str>,
+        side_chat: bool,
+        title_override: Option<&str>,
+    ) -> AgentResult<Thread> {
+        let parent = self.get_thread(parent_id)?;
+        let default_title = if side_chat {
+            format!("Side Chat · {}", parent.title)
         } else {
-            // Cancel any active Chat UI turn first so `codex app-server` releases the writer lock.
-            if self.is_thread_running(&th.id) {
-                let _ = self.cancel_turn(&th.id);
+            parent.title.clone()
+        };
+        let mut child = Thread {
+            id: format!("th_{}", rand_hex(6)),
+            worktree_id: parent.worktree_id.clone(),
+            repo_id: parent.repo_id.clone(),
+            target_id: parent.target_id.clone(),
+            parent_thread_id: parent.id.clone(),
+            side_chat_parent_id: if side_chat {
+                parent.id.clone()
+            } else {
+                String::new()
+            },
+            title: title_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(default_title),
+            provider: parent.provider.clone(),
+            role_id: parent.role_id.clone(),
+            profile_id: parent.profile_id.clone(),
+            instance_id: parent.instance_id.clone(),
+            model: parent.model.clone(),
+            reasoning_effort: parent.reasoning_effort.clone(),
+            status: "idle".into(),
+            view_mode: "chat".into(),
+            policy: parent.policy.clone(),
+            ..Default::default()
+        };
+
+        let explicit_msg = message_id.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_msg_id = if let Some(mid) = explicit_msg {
+            Some(mid.to_string())
+        } else if side_chat {
+            self.store
+                .list_thread_events(parent_id, 0, 500)
+                .unwrap_or_default()
+                .into_iter()
+                .rev()
+                .find(|ev| {
+                    ev.kind == "assistant_message"
+                        && ev.turn > 0
+                        && !ev
+                            .payload
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .is_empty()
+                })
+                .map(|ev| ev.id)
+        } else {
+            return Err(AgentError::InvalidParams("messageId required".into()));
+        };
+
+        if let Some(mid) = resolved_msg_id {
+            self.store
+                .fork_conversation(&mut child, parent_id, &mid)
+                .map_err(|e| AgentError::InvalidParams(e.to_string()))?;
+            if side_chat {
+                child.side_chat_parent_id = parent.id.clone();
+                if let Some(t) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
+                    child.title = t.to_string();
+                } else {
+                    child.title = format!("Side Chat · {}", parent.title);
+                }
+                self.store.upsert_thread(child.clone())?;
             }
-            let pty_alive = !th.pty_session_id.is_empty()
-                && self
-                    .pty
-                    .get(&th.pty_session_id)
-                    .ok()
-                    .map(|s| s.metadata().status == "running")
-                    .unwrap_or(false);
-            if !pty_alive {
-                th.pty_session_id.clear();
-                if let Ok(wt) = self.resolve_worktree_or_virtual(&th) {
-                    let (command, args) = match th.provider.as_str() {
-                        "codex" if !th.codex_thread_id.is_empty() => (
-                            "codex".to_string(),
-                            vec!["resume".to_string(), th.codex_thread_id.clone()],
-                        ),
-                        "codex" => ("codex".to_string(), Vec::new()),
-                        "claude_code" if !th.claude_session_id.is_empty() => (
-                            "claude".to_string(),
-                            vec!["--resume".to_string(), th.claude_session_id.clone()],
-                        ),
-                        "claude_code" => ("claude".to_string(), Vec::new()),
-                        _ => (String::new(), Vec::new()),
-                    };
-                    let mut env = self.passthrough_env(&th.profile_id);
-                    env.insert("PRISM_ROVER_THREAD_ID".into(), th.id.clone());
-                    env.insert("PRISM_ROVER_WORKTREE_ID".into(), wt.id.clone());
-                    if let Ok(sess) = self.pty.create(PtyCreateOptions {
-                        worktree_id: wt.id,
-                        title: format!("{} · {}", th.provider, th.title),
-                        cwd: wt.path,
-                        shell: command,
-                        args,
-                        env,
-                        ..Default::default()
-                    }) {
-                        th.pty_session_id = sess.id().to_string();
-                    }
+        } else {
+            let now = Utc::now().to_rfc3339();
+            child.created_at = now.clone();
+            child.updated_at = now;
+            self.store.upsert_thread(child.clone())?;
+        }
+
+        self.publish_thread_updated(&child);
+        Ok(child)
+    }
+
+    /// Promotes a Side Chat thread into a primary sidebar thread by clearing `side_chat_parent_id`.
+    pub fn promote_side_chat(&self, thread_id: &str) -> AgentResult<Thread> {
+        let mut th = self.get_thread(thread_id)?;
+        if !th.side_chat_parent_id.is_empty() {
+            th.side_chat_parent_id.clear();
+            if let Some(stripped) = th.title.strip_prefix("Side Chat · ") {
+                th.title = format!("↳ {stripped}");
+            }
+            th.updated_at = Utc::now().to_rfc3339();
+            self.store.upsert_thread(th.clone())?;
+            self.publish_thread_updated(&th);
+        }
+        Ok(th)
+    }
+
+    /// One-way escape hatch: cancels any active structured turn to release CLI rollout
+    /// locks and opens an independent workspace PTY running `codex resume` / `claude --resume`
+    /// (or interactive CLI / workspace shell) without mutating the thread into a dual view.
+    pub fn handoff_to_terminal(
+        &self,
+        thread_id: &str,
+    ) -> AgentResult<(rover_protocol::PtySession, String)> {
+        let mut th = self.get_thread(thread_id)?;
+        if self.is_thread_running(&th.id) {
+            let _ = self.cancel_turn(&th.id);
+        }
+        let wt = self.resolve_worktree_or_virtual(&th)?;
+        let (effective_overrides, instance_env) = self.resolve_thread_instance_runtime(&th);
+        let (command, args, display_cmd) = match th.provider.as_str() {
+            "codex" => {
+                let bin = resolve_provider_binary("codex", "codex", &effective_overrides)
+                    .path
+                    .unwrap_or_else(|| "codex".to_string());
+                if !th.codex_thread_id.is_empty() {
+                    let display = format!("codex resume {}", th.codex_thread_id);
+                    (
+                        bin,
+                        vec!["resume".to_string(), th.codex_thread_id.clone()],
+                        display,
+                    )
+                } else {
+                    (bin, Vec::new(), "codex".to_string())
                 }
             }
-            th.view_mode = if th.pty_session_id.is_empty() {
-                "chat".to_string()
-            } else {
-                "raw_cli".to_string()
-            };
-        }
+            "claude_code" => {
+                let bin = resolve_provider_binary("claude_code", "claude", &effective_overrides)
+                    .path
+                    .unwrap_or_else(|| "claude".to_string());
+                if !th.claude_session_id.is_empty() {
+                    let display = format!("claude --resume {}", th.claude_session_id);
+                    (
+                        bin,
+                        vec!["--resume".to_string(), th.claude_session_id.clone()],
+                        display,
+                    )
+                } else {
+                    (bin, Vec::new(), "claude".to_string())
+                }
+            }
+            "opencode" => {
+                let bin = resolve_provider_binary("opencode", "opencode", &effective_overrides)
+                    .path
+                    .unwrap_or_else(|| "opencode".to_string());
+                (bin, Vec::new(), "opencode".to_string())
+            }
+            "gemini_cli" | "gemini" => {
+                let bin = resolve_provider_binary("gemini_cli", "gemini", &effective_overrides)
+                    .path
+                    .unwrap_or_else(|| "gemini".to_string());
+                (bin, Vec::new(), "gemini".to_string())
+            }
+            _ => (String::new(), Vec::new(), "shell".to_string()),
+        };
+
+        let mut env = instance_env;
+        env.insert(
+            "PATH".into(),
+            rover_platform::cli_env::child_path_for_binary(
+                (!command.is_empty()).then_some(command.as_str()),
+                false,
+            ),
+        );
+        env.insert("PRISM_ROVER_THREAD_ID".into(), th.id.clone());
+        env.insert("PRISM_ROVER_WORKTREE_ID".into(), wt.id.clone());
+        let sess = self
+            .pty
+            .create(PtyCreateOptions {
+                worktree_id: wt.id,
+                title: format!("CLI · {} · {}", th.provider, th.title),
+                cwd: wt.path,
+                shell: command,
+                args,
+                env,
+                ..Default::default()
+            })
+            .map_err(|e| AgentError::Internal(format!("handoff terminal create failed: {e}")))?;
+        let meta = sess.metadata();
+        th.status = "idle".to_string();
+        th.view_mode = "chat".to_string();
+        th.pty_session_id.clear();
         th.updated_at = Utc::now().to_rfc3339();
         self.store.upsert_thread(th.clone())?;
+        self.emit_thread_event(
+            &th.id,
+            th.turn_count,
+            "handoff",
+            json!({
+                "fromProvider": th.provider,
+                "toProvider": "terminal",
+                "summary": format!("Handed off to independent workspace terminal ({display_cmd}, session {})", meta.id),
+            }),
+        );
         self.publish_thread_updated(&th);
-        Ok(th)
+        Ok((meta, display_cmd))
     }
 
     /// Dispatches a user prompt asynchronously (non-blocking RPC return so live events stream cleanly).
@@ -1010,6 +1179,7 @@ impl AgentManager {
         });
 
         let rules = project_cfg.as_ref().and_then(|c| c.policy.as_ref());
+        let (cli_overrides, instance_env) = self.resolve_thread_instance_runtime(&th);
         let custom_provider = self
             .list_custom_providers()
             .into_iter()
@@ -1018,7 +1188,6 @@ impl AgentManager {
             "codex" => {
                 let history_ev = self.store.recent_conversation(&th.id).unwrap_or_default();
                 let fallback = l2_build_structured_summary(&th, &history_ev, None, "");
-                let extra_env = self.passthrough_env(&th.profile_id);
                 run_codex_turn(
                     wt_path,
                     &th.id,
@@ -1029,7 +1198,8 @@ impl AgentManager {
                     &th.codex_thread_id,
                     &full_prompt,
                     &fallback,
-                    &extra_env,
+                    &instance_env,
+                    cli_overrides.get("codex").map(String::as_str),
                     on_delta.clone(),
                     on_tool.clone(),
                     approve.clone(),
@@ -1037,7 +1207,6 @@ impl AgentManager {
                 .await
             }
             "claude_code" => {
-                let extra_env = self.passthrough_env(&th.profile_id);
                 run_claude_turn(
                     wt_path,
                     &th.id,
@@ -1046,20 +1215,21 @@ impl AgentManager {
                     &th.policy,
                     &th.claude_session_id,
                     &full_prompt,
-                    &extra_env,
+                    &instance_env,
+                    cli_overrides.get("claude_code").map(String::as_str),
                     on_delta.clone(),
                     on_tool.clone(),
                 )
                 .await
             }
-            "opencode" | "pi" | "cursor" | "gemini" => {
-                let extra_env = self.passthrough_env(&th.profile_id);
-                let (bin, default_args): (&str, Vec<String>) = match th.provider.as_str() {
-                    "opencode" => ("opencode", vec!["acp".into()]),
-                    "pi" => ("pi", vec!["--acp".into()]),
-                    "cursor" => ("cursor-agent", vec!["acp".into()]),
-                    _ => ("gemini", vec!["--experimental-acp".into()]),
-                };
+            "opencode" | "pi" | "cursor" | "gemini" | "gemini_cli" => {
+                let (override_key, bin, default_args): (&str, &str, Vec<String>) =
+                    match th.provider.as_str() {
+                        "opencode" => ("opencode", "opencode", vec!["acp".into()]),
+                        "pi" => ("pi", "pi", vec!["--acp".into()]),
+                        "cursor" => ("cursor", "cursor-agent", vec!["acp".into()]),
+                        _ => ("gemini_cli", "gemini", vec!["--experimental-acp".into()]),
+                    };
                 run_acp_turn(
                     bin,
                     &default_args,
@@ -1067,7 +1237,8 @@ impl AgentManager {
                     &th.id,
                     &th.worktree_id,
                     &full_prompt,
-                    &extra_env,
+                    &instance_env,
+                    cli_overrides.get(override_key).map(String::as_str),
                     on_delta.clone(),
                     on_tool.clone(),
                     approve.clone(),
@@ -1081,7 +1252,6 @@ impl AgentManager {
                     args.push(cp.model_flag.clone());
                     args.push(th.model.clone());
                 }
-                let extra_env = self.passthrough_env(&th.profile_id);
                 run_acp_turn(
                     &cp.command,
                     &args,
@@ -1089,7 +1259,8 @@ impl AgentManager {
                     &th.id,
                     &th.worktree_id,
                     &full_prompt,
-                    &extra_env,
+                    &instance_env,
+                    None,
                     on_delta.clone(),
                     on_tool.clone(),
                     approve.clone(),
@@ -1107,33 +1278,40 @@ impl AgentManager {
                             .and_then(|p| self.profiles.get_raw(&p.id))
                     });
                 match profile {
-                    Some(prof) => {
-                        let history = self.build_chat_history(&th, &full_prompt, turn);
-                        let auto_hook = self
-                            .automation_hook
-                            .lock()
-                            .expect("automation_hook lock")
-                            .clone();
-                        let meta_hook = self
-                            .meta_hook
-                            .lock()
-                            .expect("meta_hook lock")
-                            .clone();
-                        run_api_turn(
-                            &prof,
-                            &th.id,
-                            wt_path,
-                            &th.policy,
-                            rules,
-                            history,
-                            turn,
-                            on_delta.clone(),
-                            on_tool.clone(),
-                            approve.clone(),
-                            auto_hook,
-                            meta_hook,
-                        )
-                        .await
+                    Some(mut prof) => {
+                        if !th.model.trim().is_empty() {
+                            prof.model = th.model.trim().to_string();
+                        }
+                        if prof.model.trim().is_empty() {
+                            Err("API profile has no default model; select a model in the picker or configure a default Model ID in Settings -> API Profiles".into())
+                        } else {
+                            let history = self.build_chat_history(&th, &full_prompt, turn);
+                            let auto_hook = self
+                                .automation_hook
+                                .lock()
+                                .expect("automation_hook lock")
+                                .clone();
+                            let meta_hook = self
+                                .meta_hook
+                                .lock()
+                                .expect("meta_hook lock")
+                                .clone();
+                            run_api_turn(
+                                &prof,
+                                &th.id,
+                                wt_path,
+                                &th.policy,
+                                rules,
+                                history,
+                                turn,
+                                on_delta.clone(),
+                                on_tool.clone(),
+                                approve.clone(),
+                                auto_hook,
+                                meta_hook,
+                            )
+                            .await
+                        }
                     }
                     None => Err("no API profile configured".into()),
                 }
@@ -1497,6 +1675,12 @@ impl AgentManager {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            th.instance_id = opts
+                .to_instance_id
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
             th.reasoning_effort = opts
                 .to_reasoning_effort
                 .as_deref()
@@ -1521,6 +1705,7 @@ impl AgentManager {
                     "toProvider": th.provider,
                     "toModel": th.model,
                     "toProfileId": th.profile_id,
+                    "toInstanceId": th.instance_id,
                     "toReasoningEffort": th.reasoning_effort,
                     "summary": summary,
                 }),
@@ -1529,8 +1714,17 @@ impl AgentManager {
             return Ok(th);
         }
 
-        // Same provider: update model / profile / reasoning effort / role cleanly without
-        // wiping the native Codex/Claude conversation session!
+        // Same provider: update model / profile / instance / reasoning effort / role cleanly.
+        // Switching to a different named CLI instance resets native CLI thread binding
+        // because each instance may isolate CODEX_HOME / CLAUDE_CONFIG_DIR.
+        if let Some(iid) = opts.to_instance_id {
+            let trimmed = iid.trim().to_string();
+            if trimmed != th.instance_id {
+                th.instance_id = trimmed;
+                th.codex_thread_id.clear();
+                th.claude_session_id.clear();
+            }
+        }
         th.model = opts
             .to_model
             .as_deref()
@@ -1937,6 +2131,487 @@ impl AgentManager {
             self.store.set_meta(CUSTOM_PROVIDERS_META_KEY, &encoded)?;
         }
         Ok(removed)
+    }
+
+    pub fn list_cli_overrides(&self) -> HashMap<String, String> {
+        self.store
+            .get_meta(CLI_OVERRIDES_META_KEY)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_cli_override(
+        &self,
+        provider_id: &str,
+        raw_path: &str,
+    ) -> AgentResult<HashMap<String, String>> {
+        let pid = provider_id.trim();
+        if !BUILTIN_CLI_OVERRIDE_IDS.contains(&pid) {
+            return Err(AgentError::InvalidParams(format!(
+                "unsupported built-in CLI provider for path override: {pid}"
+            )));
+        }
+        let mut map = self.list_cli_overrides();
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            map.remove(pid);
+        } else {
+            let expanded = rover_platform::cli_env::expand_tilde(
+                trimmed,
+                rover_platform::cli_env::home_dir().as_deref(),
+            );
+            if !rover_platform::cli_env::is_executable_file(&expanded) {
+                return Err(AgentError::InvalidParams(format!(
+                    "CLI override path is not an executable file: {}",
+                    expanded.display()
+                )));
+            }
+            map.insert(pid.to_string(), expanded.to_string_lossy().into_owned());
+        }
+        let encoded = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+        self.store.set_meta(CLI_OVERRIDES_META_KEY, &encoded)?;
+        rover_platform::cli_env::invalidate_cache();
+        invalidate_model_cache();
+        self.publish_providers_updated("cli_override", false, "");
+        Ok(map)
+    }
+
+    pub fn publish_providers_updated(&self, reason: &str, catalog_only: bool, instance_id: &str) {
+        self.bus.publish_ephemeral(
+            EVENT_PROVIDERS_UPDATED,
+            &json!({
+                "reason": reason,
+                "catalogOnly": catalog_only,
+                "instanceId": instance_id,
+                "timestamp": Utc::now().to_rfc3339(),
+            }),
+        );
+    }
+
+    fn resolve_thread_instance_runtime(
+        &self,
+        th: &Thread,
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
+        let mut overrides = self.list_cli_overrides();
+        let base_env = self.passthrough_env(&th.profile_id);
+        let inst_opt = if !th.instance_id.is_empty() {
+            self.store.get_provider_instance(&th.instance_id).ok()
+        } else {
+            let def_id = format!("{}{}", crate::instances::DEFAULT_CLI_INSTANCE_PREFIX, th.provider);
+            self.store.get_provider_instance(&def_id).ok()
+        };
+        if let Some(inst) = inst_opt {
+            if !inst.binary_override.trim().is_empty() {
+                overrides.insert(th.provider.clone(), inst.binary_override.trim().to_string());
+            }
+            let merged_env = crate::instances::build_instance_env(&inst, &base_env);
+            (overrides, merged_env)
+        } else {
+            (overrides, base_env)
+        }
+    }
+
+    pub fn list_provider_instances(&self, driver: &str) -> Vec<ProviderInstance> {
+        let cli_overrides = self.list_cli_overrides();
+        crate::instances::sync_legacy_instances(&self.store, &self.profiles, &cli_overrides);
+        self.store.list_provider_instances(driver).unwrap_or_default()
+    }
+
+    pub fn upsert_provider_instance(
+        &self,
+        inst: ProviderInstance,
+    ) -> AgentResult<(ProviderInstance, bool)> {
+        let (saved, catalog_only) = crate::instances::upsert_instance(&self.store, inst)
+            .map_err(AgentError::InvalidParams)?;
+        invalidate_model_cache();
+        self.publish_providers_updated("instance_upsert", catalog_only, &saved.id);
+        Ok((saved, catalog_only))
+    }
+
+    pub fn delete_provider_instance(&self, id: &str) -> AgentResult<bool> {
+        let deleted = self.store.delete_provider_instance(id)?;
+        if deleted {
+            invalidate_model_cache();
+            self.publish_providers_updated("instance_delete", false, id);
+        }
+        Ok(deleted)
+    }
+
+    pub fn data_dir_path(&self) -> PathBuf {
+        PathBuf::from(self.cfg.lock().expect("cfg lock").data_dir.clone())
+    }
+
+    pub async fn discover_models_stamped(
+        &self,
+        provider: &str,
+        instance_id: &str,
+        force_refresh: bool,
+    ) -> crate::providers::ModelCatalogResult {
+        let instances = self.list_provider_instances("");
+        let profiles_list = self.profiles.list();
+        let data_dir = self.data_dir_path();
+        let stamp = crate::catalog_cache::compute_input_stamp(
+            Some(&data_dir),
+            &instances,
+            &profiles_list,
+            &[],
+        );
+        let cache_key = format!("{provider}:{instance_id}");
+        if !force_refresh {
+            if let Some(hit) = crate::catalog_cache::get_stamped_catalog(&cache_key, &stamp) {
+                return hit;
+            }
+        }
+        let custom = self.list_custom_providers();
+        let mut cli_overrides = self.list_cli_overrides();
+        let selected_inst = if !instance_id.is_empty() {
+            instances.iter().find(|i| i.id == instance_id).cloned()
+        } else {
+            None
+        };
+        if let Some(ref inst) = selected_inst {
+            if !inst.binary_override.trim().is_empty() {
+                cli_overrides.insert(provider.to_string(), inst.binary_override.trim().to_string());
+            }
+        }
+        let mut catalog = crate::providers::discover_provider_models(
+            provider,
+            &self.profiles,
+            &custom,
+            &cli_overrides,
+            force_refresh,
+        )
+        .await;
+
+        if let Some(ref inst) = selected_inst {
+            for m in &mut catalog.models {
+                if m.instance_id.is_empty() {
+                    m.instance_id = inst.id.clone();
+                    m.instance_name = inst.name.clone();
+                }
+            }
+            for cm in inst.custom_models.iter().rev() {
+                let mid = cm.trim();
+                if !mid.is_empty() && !catalog.models.iter().any(|m| m.id == mid) {
+                    catalog.models.insert(
+                        0,
+                        crate::providers::ModelInfo {
+                            id: mid.to_string(),
+                            name: mid.to_string(),
+                            provider: provider.to_string(),
+                            instance_id: inst.id.clone(),
+                            instance_name: inst.name.clone(),
+                            protocol: "cli".to_string(),
+                            is_default: inst.default_model == mid,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            if !inst.default_model.trim().is_empty() {
+                let def = inst.default_model.trim().to_string();
+                if !catalog.models.iter().any(|m| m.id == def) {
+                    catalog.models.insert(
+                        0,
+                        crate::providers::ModelInfo {
+                            id: def.clone(),
+                            name: def.clone(),
+                            provider: provider.to_string(),
+                            instance_id: inst.id.clone(),
+                            instance_name: inst.name.clone(),
+                            protocol: "cli".to_string(),
+                            is_default: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                catalog.current_model = def;
+            }
+        }
+
+        crate::catalog_cache::put_stamped_catalog(&cache_key, &stamp, catalog.clone());
+        catalog
+    }
+
+    pub fn refresh_disk_status_cache(&self, force_refresh: bool) -> Vec<crate::providers::ProviderInfo> {
+        let cli_overrides = self.list_cli_overrides();
+        let providers = discover_providers_with_overrides(
+            &self.product,
+            &self.profiles,
+            &cli_overrides,
+            force_refresh,
+        );
+        let instances = self.list_provider_instances("");
+        let profiles_list = self.profiles.list();
+        let data_dir = self.data_dir_path();
+        let stamp = crate::catalog_cache::compute_input_stamp(
+            Some(&data_dir),
+            &instances,
+            &profiles_list,
+            &[],
+        );
+        let prev_catalogs = crate::catalog_cache::load_disk_status_cache(&data_dir)
+            .map(|c| c.catalogs)
+            .unwrap_or_default();
+        let _ = crate::catalog_cache::save_disk_status_cache(
+            &data_dir,
+            &stamp,
+            providers.clone(),
+            prev_catalogs,
+        );
+        providers
+    }
+
+    /// Runs a comprehensive non-destructive host diagnostics report ("Environment Doctor"):
+    /// PATH hydration, built-in CLI availability & auth hints, Git health, and configured
+    /// API Profiles / Provider Instances.
+    pub fn probe_doctor(&self, refresh: bool) -> DoctorReport {
+        if refresh {
+            rover_platform::cli_env::invalidate_cache();
+            invalidate_model_cache();
+        }
+        let snap = rover_platform::cli_env::hydrated_env_snapshot(refresh);
+        let cli_overrides = self.list_cli_overrides();
+        let providers =
+            discover_providers_with_overrides(&self.product, &self.profiles, &cli_overrides, false);
+        let home = rover_platform::cli_env::home_dir();
+
+        let mut items: Vec<DoctorCheckItem> = Vec::new();
+
+        // 1. PATH hydration check
+        let path_ok = snap.checked_dirs_count >= 2;
+        items.push(DoctorCheckItem {
+            id: "path_hydration".into(),
+            category: "path".into(),
+            title: "PATH 环境水合".into(),
+            status: if path_ok { "ok".into() } else { "warn".into() },
+            summary: format!(
+                "已聚合 {} 个可执行目录（登录 Shell: {}, {}ms）",
+                snap.checked_dirs_count, snap.login_shell_status, snap.login_shell_elapsed_ms
+            ),
+            detail: format!(
+                "Shell: {} · Inherited PATH length: {} chars",
+                snap.login_shell_used.as_deref().unwrap_or("system"),
+                snap.inherited_path.len()
+            ),
+            resolved_path: String::new(),
+            resolution_source: snap.login_shell_status.clone(),
+            fix_action: Some(DoctorFixAction {
+                kind: "refresh".into(),
+                label: "重新水合探测".into(),
+                command: String::new(),
+                provider_id: String::new(),
+            }),
+        });
+
+        // 2. Built-in CLI & Auth hints
+        for p in &providers {
+            if p.protocol == "api" {
+                continue;
+            }
+            let (auth_hint, auth_ok, login_cmd) = match p.id.as_str() {
+                "codex" => {
+                    let has_env = std::env::var("OPENAI_API_KEY")
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                    let codex_home = std::env::var_os("CODEX_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+                    let has_auth_file = codex_home
+                        .as_ref()
+                        .map(|d| d.join("auth.json").is_file() || d.join("config.toml").is_file())
+                        .unwrap_or(false);
+                    if has_env || has_auth_file {
+                        ("已检测到本地凭据 / 配置".to_string(), true, "codex login")
+                    } else {
+                        (
+                            "未检测到 ~/.codex/auth.json 或 OPENAI_API_KEY".to_string(),
+                            false,
+                            "codex login",
+                        )
+                    }
+                }
+                "claude_code" => {
+                    let has_env = std::env::var("ANTHROPIC_API_KEY")
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| home.as_ref().map(|h| h.join(".claude")));
+                    let has_creds = claude_dir
+                        .as_ref()
+                        .map(|d| {
+                            d.join(".credentials.json").is_file()
+                                || d.join("settings.json").is_file()
+                        })
+                        .unwrap_or(false)
+                        || home
+                            .as_ref()
+                            .map(|h| h.join(".claude.json").is_file())
+                            .unwrap_or(false);
+                    if has_env || has_creds {
+                        ("已检测到 Claude 本地凭据 / 配置".to_string(), true, "claude login")
+                    } else {
+                        (
+                            "未检测到 Claude 登录凭据或 ANTHROPIC_API_KEY".to_string(),
+                            false,
+                            "claude login",
+                        )
+                    }
+                }
+                _ => ("".to_string(), true, ""),
+            };
+
+            let status = if !p.available || !auth_ok {
+                "warn"
+            } else {
+                "ok"
+            };
+
+            let summary = if !p.available {
+                format!("未找到 `{}` 可执行文件", p.command)
+            } else if !auth_hint.is_empty() {
+                format!("已就绪 · {auth_hint}")
+            } else {
+                format!("已就绪（{}）", p.resolution_source)
+            };
+
+            let fix_action = if !p.available {
+                Some(DoctorFixAction {
+                    kind: "set_cli_override".into(),
+                    label: "自定义路径".into(),
+                    command: String::new(),
+                    provider_id: p.id.clone(),
+                })
+            } else if !auth_ok && !login_cmd.is_empty() {
+                Some(DoctorFixAction {
+                    kind: "run_terminal".into(),
+                    label: format!("在终端运行 `{login_cmd}`"),
+                    command: login_cmd.to_string(),
+                    provider_id: p.id.clone(),
+                })
+            } else if !login_cmd.is_empty() {
+                Some(DoctorFixAction {
+                    kind: "run_terminal".into(),
+                    label: format!("重新登录 (`{login_cmd}`)"),
+                    command: login_cmd.to_string(),
+                    provider_id: p.id.clone(),
+                })
+            } else {
+                None
+            };
+
+            items.push(DoctorCheckItem {
+                id: format!("cli_{}", p.id),
+                category: "cli".into(),
+                title: p.label.clone(),
+                status: status.into(),
+                summary,
+                detail: p.probe_diagnostic.clone(),
+                resolved_path: p.resolved_path.clone(),
+                resolution_source: p.resolution_source.clone(),
+                fix_action,
+            });
+        }
+
+        // 3. Git executable health
+        let git_res = rover_platform::cli_env::resolve_binary("git", None, false);
+        let git_ver = git_res.path.as_deref().and_then(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        });
+        items.push(DoctorCheckItem {
+            id: "git_health".into(),
+            category: "git".into(),
+            title: "Git & Worktree 引擎".into(),
+            status: if git_ver.is_some() { "ok".into() } else { "error".into() },
+            summary: git_ver.unwrap_or_else(|| "未检测到可用 git 命令".into()),
+            detail: git_res.diagnostic,
+            resolved_path: git_res.path.unwrap_or_default(),
+            resolution_source: git_res.source,
+            fix_action: None,
+        });
+
+        // 4. API Profiles & Named Provider Instances
+        let profile_count = self.profiles.list().len();
+        let instances = self.list_provider_instances("");
+        items.push(DoctorCheckItem {
+            id: "instances_summary".into(),
+            category: "auth".into(),
+            title: "API Profiles 与多实例注册表".into(),
+            status: if profile_count > 0 || !instances.is_empty() {
+                "ok".into()
+            } else {
+                "warn".into()
+            },
+            summary: format!(
+                "{profile_count} 个 API Profile · {} 个 Provider 实例",
+                instances.len()
+            ),
+            detail: "所有 API Key 仅存储在宿主机 0600 权限的 api_profiles.json 中，不会外泄。".into(),
+            resolved_path: String::new(),
+            resolution_source: "local_store".into(),
+            fix_action: Some(DoctorFixAction {
+                kind: "open_settings".into(),
+                label: "管理 API / 实例".into(),
+                command: String::new(),
+                provider_id: "api".into(),
+            }),
+        });
+
+        DoctorReport {
+            generated_at: Utc::now().to_rfc3339(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            hydrated_path_dirs: snap.checked_dirs_count,
+            login_shell_status: snap.login_shell_status,
+            login_shell_elapsed_ms: snap.login_shell_elapsed_ms,
+            login_shell_used: snap.login_shell_used.unwrap_or_default(),
+            items,
+        }
+    }
+
+    pub async fn probe_api_profile_models(
+        &self,
+        id: &str,
+        protocol: &str,
+        base_url: &str,
+        api_key: &str,
+    ) -> crate::ProbeModelsResult {
+        let stored = if !id.trim().is_empty() {
+            self.profiles.get_raw(id.trim())
+        } else {
+            None
+        };
+        let proto = if !protocol.trim().is_empty() {
+            protocol.trim().to_string()
+        } else {
+            stored
+                .as_ref()
+                .map(|p| p.protocol.clone())
+                .unwrap_or_else(|| "openai_compat".into())
+        };
+        let base = if !base_url.trim().is_empty() {
+            base_url.trim().to_string()
+        } else {
+            stored
+                .as_ref()
+                .map(|p| p.base_url.clone())
+                .unwrap_or_default()
+        };
+        let raw_key = if !api_key.trim().is_empty() {
+            api_key.trim().to_string()
+        } else {
+            stored.as_ref().map(|p| p.api_key.clone()).unwrap_or_default()
+        };
+        crate::providers::probe_endpoint_models(&proto, &base, &raw_key).await
     }
 
     pub async fn test_api_profile(
@@ -2347,6 +3022,7 @@ for line in sys.stdin:
             "wt_acp",
             "hello acp",
             &HashMap::new(),
+            None,
             Arc::new(move |chunk| d_clone.lock().unwrap().push_str(chunk)),
             Arc::new(move |name, _, out, ok| {
                 t_clone.lock().unwrap().push(format!("{name}:{out}:{ok}"));
@@ -2407,14 +3083,15 @@ for line in sys.stdin:
         assert_eq!(recovered.view_mode, "chat");
         assert!(recovered.pty_session_id.is_empty());
 
-        // 2. Switching raw_cli -> chat kills the PTY and returns pty.active_count() to 0.
-        let raw = mgr.set_view_mode(&th.id, "raw_cli").unwrap();
-        assert_eq!(raw.view_mode, "raw_cli");
-        assert!(!raw.pty_session_id.is_empty());
+        // 2. One-way handoff_to_terminal opens an independent PTY without binding it to Thread.pty_session_id.
+        let (pty_meta, cmd_str) = mgr.handoff_to_terminal(&th.id).unwrap();
+        assert!(!pty_meta.id.is_empty());
+        assert_eq!(cmd_str, "shell");
         assert_eq!(pty.active_count(), 1);
-        let back = mgr.set_view_mode(&th.id, "chat").unwrap();
-        assert_eq!(back.view_mode, "chat");
-        assert!(back.pty_session_id.is_empty());
+        let after_handoff = mgr.get_thread(&th.id).unwrap();
+        assert_eq!(after_handoff.view_mode, "chat");
+        assert!(after_handoff.pty_session_id.is_empty());
+        let _ = pty.kill(&pty_meta.id);
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         assert_eq!(pty.active_count(), 0);
 
@@ -2465,5 +3142,56 @@ for line in sys.stdin:
             .unwrap();
         assert!(cleared.model.is_empty());
         assert!(cleared.reasoning_effort.is_empty());
+
+        // 5. ProviderInstance hot-reload isolation & Environment Doctor report.
+        let (inst, catalog_only_new) = mgr
+            .upsert_provider_instance(ProviderInstance {
+                id: "inst_codex_team".into(),
+                driver: "codex".into(),
+                name: "Team Codex".into(),
+                enabled: true,
+                config_home: "/tmp/codex-team".into(),
+                default_model: "gpt-5.3-codex".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(catalog_only_new);
+        assert_eq!(inst.name, "Team Codex");
+
+        let (renamed, catalog_only_rename) = mgr
+            .upsert_provider_instance(ProviderInstance {
+                name: "Team Codex Renamed".into(),
+                default_model: "gpt-5.4".into(),
+                ..inst.clone()
+            })
+            .unwrap();
+        assert!(catalog_only_rename);
+        assert_eq!(renamed.name, "Team Codex Renamed");
+
+        let (_, catalog_only_home) = mgr
+            .upsert_provider_instance(ProviderInstance {
+                config_home: "/tmp/codex-team-v2".into(),
+                ..renamed
+            })
+            .unwrap();
+        assert!(!catalog_only_home);
+
+        let report = mgr.probe_doctor(false);
+        assert!(!report.os.is_empty());
+        assert!(report.items.iter().any(|it| it.id == "path_hydration"));
+        assert!(report.items.iter().any(|it| it.id == "git_health"));
+        assert!(report.items.iter().any(|it| it.id == "instances_summary"));
+
+        // 6. Side Chat fork isolation and promotion to main thread.
+        let side = mgr
+            .fork_thread(&th.id, None, true, Some("Quick check"))
+            .unwrap();
+        assert_eq!(side.side_chat_parent_id, th.id);
+        assert_eq!(side.parent_thread_id, th.id);
+        assert_eq!(side.title, "Quick check");
+
+        let promoted = mgr.promote_side_chat(&side.id).unwrap();
+        assert!(promoted.side_chat_parent_id.is_empty());
+        assert_eq!(promoted.parent_thread_id, th.id);
     }
 }

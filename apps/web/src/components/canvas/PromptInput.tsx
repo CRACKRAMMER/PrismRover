@@ -47,6 +47,8 @@ import {
   token,
   type Message,
 } from "./PromptExtras";
+import { useTerminalDrawer } from "@/store/terminalDrawer";
+import { platform } from "@/platform";
 import { Modal } from "../ui/Modal";
 type Props = {
   autoFocus?: boolean;
@@ -55,6 +57,7 @@ type Props = {
   plan: boolean;
   toggle: () => void;
   submit: () => void;
+  onStash?: () => void;
   disabled: boolean;
   provider: string;
   roleId?: string;
@@ -109,6 +112,7 @@ export function PromptInput({
   plan,
   toggle,
   submit,
+  onStash,
   disabled,
   provider,
   roleId,
@@ -129,6 +133,8 @@ export function PromptInput({
     root = useRef<HTMLDivElement>(null),
     upload = useRef<HTMLInputElement>(null);
   const files = useRef(new Map(value.attachments.map((a) => [a.refId!, a])));
+  const composingRef = useRef(false);
+  const lastCompositionEndRef = useRef(0);
   const navigated = useRef(false);
   const popup = useRef<HTMLDivElement>(null);
   const range = useRef<{ from: number; to: number } | undefined>(undefined);
@@ -185,6 +191,7 @@ export function PromptInput({
         [
           "grill-me",
           "settings",
+          "doctor",
           "theme",
           "diff",
           "files",
@@ -343,6 +350,9 @@ export function PromptInput({
       case "settings":
         s.openSettings("general");
         break;
+      case "doctor":
+        s.openSettings("doctor");
+        break;
       case "theme":
         s.setThemePreference(
           s.themePreference === "dark"
@@ -367,12 +377,8 @@ export function PromptInput({
         s.toggleInspectorTab(id);
         break;
       case "terminal":
-        s.toggleInspectorTab("pty");
-        break;
-      case "raw":
-      case "chat":
-        if (threadId)
-          void s.setThreadViewMode(threadId, id === "raw" ? "raw_cli" : "chat");
+        if (window.innerWidth < 768) s.setMobileTab("pty");
+        else useTerminalDrawer.getState().toggle();
         break;
     }
   }
@@ -530,12 +536,39 @@ export function PromptInput({
     if (
       !ed ||
       disabled ||
+      composingRef.current ||
       e.isComposing ||
       e.keyCode === 229 ||
       ed.view.composing
     )
       return false;
+    // Guard against macOS/Linux CJK IME emitting Enter right after compositionend.
+    if (
+      e.key === "Enter" &&
+      performance.now() - lastCompositionEndRef.current < 40
+    ) {
+      return false;
+    }
+    if (
+      onStash &&
+      (e.metaKey || e.ctrlKey) &&
+      e.shiftKey &&
+      e.key.toLowerCase() === "s"
+    ) {
+      e.preventDefault();
+      onStash();
+      return true;
+    }
     if (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      // Protect atomic inline chips: if cursor sits right after a roverRef, select it first before deleting.
+      const { selection } = ed.state;
+      if (selection.empty) {
+        const before = selection.$from.nodeBefore;
+        if (before && before.type.name === "roverRef") {
+          ed.commands.setNodeSelection(selection.$from.pos - before.nodeSize);
+          return true;
+        }
+      }
       return liftAtStart(ed);
     }
     if (keyCombo(e) === keys.upload) {
@@ -600,6 +633,7 @@ export function PromptInput({
     if (
       e.key === "Enter" &&
       !e.shiftKey &&
+      !platform.isMobileOS &&
       !ed.isActive("codeBlock") &&
       !ed.isActive("listItem")
     ) {
@@ -752,11 +786,21 @@ export function PromptInput({
         },
         handleKeyDown: (_, e) => handler.current(e),
         handleDOMEvents: {
+          compositionstart: () => {
+            composingRef.current = true;
+            return false;
+          },
+          compositionend: () => {
+            composingRef.current = false;
+            lastCompositionEndRef.current = performance.now();
+            return false;
+          },
           beforeinput: (_, e) => {
             if (
               e.inputType === "deleteContentBackward" &&
               e.cancelable &&
               !e.isComposing &&
+              !composingRef.current &&
               liftAtStart(ed)
             ) {
               e.preventDefault();
@@ -780,9 +824,33 @@ export function PromptInput({
           );
           return true;
         },
-        handleClick: (_, __, e) => {
-          const id = (e.target as HTMLElement).closest<HTMLElement>("[data-id]")
-            ?.dataset.id;
+        handleClick: (view, _, e) => {
+          const targetEl = e.target as HTMLElement;
+          const removeId = targetEl.closest<HTMLElement>(
+            "[data-rover-ref-remove]",
+          )?.dataset.roverRefRemove;
+          if (removeId && !disabled) {
+            e.preventDefault();
+            let foundPos: number | null = null;
+            let foundSize = 0;
+            view.state.doc.descendants((node, pos) => {
+              if (node.type.name === "roverRef" && node.attrs?.refId === removeId) {
+                foundPos = pos;
+                foundSize = node.nodeSize;
+                return false;
+              }
+              return true;
+            });
+            if (foundPos !== null) {
+              view.dispatch(
+                view.state.tr.delete(foundPos, foundPos + foundSize),
+              );
+              files.current.delete(removeId);
+              changes.current(ed);
+            }
+            return true;
+          }
+          const id = targetEl.closest<HTMLElement>("[data-id]")?.dataset.id;
           if (id && files.current.has(id)) {
             inspect(files.current.get(id));
             return true;

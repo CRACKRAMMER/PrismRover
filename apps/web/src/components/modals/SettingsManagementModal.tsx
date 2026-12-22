@@ -10,11 +10,12 @@ import {useOutbox,chooseDelivery} from "@/store/outbox";
 import {Extensions} from "./Extensions";
 import { EngineCard } from "../Automation";
 import { AgentSettings } from "./AgentSettings";
+import { EnvironmentDoctorPanel } from "./EnvironmentDoctorPanel";
 import { TelemetryPolicyTab } from "./TelemetryPolicyTab";
 import { Checkbox, Dialog } from "@crackrammer/prism-design-react";
 import { Action, Field, Choice } from "@/components/ui/Controls";
 import { AppearancePanel } from "./AppearancePanel";
-import { Palette, PanelLeft, X, Bot, Blocks } from "lucide-react";
+import { Palette, PanelLeft, X, Bot, Blocks, Stethoscope } from "lucide-react";
 import { ManageDevices } from "./Pairing";
 import { Activity, useEffect, useState, useRef } from "react";
 import {
@@ -99,6 +100,7 @@ export function SettingsManagementModal() {
   const upsertApiProfile = useWorkbenchStore((s) => s.upsertApiProfile);
   const deleteApiProfile = useWorkbenchStore((s) => s.deleteApiProfile);
   const testApiProfile = useWorkbenchStore((s) => s.testApiProfile);
+  const probeApiProfileModels = useWorkbenchStore((s) => s.probeApiProfileModels);
 
   // SSH state
   const sshTargets = useWorkbenchStore((s) => s.sshTargets);
@@ -112,16 +114,20 @@ export function SettingsManagementModal() {
   const [pairingTok, setPairingTok] = useState<CoordPairingToken | null>(null);
   const [pairRole, setPairRole] = useState<"host" | "client">("host");
 
-  // New API Profile form
+  // New / Edit API Profile form
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileError, setProfileError] = useState("");
   const [showProfileForm, setShowProfileForm] = useState(false);
+  const [editingProfileId, setEditingProfileId] = useState<string>("");
   const [pName, setPName] = useState("");
   const [pProto, setPProto] = useState<ApiProfileProtocol>("openai_compat");
   const [pBaseUrl, setPBaseUrl] = useState("https://api.deepseek.com/v1");
   const [pApiKey, setPApiKey] = useState("");
-  const [pModel, setPModel] = useState("deepseek-reasoner");
+  const [pModel, setPModel] = useState("");
   const [pPassthrough, setPPassthrough] = useState(false);
+  const [probingModels, setProbingModels] = useState(false);
+  const [probedModels, setProbedModels] = useState<string[]>([]);
+  const [probeMessage, setProbeMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [testResults, setTestResults] = useState<
     Record<string, { ok: boolean; rttMs: number; message: string }>
   >({});
@@ -152,6 +158,9 @@ export function SettingsManagementModal() {
 
   useEffect(() => {
     setPApiKey("");
+    setEditingProfileId("");
+    setProbedModels([]);
+    setProbeMessage(null);
     setProfileError("");
     setShowProfileForm(false);
     setTestResults({});
@@ -197,13 +206,92 @@ export function SettingsManagementModal() {
     }
   };
 
+  const resetProfileForm = () => {
+    setEditingProfileId("");
+    setPName("");
+    setPProto("openai_compat");
+    setPBaseUrl("https://api.deepseek.com/v1");
+    setPApiKey("");
+    setPModel("");
+    setPPassthrough(false);
+    setProbedModels([]);
+    setProbeMessage(null);
+    setProfileError("");
+  };
+
+  const openEditProfile = (prof: (typeof apiProfiles)[number]) => {
+    setEditingProfileId(prof.id);
+    setPName(prof.name);
+    setPProto(prof.protocol);
+    setPBaseUrl(prof.baseUrl);
+    setPApiKey("");
+    setPModel(prof.model);
+    setPPassthrough(prof.cliPassthrough);
+    setProbedModels([]);
+    setProbeMessage(null);
+    setProfileError("");
+    setShowProfileForm(true);
+  };
+
+  const handleProbeProfileModels = async () => {
+    if (probingModels || !pBaseUrl.trim()) return;
+    setProbingModels(true);
+    setProbeMessage(null);
+    try {
+      const res = await probeApiProfileModels({
+        id: editingProfileId || undefined,
+        protocol: pProto,
+        baseUrl: pBaseUrl.trim(),
+        apiKey: pApiKey.trim() || undefined,
+      });
+      setProbedModels(res.models ?? []);
+      if (res.ok && res.models.length > 0) {
+        if (!pModel.trim()) setPModel(res.models[0]);
+        setProbeMessage({
+          ok: true,
+          text:
+            locale === "zh"
+              ? `已探测到 ${res.models.length} 个模型 (${res.rttMs}ms)，可点击下方标签填入或留空按会话选择`
+              : `Detected ${res.models.length} models (${res.rttMs}ms). Click a chip or leave empty to pick per session.`,
+        });
+      } else {
+        setProbeMessage({
+          ok: false,
+          text:
+            locale === "zh"
+              ? `${res.message || "网关未返回模型列表"} (${res.rttMs}ms) — 请直接手动填写 Model ID 兜底`
+              : `${res.message || "Gateway did not return models"} (${res.rttMs}ms) — enter Model ID manually`,
+        });
+      }
+    } catch (err) {
+      setProbeMessage({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProbingModels(false);
+    }
+  };
+
   const handleCreateProfile = async () => {
     if (savingProfile) return;
-    if (!pName.trim() || !pBaseUrl.trim() || !pModel.trim()) return;
+    if (!pName.trim()) {
+      setProfileError(
+        locale === "zh" ? "配置名称不能为空" : "Profile name is required",
+      );
+      return;
+    }
+    if (!pBaseUrl.trim()) {
+      setProfileError(
+        locale === "zh" ? "服务地址不能为空" : "Base URL is required",
+      );
+      return;
+    }
     setSavingProfile(true);
     setProfileError("");
     try {
       await upsertApiProfile({
+        id: editingProfileId || undefined,
         name: pName.trim(),
         protocol: pProto,
         baseUrl: pBaseUrl.trim(),
@@ -211,8 +299,7 @@ export function SettingsManagementModal() {
         model: pModel.trim(),
         cliPassthrough: pPassthrough,
       });
-      setPName("");
-      setPApiKey("");
+      resetProfileForm();
       setShowProfileForm(false);
     } catch (error) {
       setProfileError(error instanceof Error ? error.message : String(error));
@@ -286,6 +373,7 @@ export function SettingsManagementModal() {
       {id:"schedules",label:zh?"定时任务":"Schedules",icon:CalendarClock},
       {id:"models",label:zh?"模型":"Models",icon:Layers3},
       { id: "agents", label: zh ? "助手" : "Agents", icon: Bot },
+      { id: "doctor", label: zh ? "环境医生" : "Doctor", icon: Stethoscope },
       {id:"extensions",label:zh?"技能与 MCP":"Skills & MCP",icon:Blocks},
       { id: "profiles", label: t("settings.tab.profiles"), icon: KeyRound },
       { id: "guardrails", label: zh ? "成本与安全护栏" : "Budget & Guardrails", icon: ShieldCheck },
@@ -414,6 +502,9 @@ export function SettingsManagementModal() {
               <Activity mode={tab === "agents" ? "visible" : "hidden"}>
                 <AgentSettings key={activeHost} />
               </Activity>
+              {tab === "doctor" && (
+                <EnvironmentDoctorPanel key={activeHost} close={close} />
+              )}
               {tab === "appearance" && (
                 <div className="space-y-4">
                   {/* Theme 3-state selector */}
@@ -890,7 +981,14 @@ export function SettingsManagementModal() {
                     </p>
                     <Action
                       type="button"
-                      onClick={() => setShowProfileForm((v) => !v)}
+                      onClick={() => {
+                        if (showProfileForm && !editingProfileId) {
+                          setShowProfileForm(false);
+                        } else {
+                          resetProfileForm();
+                          setShowProfileForm(true);
+                        }
+                      }}
                       className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -902,11 +1000,12 @@ export function SettingsManagementModal() {
                     <div className="space-y-2.5 rounded-lg border border-[var(--accent-sky)]/40 bg-[var(--bg-canvas)] p-3.5">
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                         <label className="text-[11px] text-[var(--text-secondary)]">
-                          {zh ? "配置名称" : "Profile Name"}
+                          {zh ? "配置名称 *" : "Profile Name *"}
                           <Field
+                            required
                             value={pName}
                             onChange={(e) => setPName(e.target.value)}
-                            placeholder="e.g. DeepSeek Reasoner"
+                            placeholder="e.g. DeepSeek"
                             className="prism-focus mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
                           />
                         </label>
@@ -939,14 +1038,65 @@ export function SettingsManagementModal() {
                           />
                         </label>
                         <label className="text-[11px] text-[var(--text-secondary)]">
-                          {zh ? "模型 ID" : "Model ID"}
+                          <span className="flex items-center justify-between gap-2">
+                            <span>
+                              {zh
+                                ? "默认模型 ID（可选）"
+                                : "Default Model ID (optional)"}
+                            </span>
+                            <Action
+                              type="button"
+                              disabled={probingModels || !pBaseUrl.trim()}
+                              onClick={() => void handleProbeProfileModels()}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-sky)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={`h-2.5 w-2.5 ${probingModels ? "animate-spin" : ""}`}
+                              />
+                              <span>{zh ? "探测模型" : "Detect"}</span>
+                            </Action>
+                          </span>
                           <Field
                             value={pModel}
                             onChange={(e) => setPModel(e.target.value)}
+                            placeholder={
+                              zh
+                                ? "留空则按会话选择；网关无 /models 时手动填写"
+                                : "Optional; enter manually if gateway omits /models"
+                            }
                             className="font-mono-num prism-focus mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
                           />
                         </label>
                       </div>
+                      {probeMessage && (
+                        <p
+                          className={`text-[11px] ${
+                            probeMessage.ok
+                              ? "text-[var(--accent-emerald)]"
+                              : "text-[var(--text-secondary)]"
+                          }`}
+                        >
+                          {probeMessage.text}
+                        </p>
+                      )}
+                      {probedModels.length > 0 && (
+                        <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5">
+                          {probedModels.slice(0, 32).map((mid) => (
+                            <Action
+                              key={mid}
+                              type="button"
+                              onClick={() => setPModel(mid)}
+                              className={`font-mono-num rounded border px-1.5 py-0.5 text-[10.5px] ${
+                                pModel.trim() === mid
+                                  ? "border-[var(--accent-sky)] bg-[var(--accent-sky)]/15 text-[var(--accent-sky)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {mid}
+                            </Action>
+                          ))}
+                        </div>
+                      )}
                       <label className="block text-[11px] text-[var(--text-secondary)]">
                         {zh
                           ? "API 密钥或环境变量引用"
@@ -983,8 +1133,7 @@ export function SettingsManagementModal() {
                           type="button"
                           disabled={savingProfile}
                           onClick={() => {
-                            setPApiKey("");
-                            setProfileError("");
+                            resetProfileForm();
                             setShowProfileForm(false);
                           }}
                           className="rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -996,13 +1145,18 @@ export function SettingsManagementModal() {
                           disabled={
                             savingProfile ||
                             !pName.trim() ||
-                            !pBaseUrl.trim() ||
-                            !pModel.trim()
+                            !pBaseUrl.trim()
                           }
                           onClick={() => void handleCreateProfile()}
                           className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)]"
                         >
-                          {zh ? "保存配置" : "Save Profile"}
+                          {editingProfileId
+                            ? zh
+                              ? "更新配置"
+                              : "Update Profile"
+                            : zh
+                              ? "保存配置"
+                              : "Save Profile"}
                         </Action>
                       </div>
                     </div>
@@ -1034,7 +1188,10 @@ export function SettingsManagementModal() {
                               <div className="font-mono-num mt-1 text-[11px] text-[var(--text-secondary)]">
                                 {prof.baseUrl} ·{" "}
                                 <span className="text-[var(--text-primary)]">
-                                  {prof.model}
+                                  {prof.model ||
+                                    (zh
+                                      ? "未设默认模型（按会话选择）"
+                                      : "No default model")}
                                 </span>
                               </div>
                               <div className="font-mono-num mt-0.5 text-[10.5px] text-[var(--text-muted)]">
@@ -1043,6 +1200,13 @@ export function SettingsManagementModal() {
                               </div>
                             </div>
                             <div className="flex shrink-0 items-center gap-1.5">
+                              <Action
+                                type="button"
+                                onClick={() => openEditProfile(prof)}
+                                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              >
+                                <span>{zh ? "编辑" : "Edit"}</span>
+                              </Action>
                               <Action
                                 type="button"
                                 onClick={() => void handleTestProfile(prof.id)}

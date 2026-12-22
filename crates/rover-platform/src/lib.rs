@@ -4,6 +4,7 @@
 //!
 //! Shared identically by PrismRover and derived products such as BI Harness.
 
+pub mod cli_env;
 pub mod schema;
 pub mod service;
 

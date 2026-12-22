@@ -6,18 +6,29 @@
 //! sandboxed worktree + Platform 1.4 Role tools, Codex `app-server` / Claude Code
 //! `stream-json` / ACP / Native API adapters, and the `prover mcp` local MCP Server.
 
+pub mod catalog_cache;
 pub mod context_engine;
+pub mod instances;
 pub mod manager;
 pub mod mcp_server;
 pub mod policy;
 pub mod profiles;
 pub mod providers;
 pub mod sandbox_tools;
+pub mod session_adopt;
 pub mod telemetry;
 
+pub use catalog_cache::{
+    compute_input_stamp, invalidate_stamped_cache, load_disk_status_cache, save_disk_status_cache,
+    DiskProviderStatusCache,
+};
 pub use context_engine::{
     build_handoff_summary, detect_quota_exhausted, l1_clear_old_tool_results,
     l2_build_structured_summary, ChatMessage, ContextStatus, QuotaFailure,
+};
+pub use instances::{
+    build_instance_env, is_catalog_only_change, runtime_fingerprint, sync_legacy_instances,
+    upsert_instance, API_INSTANCE_PREFIX, DEFAULT_CLI_INSTANCE_PREFIX,
 };
 pub use manager::{
     AgentError, AgentManager, AgentResult, CreateThreadOptions, CustomProviderConfig,
@@ -32,8 +43,10 @@ pub use policy::{
 };
 pub use profiles::{mask_api_key, resolve_api_key, ProfileStore, StoredApiProfile, UpsertProfileInput};
 pub use providers::{
-    discover_provider_models, discover_providers, list_agent_commands, list_provider_models,
-    run_llm_judge, AutomationToolHook, MetaToolHook, ModelCatalogResult, ModelInfo, ProviderInfo,
+    discover_provider_models, discover_providers, discover_providers_with_overrides,
+    invalidate_model_cache, list_agent_commands, list_provider_models, probe_endpoint_models,
+    resolve_provider_binary, run_llm_judge, AutomationToolHook, MetaToolHook, ModelCatalogResult,
+    ModelInfo, ProbeModelsResult, ProviderInfo,
 };
 pub use sandbox_tools::{
     execute_sandbox_tool, is_rover_meta_tool, is_rover_write_tool, parse_grill_me_questions,

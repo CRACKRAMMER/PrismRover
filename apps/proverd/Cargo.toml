@@ -15,6 +15,7 @@ chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+notify.workspace = true
 rand.workspace = true
 rover-agent.workspace = true
 rover-crypto.workspace = true

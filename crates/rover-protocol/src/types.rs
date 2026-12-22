@@ -553,10 +553,17 @@ pub struct Thread {
     pub role_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub side_chat_parent_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub adopted_source: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning_effort: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub view_mode: String,
     pub policy: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

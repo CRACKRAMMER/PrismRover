@@ -14,21 +14,40 @@ import {
   Layers3,
   RefreshCw,
   Search,
+  Sparkles,
+  X,
 } from "lucide-react";
 import type { AgentInfo } from "@prism-rover/protocol";
 import { Action, Choice, Field } from "./Controls";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
+import {
+  formatApiModelLabel,
+  formatModelPickerChip,
+  matchesModelSearch,
+  resolveRetainedModelState,
+} from "./modelPickerFormat";
 
 export interface Selection {
   model?: string;
   profileId?: string;
+  instanceId?: string;
   reasoningEffort?: string;
+}
+
+export interface FanOutTarget {
+  provider: string;
+  model?: string;
+  profileId?: string;
+  instanceId?: string;
+  label: string;
 }
 interface Option {
   id: string;
   name?: string;
   profileId?: string;
   profileName?: string;
+  instanceId?: string;
+  instanceName?: string;
   reasoningEfforts?: string[];
   isDefault?: boolean;
 }
@@ -56,15 +75,17 @@ function effortLabel(zh: boolean, id?: string) {
   return zh ? (levels[id] ?? id) : id[0].toUpperCase() + id.slice(1);
 }
 
-function useCatalog(provider: string, threadId?: string) {
+function useCatalog(provider: string, threadId?: string, instanceId?: string) {
   const transport = useWorkbenchStore((s) => s.transport);
   const host = useWorkbenchStore((s) => s.activeNodeId);
+  const providersRevision = useWorkbenchStore((s) => s.providersRevision);
   const api=useWorkbenchStore(s=>s.agents.some(a=>a.id===provider&&a.protocol==="api"));
   const profiles = useWorkbenchStore((s) => s.apiProfiles);
   const { models } = useConfiguredModels(host, provider);
   const [attempt, retry] = useState(0);
+  const cacheTag = `${provider}:${instanceId ?? ""}`;
   const [data, setData] = useState<{
-    provider: string;
+    tag: string;
     options: Option[];
     currentModel?: string;
     currentReasoningEffort?: string;
@@ -76,11 +97,16 @@ function useCatalog(provider: string, threadId?: string) {
     setData(undefined);
     if (provider)
       void transport
-        .call("agent.listModels", { provider, threadId, refresh: attempt > 0 })
+        .call("agent.listModels", {
+          provider,
+          instanceId: instanceId || undefined,
+          threadId,
+          refresh: attempt > 0,
+        })
         .then((res) => {
           if (active)
             setData({
-              provider,
+              tag: cacheTag,
               options: res.models ?? [],
               currentModel: res.currentModel,
               currentReasoningEffort: res.currentReasoningEffort,
@@ -88,14 +114,14 @@ function useCatalog(provider: string, threadId?: string) {
             });
         })
         .catch(() => {
-          if (active) setData({ provider, options: [], failed: true });
+          if (active) setData({ tag: cacheTag, options: [], failed: true });
         });
     return () => {
       active = false;
     };
-  }, [provider, threadId, transport, attempt]);
+  }, [provider, instanceId, cacheTag, threadId, transport, attempt, providersRevision]);
   const options: Option[] =
-    data?.provider === provider ? [...data.options] : [];
+    data?.tag === cacheTag ? [...data.options] : [];
   for (const m of models) {
     const profile = profiles.find((p) => p.id === m.profileId);
     if (api && !profile) continue;
@@ -104,11 +130,11 @@ function useCatalog(provider: string, threadId?: string) {
   }
   return {
     options,
-    currentModel: data?.provider === provider ? data.currentModel : undefined,
+    currentModel: data?.tag === cacheTag ? data.currentModel : undefined,
     currentReasoningEffort:
-      data?.provider === provider ? data.currentReasoningEffort : undefined,
-    source: data?.provider === provider ? data.source : undefined,
-    loading: !!provider && data?.provider !== provider,
+      data?.tag === cacheTag ? data.currentReasoningEffort : undefined,
+    source: data?.tag === cacheTag ? data.source : undefined,
+    loading: !!provider && data?.tag !== cacheTag,
     failed: data?.failed,
     refresh: () => retry((n) => n + 1),
   };
@@ -119,18 +145,22 @@ function efforts(
   value: Selection,
   options: Option[],
 ) {
-  const option = options.find(
-    (o) =>
-      o.profileId === value.profileId &&
-      (o.id === value.model || !!value.profileId),
+  const exact = options.find(
+    (o) => o.profileId === value.profileId && o.id === value.model,
   );
+  const option =
+    exact ??
+    (value.profileId
+      ? options.find((o) => o.profileId === value.profileId)
+      : undefined);
   return option?.reasoningEfforts ?? agent?.reasoningEfforts ?? [];
 }
 
 function sameModel(a: Selection, b: Selection) {
   return (
     (a.model || "") === (b.model || "") &&
-    (a.profileId || "") === (b.profileId || "")
+    (a.profileId || "") === (b.profileId || "") &&
+    (a.instanceId || "") === (b.instanceId || "")
   );
 }
 
@@ -165,21 +195,23 @@ function ModelList({
     options.find((o) => o.isDefault)?.id ||
     agent?.defaultModel ||
     "";
+  const isApi = provider === "api" || agent?.protocol === "api";
   const needle = query.trim().toLowerCase();
   const current = applied === undefined ? value : applied;
   const matchesModel = (o: Option, selection?: Selection | null) =>
     !!selection &&
-    sameModel(selection, { model: o.id, profileId: o.profileId });
+    sameModel(selection, {
+      model: o.id,
+      profileId: o.profileId,
+      instanceId: o.instanceId ?? value.instanceId,
+    });
   const selected = (o: Option) => matchesModel(o, current);
-  const matches = options.filter((o) =>
-    (o.id + " " + (o.name ?? "") + " " + (o.profileName ?? ""))
-      .toLowerCase()
-      .includes(needle),
-  );
+  const matches = options.filter((o) => matchesModelSearch(o, query, isApi));
   const pick = (o: Option, hover = false) => {
     const next: Selection = {
       model: o.id || undefined,
       profileId: o.profileId,
+      instanceId: o.instanceId ?? value.instanceId,
     };
     if (
       value.reasoningEffort &&
@@ -215,7 +247,9 @@ function ModelList({
             {zh ? `当前: ${detectedDefault}` : `Current: ${detectedDefault}`}
           </small>
         )}
-        {o.id && o.profileName && <small>{o.profileName}</small>}
+        {o.id && o.profileName && (
+          <small>{isApi ? `api/${o.profileName}` : o.profileName}</small>
+        )}
         {o.id && !o.profileName && (o.isDefault || o.id === detectedDefault) && (
           <small>{zh ? "主机当前默认" : "Host default"}</small>
         )}
@@ -262,7 +296,7 @@ function ModelList({
         </Action>
       </div>
       <div className="catalog-items" key={needle}>
-        {!needle && row({ id: "" })}
+        {!needle && !isApi && row({ id: "" })}
         {matches.map(row)}
         {needle && !matches.length && !loading && (
           <p>{zh ? "未找到匹配的模型" : "No matching models"}</p>
@@ -302,8 +336,18 @@ export function ModelField(props: Props) {
   const agent = useWorkbenchStore((s) =>
     s.agents.find((a) => a.id === props.provider),
   );
+  const profile = useWorkbenchStore((s) =>
+    s.apiProfiles.find((p) => p.id === props.value.profileId),
+  );
+  const isApi = props.provider === "api" || agent?.protocol === "api";
   const catalog = useCatalog(expanded ? props.provider : "", props.threadId);
   const choices = efforts(agent, props.value, catalog.options);
+  const fieldModelLabel = isApi
+    ? formatApiModelLabel(
+        profile?.name,
+        props.value.model || profile?.model || (zh ? "默认模型" : "Default model"),
+      )
+    : props.value.model || (zh ? "助手默认" : "Agent default");
   return (
     <div>
       <Action
@@ -314,9 +358,7 @@ export function ModelField(props: Props) {
       >
         <Layers3 size={16} />
         {zh ? "模型" : "Model"}
-        <strong className="truncate">
-          {props.value.model || (zh ? "助手默认" : "Agent default")}
-        </strong>
+        <strong className="truncate">{fieldModelLabel}</strong>
         <ChevronDown size={15} />
       </Action>
       {expanded && (
@@ -354,6 +396,8 @@ interface PickerProps extends Omit<Props, "onChange"> {
   apply: (provider: string, v: Selection) => Promise<boolean>;
   disabled?: boolean;
   locked?: boolean;
+  fanOutTargets?: FanOutTarget[];
+  onFanOutChange?: (targets: FanOutTarget[]) => void;
 }
 
 export function ModelPicker({
@@ -364,9 +408,13 @@ export function ModelPicker({
   apply,
   disabled,
   locked,
+  fanOutTargets,
+  onFanOutChange,
 }: PickerProps) {
+  const [fanOutMode, setFanOutMode] = useState(false);
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const agents = useWorkbenchStore((s) => s.agents);
+  const providerInstances = useWorkbenchStore((s) => s.providerInstances);
   const worktree = useWorkbenchStore((s) => s.activeWorktreeId);
   const current = agents.find((a) => a.id === provider);
   const [menu, setMenu] = useState<{
@@ -375,13 +423,15 @@ export function ModelPicker({
     preview?: Selection;
     anchor: HTMLElement;
     target?: string;
+    targetInstanceId?: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const id = useId();
   const [pending, setPending] = useState<Selection>({});
   const target = menu?.target ?? provider;
+  const targetInstanceId = menu ? menu.targetInstanceId : value.instanceId;
   const agent = agents.find((a) => a.id === target);
-  const catalog = useCatalog(menu?.target ?? "", threadId);
+  const catalog = useCatalog(menu?.target ?? "", threadId, targetInstanceId);
   const candidate = menu?.preview ?? pending;
   const choices = efforts(agent, candidate, catalog.options);
   const activeEffort = (level: string) =>
@@ -404,23 +454,66 @@ export function ModelPicker({
     setPending({
       model: value.model,
       profileId: value.profileId,
+      instanceId: value.instanceId,
       reasoningEffort: value.reasoningEffort,
     });
     setMenu(menu?.anchor === anchor ? null : { page, anchor });
   };
   const commit = async (next: Selection, to = target) => {
     if (busy || blocked) return;
+    const normalized: Selection = {
+      ...next,
+      instanceId: next.instanceId ?? targetInstanceId,
+    };
+    if (fanOutMode && onFanOutChange) {
+      const list = fanOutTargets ?? [];
+      const keyOf = (t: Pick<FanOutTarget, "provider" | "model" | "profileId" | "instanceId">) =>
+        `${t.provider}|${t.instanceId ?? ""}|${t.profileId ?? ""}|${t.model ?? ""}`;
+      const candKey = keyOf({
+        provider: to,
+        model: normalized.model,
+        profileId: normalized.profileId,
+        instanceId: normalized.instanceId,
+      });
+      if (list.some((x) => keyOf(x) === candKey)) {
+        onFanOutChange(list.filter((x) => keyOf(x) !== candKey));
+      } else if (list.length < 4) {
+        const instObj = normalized.instanceId
+          ? providerInstances.find((i) => i.id === normalized.instanceId)
+          : undefined;
+        const profObj = normalized.profileId
+          ? useWorkbenchStore.getState().apiProfiles.find((p) => p.id === normalized.profileId)
+          : undefined;
+        const label =
+          to === "api"
+            ? formatApiModelLabel(profObj?.name, normalized.model || profObj?.model || "default")
+            : instObj
+              ? `${to}/${instObj.name}/${normalized.model || instObj.defaultModel || "default"}`
+              : `${to}/${normalized.model || "default"}`;
+        onFanOutChange([
+          ...list,
+          {
+            provider: to,
+            model: normalized.model,
+            profileId: normalized.profileId,
+            instanceId: normalized.instanceId,
+            label,
+          },
+        ]);
+      }
+      return;
+    }
     if (
       provider === to &&
-      sameModel(value, next) &&
-      value.reasoningEffort === next.reasoningEffort
+      sameModel(value, normalized) &&
+      value.reasoningEffort === normalized.reasoningEffort
     ) {
       close();
       return;
     }
     setBusy(true);
     try {
-      if (await apply(to, next)) close();
+      if (await apply(to, normalized)) close();
     } finally {
       setBusy(false);
     }
@@ -445,24 +538,70 @@ export function ModelPicker({
   const profile = useWorkbenchStore((s) =>
     s.apiProfiles.find((p) => p.id === value.profileId),
   );
-  const name = profile?.name || current?.label || provider;
+  const isApi = provider === "api" || current?.protocol === "api";
+  const cliInstancesForDriver = providerInstances.filter(
+    (inst) =>
+      inst.driver === provider &&
+      inst.enabled &&
+      !inst.id.startsWith("inst_api_") &&
+      !inst.id.startsWith("inst_default_"),
+  );
+  const activeInstance = value.instanceId
+    ? providerInstances.find((inst) => inst.id === value.instanceId)
+    : undefined;
+  const resolvedProfileName =
+    profile?.name?.trim() ||
+    (value.profileId
+      ? catalog.options
+          .find((o) => o.profileId === value.profileId)
+          ?.profileName?.trim()
+      : "") ||
+    "";
   const detectedHostModel =
     (target === provider ? catalog.currentModel : undefined) ||
+    activeInstance?.defaultModel ||
     current?.defaultModel ||
     "";
-  const model =
-    value.model ||
-    profile?.model ||
-    detectedHostModel ||
-    (zh ? "默认模型" : "Default model");
+  const fallbackLabel = zh ? "默认模型" : "Default model";
+  const providerAvailable = !current || agentAvailable(current, worktree);
+  const retained = resolveRetainedModelState({
+    provider,
+    selectedModel: value.model || profile?.model,
+    selectedInstanceId: value.instanceId,
+    providerAvailable,
+    instanceExists: !value.instanceId || !!activeInstance,
+    detectedDefault: detectedHostModel,
+    fallbackModelLabel: fallbackLabel,
+  });
   const effort = value.reasoningEffort
     ? effortLabel(zh, value.reasoningEffort)
     : current?.reasoningEfforts?.length
       ? effortLabel(zh, "")
       : "";
-  const summary =
-    (current?.supportsModel || value.model ? name + "/" + model : name) +
-    (effort ? " " + effort : "");
+  const chip = formatModelPickerChip({
+    isApi,
+    driver: provider,
+    providerLabel: current?.label || provider,
+    profileName: resolvedProfileName,
+    instanceName: activeInstance?.name,
+    useNamedInstanceFormat:
+      !isApi && (!!activeInstance || cliInstancesForDriver.length >= 2),
+    model: retained.model,
+    supportsModel: !!current?.supportsModel,
+    effort,
+    fallbackModelLabel: fallbackLabel,
+    unavailable: retained.unavailable,
+  });
+  const enabledNamedInstances = providerInstances.filter(
+    (inst) =>
+      inst.enabled &&
+      inst.driver !== "api" &&
+      !inst.id.startsWith("inst_api_") &&
+      !inst.id.startsWith("inst_default_"),
+  );
+  const targetInstanceObj = targetInstanceId
+    ? providerInstances.find((i) => i.id === targetInstanceId)
+    : undefined;
   return (
     <>
       <Action
@@ -474,7 +613,9 @@ export function ModelPicker({
             ? zh
               ? "本轮结束后可切换"
               : "Switch after this turn"
-            : summary
+            : chip.unavailable
+              ? `${chip.summary} (${zh ? "当前不可用" : "Unavailable"})`
+              : chip.summary
         }
         aria-expanded={!!menu}
         aria-controls={menu ? id : undefined}
@@ -482,14 +623,32 @@ export function ModelPicker({
         onClick={(e) => toggle("agent", e.currentTarget)}
       >
         <span className="truncate">
-          {name}
-          {(current?.supportsModel || value.model) && (
+          {fanOutTargets && fanOutTargets.length >= 2 ? (
+            <span className="inline-flex items-center gap-1 text-[var(--accent-sky)]">
+              <Sparkles size={12} />
+              <span>
+                {zh
+                  ? `并行 ${fanOutTargets.length} 个模型`
+                  : `Fan-Out (${fanOutTargets.length})`}
+              </span>
+            </span>
+          ) : (
             <>
-              /<span>{model}</span>
+              {chip.prefix}
+              {chip.modelSegment && (
+                <>
+                  /<span>{chip.modelSegment}</span>
+                </>
+              )}
             </>
           )}
         </span>
-        {effort && <small>{effort}</small>}
+        {chip.unavailable && !(fanOutTargets && fanOutTargets.length >= 2) && (
+          <small className="text-[var(--accent-amber)]">
+            {zh ? "(不可用)" : "(offline)"}
+          </small>
+        )}
+        {effort && !(fanOutTargets && fanOutTargets.length >= 2) && <small>{effort}</small>}
         <ChevronDown size={13} />
       </Action>
       {menu &&
@@ -506,6 +665,66 @@ export function ModelPicker({
             aria-label={labels[menu.page]}
           >
             <fieldset disabled={busy || blocked} className="runtime-agents">
+              {onFanOutChange && (
+                <div className="mb-1.5 space-y-1.5 border-b border-[var(--border-subtle)] px-2 pb-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <Action
+                      type="button"
+                      onClick={() => {
+                        const nextMode = !fanOutMode;
+                        setFanOutMode(nextMode);
+                        if (!nextMode && fanOutTargets?.length) {
+                          onFanOutChange([]);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                        fanOutMode || (fanOutTargets?.length ?? 0) >= 2
+                          ? "border-[var(--accent-sky)]/50 bg-[var(--accent-sky)]/15 text-[var(--accent-sky)]"
+                          : "border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      <Sparkles size={11} />
+                      <span>{zh ? "多模型并行" : "Multi-model"}</span>
+                      {(fanOutTargets?.length ?? 0) > 0 && (
+                        <span className="font-mono-num">({fanOutTargets!.length}/4)</span>
+                      )}
+                    </Action>
+                    {(fanOutTargets?.length ?? 0) > 0 && (
+                      <Action
+                        type="button"
+                        onClick={() => {
+                          onFanOutChange([]);
+                          setFanOutMode(false);
+                        }}
+                        className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        {zh ? "清空" : "Clear"}
+                      </Action>
+                    )}
+                  </div>
+                  {(fanOutTargets?.length ?? 0) > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {fanOutTargets!.map((t, idx) => (
+                        <span
+                          key={`${t.provider}:${t.instanceId ?? ""}:${t.profileId ?? ""}:${t.model ?? ""}:${idx}`}
+                          className="inline-flex max-w-full items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-primary)]"
+                        >
+                          <span className="truncate">{t.label}</span>
+                          <Action
+                            type="button"
+                            onClick={() =>
+                              onFanOutChange(fanOutTargets!.filter((_, i) => i !== idx))
+                            }
+                            className="text-[var(--text-muted)] hover:text-[var(--accent-rose)]"
+                          >
+                            <X size={10} />
+                          </Action>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <header>{labels.agent}</header>
               {agents
                 .filter((a) => agentAvailable(a, worktree))
@@ -515,22 +734,33 @@ export function ModelPicker({
                     key={a.id}
                     disabled={a.roleAccess==="full"&&!allowFull}
                     className="model-row"
-                    aria-pressed={a.id === provider}
-                    data-browsing={menu.target === a.id || undefined}
+                    aria-pressed={a.id === provider && !value.instanceId}
+                    data-browsing={
+                      (menu.target === a.id && !menu.targetInstanceId) ||
+                      undefined
+                    }
                     onPointerMove={(e) => {
                       if (
                         e.pointerType !== "mouse" ||
                         innerWidth < 640 ||
-                        a.id === menu.target
+                        (a.id === menu.target && !menu.targetInstanceId)
                       )
                         return;
                       hover(() => {
-                        setPending(a.id === provider ? value : {});
+                        setPending(
+                          a.id === provider && !value.instanceId
+                            ? value
+                            : { instanceId: undefined },
+                        );
                         setMenu({
                           anchor: menu.anchor,
                           hover: true,
                           ...(a.supportsModel
-                            ? { target: a.id, page: "model" }
+                            ? {
+                                target: a.id,
+                                targetInstanceId: undefined,
+                                page: "model",
+                              }
                             : { page: "agent" }),
                         });
                       });
@@ -538,11 +768,17 @@ export function ModelPicker({
                     onPointerLeave={cancel}
                     onClick={() => {
                       cancel();
-                      if (!a.supportsModel) return void commit({}, a.id);
-                      setPending(a.id === provider ? value : {});
+                      if (!a.supportsModel)
+                        return void commit({ instanceId: undefined }, a.id);
+                      setPending(
+                        a.id === provider && !value.instanceId
+                          ? value
+                          : { instanceId: undefined },
+                      );
                       setMenu({
                         anchor: menu.anchor,
                         target: a.id,
+                        targetInstanceId: undefined,
                         page: "model",
                       });
                     }}
@@ -559,10 +795,65 @@ export function ModelPicker({
                         )
                       )}
                     </span>
-                    {a.id === provider && <Check size={15} />}
+                    {a.id === provider && !value.instanceId && <Check size={15} />}
                     {a.supportsModel && <ChevronRight size={15} />}
                   </Action>
                 ))}
+              {enabledNamedInstances.length > 0 && (
+                <>
+                  <header className="mt-1">
+                    {zh ? "命名实例" : "Named instances"}
+                  </header>
+                  {enabledNamedInstances.map((inst) => {
+                    const baseAgent = agents.find((a) => a.id === inst.driver);
+                    if (baseAgent && !agentAvailable(baseAgent, worktree) && !inst.binaryOverride)
+                      return null;
+                    const isActiveInst =
+                      provider === inst.driver && value.instanceId === inst.id;
+                    return (
+                      <Action
+                        type="button"
+                        key={inst.id}
+                        className="model-row"
+                        aria-pressed={isActiveInst}
+                        data-browsing={
+                          menu.targetInstanceId === inst.id || undefined
+                        }
+                        onClick={() => {
+                          cancel();
+                          setPending(
+                            isActiveInst
+                              ? value
+                              : {
+                                  instanceId: inst.id,
+                                  model: inst.defaultModel || undefined,
+                                },
+                          );
+                          setMenu({
+                            anchor: menu.anchor,
+                            target: inst.driver,
+                            targetInstanceId: inst.id,
+                            page: "model",
+                          });
+                        }}
+                      >
+                        <span className="model-name">
+                          <span>
+                            {inst.driver}/{inst.name}
+                          </span>
+                          <small>
+                            {inst.configHome ||
+                              inst.defaultModel ||
+                              (zh ? "独立实例" : "Custom instance")}
+                          </small>
+                        </span>
+                        {isActiveInst && <Check size={15} />}
+                        <ChevronRight size={15} />
+                      </Action>
+                    );
+                  })}
+                </>
+              )}
             </fieldset>
             {menu.target && (
               <fieldset className="runtime-detail" disabled={busy || blocked}>
@@ -576,15 +867,24 @@ export function ModelPicker({
                   >
                     <ChevronLeft size={17} />
                   </Action>
-                  <span className="truncate">{agent?.label}</span>
+                  <span className="truncate">
+                    {targetInstanceObj
+                      ? `${targetInstanceObj.driver}/${targetInstanceObj.name}`
+                      : agent?.label}
+                  </span>
                   <small>{labels.model}</small>
                 </header>
                 <ModelList
-                  key={target}
+                  key={`${target}:${targetInstanceId ?? ""}`}
                   close={() => close(false)}
                   provider={target}
                   value={pending}
-                  applied={target === provider ? value : null}
+                  applied={
+                    target === provider &&
+                    (targetInstanceId ?? "") === (value.instanceId ?? "")
+                      ? value
+                      : null
+                  }
                   browsing={menu.page === "effort" ? candidate : undefined}
                   onChange={(v) => {
                     setPending(v);
@@ -606,6 +906,10 @@ export function ModelPicker({
                     })
                   }
                   commit={(v) => {
+                    if (fanOutMode && onFanOutChange) {
+                      void commit(v);
+                      return;
+                    }
                     if (!efforts(agent, v, catalog.options).length) {
                       void commit(v);
                       return;

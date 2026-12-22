@@ -1,7 +1,8 @@
 import { Action, Field } from "@/components/ui/Controls";
 import { Splitter } from "@crackrammer/prism-design-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ClipboardPaste, Columns2, Plus, Rows2, Search, Terminal, X } from "lucide-react";
+import { AtSign, ClipboardPaste, Columns2, Plus, Rows2, Search, Terminal, X } from "lucide-react";
+import { buildTerminalAttachment, useTerminalDrawer } from "@/store/terminalDrawer";
 import { TerminalView, type TerminalHandle } from "@/components/pty/LazyTerminal";
 import { platform } from "@/platform";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
@@ -219,6 +220,25 @@ export function PtyPanel({ folderId, showVirtualKeys = false }: { folderId?:stri
         <div className="flex shrink-0 items-center gap-1">
           {!viewOnly && activeSession && (
             <>
+              <Action
+                type="button"
+                title={zh ? "将终端输出引用至输入框" : "Attach terminal output to prompt"}
+                onClick={() => {
+                  const sel = handleRef.current?.getSelection() ?? "";
+                  const raw = sel || (handleRef.current?.getRecentOutput(35) ?? "");
+                  const att = buildTerminalAttachment(raw, activeSession.title, activeSession.id);
+                  if (!att) {
+                    showToast(zh ? "当前终端暂无可引用的输出内容" : "No terminal output to attach", "info");
+                    return;
+                  }
+                  useTerminalDrawer.getState().queueComposerAttachment(att);
+                  if (window.innerWidth < 768) useWorkbenchStore.getState().setMobileTab("chat");
+                  showToast(zh ? "已引用终端输出至输入框" : "Attached terminal output to prompt", "success");
+                }}
+                className="flex h-6 w-6 items-center justify-center rounded border border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-sky)]"
+              >
+                <AtSign className="h-3.5 w-3.5" />
+              </Action>
               <Action
                 type="button"
                 title={zh ? "左右分屏终端" : "Split terminal horizontally"}

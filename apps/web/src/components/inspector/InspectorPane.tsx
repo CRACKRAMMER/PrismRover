@@ -9,10 +9,10 @@ import {
   GitCompareArrows,
   GitFork,
   LayoutDashboard,
+  MessageSquareDashed,
   Network,
   Plug,
   ScanLine,
-  SquareTerminal,
   Trophy,
 } from "lucide-react";
 import { AutomationDockView } from "../Automation";
@@ -23,12 +23,12 @@ import {
 import { scopeOf, useDocuments } from "@/store/documents";
 import { DiffReviewer } from "./DiffReviewer";
 import { FileBrowserEditor } from "./FileBrowserEditor";
-import { PtyPanel } from "./PtyPanel";
 import { PortPreviewPanel } from "./PortPreviewPanel";
 import { RoleHomePanel } from "./RoleHomePanel";
 import { RacingMatrixView } from "./RacingMatrixView";
 import { SessionDagPanel } from "./SessionDagPanel";
 import { RepoMemoryPanel } from "./RepoMemoryPanel";
+import { SideChatPanel } from "./SideChatPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { useV2Store } from "@/store/useV2Store";
 import {
@@ -60,15 +60,6 @@ export function InspectorPane() {
   const changes = useWorkbenchStore((s) =>
     s.activeWorktreeId ? s.gitDiff[s.activeWorktreeId]?.files.length : 0,
   );
-  const running = useWorkbenchStore(
-    (s) =>
-      s.ptySessions.filter(
-        (p) =>
-          p.status === "running" &&
-          !p.internalMirror &&
-          (!p.worktreeId || p.worktreeId === s.activeWorktreeId),
-      ).length,
-  );
   const ports = useWorkbenchStore(
     (s) =>
       s.portForwards.filter(
@@ -77,26 +68,13 @@ export function InspectorPane() {
           (!p.worktreeId || p.worktreeId === s.activeWorktreeId),
       ).length,
   );
-  const commands = useWorkbenchStore((s) =>
-    s.threads.reduce((n, th) => {
-      if (th.worktreeId !== s.activeWorktreeId || th.status !== "working")
-        return n;
-      const pending = new Set<string>();
-      for (const e of s.threadEvents[th.id] ?? []) {
-        if (e.turn !== th.turnCount) continue;
-        if (
-          e.kind === "tool_call" &&
-          (e.payload.command ||
-            /^(exec|shell|bash|run_command)$/i.test(e.payload.toolName))
-        )
-          pending.add(e.payload.callId);
-        if (e.kind === "tool_result") pending.delete(e.payload.callId);
-      }
-      return n + pending.size;
-    }, 0),
-  );
   const activeThread = useWorkbenchStore((s) =>
     s.threads.find((th) => th.id === s.activeThreadId),
+  );
+  const sideChatCount = useWorkbenchStore((s) =>
+    s.activeThreadId
+      ? s.threads.filter((th) => th.sideChatParentId === s.activeThreadId).length
+      : 0,
   );
   const roleMode = !features.codingAgents || !!activeThread?.roleId;
   const pendingCount = useWorkbenchStore(
@@ -160,17 +138,11 @@ export function InspectorPane() {
             badge: changes || undefined,
           },
           {
-            id: "pty" as InspectorTab,
-            label: t("inspector.pty"),
-            icon: <SquareTerminal size={13} />,
-            tone: "emerald" as const,
-            badge: running || undefined,
-            live: commands > 0,
-            title: commands
-              ? zh
-                ? `正在执行 ${commands} 条命令`
-                : `${commands} running commands`
-              : t("inspector.pty"),
+            id: "sidechat" as InspectorTab,
+            label: zh ? "侧栏快问" : "Side Chat",
+            icon: <MessageSquareDashed size={13} />,
+            tone: "sky" as const,
+            badge: sideChatCount || undefined,
           },
           ...(features.automation
             ? [
@@ -262,7 +234,7 @@ export function InspectorPane() {
       {open && activeTool && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {folders.length > 0 &&
-            (activeTool === "diff" || activeTool === "pty") &&
+            activeTool === "diff" &&
             !checkpoint && (
               <Choice
                 aria-label={
@@ -285,13 +257,13 @@ export function InspectorPane() {
               <DiffReviewer key={scope + target?.id} folderId={extra} />
             )}
             {activeTool === "files" && <FileBrowserEditor key={scope} />}
-            {activeTool === "pty" && <PtyPanel folderId={extra} />}
             {activeTool === "automation" && <AutomationDockView />}
             {activeTool === "ports" && <PortPreviewPanel />}
             {activeTool === "home" && <RoleHomePanel />}
             {activeTool === "dag" && <SessionDagPanel />}
             {activeTool === "memory" && <RepoMemoryPanel />}
             {activeTool === "racing" && <RacingMatrixView />}
+            {activeTool === "sidechat" && <SideChatPanel />}
             {activeTool === "connectors" && <ConnectorsPanel />}
           </div>
         </div>

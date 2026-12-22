@@ -20,6 +20,7 @@ import type {
   ContextAttachment,
   CoordDevice,
   CoordPairingToken,
+  DoctorReport,
   GitDiffResult,
   GitStatusResult,
   InlineDiffCommentInput,
@@ -27,13 +28,13 @@ import type {
   PermissionPolicy,
   PermissionRequest,
   PortForward,
+  ProviderInstance,
   PtySession,
   QuestionRequest,
   Repository,
   SshTargetConfig,
   Thread,
   ThreadEvent,
-  ThreadViewMode,
   Worktree,
 } from "@prism-rover/protocol";
 import { translate, type I18nKey, type Locale } from "@/i18n";
@@ -71,11 +72,12 @@ export type InspectorTab =
   | "connectors"
   | "dag"
   | "memory"
-  | "racing";
+  | "racing"
+  | "sidechat";
 export type MobileTab = "chat" | "diff" | "pty";
 export type DiffViewMode = "unified" | "split";
 export type DiffScope = "unstaged" | "staged" | "base";
-export type SettingsTab = "models" | "sessions"|"schedules"|"shortcuts"| "extensions" | "host" | "agents" | "appearance" | "general" | "profiles" | "guardrails" | "coord" | "ssh";
+export type SettingsTab = "models" | "sessions"|"schedules"|"shortcuts"| "extensions" | "host" | "agents" | "doctor" | "appearance" | "general" | "profiles" | "guardrails" | "coord" | "ssh";
 
 export interface ToastMessage {
   id: number;
@@ -142,10 +144,18 @@ interface WorkbenchState {
 
   // Settings / Coord / Profiles / SSH / Diff
   agents: AgentInfo[];
+  providerInstances: ProviderInstance[];
+  providersRevision: number;
   canManageAgents: boolean;
   agentError: string | null;
   scanningAgents: boolean;
-  refreshAgents: () => Promise<void>;
+  refreshAgents: (refresh?: boolean) => Promise<void>;
+  refreshProviderInstances: (driver?: string) => Promise<void>;
+  upsertProviderInstance: (
+    instance: Omit<ProviderInstance, "id"> & { id?: string },
+  ) => Promise<{ instance: ProviderInstance; catalogOnly: boolean }>;
+  deleteProviderInstance: (id: string) => Promise<void>;
+  probeDoctor: (refresh?: boolean) => Promise<DoctorReport>;
   apiProfiles: ApiProfile[];
   coordUrl: string;
   coordDevices: CoordDevice[];
@@ -243,13 +253,19 @@ interface WorkbenchState {
     protocol: ApiProfileProtocol;
     baseUrl: string;
     apiKey?: string;
-    model: string;
+    model?: string;
     maxTokens?: number;
     contextWindow?: number;
     cliPassthrough?: boolean;
   }) => Promise<void>;
   deleteApiProfile: (id: string) => Promise<void>;
   testApiProfile: (id: string) => Promise<{ ok: boolean; rttMs: number; statusCode: number; modelListed?:boolean; message: string }>;
+  probeApiProfileModels: (params: {
+    id?: string;
+    protocol?: ApiProfileProtocol;
+    baseUrl?: string;
+    apiKey?: string;
+  }) => Promise<{ ok: boolean; models: string[]; message: string; rttMs: number; endpoint?: string }>;
   setCoordUrl: (url: string) => void;
   refreshCoordDevices: () => Promise<void>;
   createPairingToken: (role: "host" | "client") => Promise<CoordPairingToken>;
@@ -269,11 +285,11 @@ interface WorkbenchState {
   searchWorktreeFiles: (query: string) => Promise<Array<{ path: string; size?: number; folderId?:string;label?:string }>>;
   cancelTurn: () => Promise<void>;
   resolvePermission: (permissionId: string, decision: PermissionDecision, reason?: string) => Promise<void>;
-  setThreadViewMode: (threadId: string, viewMode: ThreadViewMode) => Promise<void>;
+  handoffToTerminal: (threadId: string) => Promise<void>;
   setThreadPolicy: (threadId: string, policy: PermissionPolicy) => Promise<void>;
   restartThreadRuntime: (threadId: string) => Promise<void>;
   dismissPolicyRestart: () => void;
-  handoffThread: (threadId: string, toProvider: AgentProvider, toModel?: string, instructions?: string, toProfileId?: string, toReasoningEffort?: string, toRoleId?:string) => Promise<boolean>;
+  handoffThread: (threadId: string, toProvider: AgentProvider, toModel?: string, instructions?: string, toProfileId?: string, toReasoningEffort?: string, toRoleId?:string, toInstanceId?:string) => Promise<boolean>;
   sendInlineComment: (params: {
     filePath: string;
     side: "old" | "new";
@@ -303,8 +319,8 @@ interface WorkbenchState {
     targetId: string;
     runSetupCommands: boolean;
   }) => Promise<void>;
-  forkThread: (threadId:string, messageId:string)=>Promise<void>;
-  createThread: (worktreeId: string, provider?: AgentProvider, model?: string, profileId?: string, first?: {roleId?:string;text:string; doc?:import("@tiptap/core").JSONContent; attachments?:ContextAttachment[]; grillMe?:boolean; mode:"plan"|"execute"; policy?:PermissionPolicy}, reasoningEffort?: string) => Promise<boolean | void>;
+  forkThread: (threadId:string, messageId?:string, opts?: { sideChat?: boolean; title?: string })=>Promise<Thread | null>;
+  createThread: (worktreeId: string, provider?: AgentProvider, model?: string, profileId?: string, first?: {roleId?:string;text:string; doc?:import("@tiptap/core").JSONContent; attachments?:ContextAttachment[]; grillMe?:boolean; mode:"plan"|"execute"; policy?:PermissionPolicy}, reasoningEffort?: string, instanceId?: string) => Promise<boolean | void>;
   createPty: (opts?: { worktreeId?: string; targetId?: string; title?: string }) => Promise<PtySession>;
   killPty: (sessionId: string) => Promise<void>;
   forwardPort: (opts: { targetId: string; worktreeId?: string; remotePort: number; localPort?: number; label?: string }) => Promise<void>;
@@ -328,6 +344,14 @@ function attachTransportListeners(
   clearSubs();
   unsubs.push(transport.on("folders.changed",(_,meta)=>{if(meta.nodeId===get().activeNodeId)void get().refreshAll()}));
   unsubs.push(transport.on("desk.changed",(_,meta)=>{if(meta.nodeId===get().activeNodeId)void get().refreshDesk()}));
+  unsubs.push(
+    transport.on("providers.updated", (_, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
+      set((s) => ({ providersRevision: s.providersRevision + 1 }));
+      void get().refreshAgents(false);
+      void get().refreshProviderInstances();
+    }),
+  );
   unsubs.push(transport.on("agent.commandsChanged", ({threadId}, meta) => {
     if (meta.nodeId === get().activeNodeId && threadId === get().activeThreadId) void get().refreshAgentCommands();
   }));
@@ -439,7 +463,7 @@ function attachTransportListeners(
         } else if (event.kind === "handoff") {
           nextThreads = s.threads.map((t) =>
             t.id === tid
-              ? { ...t, provider: event.payload.toProvider, model: event.payload.toModel ?? "", profileId:event.payload.toProfileId, reasoningEffort:event.payload.toReasoningEffort, status:"idle", viewMode:"chat", ptySessionId: undefined, updatedAt: event.timestamp }
+              ? { ...t, provider: event.payload.toProvider, model: event.payload.toModel ?? "", profileId:event.payload.toProfileId, reasoningEffort:event.payload.toReasoningEffort, status:"idle", updatedAt: event.timestamp }
               : t,
           );
         } else if (event.kind === "checkpoint") {
@@ -568,7 +592,7 @@ let appliedSnapshot = 0;
 // rejection before the client gives up. These requests are never replayed.
 const agentStartOptions = { timeoutMs: 75_000 };
 const emptyCatalog = {
-  agents: [], canManageAgents: false, agentError: null, scanningAgents: false,
+  agents: [], providerInstances: [], providersRevision: 0, canManageAgents: false, agentError: null, scanningAgents: false,
 };
 
 export const initialTransport = new LiveRoverTransport();
@@ -827,19 +851,67 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setOnboardingDismissed: (onboardingDismissed) => set({ onboardingDismissed }),
 
-  refreshAgents: async () => {
+  refreshAgents: async (refresh = false) => {
     const { transport, activeNodeId } = get();
     if (!activeNodeId || transport.getState().phase !== "open") return;
     const scan = ++scanId;
     set({scanningAgents:true, agentError:null});
     try {
-      const result = await transport.call("agent.listProviders", undefined);
+      const result = await transport.call(
+        "agent.listProviders",
+        refresh ? { refresh: true } : undefined,
+      );
       if (scan !== scanId || get().transport !== transport) return;
-      set({agents:result.providers, canManageAgents:result.canManage, scanningAgents:false});
+      set((s) => ({
+        agents: result.providers,
+        providerInstances: result.instances ?? s.providerInstances,
+        canManageAgents: result.canManage,
+        scanningAgents: false,
+      }));
     } catch (err) {
       if (scan !== scanId || get().transport !== transport) return;
       set({scanningAgents:false, agentError:String(err)});
     }
+  },
+
+  refreshProviderInstances: async (driver) => {
+    const { transport, activeNodeId } = get();
+    if (!activeNodeId || transport.getState().phase !== "open") return;
+    try {
+      const res = await transport.call("provider.listInstances", driver ? { driver } : undefined);
+      if (get().transport !== transport) return;
+      set({ providerInstances: res.instances ?? [] });
+    } catch {
+      /* daemon may not yet support instances */
+    }
+  },
+
+  upsertProviderInstance: async (instance) => {
+    await get().ensureLocalConnection();
+    const res = await get().transport.call("provider.upsertInstance", { instance });
+    set((s) => ({
+      providerInstances: [
+        ...s.providerInstances.filter((i) => i.id !== res.instance.id),
+        res.instance,
+      ],
+      providersRevision: s.providersRevision + 1,
+    }));
+    void get().refreshAgents(false);
+    return res;
+  },
+
+  deleteProviderInstance: async (id) => {
+    await get().transport.call("provider.deleteInstance", { instanceId: id });
+    set((s) => ({
+      providerInstances: s.providerInstances.filter((i) => i.id !== id),
+      providersRevision: s.providersRevision + 1,
+    }));
+    void get().refreshAgents(false);
+  },
+
+  probeDoctor: async (refresh = false) => {
+    await get().ensureLocalConnection();
+    return get().transport.call("agent.probeDoctor", { refresh });
   },
 
   changeProject: async(id,state)=>{
@@ -1313,6 +1385,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   testApiProfile: async (id) => {
     return get().transport.call("provider.testProfile", { id });
   },
+  probeApiProfileModels: async (params) => {
+    await get().ensureLocalConnection();
+    return get().transport.call("provider.probeProfileModels", params);
+  },
 
   setCoordUrl: (coordUrl) => {
     if (typeof localStorage !== "undefined") localStorage.setItem("prismrover.coordUrl", coordUrl);
@@ -1447,18 +1523,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  setThreadViewMode: async (threadId, viewMode) => {
+  handoffToTerminal: async (threadId) => {
     const { transport } = get();
     try {
-      const res = await transport.call("thread.setViewMode", { threadId, viewMode }, agentStartOptions);
-      set((s) => ({
-        threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title} : t)),
-      }));
+      const res = await transport.call("thread.handoffToTerminal", { threadId }, agentStartOptions);
+      if (get().transport !== transport) return;
+      set((s) =>
+        terminalTabs(
+          { ...s, activePtyId: res.session.id },
+          [...s.ptySessions.filter((p) => p.id !== res.session.id), res.session],
+          transport,
+        ),
+      );
+      if (typeof window !== "undefined" && window.innerWidth < 768) {
+        get().setMobileTab("pty");
+      } else {
+        const { useTerminalDrawer } = await import("./terminalDrawer");
+        useTerminalDrawer.getState().setOpen(true);
+      }
+      void get().loadThread(threadId);
+      get().showToast(
+        get().locale === "zh"
+          ? `已在独立终端启动: ${res.command}`
+          : `Opened independent CLI terminal: ${res.command}`,
+        "success",
+      );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      get().showToast(get().locale === "zh" && message.includes("Codex has no saved session yet")
-        ? "Codex 暂无可恢复的原生会话。请先在聊天中发送一条消息，再打开原生界面。"
-        : message, "error");
+      get().showToast(err instanceof Error ? err.message : String(err), "error");
     }
   },
 
@@ -1498,10 +1589,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   dismissPolicyRestart: () => set({ policyRestartBanner: null }),
 
-  handoffThread: async (threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort, toRoleId) => {
+  handoffThread: async (threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort, toRoleId, toInstanceId) => {
     const { transport } = get();
     try {
-      const res = await transport.call("thread.handoff", { threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort, toRoleId }, agentStartOptions);
+      const res = await transport.call("thread.handoff", { threadId, toProvider, toModel, instructions, toProfileId, toReasoningEffort, toRoleId, toInstanceId }, agentStartOptions);
       if(get().transport!==transport)return false;
       remember(get().activeNodeId,get().worktrees.find(w=>w.id===res.thread.worktreeId)?.repoId,toProvider,toModel,toProfileId,toReasoningEffort);
       set((s) => ({
@@ -1711,21 +1802,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       : (zh ? "已创建工作树 " : "Worktree created ") + branch, failed ? "error" : "success");
   },
 
-  forkThread: async (threadId,messageId) => {
+  forkThread: async (threadId, messageId, opts) => {
     const {transport,access,locale} = get();
-    if(access!=="control")return;
+    if(access!=="control")return null;
     try {
-      const {thread}=await transport.call("thread.fork",{threadId,messageId});
-      if(get().transport!==transport)return;
+      const {thread}=await transport.call("thread.fork",{threadId,messageId,sideChat:opts?.sideChat,title:opts?.title});
+      if(get().transport!==transport)return null;
       await get().refreshAll();
-      if(get().transport!==transport || get().activeThreadId!==threadId)return;
-      await get().selectThread(thread.id);
-      if (get().activeThreadId===thread.id) get().showToast(locale==="zh"?"已创建会话分支，工作区文件保持不变":"Branched chat. Workspace files unchanged.","success");
+      if(get().transport!==transport)return null;
+      if (!opts?.sideChat) {
+        if(get().activeThreadId!==threadId)return thread;
+        await get().selectThread(thread.id);
+        if (get().activeThreadId===thread.id) get().showToast(locale==="zh"?"已创建会话分支，工作区文件保持不变":"Branched chat. Workspace files unchanged.","success");
+      }
+      return thread;
     } catch(err) {
       if(get().transport===transport)get().showToast(err instanceof Error ? err.message : String(err),"error");
+      return null;
     }
   },
-  createThread: async (worktreeId, provider, model, profileId, first, reasoningEffort) => {
+  createThread: async (worktreeId, provider, model, profileId, first, reasoningEffort, instanceId) => {
     const { transport, access } = get();
     if (access === "view") return;
     if (!provider) {
@@ -1735,7 +1831,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
     try {
       const frozen=first?capture(worktreeId,undefined,first.attachments):undefined;
-      const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, reasoningEffort, roleId:first?.roleId, policy: first?.policy ?? "auto", title:first && promptTitle(first) });
+      const res = await transport.call("thread.create", { worktreeId, provider, model, profileId, instanceId, reasoningEffort, roleId:first?.roleId, policy: first?.policy ?? "auto", title:first && promptTitle(first) });
       if (get().transport !== transport) return;
       remember(get().activeNodeId,get().worktrees.find(w=>w.id===worktreeId)?.repoId,provider,model,profileId,reasoningEffort);
       if(first){
@@ -1766,7 +1862,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     });
     if (get().transport !== transport || get().activeNodeId !== activeNodeId) return res.session;
     const focus=get().activeWorktreeId === activeWorktreeId;
-    if(focus)get().setInspectorTab("pty");
+    if(focus) {
+      if (typeof window !== "undefined" && window.innerWidth < 768) {
+        get().setMobileTab("pty");
+      } else {
+        void import("./terminalDrawer").then((m) => m.useTerminalDrawer.getState().setOpen(true));
+      }
+    }
     set(s=>terminalTabs(
       focus ? {...s,activePtyId:res.session.id} : s,
       [...s.ptySessions.filter(p=>p.id!==res.session.id),res.session],transport

@@ -1,10 +1,24 @@
 import { roleFor, RolePicker } from "../ui/RolePicker";
 import { product } from "@/platform/workspaces";
 import { useState, useEffect, useRef } from "react";
-import { ArrowUp, LoaderCircle, Square, X, RefreshCw, CornerDownRight } from "lucide-react";
+import {
+  Archive,
+  ArrowUp,
+  ArrowUpToLine,
+  BookmarkPlus,
+  CornerDownRight,
+  LoaderCircle,
+  Pencil,
+  RefreshCw,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
 import type { Thread } from "@prism-rover/protocol";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { useOutbox, editDesk } from "@/store/outbox";
+import { usePromptStash } from "@/store/promptStash";
+import { useTerminalDrawer } from "@/store/terminalDrawer";
 import { threadDrafts } from "@/store/threadDrafts";
 import { PromptInput } from "./PromptInput";
 import {
@@ -15,7 +29,8 @@ import {
 } from "./PromptExtras";
 import { useKeys } from "../modals/Shortcuts";
 import { Action } from "../ui/Controls";
-import { ModelPicker } from "../ui/ModelPicker";
+import { ModelPicker, type FanOutTarget } from "../ui/ModelPicker";
+import { useV2Store } from "@/store/useV2Store";
 import { PolicyPicker } from "../ui/PolicyPicker";
 import { ContextMeter } from "../ui/ContextMeter";
 import { PromptMode } from "../ui/PromptMode";
@@ -64,12 +79,42 @@ export function Composer({ thread }: { thread: Thread }) {
     () => threadDrafts.get(key)?.mode ?? "execute",
   );
   const [sending, setSending] = useState(false);
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [stashOpen, setStashOpen] = useState(false);
+  const [fanOutTargets, setFanOutTargets] = useState<FanOutTarget[]>([]);
+  const stashEntries = usePromptStash((s) => s.entries);
+  const stashPrompt = usePromptStash((s) => s.stash);
+  const popStash = usePromptStash((s) => s.pop);
+  const removeStash = usePromptStash((s) => s.remove);
   const request = useWorkbenchStore((s) => s.editRequest);
   const [previous, savePrevious] = useState<{
     message: Message;
     mode: "plan" | "execute";
   } | undefined>(() => threadDrafts.get(key)?.previous);
   const [revision, refreshEditor] = useState(0);
+  const pendingTerminalAtt = useTerminalDrawer(
+    (s) => s.pendingComposerAttachment,
+  );
+  const consumeTerminalAtt = useTerminalDrawer(
+    (s) => s.consumeComposerAttachment,
+  );
+  useEffect(() => {
+    if (!pendingTerminalAtt || viewOnly) return;
+    const refId = newRef();
+    const att = { ...pendingTerminalAtt.attachment, refId };
+    edit((prev) => {
+      const nextText = prev.text
+        ? `${prev.text}${prev.text.endsWith(" ") || prev.text.endsWith("\n") ? "" : " "}[[ref:${refId}]] `
+        : `[[ref:${refId}]] `;
+      return restoreMessage({
+        text: nextText,
+        attachments: [...prev.attachments, att],
+        grillMe: prev.grillMe,
+      });
+    });
+    refreshEditor((n) => n + 1);
+    consumeTerminalAtt(pendingTerminalAtt.id);
+  }, [pendingTerminalAtt, consumeTerminalAtt, viewOnly]);
   useEffect(() => {
     if (!request || request.threadId !== thread.id || viewOnly || sending)
       return;
@@ -95,10 +140,77 @@ export function Composer({ thread }: { thread: Thread }) {
       );
   }, [request, thread.id, viewOnly, sending]);
   const restoreDraft = () => {
-    if (!previous) return;
+    setEditingQueueId(null);
+    if (!previous) {
+      edit(emptyMessage);
+      setMode("execute");
+      refreshEditor((n) => n + 1);
+      return;
+    }
     edit(previous.message);
     setMode(previous.mode);
     savePrevious(undefined);
+    refreshEditor((n) => n + 1);
+  };
+  const handleStashCurrent = () => {
+    if (viewOnly || (!text.trim() && !attachments.length)) return;
+    const saved = stashPrompt({
+      scopeKey: key,
+      text: message.text,
+      doc: message.doc,
+      attachments: message.attachments,
+      mode,
+      grillMe: message.grillMe,
+    });
+    if (saved) {
+      edit(emptyMessage);
+      setMode("execute");
+      setEditingQueueId(null);
+      savePrevious(undefined);
+      refreshEditor((n) => n + 1);
+      showError(
+        zh ? "草稿已暂存至暂存栈" : "Draft stashed",
+        "success",
+      );
+    }
+  };
+  const handleRestoreStash = (id: string) => {
+    if (text.trim() || attachments.length) {
+      stashPrompt({
+        scopeKey: key,
+        text: message.text,
+        doc: message.doc,
+        attachments: message.attachments,
+        mode,
+        grillMe: message.grillMe,
+      });
+    }
+    const popped = popStash(id);
+    if (!popped) return;
+    edit(
+      restoreMessage({
+        text: popped.text,
+        attachments: popped.attachments,
+        grillMe: popped.grillMe,
+      }),
+    );
+    setMode(popped.mode);
+    setStashOpen(false);
+    refreshEditor((n) => n + 1);
+  };
+  const startEditQueueItem = (q: NonNullable<typeof queue>["queue"][number]) => {
+    if (q.sending || viewOnly) return;
+    savePrevious((prev) => prev ?? { message, mode });
+    setEditingQueueId(q.id);
+    const p = q.prompt;
+    edit(
+      restoreMessage({
+        text: p?.text ?? q.text,
+        attachments: p?.attachments ?? [],
+        grillMe: p?.grillMe,
+      }),
+    );
+    setMode(p?.mode ?? "execute");
     refreshEditor((n) => n + 1);
   };
   const inFlight = useRef(false);
@@ -116,10 +228,40 @@ export function Composer({ thread }: { thread: Thread }) {
     !hasThreadPending &&
     !!text.trim() &&
     !attachments.some((a) => a.type === "external" && !a.snippet);
+  const worktreeObj = useWorkbenchStore((s) =>
+    s.worktrees.find((w) => w.id === thread.worktreeId),
+  );
+  const isFanOutReady = fanOutTargets.length >= 2 && !!worktreeObj && worktreeObj.kind !== "folder";
   const submit = async (interrupt = false) => {
     if (!canSend || inFlight.current) return;
     const s = useWorkbenchStore.getState();
     if (s.activeNodeId !== host || s.activeThreadId !== thread.id) return;
+    if (isFanOutReady && worktreeObj) {
+      inFlight.current = true;
+      setSending(true);
+      try {
+        await useV2Store.getState().startRacing({
+          repoId: worktreeObj.repoId,
+          baseBranch: worktreeObj.branch || "main",
+          prompt: text.trim(),
+          candidates: fanOutTargets.map((t) => ({
+            provider: t.provider,
+            model: t.model,
+            profileId: t.profileId,
+          })),
+        });
+        edit(emptyMessage);
+        setFanOutTargets([]);
+        refreshEditor((n) => n + 1);
+        s.openToolTab("racing");
+      } catch (err) {
+        showError(err instanceof Error ? err.message : String(err), "error");
+      } finally {
+        inFlight.current = false;
+        setSending(false);
+      }
+      return;
+    }
     inFlight.current = true;
     setSending(true);
     const grillMe =
@@ -140,16 +282,27 @@ export function Composer({ thread }: { thread: Thread }) {
         !grillMe &&
         mode === "execute" &&
         !queue?.queue.length;
-      const ok = pending
+      const ok = editingQueueId
         ? await editDesk({
-            action: interrupt ? "interrupt" : steer ? "steer" : "queue",
+            action: "update_queue",
             threadId: thread.id,
-            id: newRef(),
+            id: editingQueueId,
+            text: prompt.text,
             prompt,
           })
-        : await s.sendPrompt(prompt.text, prompt.mode, attachments, grillMe);
+        : pending
+          ? await editDesk({
+              action: interrupt ? "interrupt" : steer ? "steer" : "queue",
+              threadId: thread.id,
+              id: newRef(),
+              prompt,
+            })
+          : await s.sendPrompt(prompt.text, prompt.mode, attachments, grillMe);
       if (ok) {
-        if (
+        if (editingQueueId) {
+          s.showToast(zh ? "已原地更新排队消息" : "Updated queued message", "success");
+          setEditingQueueId(null);
+        } else if (
           pending &&
           !interrupt &&
           delivery === "steer" &&
@@ -225,23 +378,58 @@ export function Composer({ thread }: { thread: Thread }) {
             </Action>
           </div>
         )}
-        {queue?.queue.map((q) => (
-          <div className="queue-row" key={q.id}>
-            <CornerDownRight size={14} />
-            <span>{q.text.replace(/\[\[ref:[a-z0-9]+\]\]/g, "@")}</span>
-            <Action
-              disabled={q.sending || viewOnly}
-              title={zh ? "撤回" : "Withdraw"}
-              onClick={() =>
-                void editDesk({
-                  action: "withdraw",
-                  threadId: thread.id,
-                  id: q.id,
-                })
-              }
-            >
-              <X size={14} />
-            </Action>
+        {queue?.queue.map((q, idx) => (
+          <div
+            className={`queue-row ${editingQueueId === q.id ? "ring-1 ring-[var(--accent-sky)]/60" : ""}`}
+            key={q.id}
+          >
+            <CornerDownRight size={14} className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate">
+              {q.text.replace(/\[\[ref:[a-z0-9]+\]\]/g, "@")}
+              {!!q.prompt?.attachments?.length && (
+                <small className="ml-1.5 text-[10px] text-[var(--text-muted)]">
+                  · {q.prompt.attachments.length} {zh ? "附件" : "att"}
+                </small>
+              )}
+            </span>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {idx > 0 && !q.sending && (
+                <Action
+                  disabled={viewOnly}
+                  title={zh ? "移到队首" : "Move to front"}
+                  onClick={() =>
+                    void editDesk({
+                      action: "move_queue_top",
+                      threadId: thread.id,
+                      id: q.id,
+                    })
+                  }
+                >
+                  <ArrowUpToLine size={13} />
+                </Action>
+              )}
+              <Action
+                disabled={q.sending || viewOnly}
+                title={zh ? "原地编辑" : "Edit in place"}
+                onClick={() => startEditQueueItem(q)}
+              >
+                <Pencil size={13} />
+              </Action>
+              <Action
+                disabled={q.sending || viewOnly}
+                title={zh ? "撤回" : "Withdraw"}
+                onClick={() => {
+                  if (editingQueueId === q.id) restoreDraft();
+                  void editDesk({
+                    action: "withdraw",
+                    threadId: thread.id,
+                    id: q.id,
+                  });
+                }}
+              >
+                <X size={14} />
+              </Action>
+            </div>
           </div>
         ))}
         {queue?.paused && (
@@ -254,16 +442,72 @@ export function Composer({ thread }: { thread: Thread }) {
             {zh ? "使用当前助手继续队列" : "Resume queue with current agent"}
           </Action>
         )}
-        {previous && (
+        {(previous || editingQueueId) && (
           <div className="edit-notice">
             <span>
-              {zh
-                ? "重新编辑 · 将作为新消息发送"
-                : "Editing · sends a new message"}
+              {editingQueueId
+                ? zh
+                  ? "正在原地编辑排队消息 · 保存后保持原队列顺序"
+                  : "Editing queued message in place · preserves queue order"
+                : zh
+                  ? "重新编辑 · 将作为新消息发送"
+                  : "Editing · sends a new message"}
             </span>
             <Action type="button" onClick={restoreDraft} disabled={sending}>
               {zh ? "取消编辑" : "Cancel edit"}
             </Action>
+          </div>
+        )}
+        {stashOpen && stashEntries.length > 0 && (
+          <div className="mb-2 max-h-48 space-y-1 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-[11.5px] shadow-sm">
+            <div className="flex items-center justify-between px-1 pb-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+              <span>
+                {zh
+                  ? `草稿暂存栈 (${stashEntries.length})`
+                  : `Prompt Stash (${stashEntries.length})`}
+              </span>
+              <Action
+                type="button"
+                onClick={() => setStashOpen(false)}
+                className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+              >
+                <X size={12} />
+              </Action>
+            </div>
+            {stashEntries.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5"
+              >
+                <Action
+                  type="button"
+                  onClick={() => handleRestoreStash(item.id)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="truncate text-[var(--text-primary)]">
+                    {item.preview}
+                  </div>
+                  <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                    {item.mode === "plan" ? "Plan · " : ""}
+                    {item.attachments.length > 0
+                      ? `${item.attachments.length} ${zh ? "个上下文芯片 · " : "chips · "}`
+                      : ""}
+                    {new Date(item.createdAt).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </div>
+                </Action>
+                <Action
+                  type="button"
+                  onClick={() => removeStash(item.id)}
+                  aria-label={zh ? "删除暂存" : "Delete stash"}
+                  className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--accent-rose)]"
+                >
+                  <Trash2 size={12} />
+                </Action>
+              </div>
+            ))}
           </div>
         )}
         <div className="prompt-box">
@@ -280,6 +524,7 @@ export function Composer({ thread }: { thread: Thread }) {
             plan={mode === "plan"}
             toggle={() => setMode((m) => (m === "plan" ? "execute" : "plan"))}
             submit={() => void submit()}
+            onStash={handleStashCurrent}
             disabled={viewOnly || sending}
             worktree={thread.worktreeId}
             provider={thread.provider}
@@ -310,6 +555,31 @@ export function Composer({ thread }: { thread: Thread }) {
               )}
               <RolePicker value={thread.roleId} disabled={viewOnly || sending || pending || hasThreadPending || agent?.roleAccess==="full"}
               onChange={id=>void useWorkbenchStore.getState().handoffThread(thread.id,thread.provider,thread.model,undefined,thread.profileId,thread.reasoningEffort,id)}/>
+              {!viewOnly && (text.trim() || attachments.length > 0) && (
+                <Action
+                  type="button"
+                  onClick={handleStashCurrent}
+                  title={zh ? "暂存当前草稿 (Ctrl/Cmd+Shift+S)" : "Stash draft (Ctrl/Cmd+Shift+S)"}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <BookmarkPlus size={13} />
+                </Action>
+              )}
+              {stashEntries.length > 0 && (
+                <Action
+                  type="button"
+                  onClick={() => setStashOpen((v) => !v)}
+                  title={zh ? "打开草稿暂存栈" : "Open prompt stash"}
+                  className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium ${
+                    stashOpen
+                      ? "bg-[var(--accent-sky)]/15 text-[var(--accent-sky)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Archive size={12} />
+                  <span className="font-mono-num">{stashEntries.length}</span>
+                </Action>
+              )}
             </div>
             <div className="compose-model">
               <ContextMeter
@@ -326,6 +596,12 @@ export function Composer({ thread }: { thread: Thread }) {
                 locked={
                   pending || hasThreadPending || thread.status === "blocked"
                 }
+                fanOutTargets={fanOutTargets}
+                onFanOutChange={
+                  worktreeObj && worktreeObj.kind !== "folder"
+                    ? setFanOutTargets
+                    : undefined
+                }
                 apply={(provider, v) =>
                   useWorkbenchStore
                     .getState()
@@ -339,6 +615,8 @@ export function Composer({ thread }: { thread: Thread }) {
                           ? thread.profileId
                           : undefined),
                       v.reasoningEffort,
+                      undefined,
+                      v.instanceId ?? "",
                     )
                 }
               />
@@ -363,18 +641,50 @@ export function Composer({ thread }: { thread: Thread }) {
               )}
               {(!isWorking || text.trim()) && (
                 <Action
-                  className="wb-send"
+                  className={isFanOutReady ? "wb-send w-auto px-2.5 text-[11.5px] font-medium" : "wb-send"}
                   type="button"
                   disabled={!canSend}
                   aria-busy={sending}
-                  title={sending ? (zh ? "正在发送" : "Sending") : pending ? (zh ? "排队" : "Queue") : t("composer.send")}
+                  title={
+                    isFanOutReady
+                      ? zh
+                        ? `并行发送至 ${fanOutTargets.length} 个模型竞速`
+                        : `Fan-out to ${fanOutTargets.length} models`
+                      : sending
+                        ? zh
+                          ? "正在发送"
+                          : "Sending"
+                        : pending
+                          ? zh
+                            ? "排队"
+                            : "Queue"
+                          : t("composer.send")
+                  }
                   aria-label={
-                    sending ? (zh ? "正在发送" : "Sending") : pending ? (zh ? "排队" : "Queue") : t("composer.send")
+                    isFanOutReady
+                      ? zh
+                        ? `并行发送 (${fanOutTargets.length})`
+                        : `Fan-out (${fanOutTargets.length})`
+                      : sending
+                        ? zh
+                          ? "正在发送"
+                          : "Sending"
+                        : pending
+                          ? zh
+                            ? "排队"
+                            : "Queue"
+                          : t("composer.send")
                   }
                   onClick={() => void submit()}
                 >
                   {sending ? (
                     <LoaderCircle className="motion-safe:animate-spin" size={17} />
+                  ) : isFanOutReady ? (
+                    <span>
+                      {zh
+                        ? `并行 (${fanOutTargets.length})`
+                        : `Race (${fanOutTargets.length})`}
+                    </span>
                   ) : pending ? (
                     <CornerDownRight size={16} />
                   ) : (

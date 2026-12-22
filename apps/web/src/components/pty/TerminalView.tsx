@@ -9,6 +9,7 @@ import {
 } from "@crackrammer/prism-design-terminal";
 import "@crackrammer/prism-design-terminal/styles.css";
 import { b64ToBytes } from "@/lib/b64";
+import { stripAnsi } from "@/store/terminalDrawer";
 import { useResolvedTheme } from "@/theme/useTheme";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 
@@ -16,6 +17,8 @@ export interface TerminalHandle {
   sendInput: (data: string) => void;
   focus: () => void;
   fit: () => void;
+  getSelection: () => string;
+  getRecentOutput: (maxLines?: number) => string;
 }
 
 interface TerminalViewProps {
@@ -105,6 +108,8 @@ export function TerminalView({
   const zh = useWorkbenchStore((s) => s.locale === "zh");
 
   const termRef = useRef<Screen | null>(null);
+  const hostBoxRef = useRef<HTMLDivElement | null>(null);
+  const tailTextRef = useRef<string>("");
   const transport = useWorkbenchStore((s) => s.transport);
   const themePreference = useWorkbenchStore((s) => s.themePreference);
   const { resolved } = useResolvedTheme(themePreference);
@@ -152,10 +157,30 @@ export function TerminalView({
       void transport.call("pty.input", { sessionId, data }).catch(() => {});
     };
 
+    tailTextRef.current = "";
+    const decoder = new TextDecoder("utf-8", { fatal: false });
     onHandle?.({
       sendInput,
       focus: () => (platform.isMobileOS ? line.current?.focus() : term.focus()),
       fit: safeFit,
+      getSelection: () => {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) return "";
+        if (
+          hostBoxRef.current &&
+          sel.anchorNode &&
+          !hostBoxRef.current.contains(sel.anchorNode)
+        ) {
+          return "";
+        }
+        return sel.toString().trim();
+      },
+      getRecentOutput: (maxLines = 35) => {
+        const cleaned = stripAnsi(tailTextRef.current).trim();
+        if (!cleaned) return "";
+        const lines = cleaned.split("\n");
+        return lines.slice(-maxLines).join("\n");
+      },
     });
 
     const offControl = transport.on("pty.controlChanged", (event) => {
@@ -198,7 +223,15 @@ export function TerminalView({
           "\r\n[Earlier terminal output unavailable · " + gap + " B]\r\n",
         );
       }
-      term.write(bytes.subarray(Math.max(0, lastSeq - start)));
+      const slice = bytes.subarray(Math.max(0, lastSeq - start));
+      term.write(slice);
+      if (slice.length > 0) {
+        const chunk = decoder.decode(slice, { stream: true });
+        if (chunk) {
+          const next = tailTextRef.current + chunk;
+          tailTextRef.current = next.length > 16384 ? next.slice(-16384) : next;
+        }
+      }
       lastSeq = payload.seq;
     };
     const offOutput = transport.on("pty.output", (payload) => {
@@ -239,7 +272,6 @@ export function TerminalView({
         setSessionGone(missingSession);
         if (missingSession) {
           // Stale session from a prior daemon run: sync PTY/thread state automatically instead of dumping raw RpcCallError.
-          const st = useWorkbenchStore.getState();
           void transport
             .call("pty.list", undefined)
             .then((r) => {
@@ -252,15 +284,6 @@ export function TerminalView({
               }));
             })
             .catch(() => {});
-          if (
-            st.activeThreadId &&
-            st.threads.some(
-              (th) =>
-                th.id === st.activeThreadId && th.ptySessionId === sessionId,
-            )
-          ) {
-            void st.loadThread(st.activeThreadId);
-          }
           term.write(
             (zh
               ? "\r\n[终端会话已结束或宿主机服务已重启，请关闭此标签或重新打开终端]\r\n"
@@ -307,7 +330,11 @@ export function TerminalView({
   }, [sessionId, transport, onHandle]);
 
   return (
-    <div data-pd-no-swipe="" className="relative flex h-full w-full flex-col">
+    <div
+      ref={hostBoxRef}
+      data-pd-no-swipe=""
+      className="relative flex h-full w-full flex-col"
+    >
       {missing > 0 && (
         <Action
           role="status"

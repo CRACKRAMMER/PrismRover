@@ -292,6 +292,96 @@ pub struct DiscoveredContextFile {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstance {
+    pub id: String,
+    pub driver: String,
+    pub name: String,
+    #[serde(default = "default_bot_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accent_color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub binary_override: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_home: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_profile_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorFixAction {
+    /// "run_terminal" | "set_cli_override" | "open_settings" | "refresh"
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorCheckItem {
+    pub id: String,
+    /// "path" | "cli" | "git" | "auth" | "network"
+    pub category: String,
+    pub title: String,
+    /// "ok" | "warn" | "error"
+    pub status: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_action: Option<DoctorFixAction>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorReport {
+    pub generated_at: String,
+    pub os: String,
+    pub arch: String,
+    pub hydrated_path_dirs: usize,
+    pub login_shell_status: String,
+    pub login_shell_elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login_shell_used: String,
+    pub items: Vec<DoctorCheckItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalCliSessionSummary {
+    pub provider: String,
+    pub external_session_id: String,
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    pub message_count: usize,
+    pub updated_at: String,
+    pub matched_worktree: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use crate::methods::PROTOCOL_VERSION;
