@@ -2966,11 +2966,9 @@ dependencies = [
  "reqwest",
  "ring",
  "rover-crypto",
- "rover-protocol",
  "rusqlite",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3119,7 +3117,6 @@ dependencies = [
 name = "rover-pty"
 version = "0.2.0"
 dependencies = [
- "base64 0.22.1",
  "chrono",
  "hex",
  "portable-pty",

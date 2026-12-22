@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { startFakeLlmServer } from "../fixtures/fakeLlmServer";
 import { createTempGitRepo } from "../fixtures/gitRepo";
 import { startIsolatedProverd, type IsolatedProverd } from "../fixtures/proverd";
 import {
@@ -23,6 +24,7 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
     browser,
   }, testInfo) => {
     const daemon: IsolatedProverd = await startIsolatedProverd();
+    const llm = await startFakeLlmServer();
     try {
       const repo = await createTempGitRepo(daemon.home, "auth-secret-repo");
 
@@ -79,6 +81,16 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
       // Remove seeded repo so we can verify pristine Onboarding on first valid pairing.
       await daemon.rpcCall("repo.remove", { id: added.repository.id });
 
+      // A pristine runner has no CLI agents. Supply an explicit offline provider
+      // so the editable starter is a real prerequisite on every machine.
+      await daemon.rpcCall("provider.upsertProfile", {
+        name: "Offline onboarding",
+        protocol: "openai_compat",
+        baseUrl: llm.baseUrl,
+        apiKey: "fake-local-key",
+        model: "fake-e2e-model",
+      });
+
       // --- Phase 2: Valid token pairing, Onboarding & main workbench with zero console/pageerror ---
       const ctx = await browser.newContext({ viewport: { width: 1366, height: 860 } });
       const page = await ctx.newPage();
@@ -103,6 +115,9 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
       await page.getByRole("button", { name: "Open Folder", exact: true }).click();
       await expect(page.getByText("auth-secret-repo").first()).toBeVisible();
       await expect(page.locator(".prompt-box [role=textbox]")).toBeVisible();
+
+      expect(await daemon.rpcCall("thread.list")).toMatchObject({ threads: [] });
+      expect(llm.requests).toHaveLength(0);
 
       // Strictly zero console errors and zero page errors during clean boot & onboarding.
       errors.assertClean();
@@ -149,6 +164,7 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
       ]);
       await ctx.close();
     } finally {
+      await llm.close();
       await daemon.cleanup(testInfo);
     }
   });

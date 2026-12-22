@@ -398,7 +398,7 @@ pub fn analyze_repo_worktrees_space(
                 file_count,
             })
             .collect();
-        artifacts.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        artifacts.sort_by_key(|a| std::cmp::Reverse(a.bytes));
         let artifact_bytes: u64 = artifacts.iter().map(|a| a.bytes).sum();
         let holds = evaluate_worktree_holds(wt, default_branch, &shared_dirs, ctx);
         let has_hard = holds.iter().any(|h| h.severity == "hard");
@@ -435,7 +435,7 @@ pub fn analyze_repo_worktrees_space(
         });
     }
 
-    entries.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.total_bytes));
     WorktreeSpaceReport {
         repo_id: repo_id.to_string(),
         default_branch: default_branch.to_string(),

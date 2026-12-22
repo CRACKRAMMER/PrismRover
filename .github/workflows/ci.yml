@@ -140,6 +140,8 @@ jobs:
         with:
           targets: x86_64-linux-android
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: Prepare test APK and isolated distributor
         run: |
           sudo chmod 666 /dev/kvm

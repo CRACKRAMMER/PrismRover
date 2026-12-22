@@ -83,7 +83,12 @@ def check_windows(app):
             labels = [attrs for _, attrs, _ in layout[2] if attrs.get("label")]
             if not labels or any(row.get("icon-data") or row.get("icon-name") for row in labels):
                 raise RuntimeError("Expected a text-only tray menu")
+            self.menu = menu
+            self.actions = [item_id for item_id, attrs, _ in layout[2] if attrs.get("label")]
             print("PASS text-only tray menu", len(labels), flush=True)
+
+        def activate(self, index):
+            self.menu.Event(self.actions[index], "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0))
 
     def inspect(close):
         script = Path(f"inspect-{len(reports)}.js").resolve()
@@ -130,6 +135,13 @@ def check_windows(app):
                     time.sleep(0.5)
                     if client.poll() is not None:
                         raise RuntimeError("Client exited despite a tray host")
+                    panel.activate(0)
+                    wait_for(lambda: inspect(False) == 1, "restored by tray menu")
+                    panel.activate(-1)
+                    wait_for(lambda: client.poll() is not None, "explicit tray quit")
+                    if client.returncode != 0:
+                        raise RuntimeError(f"Tray quit exited with {client.returncode}")
+                    print("PASS tray restore and explicit exit", flush=True)
                 else:
                     wait_for(lambda: client.poll() is not None, "clean exit without a tray")
                     if client.returncode != 0:

@@ -814,7 +814,7 @@ impl IsolatedVirtualSession {
         let h = self.height as usize;
         // Dark PrismRover canvas (#09090B)
         let mut rgba = vec![0u8; w * h * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 0x09;
             px[1] = 0x09;
             px[2] = 0x0B;

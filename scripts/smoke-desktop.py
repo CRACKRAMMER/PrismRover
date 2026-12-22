@@ -23,6 +23,9 @@ def check(app):
     root = Path.home()
     runtime = root / "data/daemon.json"
     assert Path.cwd() == root and not runtime.exists()
+    # Model a returning user's empty workspace. The UI should request startup by itself.
+    runtime.parent.mkdir()
+    (runtime.parent / "proverd.db").touch()
     keyring = subprocess.run(
         ["gnome-keyring-daemon", "--unlock", "--components=secrets"],
         input=secrets.token_bytes(24).hex().encode(),
@@ -96,9 +99,21 @@ def check(app):
                 time.sleep(0.2)
             else:
                 raise RuntimeError("WebView failed to mount")
+            for _ in range(120):
+                if (
+                    runtime.is_file()
+                    and invoke("prover_local_engine_status")["running"]
+                ):
+                    break
+                time.sleep(0.2)
+            else:
+                raise RuntimeError("workspace did not start its packaged sidecar")
+            # A concurrent/repeated start must reuse the daemon from boot.
+            boot_pid = json.loads(runtime.read_text())["pid"]
             invoke("prover_local_engine_start", remoteEnabled=False)
             record = json.loads(runtime.read_text())
             pid = record["pid"]
+            assert pid == boot_pid
             assert (
                 Path(f"/proc/{pid}/exe").resolve() == (app.parent / "proverd").resolve()
             )

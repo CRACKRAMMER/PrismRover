@@ -190,14 +190,8 @@ pub fn build_posix_path_capture_command(shell_path: &str) -> String {
 /// ignoring arbitrary banner/plugin noise (e.g. Oh-My-Zsh / gitstatus warnings) before or after.
 pub fn extract_sentinel_value(stdout: &str, start_marker: &str, end_marker: &str) -> Option<String> {
     let start_idx = stdout.find(start_marker)?;
-    let mut rest = &stdout[start_idx + start_marker.len()..];
-    if let Some(after_crlf) = rest.strip_prefix("\r\n") {
-        rest = after_crlf;
-    } else if let Some(after_lf) = rest.strip_prefix('\n') {
-        rest = after_lf;
-    } else {
-        return None;
-    }
+    let rest = &stdout[start_idx + start_marker.len()..];
+    let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'))?;
 
     // Match end_marker on its own line (`\nEND` or `^END`).
     let mut offset = 0usize;
@@ -210,10 +204,7 @@ pub fn extract_sentinel_value(stdout: &str, start_marker: &str, end_marker: &str
         }
         offset += line.len();
     }
-    let raw = match end_pos {
-        Some(pos) => rest[..pos].trim_end_matches(&['\r', '\n'][..]),
-        None => return None,
-    };
+    let raw = rest[..end_pos?].trim_end_matches(&['\r', '\n'][..]);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None

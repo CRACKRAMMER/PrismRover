@@ -66,7 +66,7 @@ impl TelemetrySampler {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, Default)]
 struct LinuxCpuTimes {
     total: u64,

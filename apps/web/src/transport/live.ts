@@ -273,9 +273,11 @@ export class LiveRoverTransport implements RoverTransport {
     await this.listen();
     const handle = crypto.randomUUID();
     const rtc = url === "rtc" ? req.rtc : undefined;
-    const linkKind = rtc ? "webrtc" : inferLinkKind(url);
+    const inferred = rtc ? "webrtc" : inferLinkKind(url);
     const start = performance.now();
-    const managed = linkKind === "local" && req.kind === "local" && !platform.isMobileOS;
+    const managed = inferred === "local" && req.kind === "local" && !platform.isMobileOS;
+    // Forwarded ports are direct peers. Only the managed engine gets local UI and permissions.
+    const linkKind = inferred === "local" && !managed ? "lan_direct" : inferred;
     const plainLocal = managed && /^(?:http|ws):/i.test(url);
     const pinnedFingerprint = plainLocal ? undefined :
       req.pinnedFingerprint ?? (await platform.native.listPinnedHosts())[url];
@@ -344,7 +346,7 @@ export class LiveRoverTransport implements RoverTransport {
       const node: TargetNode = {
         id: info.id,
         name: req.name || info.name || info.hostname,
-        kind: req.kind,
+        kind: req.kind === "local" && !managed ? "tailscale" : req.kind,
         linkKind,
         host: info.hostname || url,
         status: "online",
@@ -371,7 +373,7 @@ export class LiveRoverTransport implements RoverTransport {
       this.emitNodes();
       for (const event of queued) this.deliver(event);
       this.setState({ phase: "open", latencyMs: node.rttMs,recovery });
-      if (linkKind === "local" && req.kind === "local" && !platform.isMobileOS) {
+      if (managed) {
         void platform.native.stageEngineUpgrade?.(node.id).catch(() => {
           // A staging failure must never disconnect the active host.
           console.warn("Could not stage the desktop engine upgrade");

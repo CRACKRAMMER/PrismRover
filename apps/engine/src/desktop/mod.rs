@@ -85,10 +85,13 @@ pub enum DesktopSession {
 impl DesktopSession {
     pub fn is_isolated(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if matches!(self, DesktopSession::IsolatedVirtual(_)) {
-            return true;
+        {
+            matches!(self, DesktopSession::IsolatedVirtual(_))
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     pub fn open(a: &Value) -> Result<Self> {

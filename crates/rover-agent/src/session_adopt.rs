@@ -130,7 +130,7 @@ fn collect_jsonl_files(root: &Path, max_depth: usize, max_files: usize) -> Vec<(
     if root.is_dir() {
         walk(root, root, 0, max_depth, max_files, &mut out);
     }
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|a| std::cmp::Reverse(a.1));
     out
 }
 
@@ -334,7 +334,7 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<ParsedExternalSession, String> {
         .iter()
         .find(|m| m.role == "user")
         .map(|m| first_line_title(&m.text, "Codex CLI Session"))
-        .unwrap_or_else(|| format!("Codex · {}", &session_id.chars().take(12).collect::<String>()));
+        .unwrap_or_else(|| format!("Codex · {}", session_id.chars().take(12).collect::<String>()));
 
     Ok(ParsedExternalSession {
         provider: "codex".into(),
@@ -419,7 +419,7 @@ pub fn parse_claude_jsonl(path: &Path) -> Result<ParsedExternalSession, String> 
         .iter()
         .find(|m| m.role == "user")
         .map(|m| first_line_title(&m.text, "Claude CLI Session"))
-        .unwrap_or_else(|| format!("Claude · {}", &session_id.chars().take(12).collect::<String>()));
+        .unwrap_or_else(|| format!("Claude · {}", session_id.chars().take(12).collect::<String>()));
 
     Ok(ParsedExternalSession {
         provider: "claude_code".into(),
