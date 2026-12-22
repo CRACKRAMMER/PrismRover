@@ -275,6 +275,9 @@ fn is_paired_read_method(method: &str) -> bool {
             | "connector.issues"
             | "connector.prComments"
             | "automation.listTriggers"
+            | "bot.list"
+            | "rover.overview"
+            | "rover.contextHub"
     )
 }
 
@@ -331,5 +334,11 @@ fn is_paired_control_method(method: &str) -> bool {
             | "automation.deleteTrigger"
             | "automation.run"
             | "wol.wake"
+            | "bot.upsert"
+            | "bot.delete"
+            | "bot.run"
+            | "rover.memory.upsert"
+            | "rover.memory.delete"
+            | "rover.thread"
     )
 }

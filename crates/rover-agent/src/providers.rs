@@ -30,14 +30,23 @@ use tokio::process::Command;
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInfo {
     pub id: String,
+    pub label: String,
     pub name: String,
-    pub kind: String, // "cli" | "acp" | "api"
+    pub protocol: String, // "cli" | "acp" | "api"
+    pub kind: String,     // alias of protocol
     pub command: String,
     pub available: bool,
+    pub custom: bool,
+    pub path: String,
     pub resolved_path: String,
+    pub supports_model: bool,
+    pub supports_policy: bool,
+    pub supports_mcp: bool,
     pub supports_raw_cli: bool,
     pub supports_native_compact: bool,
     pub default_model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +58,11 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub protocol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,29 +86,110 @@ pub type ApprovalGateFn = Arc<
         + Sync,
 >;
 
+struct BuiltinProviderSpec {
+    id: &'static str,
+    name: &'static str,
+    kind: &'static str,
+    bin: &'static str,
+    raw_cli: bool,
+    supports_policy: bool,
+    native_compact: bool,
+    def_model: &'static str,
+    efforts: &'static [&'static str],
+}
+
 pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<ProviderInfo> {
     let mut out = Vec::new();
-    let specs: &[(&str, &str, &str, &str, bool, bool, &str)] = &[
-        ("claude_code", "Claude Code", "cli", "claude", true, true, "claude-sonnet-4-5"),
-        ("codex", "Codex CLI", "cli", "codex", true, true, "gpt-5-codex"),
-        ("opencode", "OpenCode", "acp", "opencode", true, false, ""),
-        ("pi", "Pi", "acp", "pi", false, false, ""),
-        ("gemini_cli", "Gemini CLI", "cli", "gemini", true, false, "gemini-2.5-pro"),
+    let specs: &[BuiltinProviderSpec] = &[
+        BuiltinProviderSpec {
+            id: "claude_code",
+            name: "Claude Code",
+            kind: "cli",
+            bin: "claude",
+            raw_cli: true,
+            supports_policy: true,
+            native_compact: true,
+            def_model: "claude-sonnet-4-6",
+            efforts: &["low", "medium", "high"],
+        },
+        BuiltinProviderSpec {
+            id: "codex",
+            name: "OpenAI Codex",
+            kind: "cli",
+            bin: "codex",
+            raw_cli: true,
+            supports_policy: true,
+            native_compact: true,
+            def_model: "gpt-5.3-codex",
+            efforts: &["low", "medium", "high", "xhigh"],
+        },
+        BuiltinProviderSpec {
+            id: "opencode",
+            name: "OpenCode",
+            kind: "acp",
+            bin: "opencode",
+            raw_cli: true,
+            supports_policy: true,
+            native_compact: false,
+            def_model: "",
+            efforts: &[],
+        },
+        BuiltinProviderSpec {
+            id: "pi",
+            name: "Pi",
+            kind: "acp",
+            bin: "pi",
+            raw_cli: false,
+            supports_policy: true,
+            native_compact: false,
+            def_model: "",
+            efforts: &[],
+        },
+        BuiltinProviderSpec {
+            id: "gemini_cli",
+            name: "Gemini CLI",
+            kind: "acp",
+            bin: "gemini",
+            raw_cli: true,
+            supports_policy: true,
+            native_compact: false,
+            def_model: "gemini-2.5-pro",
+            efforts: &[],
+        },
     ];
 
     if product.features.coding_agents {
-        for &(id, name, kind, bin, raw_cli, native_compact, def_model) in specs {
+        for s in specs {
+            let BuiltinProviderSpec {
+                id,
+                name,
+                kind,
+                bin,
+                raw_cli,
+                supports_policy,
+                native_compact,
+                def_model,
+                efforts,
+            } = *s;
             let resolved = find_in_path(bin).unwrap_or_default();
             out.push(ProviderInfo {
                 id: id.to_string(),
+                label: name.to_string(),
                 name: name.to_string(),
+                protocol: kind.to_string(),
                 kind: kind.to_string(),
                 command: bin.to_string(),
                 available: !resolved.is_empty(),
+                custom: false,
+                path: resolved.clone(),
                 resolved_path: resolved,
+                supports_model: true,
+                supports_policy,
+                supports_mcp: true,
                 supports_raw_cli: raw_cli,
                 supports_native_compact: native_compact,
                 default_model: def_model.to_string(),
+                reasoning_efforts: efforts.iter().map(|s| (*s).to_string()).collect(),
             });
         }
     }
@@ -103,22 +197,39 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
     let api_profiles = profiles.list();
     out.push(ProviderInfo {
         id: "api".to_string(),
+        label: "API Profile".to_string(),
         name: "API Profile".to_string(),
+        protocol: "api".to_string(),
         kind: "api".to_string(),
         command: String::new(),
         available: !api_profiles.is_empty(),
+        custom: false,
+        path: String::new(),
         resolved_path: String::new(),
+        supports_model: true,
+        supports_policy: true,
+        supports_mcp: true,
         supports_raw_cli: false,
         supports_native_compact: false,
         default_model: api_profiles
             .first()
             .map(|p| p.model.clone())
             .unwrap_or_default(),
+        reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
     });
     out
 }
 
 pub fn list_provider_models(provider: &str, profiles: &ProfileStore) -> Vec<ModelInfo> {
+    let mk = |id: &str, name: &str, prov: &str, efforts: &[&str]| ModelInfo {
+        id: id.into(),
+        name: name.into(),
+        provider: prov.into(),
+        profile_id: String::new(),
+        profile_name: String::new(),
+        protocol: String::new(),
+        reasoning_efforts: efforts.iter().map(|s| (*s).to_string()).collect(),
+    };
     match provider {
         "api" => profiles
             .list()
@@ -128,54 +239,27 @@ pub fn list_provider_models(provider: &str, profiles: &ProfileStore) -> Vec<Mode
                 name: format!("{} ({})", p.name, p.model),
                 provider: "api".to_string(),
                 profile_id: p.id,
+                profile_name: p.name,
                 protocol: p.protocol,
+                reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
             })
             .collect(),
         "codex" => vec![
-            ModelInfo {
-                id: "gpt-5-codex".into(),
-                name: "GPT-5 Codex".into(),
-                provider: "codex".into(),
-                profile_id: String::new(),
-                protocol: String::new(),
-            },
-            ModelInfo {
-                id: "gpt-5.3-codex".into(),
-                name: "GPT-5.3 Codex".into(),
-                provider: "codex".into(),
-                profile_id: String::new(),
-                protocol: String::new(),
-            },
-            ModelInfo {
-                id: "o4-mini".into(),
-                name: "o4-mini".into(),
-                provider: "codex".into(),
-                profile_id: String::new(),
-                protocol: String::new(),
-            },
+            mk("gpt-5.3-codex", "GPT-5.3 Codex", "codex", &["low", "medium", "high", "xhigh"]),
+            mk("gpt-5.2-codex", "GPT-5.2 Codex", "codex", &["low", "medium", "high", "xhigh"]),
+            mk("gpt-5-codex", "GPT-5 Codex", "codex", &["low", "medium", "high"]),
+            mk("o3", "o3", "codex", &["low", "medium", "high"]),
+            mk("o4-mini", "o4-mini", "codex", &["low", "medium", "high"]),
         ],
         "claude_code" => vec![
-            ModelInfo {
-                id: "claude-sonnet-4-5".into(),
-                name: "Claude Sonnet 4.5".into(),
-                provider: "claude_code".into(),
-                profile_id: String::new(),
-                protocol: String::new(),
-            },
-            ModelInfo {
-                id: "claude-opus-4-1".into(),
-                name: "Claude Opus 4.1".into(),
-                provider: "claude_code".into(),
-                profile_id: String::new(),
-                protocol: String::new(),
-            },
-            ModelInfo {
-                id: "claude-haiku-4-5".into(),
-                name: "Claude Haiku 4.5".into(),
-                provider: "claude_code".into(),
-                profile_id: String::new(),
-                protocol: String::new(),
-            },
+            mk("claude-sonnet-4-6", "Claude Sonnet 4.6", "claude_code", &["low", "medium", "high"]),
+            mk("claude-opus-4-6", "Claude Opus 4.6", "claude_code", &["low", "medium", "high"]),
+            mk("claude-sonnet-4-5", "Claude Sonnet 4.5", "claude_code", &["low", "medium", "high"]),
+            mk("claude-haiku-4-5", "Claude Haiku 4.5", "claude_code", &[]),
+        ],
+        "gemini_cli" => vec![
+            mk("gemini-2.5-pro", "Gemini 2.5 Pro", "gemini_cli", &[]),
+            mk("gemini-2.5-flash", "Gemini 2.5 Flash", "gemini_cli", &[]),
         ],
         _ => Vec::new(),
     }
@@ -275,9 +359,11 @@ pub type AutomationToolHook = Arc<
         + Sync,
 >;
 
+pub type MetaToolHook = AutomationToolHook;
+
 /// Runs a full Native API turn (`openai_compat` / `anthropic` / `gemini`) with
-/// L1 Tool Result Clearing, 5-tool worktree loop + Browser/Computer Use v2 tools,
-/// policy/secret-scanner gating, and cached-input token tracking.
+/// L1 Tool Result Clearing, 5-tool worktree loop + Browser/Computer Use v2 tools
+/// + Rover Chief-of-Staff Meta-Tools, policy/secret-scanner gating, and cached-input token tracking.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_api_turn(
     profile: &StoredApiProfile,
@@ -291,6 +377,7 @@ pub async fn run_api_turn(
     on_tool: EmitToolFn,
     approve: ApprovalGateFn,
     automation_hook: Option<AutomationToolHook>,
+    meta_hook: Option<MetaToolHook>,
 ) -> Result<TurnOutcome, String> {
     // Run L1 Tool Result Clearing automatically before calling the API if history is large.
     let window = (profile.context_window.max(16_000)) as i64;
@@ -366,6 +453,71 @@ pub async fn run_api_turn(
                 let tool_output = match &automation_hook {
                     Some(hook) => hook(thread_id.to_string(), tc.name.clone(), tc.args.clone()).await,
                     None => Err("Automation engine is not attached on this host".into()),
+                };
+                let (ok, text_out) = match tool_output {
+                    Ok(s) => (true, s),
+                    Err(e) => (false, format!("Error: {e}")),
+                };
+                on_tool(&tc.name, &tc.args, &text_out, ok);
+                history.push(ChatMessage {
+                    role: "tool".into(),
+                    content: text_out,
+                    tool_name: tc.name,
+                    tool_call_id: tc.id,
+                    turn: current_turn,
+                });
+                continue;
+            }
+            if crate::sandbox_tools::is_rover_meta_tool(&tc.name) {
+                let args_preview = serde_json::to_string(&tc.args).unwrap_or_default();
+                let tool_output = if crate::sandbox_tools::is_rover_write_tool(&tc.name) {
+                    match evaluate_policy(
+                        policy,
+                        crate::policy::ACTION_MCP_TOOL,
+                        &tc.name,
+                        "",
+                        &args_preview,
+                        rules,
+                    ) {
+                        PolicyDecision::Allow => match &meta_hook {
+                            Some(hook) => {
+                                hook(thread_id.to_string(), tc.name.clone(), tc.args.clone()).await
+                            }
+                            None => Err("Rover meta-tool bridge is not attached".into()),
+                        },
+                        PolicyDecision::Deny { reason } => Err(reason),
+                        PolicyDecision::RequireApproval { reason, risk_level } => {
+                            match approve(
+                                crate::policy::ACTION_MCP_TOOL.to_string(),
+                                format!("Rover · {}", tc.name),
+                                tc.name.clone(),
+                                String::new(),
+                                format!("[{risk_level}] {reason}\n{args_preview}"),
+                            )
+                            .await
+                            {
+                                Ok(()) => match &meta_hook {
+                                    Some(hook) => {
+                                        hook(
+                                            thread_id.to_string(),
+                                            tc.name.clone(),
+                                            tc.args.clone(),
+                                        )
+                                        .await
+                                    }
+                                    None => Err("Rover meta-tool bridge is not attached".into()),
+                                },
+                                Err(deny_reason) => Err(format!("Permission denied: {deny_reason}")),
+                            }
+                        }
+                    }
+                } else {
+                    match &meta_hook {
+                        Some(hook) => {
+                            hook(thread_id.to_string(), tc.name.clone(), tc.args.clone()).await
+                        }
+                        None => Err("Rover meta-tool bridge is not attached".into()),
+                    }
                 };
                 let (ok, text_out) = match tool_output {
                     Ok(s) => (true, s),

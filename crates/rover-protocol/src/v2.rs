@@ -223,6 +223,75 @@ pub struct ExternalIssue {
     pub body: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_id: String,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schedule_every: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trigger_kind: String,
+    #[serde(default = "default_bot_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_id: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_bot_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalMemoryEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredContextFile {
+    pub repo_id: String,
+    pub repo_name: String,
+    pub path: String,
+    pub kind: String,
+    pub preview: String,
+    pub size_bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use crate::methods::PROTOCOL_VERSION;

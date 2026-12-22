@@ -353,6 +353,33 @@ impl McpHostBridge for ProverMcpBridge {
                     }
                     Ok(json!({ "output": payload_str }))
                 }
+                "rover_workbench_overview"
+                | "rover_list_context"
+                | "rover_search_threads"
+                | "rover_save_memory"
+                | "rover_create_schedule"
+                | "rover_upsert_bot"
+                | "rover_dispatch_worker" => {
+                    let res = daemon_rpc_timeout(
+                        &ep,
+                        "rover.metaTool",
+                        json!({
+                            "threadId": env_tid,
+                            "tool": tool_name,
+                            "args": arguments,
+                        }),
+                        Duration::from_secs(300),
+                    )
+                    .await?;
+                    let payload_str = res
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}");
+                    if let Ok(parsed) = serde_json::from_str::<Value>(payload_str) {
+                        return Ok(parsed);
+                    }
+                    Ok(json!({ "output": payload_str }))
+                }
                 other => Err(format!("unknown mcp tool: {other}")),
             }
         })

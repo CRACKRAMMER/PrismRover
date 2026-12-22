@@ -1,12 +1,23 @@
 import { useEffect, useState } from "react";
 import { useFolders } from "../modals/Folders";
-import { hasGit } from "@/platform/workspaces";
+import { hasGit, allowed, activeGit, features } from "@/platform/workspaces";
 import { folderName } from "@/store/folders";
 import { Choice } from "../ui/Controls";
-import { allowed, activeGit } from "@/platform/workspaces";
-import { Action } from "@/components/ui/Controls";
-import { BookOpen, Files, GitCompare, GitFork, Home, Network, Plug, Terminal, Trophy } from "lucide-react";
-import { DocumentStage } from "../documents/DocumentStage";
+import {
+  BookOpen,
+  Files,
+  GitCompare,
+  GitFork,
+  Home,
+  Network,
+  Plug,
+  Terminal,
+  Trophy,
+} from "lucide-react";
+import {
+  DocumentStage,
+  type ToolTabDescriptor,
+} from "../documents/DocumentStage";
 import { scopeOf, useDocuments } from "@/store/documents";
 import { DiffReviewer } from "./DiffReviewer";
 import { FileBrowserEditor } from "./FileBrowserEditor";
@@ -17,7 +28,6 @@ import { RacingMatrixView } from "./RacingMatrixView";
 import { SessionDagPanel } from "./SessionDagPanel";
 import { RepoMemoryPanel } from "./RepoMemoryPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
-import { features } from "@/platform/workspaces";
 import { useV2Store } from "@/store/useV2Store";
 import {
   useT,
@@ -25,19 +35,26 @@ import {
   type InspectorTab,
 } from "@/store/useWorkbenchStore";
 
-function ToolTabs() {
+export function InspectorPane() {
   const t = useT();
-  const scope = useWorkbenchStore(scopeOf);
-  const doc = useDocuments((s) =>
-    s.tabs.some((tab) => tab.scope === scope && tab.id === s.active),
-  );
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
   const selected = useWorkbenchStore((s) => s.inspectorTab);
+  const openInspectorTabs = useWorkbenchStore((s) => s.openInspectorTabs);
+  const setInspectorTab = useWorkbenchStore((s) => s.setInspectorTab);
+  const closeToolTab = useWorkbenchStore((s) => s.closeToolTab);
   const mainGit = useWorkbenchStore(activeGit);
   const folders = useFolders();
   const git = mainGit || folders.some(hasGit);
   const tab = allowed(selected, git) ? selected : "files";
-  const select = useWorkbenchStore((s) => s.setInspectorTab);
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const scope = useWorkbenchStore(scopeOf);
+  const open = useWorkbenchStore((s) => s.inspectorOpen);
+  const main = useWorkbenchStore((s) =>
+    s.worktrees.find((w) => w.id === s.activeWorktreeId),
+  );
+  const [selectedRoot, choose] = useState("");
+  const checkpoint = useWorkbenchStore((s) => s.checkpointDiffView);
+  const diffScope = useWorkbenchStore((s) => s.diffScope);
+
   const changes = useWorkbenchStore((s) =>
     s.activeWorktreeId ? s.gitDiff[s.activeWorktreeId]?.files.length : 0,
   );
@@ -59,12 +76,12 @@ function ToolTabs() {
       ).length,
   );
   const commands = useWorkbenchStore((s) =>
-    s.threads.reduce((n, t) => {
-      if (t.worktreeId !== s.activeWorktreeId || t.status !== "working")
+    s.threads.reduce((n, th) => {
+      if (th.worktreeId !== s.activeWorktreeId || th.status !== "working")
         return n;
       const pending = new Set<string>();
-      for (const e of s.threadEvents[t.id] ?? []) {
-        if (e.turn !== t.turnCount) continue;
+      for (const e of s.threadEvents[th.id] ?? []) {
+        if (e.turn !== th.turnCount) continue;
         if (
           e.kind === "tool_call" &&
           (e.payload.command ||
@@ -87,100 +104,131 @@ function ToolTabs() {
   );
   const needsExtra = useV2Store(
     (s) =>
-      s.needsYou.filter((i) => i.kind === "quota_429" || i.kind === "verification_failed")
-        .length,
+      s.needsYou.filter(
+        (i) => i.kind === "quota_429" || i.kind === "verification_failed",
+      ).length,
   );
   const homeCount = pendingCount + needsExtra;
-  const tools: [InspectorTab, string, typeof Files, number?][] = roleMode
-    ? [
-        ["home", zh ? "总览" : "Home", Home, homeCount],
-        ["files", t("inspector.files"), Files],
-        ["connectors", zh ? "连接器" : "Connectors", Plug],
-      ]
-    : [
-        ["files", t("inspector.files"), Files],
-        ["diff", t("inspector.diff"), GitCompare, changes],
-        ["pty", t("inspector.pty"), Terminal, running],
-        ["home", zh ? "总览" : "Home", Home, homeCount],
-        ["dag", "DAG", GitFork],
-        ["memory", zh ? "记忆" : "Memory", BookOpen],
-        ["racing", zh ? "竞速" : "Race", Trophy],
-        ["connectors", zh ? "PR/工单" : "Connectors", Plug],
-      ];
-  if (ports || (!doc && tab === "ports"))
-    tools.push(["ports", t("inspector.ports"), Network, ports]);
-  return (
-    <div
-      className="panel-tools"
-      role="group"
-      aria-label={zh ? "工具" : "Tools"}
-    >
-      {tools
-        .filter(([id]) => allowed(id, git))
-        .map(([id, label, Icon, count]) => (
-          <Action
-            key={id}
-            title={
-              id === "pty" && commands
-                ? zh
-                  ? `正在执行 ${commands} 条命令`
-                  : `${commands} running commands`
-                : label
-            }
-            aria-label={label}
-            aria-pressed={!doc && tab === id}
-            onClick={() => select(id)}
-          >
-            <Icon size={16} />
-            {id === "pty" && commands > 0 && (
-              <i
-                className="command-live"
-                aria-label={zh ? "命令执行中" : "Running command"}
-              />
-            )}
-            <span>{label}</span>
-            {!!count && <small>{count}</small>}
-          </Action>
-        ))}
-    </div>
-  );
-}
 
-export function InspectorPane() {
-  const selected = useWorkbenchStore((s) => s.inspectorTab);
-  const mainGit = useWorkbenchStore(activeGit);
-  const folders = useFolders();
-  const git = mainGit || folders.some(hasGit);
-  const tab = allowed(selected, git) ? selected : "files";
-  const scope = useWorkbenchStore(scopeOf);
-  const open = useWorkbenchStore((s) => s.inspectorOpen);
-  const main = useWorkbenchStore((s) =>
-    s.worktrees.find((w) => w.id === s.activeWorktreeId),
-  );
-  const [selectedRoot, choose] = useState("");
-  const checkpoint = useWorkbenchStore((s) => s.checkpointDiffView);
-  const diffScope = useWorkbenchStore((s) => s.diffScope);
+  const catalog: ToolTabDescriptor[] = (
+    roleMode
+      ? [
+          {
+            id: "home" as InspectorTab,
+            label: zh ? "总览" : "Home",
+            icon: <Home size={14} />,
+            badge: homeCount || undefined,
+          },
+          {
+            id: "files" as InspectorTab,
+            label: t("inspector.files"),
+            icon: <Files size={14} />,
+          },
+          {
+            id: "connectors" as InspectorTab,
+            label: zh ? "连接器" : "Connectors",
+            icon: <Plug size={14} />,
+          },
+        ]
+      : [
+          {
+            id: "files" as InspectorTab,
+            label: t("inspector.files"),
+            icon: <Files size={14} />,
+          },
+          {
+            id: "diff" as InspectorTab,
+            label: t("inspector.diff"),
+            icon: <GitCompare size={14} />,
+            badge: changes || undefined,
+          },
+          {
+            id: "pty" as InspectorTab,
+            label: t("inspector.pty"),
+            icon: <Terminal size={14} />,
+            badge: running || undefined,
+            live: commands > 0,
+            title: commands
+              ? zh
+                ? `正在执行 ${commands} 条命令`
+                : `${commands} running commands`
+              : t("inspector.pty"),
+          },
+          {
+            id: "home" as InspectorTab,
+            label: zh ? "总览" : "Home",
+            icon: <Home size={14} />,
+            badge: homeCount || undefined,
+          },
+          {
+            id: "dag" as InspectorTab,
+            label: zh ? "会话拓扑" : "DAG",
+            icon: <GitFork size={14} />,
+          },
+          {
+            id: "memory" as InspectorTab,
+            label: zh ? "上下文记忆" : "Memory",
+            icon: <BookOpen size={14} />,
+          },
+          {
+            id: "racing" as InspectorTab,
+            label: zh ? "并行竞速" : "Racing",
+            icon: <Trophy size={14} />,
+          },
+          {
+            id: "connectors" as InspectorTab,
+            label: zh ? "PR / 工单" : "Connectors",
+            icon: <Plug size={14} />,
+          },
+          {
+            id: "ports" as InspectorTab,
+            label: t("inspector.ports"),
+            icon: <Network size={14} />,
+            badge: ports || undefined,
+          },
+        ]
+  ).filter((item) => allowed(item.id, git));
+
+  const catalogById = new Map(catalog.map((item) => [item.id, item]));
+  const openToolTabs: ToolTabDescriptor[] = openInspectorTabs
+    .map((id) => catalogById.get(id))
+    .filter((item): item is ToolTabDescriptor => !!item);
+
   const roots = main
     ? [main, ...folders].filter((w) => tab !== "diff" || hasGit(w))
     : [];
   const target =
     roots.find((w) => w.id === selectedRoot && !checkpoint) ?? roots[0];
   const extra = target?.id !== main?.id ? target?.id : undefined;
+
   useEffect(() => {
     choose("");
   }, [scope]);
+
   useEffect(() => {
-    if (tab === "diff" && target)
+    if (open && openInspectorTabs.includes("diff") && tab === "diff" && target)
       void useWorkbenchStore.getState().refreshWorktreeGit(target.id);
-  }, [target?.id, tab, diffScope]);
-  const hasDocs = useDocuments((s) => s.tabs.some((t) => t.scope === scope));
-  if (!open && !hasDocs) return null;
+  }, [open, openInspectorTabs, target?.id, tab, diffScope]);
+
+  const hasDocs = useDocuments((s) => s.tabs.some((d) => d.scope === scope));
+  if (!open || (openToolTabs.length === 0 && !hasDocs)) return null;
+
+  const activeTool = openToolTabs.some((tt) => tt.id === tab)
+    ? tab
+    : openToolTabs[openToolTabs.length - 1]?.id;
+
   return (
-    <DocumentStage tools={<ToolTabs />}>
-      {open && (
+    <DocumentStage
+      openToolTabs={openToolTabs}
+      activeToolTab={activeTool}
+      onSelectToolTab={setInspectorTab}
+      onCloseToolTab={closeToolTab}
+      availableTools={catalog}
+    >
+      {open && activeTool && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {folders.length > 0 &&
-            (tab === "diff" || tab === "pty") &&
+            (activeTool === "diff" || activeTool === "pty") &&
             !checkpoint && (
               <Choice
                 aria-label={
@@ -199,17 +247,17 @@ export function InspectorPane() {
               </Choice>
             )}
           <div className="min-h-0 flex-1 overflow-hidden">
-            {tab === "diff" && (
+            {activeTool === "diff" && (
               <DiffReviewer key={scope + target?.id} folderId={extra} />
             )}
-            {tab === "files" && <FileBrowserEditor key={scope} />}
-            {tab === "pty" && <PtyPanel folderId={extra} />}
-            {tab === "ports" && <PortPreviewPanel />}
-            {tab === "home" && <RoleHomePanel />}
-            {tab === "dag" && <SessionDagPanel />}
-            {tab === "memory" && <RepoMemoryPanel />}
-            {tab === "racing" && <RacingMatrixView />}
-            {tab === "connectors" && <ConnectorsPanel />}
+            {activeTool === "files" && <FileBrowserEditor key={scope} />}
+            {activeTool === "pty" && <PtyPanel folderId={extra} />}
+            {activeTool === "ports" && <PortPreviewPanel />}
+            {activeTool === "home" && <RoleHomePanel />}
+            {activeTool === "dag" && <SessionDagPanel />}
+            {activeTool === "memory" && <RepoMemoryPanel />}
+            {activeTool === "racing" && <RacingMatrixView />}
+            {activeTool === "connectors" && <ConnectorsPanel />}
           </div>
         </div>
       )}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { BookOpen, Pin, Plus, Save, Trash2 } from "lucide-react";
+import { BookOpen, Pin, Plus, Save, Sparkles, Trash2 } from "lucide-react";
 import { Checkbox, Tag } from "@crackrammer/prism-design-react";
 import type { RepoMemoryEntry } from "@prism-rover/protocol";
 import { Action, Field, TextField } from "@/components/ui/Controls";
@@ -12,6 +12,7 @@ export function RepoMemoryPanel() {
     (s) => s.worktrees.find((w) => w.id === s.activeWorktreeId)?.repoId ?? s.repos[0]?.id ?? "",
   );
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
+  const setWorkspaceView = useWorkbenchStore((s) => s.setWorkspaceView);
 
   const memories = useV2Store((s) => s.repoMemories);
   const refreshMemories = useV2Store((s) => s.refreshRepoMemories);
@@ -83,16 +84,26 @@ export function RepoMemoryPanel() {
           <BookOpen className="h-4 w-4 text-[var(--accent-emerald)]" />
           <span>{zh ? "仓库级持久记忆 (.prover/memory/)" : "Repository Memory (.prover/memory/)"}</span>
         </div>
-        {!viewOnly && activeRepoId && (
+        <div className="flex items-center gap-1.5">
           <Action
             type="button"
-            onClick={startNew}
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)]"
+            onClick={() => setWorkspaceView("rover")}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--accent-sky)] hover:bg-[var(--bg-hover)]"
           >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{zh ? "新建记忆" : "New Memory"}</span>
+            <Sparkles className="h-3 w-3" />
+            <span>{zh ? "Rover 上下文中心" : "Rover Context"}</span>
           </Action>
-        )}
+          {!viewOnly && activeRepoId && (
+            <Action
+              type="button"
+              onClick={startNew}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{zh ? "新建记忆" : "New Memory"}</span>
+            </Action>
+          )}
+        </div>
       </div>
 
       {editing && (

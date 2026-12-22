@@ -19,7 +19,7 @@ import {
   PanelRightClose,
   X,
 } from "lucide-react";
-import { useWorkbenchStore as useStore } from "@/store/useWorkbenchStore";
+import { useWorkbenchStore as useStore, type InspectorTab } from "@/store/useWorkbenchStore";
 import {
   fileDrafts,
   scopeOf,
@@ -34,6 +34,15 @@ import { Browser } from "./Browser";
 import { FileDocument } from "./FileDocument";
 import { image, delimited, excel, leaf } from "./formats";
 import "./documents.css";
+
+export interface ToolTabDescriptor {
+  id: InspectorTab;
+  label: string;
+  icon: ReactNode;
+  badge?: number;
+  live?: boolean;
+  title?: string;
+}
 export function FileIcon({ path }: { path: string }) {
   const Icon = image.test(path)
     ? Image
@@ -68,32 +77,89 @@ function tabLabel(tab: DocumentTab) {
 export function DocumentStage({
   children,
   tools,
+  openToolTabs,
+  activeToolTab,
+  onSelectToolTab,
+  onCloseToolTab,
+  availableTools,
 }: {
   children: ReactNode;
   tools?: ReactNode;
+  openToolTabs?: ToolTabDescriptor[];
+  activeToolTab?: InspectorTab;
+  onSelectToolTab?: (id: InspectorTab) => void;
+  onCloseToolTab?: (id: InspectorTab) => void;
+  availableTools?: ToolTabDescriptor[];
 }) {
-  const panel = !!tools;
+  const panel = !!tools || !!availableTools;
   const visible = useStore((s) => !panel || s.inspectorOpen);
   const stage = useRef<HTMLElement>(null);
   const scope = useStore(scopeOf),
     zh = useStore((s) => s.locale === "zh");
   const { tabs, active, focus, close } = useDocuments();
-  const folders=useFolders();
-  const list = tabs.filter((t) => t.scope === scope && (!t.folderId||folders.some(w=>w.id===t.folderId)));
+  const folders = useFolders();
+  const list = tabs.filter(
+    (t) =>
+      t.scope === scope &&
+      (!t.folderId || folders.some((w) => w.id === t.folderId)),
+  );
   const current = list.find((t) => t.id === active);
+  const toolTabs = openToolTabs ?? [];
+  const activeTool = !current
+    ? toolTabs.find((tt) => tt.id === activeToolTab)
+    : undefined;
+  const totalOpenCount = toolTabs.length + list.length;
+
   const [full, enlarge] = useState(false),
     [closing, confirm] = useState<DocumentTab>();
   const [selecting, select] = useState(false);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const addMenuRef = useRef<HTMLDivElement>(null);
   const bar = useRef<HTMLDivElement>(null);
   useEffect(() => {
     select(false);
     confirm(undefined);
+    setAddMenuOpen(false);
   }, [scope]);
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!addMenuRef.current?.contains(e.target as Node)) {
+        setAddMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setAddMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [addMenuOpen]);
   const t = (a: string, b: string) => (zh ? a : b);
+  const closeDocumentTab = (id: string) => {
+    close(id);
+    if (panel) {
+      const remainingDocs = useDocuments
+        .getState()
+        .tabs.filter((d) => d.scope === scope);
+      if (
+        remainingDocs.length === 0 &&
+        useStore.getState().openInspectorTabs.length === 0
+      ) {
+        useStore.getState().setInspectorOpen(false);
+      }
+    }
+  };
   const requestClose = (tab: DocumentTab) => {
     if (tab.saving) return;
     if (tab.dirty) confirm(tab);
-    else close(tab.id);
+    else closeDocumentTab(tab.id);
   };
   useEffect(() => {
     bar.current
@@ -131,29 +197,65 @@ export function DocumentStage({
       window.removeEventListener("keydown", back);
     };
   }, [current, full, visible, panel]);
-  if (!tools && list.length === 0) return <>{children}</>;
+  if (!panel && list.length === 0) return <>{children}</>;
   return (
     <section
       ref={stage}
-      data-panel={tools ? "" : undefined}
+      data-panel={panel ? "" : undefined}
       aria-label={t("工作面板", "Workspace panel")}
       className={"document-stage" + (full && current ? " expanded" : "")}
     >
       <header className="document-rail">
-        {tools ?? (
-          <Action
-            className="doc-return"
-            aria-pressed={!current}
-            onClick={() => focus()}
-            title={t("返回工作区", "Workspace")}
-          >
-            <ArrowLeft size={15} />
-            <span>{t("工作区", "Workspace")}</span>
-          </Action>
-        )}
+        {tools ??
+          (!panel && (
+            <Action
+              className="doc-return"
+              aria-pressed={!current}
+              onClick={() => focus()}
+              title={t("返回工作区", "Workspace")}
+            >
+              <ArrowLeft size={15} />
+              <span>{t("工作区", "Workspace")}</span>
+            </Action>
+          ))}
         <div ref={bar} className="document-tabs" data-pd-no-swipe="">
+          {toolTabs.map((tool) => {
+            const isActive = !current && activeToolTab === tool.id;
+            return (
+              <div key={"tool:" + tool.id} aria-current={isActive}>
+                <Action
+                  title={tool.title || tool.label}
+                  onClick={() => {
+                    focus();
+                    onSelectToolTab?.(tool.id);
+                  }}
+                >
+                  {tool.icon}
+                  {tool.live && (
+                    <i
+                      className="command-live"
+                      aria-label={t("命令执行中", "Running command")}
+                    />
+                  )}
+                  <span>{tool.label}</span>
+                  {!!tool.badge && (
+                    <small className="tool-tab-badge">{tool.badge}</small>
+                  )}
+                </Action>
+                <Action
+                  aria-label={t("关闭 ", "Close ") + tool.label}
+                  onClick={() => onCloseToolTab?.(tool.id)}
+                >
+                  <X size={13} />
+                </Action>
+              </div>
+            );
+          })}
           {list.map((tab) => {
-            const label = (tab.folderId ? folders.find(w=>w.id===tab.folderId)?.name+" / " : "")+(tabLabel(tab) || t("新标签页", "New tab"));
+            const label =
+              (tab.folderId
+                ? folders.find((w) => w.id === tab.folderId)?.name + " / "
+                : "") + (tabLabel(tab) || t("新标签页", "New tab"));
             return (
               <div key={tab.id} aria-current={tab === current}>
                 <Action title={tab.path || label} onClick={() => focus(tab.id)}>
@@ -172,23 +274,31 @@ export function DocumentStage({
             );
           })}
         </div>
-        {list.length > 0 && (
+        {totalOpenCount > 0 && (
           <div className="compact-tabs">
             <Action
               aria-label={t("已打开的标签", "Open tabs")}
               aria-haspopup="dialog"
               onClick={() => select(true)}
             >
-              {current ? <TabIcon tab={current} /> : <Files size={15} />}
+              {current ? (
+                <TabIcon tab={current} />
+              ) : activeTool ? (
+                activeTool.icon
+              ) : (
+                <Files size={15} />
+              )}
               <span>
                 {current
                   ? tabLabel(current) || t("新标签页", "New tab")
-                  : t("标签", "Tabs") + " · " + list.length}
+                  : activeTool
+                    ? activeTool.label
+                    : t("标签", "Tabs") + " · " + totalOpenCount}
               </span>
               {current?.dirty && <b aria-label={t("未保存", "Unsaved")}>●</b>}
               <ChevronDown size={14} />
             </Action>
-            {current && !tools && (
+            {current && !panel && (
               <Action
                 disabled={current.saving}
                 aria-label={
@@ -202,13 +312,79 @@ export function DocumentStage({
             )}
           </div>
         )}
-        <Action
-          title={t("新浏览器标签", "New browser tab")}
-          onClick={() => useStore.getState().openBrowser()}
-        >
-          <Plus size={17} />
-        </Action>
-        {!tools && (
+        {availableTools && availableTools.length > 0 ? (
+          <div ref={addMenuRef} className="tool-tab-add-wrap">
+            <Action
+              title={t("打开标签页", "Open tab")}
+              aria-label={t("打开标签页", "Open tab")}
+              aria-haspopup="menu"
+              aria-expanded={addMenuOpen}
+              onClick={() => setAddMenuOpen((v) => !v)}
+            >
+              <Plus size={16} />
+            </Action>
+            {addMenuOpen && (
+              <div
+                role="menu"
+                aria-label={t("打开工作台标签", "Open workspace tab")}
+                className="tool-tab-menu"
+              >
+                <div className="tool-tab-menu-heading">
+                  {t("工作台标签", "Workspace Tabs")}
+                </div>
+                {availableTools.map((tool) => {
+                  const alreadyOpen = toolTabs.some((tt) => tt.id === tool.id);
+                  return (
+                    <Action
+                      key={tool.id}
+                      role="menuitem"
+                      className="tool-tab-menu-item"
+                      onClick={() => {
+                        setAddMenuOpen(false);
+                        focus();
+                        onSelectToolTab?.(tool.id);
+                      }}
+                    >
+                      {tool.icon}
+                      <span className="tool-tab-menu-label">{tool.label}</span>
+                      {!!tool.badge && (
+                        <small className="tool-tab-badge">{tool.badge}</small>
+                      )}
+                      {alreadyOpen && (
+                        <span
+                          className="tool-tab-open-dot"
+                          title={t("已打开", "Open")}
+                        />
+                      )}
+                    </Action>
+                  );
+                })}
+                <div className="tool-tab-menu-sep" />
+                <Action
+                  role="menuitem"
+                  className="tool-tab-menu-item"
+                  onClick={() => {
+                    setAddMenuOpen(false);
+                    useStore.getState().openBrowser();
+                  }}
+                >
+                  <Globe size={15} />
+                  <span className="tool-tab-menu-label">
+                    {t("新浏览器标签", "New browser tab")}
+                  </span>
+                </Action>
+              </div>
+            )}
+          </div>
+        ) : (
+          <Action
+            title={t("新浏览器标签", "New browser tab")}
+            onClick={() => useStore.getState().openBrowser()}
+          >
+            <Plus size={17} />
+          </Action>
+        )}
+        {!panel && (
           <Action
             title={t("文件", "Files")}
             onClick={() => {
@@ -227,7 +403,7 @@ export function DocumentStage({
             {full ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </Action>
         )}
-        {tools && (
+        {panel && (
           <Action
             title={t("收起工作面板", "Collapse panel")}
             onClick={() => useStore.getState().setInspectorOpen(false)}
@@ -238,11 +414,38 @@ export function DocumentStage({
       </header>
       <Modal
         open={selecting}
-        title={t("已打开的标签", "Open tabs") + " · " + list.length}
+        title={t("已打开的标签", "Open tabs") + " · " + totalOpenCount}
         onClose={() => select(false)}
         maxWidthClass="max-w-md"
       >
         <div className="tab-picker">
+          {toolTabs.map((tool) => (
+            <div
+              key={"tool:" + tool.id}
+              aria-current={!current && activeToolTab === tool.id}
+            >
+              <Action
+                onClick={() => {
+                  select(false);
+                  focus();
+                  onSelectToolTab?.(tool.id);
+                }}
+              >
+                {tool.icon}
+                <span>{tool.label}</span>
+                {!!tool.badge && <b>{tool.badge}</b>}
+              </Action>
+              <Action
+                aria-label={t("关闭 ", "Close ") + tool.label}
+                onClick={() => {
+                  select(false);
+                  onCloseToolTab?.(tool.id);
+                }}
+              >
+                <X size={16} />
+              </Action>
+            </div>
+          ))}
           {list.map((tab) => {
             const name = tab.path || t("新标签页", "New tab");
             return (
@@ -312,7 +515,7 @@ export function DocumentStage({
                   catch(e){useStore.getState().showToast(String(e),"error");return}
                 }
                 fileDrafts.delete(closing.id);
-                close(closing.id);
+                closeDocumentTab(closing.id);
                 confirm(undefined);
               }}
             >
@@ -321,7 +524,7 @@ export function DocumentStage({
             <Action
               className="doc-accent"
               onClick={() => {
-                close(closing.id);
+                closeDocumentTab(closing.id);
                 confirm(undefined);
               }}
             >

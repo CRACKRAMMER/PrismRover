@@ -11,6 +11,9 @@ import { useEffect, useState, useLayoutEffect, useRef } from "react";
 import { Menu, Settings, X } from "lucide-react";
 import { SidebarContent } from "@/components/layout/Sidebar";
 import { MainCanvas } from "@/components/canvas/MainCanvas";
+import { RoverWorkspace } from "@/components/workspaces/RoverWorkspace";
+import { BotsWorkspace } from "@/components/workspaces/BotsWorkspace";
+import { AutomationsWorkspace } from "@/components/workspaces/AutomationsWorkspace";
 import { OnboardingView } from "@/components/onboarding/OnboardingView";
 import { DocumentStage } from "@/components/documents/DocumentStage";
 import { InspectorPane } from "@/components/inspector/InspectorPane";
@@ -119,6 +122,7 @@ export function App() {
   const inspectorOpen = useWorkbenchStore((s) => s.inspectorOpen);
   const repos = useWorkbenchStore((s) => s.repos);
   const threads = useWorkbenchStore((s) => s.threads);
+  const workspaceView = useWorkbenchStore((s) => s.workspaceView);
   const onboardingDismissed = useWorkbenchStore((s) => s.onboardingDismissed);
   const toast = useWorkbenchStore((s) => s.toast);
   const clearToast = useWorkbenchStore((s) => s.clearToast);
@@ -217,11 +221,23 @@ export function App() {
   );
   const worktree = useWorkbenchStore((s) => s.activeWorktreeId);
   const showOnboarding =
-    !onboardingDismissed ||
-    (!hasSessions &&
-      !repos.length &&
-      !threads.length &&
-      (!host || host === initialTransport.localId));
+    workspaceView === "chat" &&
+    (!onboardingDismissed ||
+      (!hasSessions &&
+        !repos.length &&
+        !threads.some((th) => th.id !== "rover_main") &&
+        (!host || host === initialTransport.localId)));
+
+  const centerStage =
+    workspaceView === "rover" ? (
+      <RoverWorkspace key={`rover:${host}`} />
+    ) : workspaceView === "bots" ? (
+      <BotsWorkspace key={`bots:${host}`} />
+    ) : workspaceView === "automations" ? (
+      <AutomationsWorkspace key={`auto:${host}`} />
+    ) : (
+      <MainCanvas key={host} />
+    );
 
   return (
     <div
@@ -294,9 +310,7 @@ export function App() {
             ) : (
               <>
                 {mobileTab === "chat" && (
-                  <DocumentStage key={host}>
-                    <MainCanvas />
-                  </DocumentStage>
+                  <DocumentStage key={host}>{centerStage}</DocumentStage>
                 )}
                 {mobileTab === "diff" && (
                   <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -356,7 +370,7 @@ export function App() {
               <OnboardingView />
             ) : (
               <WorkspaceSplit>
-                <MainCanvas key={host} />
+                {centerStage}
                 <InspectorPane key={host} />
               </WorkspaceSplit>
             )}

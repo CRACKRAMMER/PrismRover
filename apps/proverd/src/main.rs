@@ -4,6 +4,7 @@
 //! adding the Native Context Engine, Orca-fusion Orchestrator, Verification
 //! Gates, Parallel Racing, Session DAG, Repo Memory, and Fail-Closed WebRTC P2P.
 
+mod rover_hub;
 mod rpc;
 mod upgrade;
 
@@ -402,7 +403,7 @@ async fn main() {
         shutdown_tx: shutdown_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
     });
-    register_all_methods(&server, handles);
+    register_all_methods(&server, handles.clone());
 
     // Phase S3 Background Daemons:
     // 1. Wire Android zero-content blind wakeup push when permissions/questions/quota pause a thread.
@@ -420,6 +421,15 @@ async fn main() {
     agent.set_automation_tool_hook(Arc::new(move |thread_id: String, tool: String, args: serde_json::Value| {
         let eng = engine_for_agent.clone();
         Box::pin(async move { eng.run_agent_tool(&thread_id, &tool, args).await })
+    }));
+
+    // 1c. Wire Rover Chief-of-Staff Meta-Tools into the built-in API Agent loop.
+    let handles_for_meta = handles;
+    let store_for_meta = store.clone();
+    agent.set_meta_tool_hook(Arc::new(move |thread_id: String, tool: String, args: serde_json::Value| {
+        let h = handles_for_meta.clone();
+        let st = store_for_meta.clone();
+        Box::pin(async move { rover_hub::execute_rover_meta_tool(&h, &st, &thread_id, &tool, args).await })
     }));
 
     // 2. Start real-time file watchers (`fs.changed`) for all existing worktrees.

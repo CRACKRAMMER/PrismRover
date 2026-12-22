@@ -23,7 +23,7 @@ pub use manager::{
     AgentError, AgentManager, AgentResult, CreateThreadOptions, CustomProviderConfig,
     HandoffOptions, InlineCommentInput, PromptOptions,
 };
-pub use mcp_server::{serve_local_mcp_stdio, McpHostBridge};
+pub use mcp_server::{local_mcp_tool_list, serve_local_mcp_stdio, McpHostBridge};
 pub use policy::{
     evaluate_policy, is_gated, normalize_policy, scan_for_secrets, PolicyDecision, SecretHit,
     ACTION_FILE_DELETE, ACTION_FILE_WRITE, ACTION_GIT_PUSH, ACTION_MCP_TOOL, ACTION_OTHER,
@@ -33,7 +33,10 @@ pub use policy::{
 pub use profiles::{mask_api_key, resolve_api_key, ProfileStore, StoredApiProfile, UpsertProfileInput};
 pub use providers::{
     discover_providers, list_agent_commands, list_provider_models, run_llm_judge,
-    AutomationToolHook, ProviderInfo,
+    AutomationToolHook, MetaToolHook, ProviderInfo,
 };
-pub use sandbox_tools::{execute_sandbox_tool, parse_grill_me_questions, sandbox_tool_definitions};
+pub use sandbox_tools::{
+    execute_sandbox_tool, is_rover_meta_tool, is_rover_write_tool, parse_grill_me_questions,
+    parse_rover_memories, sandbox_tool_definitions,
+};
 pub use telemetry::{estimate_cost_usd, estimate_tokens};

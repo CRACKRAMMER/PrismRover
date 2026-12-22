@@ -136,7 +136,138 @@ pub fn sandbox_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rover_workbench_overview",
+                "description": "Read-only: inspect all registered repositories, worktrees, active/blocked threads, pending approvals, saved bots, schedules, and memory counts across the entire PrismRover workbench.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rover_list_context",
+                "description": "Read-only: list unified context across PrismRover including global personal memories, cross-repo .prover/memory/ entries, discovered AGENTS.md/CLAUDE.md/prover.yaml files, skills, and MCP tools.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rover_search_threads",
+                "description": "Read-only: search threads across all repositories by keyword or status (working, blocked, idle, error).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "status": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rover_save_memory",
+                "description": "Write (approval-gated): save or update a persistent global personal memory in Rover's unified context hub.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["title", "content"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "category": { "type": "string", "description": "preference | workflow | fact | daily" },
+                        "content": { "type": "string" },
+                        "pinned": { "type": "boolean" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rover_create_schedule",
+                "description": "Write (approval-gated): create a recurring cron automation trigger (5-field cron expression) to run a prompt automatically.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["name", "spec", "prompt"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "spec": { "type": "string", "description": "5-field cron expression, e.g. '0 9 * * 1-5'" },
+                        "prompt": { "type": "string" },
+                        "repoId": { "type": "string" },
+                        "provider": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rover_upsert_bot",
+                "description": "Write (approval-gated): create or update a reusable PrismRover Bot with custom system prompt, provider/model, policy, and optional schedule.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["name", "systemPrompt"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "description": { "type": "string" },
+                        "icon": { "type": "string" },
+                        "systemPrompt": { "type": "string" },
+                        "repoId": { "type": "string" },
+                        "provider": { "type": "string" },
+                        "model": { "type": "string" },
+                        "policy": { "type": "string" },
+                        "scheduleEvery": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rover_dispatch_worker",
+                "description": "Write (approval-gated): dispatch a worker thread (optionally in a fresh isolated worktree) in a specific repository and send an initial prompt.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["repoId", "prompt"],
+                    "properties": {
+                        "repoId": { "type": "string" },
+                        "name": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "provider": { "type": "string" },
+                        "model": { "type": "string" },
+                        "worktreeId": { "type": "string" }
+                    }
+                }
+            }
+        }),
     ]
+}
+
+pub fn is_rover_meta_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "rover_workbench_overview"
+            | "rover_list_context"
+            | "rover_search_threads"
+            | "rover_save_memory"
+            | "rover_create_schedule"
+            | "rover_upsert_bot"
+            | "rover_dispatch_worker"
+    )
+}
+
+pub fn is_rover_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "rover_save_memory"
+            | "rover_create_schedule"
+            | "rover_upsert_bot"
+            | "rover_dispatch_worker"
+    )
 }
 
 fn resolve_confined(root: &Path, rel: &str, allow_missing: bool) -> Result<PathBuf, String> {
@@ -456,4 +587,79 @@ pub fn parse_grill_me_questions(text: &str) -> Vec<QuestionItem> {
         }
     }
     Vec::new()
+}
+
+/// Extracts optional ` ```prover-memory ` fenced JSON memory entries emitted by Rover.
+/// Returns `(title, category, content, pinned)`.
+pub fn parse_rover_memories(text: &str) -> Vec<(String, String, String, bool)> {
+    let mut out = Vec::new();
+    let fence = "```prover-memory";
+    let mut rest = text;
+    while let Some(start) = rest.find(fence) {
+        let after = &rest[start + fence.len()..];
+        let body = after.trim_start_matches(['\r', '\n']);
+        let Some(end) = body.find("```") else {
+            break;
+        };
+        let json_str = body[..end].trim();
+        if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+            let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+                arr.iter().collect()
+            } else if val.is_object() {
+                vec![&val]
+            } else {
+                Vec::new()
+            };
+            for item in items {
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let content = item
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if title.is_empty() || content.is_empty() {
+                    continue;
+                }
+                let category = item
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("preference")
+                    .trim()
+                    .to_string();
+                let pinned = item.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                out.push((title.to_string(), category, content.to_string(), pinned));
+            }
+        }
+        rest = &body[end + 3..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rover_memory_fences() {
+        let txt = "Noted!\n```prover-memory\n{\"title\":\"PR Style\",\"category\":\"preference\",\"content\":\"Keep PRs concise with bullet points\",\"pinned\":true}\n```";
+        let mems = parse_rover_memories(txt);
+        assert_eq!(mems.len(), 1);
+        assert_eq!(mems[0].0, "PR Style");
+        assert_eq!(mems[0].1, "preference");
+        assert!(mems[0].3);
+    }
+
+    #[test]
+    fn classifies_rover_meta_tools() {
+        assert!(is_rover_meta_tool("rover_workbench_overview"));
+        assert!(!is_rover_write_tool("rover_workbench_overview"));
+        assert!(is_rover_meta_tool("rover_save_memory"));
+        assert!(is_rover_write_tool("rover_save_memory"));
+        assert!(is_rover_write_tool("rover_dispatch_worker"));
+        assert!(!is_rover_meta_tool("read_file"));
+    }
 }

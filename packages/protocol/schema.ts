@@ -753,6 +753,69 @@ export interface AutomationTrigger {
   createdAt: string;
 }
 
+export interface BotConfig {
+  id: string;
+  name: string;
+  description: string;
+  icon: string;
+  systemPrompt: string;
+  repoId?: string;
+  baseBranch?: string;
+  provider: AgentProvider;
+  model?: string;
+  profileId?: string;
+  policy: PermissionPolicy;
+  scheduleEvery?: string;
+  triggerKind?: string;
+  enabled: boolean;
+  threadId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GlobalMemoryEntry {
+  id: string;
+  title: string;
+  category: "preference" | "workflow" | "fact" | "daily" | string;
+  content: string;
+  pinned: boolean;
+  source?: string;
+  updatedAt: string;
+}
+
+export interface DiscoveredContextFile {
+  repoId: string;
+  repoName: string;
+  path: string;
+  kind: "agents_md" | "claude_md" | "cursorrules" | "prover_yaml" | "memory" | string;
+  preview: string;
+  sizeBytes: number;
+}
+
+export interface RoverOverview {
+  repoCount: number;
+  worktreeCount: number;
+  activeThreads: number;
+  blockedThreads: number;
+  needsYouCount: number;
+  botCount: number;
+  scheduleCount: number;
+  globalMemoryCount: number;
+  repoMemoryCount: number;
+  roverThreadId?: string;
+  repos: Array<{ id: string; name: string; path: string; branch?: string; changes?: number }>;
+  recentThreads: Array<{ id: string; title: string; status: string; provider: string; updatedAt: string }>;
+}
+
+export interface ContextHubSnapshot {
+  globalMemories: GlobalMemoryEntry[];
+  repoMemories: Array<RepoMemoryEntry & { repoName?: string }>;
+  discoveredFiles: DiscoveredContextFile[];
+  skills: AgentCommandItem[];
+  mcpTools: string[];
+  estimatedPinnedTokens: number;
+}
+
 export interface ExternalIssue {
   id: string;
   provider: "github" | "gitlab" | "linear";
@@ -1851,6 +1914,44 @@ export interface RpcMethodMap {
     params: { mac: string; broadcastAddr?: string; hostToProbe?: string; port?: number };
     result: { sent: boolean; reachable?: boolean };
   };
+
+  // --- First-Class Bots & Rover Chief-of-Staff Unified Context Hub ---
+  "bot.list": {
+    params: Record<string, never> | undefined;
+    result: { bots: BotConfig[] };
+  };
+  "bot.upsert": {
+    params: Partial<BotConfig> & { name: string };
+    result: { bot: BotConfig };
+  };
+  "bot.delete": {
+    params: { id: string };
+    result: { deleted: boolean };
+  };
+  "bot.run": {
+    params: { id: string; prompt?: string };
+    result: { bot: BotConfig; thread: Thread };
+  };
+  "rover.overview": {
+    params: Record<string, never> | undefined;
+    result: RoverOverview;
+  };
+  "rover.contextHub": {
+    params: Record<string, never> | undefined;
+    result: ContextHubSnapshot;
+  };
+  "rover.memory.upsert": {
+    params: Partial<GlobalMemoryEntry> & { title: string; content: string };
+    result: { memory: GlobalMemoryEntry };
+  };
+  "rover.memory.delete": {
+    params: { id: string };
+    result: { deleted: boolean };
+  };
+  "rover.thread": {
+    params: { provider?: AgentProvider; model?: string; profileId?: string } | undefined;
+    result: { thread: Thread };
+  };
 }
 
 export type RpcMethodName = keyof RpcMethodMap;
@@ -2025,6 +2126,15 @@ export const RpcMethods = {
   ConnectorsPullPrComments: "connectors.pullPrComments",
   PortDiscover: "port.discover",
   WolWake: "wol.wake",
+  BotList: "bot.list",
+  BotUpsert: "bot.upsert",
+  BotDelete: "bot.delete",
+  BotRun: "bot.run",
+  RoverOverview: "rover.overview",
+  RoverContextHub: "rover.contextHub",
+  RoverMemoryUpsert: "rover.memory.upsert",
+  RoverMemoryDelete: "rover.memory.delete",
+  RoverThread: "rover.thread",
 } as const satisfies Record<string, RpcMethodName>;
 
 export const PushEvents = {

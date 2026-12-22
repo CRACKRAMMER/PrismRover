@@ -12,10 +12,10 @@ use crate::policy::{
 };
 use crate::profiles::ProfileStore;
 use crate::providers::{
-    run_acp_turn, run_api_turn, run_claude_turn, run_codex_turn, run_llm_compaction,
-    ApprovalGateFn, AutomationToolHook, EmitDeltaFn, EmitToolFn,
+    discover_providers, run_acp_turn, run_api_turn, run_claude_turn, run_codex_turn,
+    run_llm_compaction, ApprovalGateFn, AutomationToolHook, EmitDeltaFn, EmitToolFn, MetaToolHook,
 };
-use crate::sandbox_tools::parse_grill_me_questions;
+use crate::sandbox_tools::{parse_grill_me_questions, parse_rover_memories};
 use crate::telemetry::{check_daily_budget_exceeded, estimate_tokens, make_usage_entry};
 use chrono::Utc;
 use rand::RngCore;
@@ -26,17 +26,18 @@ use rover_git::{
 use rover_net::EventBus;
 use rover_platform::Product;
 use rover_protocol::{
-    ContextAttachment, ContextCompactionRecord, PermissionRequest, QuestionItem, QuestionRequest,
-    Thread, ThreadEvent, ThreadEventNotification, EVENT_CONTEXT_COMPACTED,
-    EVENT_PERMISSION_REQUESTED, EVENT_PERMISSION_RESOLVED, EVENT_QUESTION_REQUESTED,
-    EVENT_QUESTION_RESOLVED, EVENT_THREAD_EVENT, EVENT_VERIFICATION_UPDATED,
+    BotConfig, ContextAttachment, ContextCompactionRecord, GlobalMemoryEntry, PermissionRequest,
+    QuestionItem, QuestionRequest, Thread, ThreadEvent, ThreadEventNotification, Worktree,
+    EVENT_CONTEXT_COMPACTED, EVENT_PERMISSION_REQUESTED, EVENT_PERMISSION_RESOLVED,
+    EVENT_QUESTION_REQUESTED, EVENT_QUESTION_RESOLVED, EVENT_THREAD_EVENT,
+    EVENT_VERIFICATION_UPDATED,
 };
 use rover_pty::{CreateOptions as PtyCreateOptions, PtyManager};
 use rover_store::{Store, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -163,6 +164,7 @@ pub struct AgentManager {
     pending_questions: Mutex<HashMap<String, PendingQuestionWaiter>>,
     blind_push: Mutex<Option<BlindPushHook>>,
     automation_hook: Mutex<Option<AutomationToolHook>>,
+    meta_hook: Mutex<Option<MetaToolHook>>,
 }
 
 impl AgentManager {
@@ -190,6 +192,7 @@ impl AgentManager {
             pending_questions: Mutex::new(HashMap::new()),
             blind_push: Mutex::new(None),
             automation_hook: Mutex::new(None),
+            meta_hook: Mutex::new(None),
         })
     }
 
@@ -199,6 +202,264 @@ impl AgentManager {
 
     pub fn set_automation_tool_hook(&self, hook: AutomationToolHook) {
         *self.automation_hook.lock().expect("automation_hook lock") = Some(hook);
+    }
+
+    pub fn set_meta_tool_hook(&self, hook: MetaToolHook) {
+        *self.meta_hook.lock().expect("meta_hook lock") = Some(hook);
+    }
+
+    /// Virtual non-git workspace directory for Rover Chief-of-Staff and global unbound Bots.
+    pub fn rover_workspace_dir(&self) -> PathBuf {
+        let data_dir = self.cfg.lock().expect("cfg lock").data_dir.clone();
+        let dir = PathBuf::from(data_dir).join("rover-workspace");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Directory where human-readable Markdown mirrors of Global Memories live.
+    pub fn rover_memory_dir(&self) -> PathBuf {
+        let data_dir = self.cfg.lock().expect("cfg lock").data_dir.clone();
+        let dir = PathBuf::from(data_dir).join("rover-memory");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn resolve_worktree_or_virtual(&self, th: &Thread) -> AgentResult<Worktree> {
+        if let Ok(wt) = self.git.get_worktree(&th.worktree_id) {
+            return Ok(wt);
+        }
+        if th.id == "rover_main"
+            || th.worktree_id == "wt_rover_main"
+            || th.role_id == "rover"
+            || th.role_id.starts_with("bot:")
+        {
+            let dir = self.rover_workspace_dir();
+            return Ok(Worktree {
+                id: if th.worktree_id.is_empty() {
+                    "wt_rover_main".to_string()
+                } else {
+                    th.worktree_id.clone()
+                },
+                repo_id: th.repo_id.clone(),
+                target_id: "local".to_string(),
+                name: "rover-workspace".to_string(),
+                path: dir.to_string_lossy().into_owned(),
+                branch: "rover".to_string(),
+                kind: "folder".to_string(),
+                ..Default::default()
+            });
+        }
+        Err(AgentError::NotFound(format!(
+            "worktree {} not found",
+            th.worktree_id
+        )))
+    }
+
+    fn pick_default_provider(&self) -> (String, String, String) {
+        let profiles = self.profiles.list();
+        let providers = discover_providers(&self.product, &self.profiles);
+        if let Some(p) = providers
+            .iter()
+            .find(|p| p.available && p.id == "codex")
+            .or_else(|| providers.iter().find(|p| p.available && p.id == "claude_code"))
+            .or_else(|| providers.iter().find(|p| p.available && p.id == "api"))
+        {
+            let profile_id = if p.id == "api" {
+                profiles.first().map(|pr| pr.id.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let model = if p.id == "api" {
+                profiles
+                    .first()
+                    .map(|pr| pr.model.clone())
+                    .unwrap_or_else(|| p.default_model.clone())
+            } else {
+                p.default_model.clone()
+            };
+            return (p.id.clone(), model, profile_id);
+        }
+        if !self.product.default_agent.is_empty() {
+            return (self.product.default_agent.clone(), String::new(), String::new());
+        }
+        ("codex".to_string(), String::new(), String::new())
+    }
+
+    /// Idempotently retrieves or creates the persistent singleton `rover_main` thread.
+    pub fn ensure_rover_thread(
+        &self,
+        provider: &str,
+        model: &str,
+        profile_id: &str,
+    ) -> AgentResult<Thread> {
+        let _ = self.rover_workspace_dir();
+        if let Ok(mut existing) = self.store.get_thread("rover_main") {
+            let mut changed = false;
+            if !provider.trim().is_empty() && existing.provider != provider.trim() {
+                existing.provider = provider.trim().to_string();
+                existing.codex_thread_id.clear();
+                existing.claude_session_id.clear();
+                changed = true;
+            }
+            if !model.trim().is_empty() && existing.model != model.trim() {
+                existing.model = model.trim().to_string();
+                changed = true;
+            }
+            if !profile_id.trim().is_empty() && existing.profile_id != profile_id.trim() {
+                existing.profile_id = profile_id.trim().to_string();
+                changed = true;
+            }
+            if changed {
+                existing.updated_at = Utc::now().to_rfc3339();
+                self.store.upsert_thread(existing.clone())?;
+                self.publish_thread_updated(&existing);
+            }
+            return Ok(existing);
+        }
+
+        let (def_provider, def_model, def_profile) = self.pick_default_provider();
+        let chosen_provider = if !provider.trim().is_empty() {
+            provider.trim().to_string()
+        } else {
+            def_provider
+        };
+        let chosen_profile = if !profile_id.trim().is_empty() {
+            profile_id.trim().to_string()
+        } else if chosen_provider == "api" {
+            def_profile
+        } else {
+            String::new()
+        };
+        let chosen_model = if !model.trim().is_empty() {
+            model.trim().to_string()
+        } else if chosen_provider == "api" && !chosen_profile.is_empty() {
+            self.profiles
+                .get_raw(&chosen_profile)
+                .map(|p| p.model)
+                .unwrap_or(def_model)
+        } else {
+            def_model
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let th = Thread {
+            id: "rover_main".to_string(),
+            worktree_id: "wt_rover_main".to_string(),
+            repo_id: String::new(),
+            target_id: "local".to_string(),
+            title: "Rover · 总控大脑".to_string(),
+            provider: chosen_provider,
+            role_id: "rover".to_string(),
+            profile_id: chosen_profile,
+            model: chosen_model,
+            status: "idle".to_string(),
+            view_mode: "chat".to_string(),
+            policy: POLICY_AUTO.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        };
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+        Ok(th)
+    }
+
+    /// Creates or reuses a thread bound to a saved reusable Bot (supports repo-bound and global Bots).
+    pub fn ensure_bot_thread(&self, bot: &BotConfig) -> AgentResult<Thread> {
+        if !bot.thread_id.is_empty() {
+            if let Ok(mut th) = self.store.get_thread(&bot.thread_id) {
+                let mut changed = false;
+                if !bot.provider.is_empty() && th.provider != bot.provider {
+                    th.provider = bot.provider.clone();
+                    th.codex_thread_id.clear();
+                    th.claude_session_id.clear();
+                    changed = true;
+                }
+                if th.model != bot.model {
+                    th.model = bot.model.clone();
+                    changed = true;
+                }
+                if th.profile_id != bot.profile_id {
+                    th.profile_id = bot.profile_id.clone();
+                    changed = true;
+                }
+                let norm_policy = normalize_policy(&bot.policy).to_string();
+                if th.policy != norm_policy {
+                    th.policy = norm_policy;
+                    changed = true;
+                }
+                if changed {
+                    th.updated_at = Utc::now().to_rfc3339();
+                    self.store.upsert_thread(th.clone())?;
+                    self.publish_thread_updated(&th);
+                }
+                return Ok(th);
+            }
+        }
+
+        let (wt_id, repo_id, target_id) = if !bot.repo_id.is_empty() {
+            let wts = self.git.list_worktrees(&bot.repo_id).unwrap_or_default();
+            if let Some(wt) = wts.iter().find(|w| w.is_main).or_else(|| wts.first()) {
+                (wt.id.clone(), wt.repo_id.clone(), wt.target_id.clone())
+            } else {
+                let _ = self.rover_workspace_dir();
+                ("wt_rover_main".to_string(), bot.repo_id.clone(), "local".to_string())
+            }
+        } else {
+            let _ = self.rover_workspace_dir();
+            ("wt_rover_main".to_string(), String::new(), "local".to_string())
+        };
+
+        let (def_provider, def_model, def_profile) = self.pick_default_provider();
+        let provider = if !bot.provider.trim().is_empty() {
+            bot.provider.trim().to_string()
+        } else {
+            def_provider
+        };
+        let profile_id = if !bot.profile_id.trim().is_empty() {
+            bot.profile_id.trim().to_string()
+        } else if provider == "api" {
+            def_profile
+        } else {
+            String::new()
+        };
+        let model = if !bot.model.trim().is_empty() {
+            bot.model.trim().to_string()
+        } else if provider == "api" && !profile_id.is_empty() {
+            self.profiles
+                .get_raw(&profile_id)
+                .map(|p| p.model)
+                .unwrap_or(def_model)
+        } else {
+            def_model
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let th = Thread {
+            id: format!("th_bot_{}", rand_hex(5)),
+            worktree_id: wt_id,
+            repo_id,
+            target_id,
+            title: format!("Bot · {}", bot.name),
+            provider,
+            role_id: format!("bot:{}", bot.id),
+            profile_id,
+            model,
+            status: "idle".to_string(),
+            view_mode: "chat".to_string(),
+            policy: normalize_policy(if bot.policy.is_empty() {
+                POLICY_AUTO
+            } else {
+                &bot.policy
+            })
+            .to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        };
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+        Ok(th)
     }
 
     fn fire_blind_push(&self, event_type: &str) {
@@ -312,7 +573,7 @@ impl AgentManager {
         let next = if mode == "raw_cli" { "raw_cli" } else { "chat" };
         th.view_mode = next.to_string();
         if next == "raw_cli" && th.pty_session_id.is_empty() {
-            if let Ok(wt) = self.git.get_worktree(&th.worktree_id) {
+            if let Ok(wt) = self.resolve_worktree_or_virtual(&th) {
                 let (command, args) = match th.provider.as_str() {
                     "codex" if !th.codex_thread_id.is_empty() => (
                         "codex".to_string(),
@@ -459,15 +720,47 @@ impl AgentManager {
         let Ok(mut th) = self.get_thread(thread_id) else {
             return;
         };
-        let Ok(wt) = self.git.get_worktree(&th.worktree_id) else {
+        let Ok(wt) = self.resolve_worktree_or_virtual(&th) else {
             self.fail_thread(&mut th, turn, "worktree not found");
             return;
         };
         let wt_path = Path::new(&wt.path);
         let project_cfg = load_project_config(wt_path).ok().flatten();
 
-        // Enrich prompt with attachments and matched `.prover/memory/` conventions.
-        let mut full_prompt = prompt_text.clone();
+        // Enrich prompt with Rover/Bot directives, Global Pinned Memories, attachments, and matched `.prover/memory/` conventions.
+        let mut full_prompt = String::new();
+        let is_rover_thread = th.id == "rover_main" || th.role_id == "rover";
+        if is_rover_thread {
+            let repos = self.store.list_repositories().unwrap_or_default();
+            let bots = self.store.list_bots().unwrap_or_default();
+            let threads = self.store.list_threads("", "").unwrap_or_default();
+            let blocked_count = threads.iter().filter(|t| t.status == "blocked").count();
+            let repo_names: Vec<String> = repos
+                .iter()
+                .take(12)
+                .map(|r| format!("{} ({})", r.name, r.path))
+                .collect();
+            full_prompt.push_str(&format!(
+                "[Rover Chief-of-Staff Context]\nYou are Rover, the user's cross-project engineering Chief-of-Staff & unified context brain inside PrismRover.\nWorkbench snapshot: {} repos [{}], {} threads ({} blocked), {} saved bots.\nYou can inspect all projects/context freely using read tools (rover_workbench_overview, rover_list_context, rover_search_threads), and propose actions via approval-gated write tools (rover_save_memory, rover_create_schedule, rover_upsert_bot, rover_dispatch_worker).\nIf the user shares a durable preference, workflow rule, or fact worth remembering across projects and you cannot invoke a tool directly, append a fenced ```prover-memory JSON block: {{\"title\":\"...\",\"category\":\"preference|workflow|fact|daily\",\"content\":\"...\",\"pinned\":true}}.\n\n",
+                repos.len(),
+                repo_names.join(", "),
+                threads.len(),
+                blocked_count,
+                bots.len(),
+            ));
+        } else if let Some(bot_id) = th.role_id.strip_prefix("bot:") {
+            if let Ok(bot) = self.store.get_bot(bot_id) {
+                if !bot.system_prompt.trim().is_empty() {
+                    full_prompt.push_str(&format!(
+                        "[Bot Profile: {}]\n{}\n\n",
+                        bot.name,
+                        bot.system_prompt.trim()
+                    ));
+                }
+            }
+        }
+        full_prompt.push_str(&prompt_text);
+
         if !attachments.is_empty() {
             full_prompt.push_str("\n\nAttached context:\n");
             for a in &attachments {
@@ -477,17 +770,28 @@ impl AgentManager {
                 ));
             }
         }
-        if let Ok(mems) = load_repo_memories_from_disk(wt_path, &th.repo_id) {
-            let att_paths: Vec<String> = attachments
-                .iter()
-                .filter(|a| !a.path.is_empty())
-                .map(|a| a.path.clone())
-                .collect();
-            let matched = match_memories_for_paths(&mems, &att_paths);
-            if !matched.is_empty() {
-                full_prompt.push_str("\n\nRepository Memory (conventions & pitfalls):\n");
-                for m in matched.into_iter().take(5) {
-                    full_prompt.push_str(&format!("- **{}**: {}\n", m.title, m.content));
+        if let Ok(global_mems) = self.store.list_global_memories() {
+            let pinned_global: Vec<_> = global_mems.into_iter().filter(|m| m.pinned).take(6).collect();
+            if !pinned_global.is_empty() {
+                full_prompt.push_str("\n\nGlobal Personal Memory (Rover Unified Context):\n");
+                for m in pinned_global {
+                    full_prompt.push_str(&format!("- [{}] **{}**: {}\n", m.category, m.title, m.content));
+                }
+            }
+        }
+        if wt.git_enabled() {
+            if let Ok(mems) = load_repo_memories_from_disk(wt_path, &th.repo_id) {
+                let att_paths: Vec<String> = attachments
+                    .iter()
+                    .filter(|a| !a.path.is_empty())
+                    .map(|a| a.path.clone())
+                    .collect();
+                let matched = match_memories_for_paths(&mems, &att_paths);
+                if !matched.is_empty() {
+                    full_prompt.push_str("\n\nRepository Memory (conventions & pitfalls):\n");
+                    for m in matched.into_iter().take(5) {
+                        full_prompt.push_str(&format!("- **{}**: {}\n", m.title, m.content));
+                    }
                 }
             }
         }
@@ -660,6 +964,11 @@ impl AgentManager {
                             .lock()
                             .expect("automation_hook lock")
                             .clone();
+                        let meta_hook = self
+                            .meta_hook
+                            .lock()
+                            .expect("meta_hook lock")
+                            .clone();
                         run_api_turn(
                             &prof,
                             &th.id,
@@ -672,6 +981,7 @@ impl AgentManager {
                             on_tool.clone(),
                             approve.clone(),
                             auto_hook,
+                            meta_hook,
                         )
                         .await
                     }
@@ -765,6 +1075,31 @@ impl AgentManager {
         let questions = parse_grill_me_questions(&outcome.assistant_text);
         if !questions.is_empty() {
             let _ = self.create_question_card(&th, "Clarifying questions", questions);
+        }
+
+        // Persist optional `prover-memory` blocks emitted by Rover into Unified Global Memory.
+        if is_rover_thread {
+            let captured = parse_rover_memories(&outcome.assistant_text);
+            let mem_dir = self.rover_memory_dir();
+            for (title, category, content, pinned) in captured {
+                let id = format!("gmem_{}", rand_hex(6));
+                let entry = GlobalMemoryEntry {
+                    id: id.clone(),
+                    title,
+                    category,
+                    content,
+                    pinned,
+                    source: "rover".to_string(),
+                    updated_at: Utc::now().to_rfc3339(),
+                };
+                if self.store.upsert_global_memory(entry.clone()).is_ok() {
+                    let md = format!(
+                        "# {}\n\n- category: {}\n- pinned: {}\n- source: {}\n- updatedAt: {}\n\n{}\n",
+                        entry.title, entry.category, entry.pinned, entry.source, entry.updated_at, entry.content
+                    );
+                    let _ = rover_crypto::atomic::replace(&mem_dir.join(format!("{id}.md")), md.as_bytes());
+                }
+            }
         }
 
         // Create hidden per-turn Git checkpoint (only on git-enabled worktrees).
@@ -963,10 +1298,7 @@ impl AgentManager {
     /// Switches provider mid-worktree while preserving branch, checkpoint, and compact handoff context.
     pub async fn handoff(&self, opts: HandoffOptions) -> AgentResult<Thread> {
         let mut th = self.get_thread(&opts.thread_id)?;
-        let wt = self
-            .git
-            .get_worktree(&th.worktree_id)
-            .map_err(|e| AgentError::NotFound(e.to_string()))?;
+        let wt = self.resolve_worktree_or_virtual(&th)?;
         let recent = self.store.recent_conversation(&th.id)?;
         let cps = self.store.list_checkpoints(&th.id).unwrap_or_default();
         let summary = build_handoff_summary(
@@ -1499,9 +1831,14 @@ impl AgentManager {
     }
 
     fn build_chat_history(&self, th: &Thread, current_prompt: &str, turn: i32) -> Vec<ChatMessage> {
+        let sys_prompt = if th.id == "rover_main" || th.role_id == "rover" {
+            "You are Rover, the user's cross-project Chief-of-Staff & unified context brain inside PrismRover. Help unify context across repositories, summarize priorities, remember personal preferences, manage reusable Bots & schedules, and dispatch coding workers safely."
+        } else {
+            "You are PrismRover's coding agent operating inside an isolated Git worktree. Be concise, accurate, and verify changes."
+        };
         let mut msgs = vec![ChatMessage {
             role: "system".into(),
-            content: "You are PrismRover's coding agent operating inside an isolated Git worktree. Be concise, accurate, and verify changes.".into(),
+            content: sys_prompt.into(),
             tool_name: String::new(),
             tool_call_id: String::new(),
             turn: 0,

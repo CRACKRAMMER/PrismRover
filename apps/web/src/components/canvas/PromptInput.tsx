@@ -376,14 +376,19 @@ export function PromptInput({
         break;
     }
   }
+  const validPaths = paths.filter(
+    (f) => f && typeof f.path === "string" && f.path.length > 0,
+  );
   const folders = Array.from(
     new Set(
-      paths.filter(f=>!f.folderId).flatMap(({ path }) =>
-        path
-          .split("/")
-          .slice(0, -1)
-          .map((_, i, parts) => parts.slice(0, i + 1).join("/") + "/"),
-      ),
+      validPaths
+        .filter((f) => !f.folderId)
+        .flatMap(({ path }) =>
+          path
+            .split("/")
+            .slice(0, -1)
+            .map((_, i, parts) => parts.slice(0, i + 1).join("/") + "/"),
+        ),
     ),
   )
     .filter((f) => f.toLowerCase().includes(query))
@@ -457,12 +462,17 @@ export function PromptInput({
                 Icon: Folder,
                 run: () => attach({ type: "file", path, label: path }),
               })),
-              ...paths.map((f) => ({
-                label: f.label??f.path,
+              ...validPaths.map((f) => ({
+                label: f.label ?? f.path,
                 hint: "",
                 Icon: FileText,
                 run: () =>
-                  attach({ type: "file", path: f.path, sourceId:f.folderId, label:f.label??f.path }),
+                  attach({
+                    type: "file",
+                    path: f.path,
+                    sourceId: f.folderId,
+                    label: f.label ?? f.path,
+                  }),
               })),
             ];
   function tool(item: Tool | AgentCommandItem) {

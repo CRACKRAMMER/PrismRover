@@ -1,9 +1,14 @@
 //! Registers ALL PrismRover v1/v1.4 AND v2 JSON-RPC methods onto `RpcServer`.
 
+use crate::rover_hub::{
+    build_context_hub, build_rover_overview, execute_rover_meta_tool, mirror_global_memory,
+    remove_global_memory_file,
+};
 use rover_agent::{
-    discover_providers, list_agent_commands, list_provider_models, AgentManager,
-    CreateThreadOptions, CustomProviderConfig, HandoffOptions, InlineCommentInput, PromptOptions,
-    UpsertProfileInput,
+    discover_providers, is_rover_write_tool, list_agent_commands, list_provider_models,
+    normalize_policy, AgentManager, CreateThreadOptions, CustomProviderConfig, HandoffOptions,
+    InlineCommentInput, PromptOptions, UpsertProfileInput, ACTION_MCP_TOOL, POLICY_AUTO,
+    POLICY_TURBO,
 };
 use rover_crypto::DeviceVault;
 use rover_git::{
@@ -19,8 +24,8 @@ use rover_orchestrator::{
 };
 use rover_platform::Host as PlatformHost;
 use rover_protocol::{
-    AutomationTrigger, FolderLink, HistoryMessage, OrchestratorTask, PairedDevice, RepoMemoryEntry,
-    RpcError, SshTargetConfig, Thread,
+    AutomationTrigger, BotConfig, FolderLink, GlobalMemoryEntry, HistoryMessage, OrchestratorTask,
+    PairedDevice, RepoMemoryEntry, RpcError, SshTargetConfig, Thread,
 };
 use rover_ssh::{
     discover_listening_ports, wake_and_wait, BootstrapOptions, PortForwardManager,
@@ -643,10 +648,25 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
                 let q = raw.get("query").and_then(Value::as_str).unwrap_or("");
                 let limit = raw.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let files = git
+                let wt_root = git
+                    .get_worktree(wid)
+                    .map(|w| std::path::PathBuf::from(w.path))
+                    .ok();
+                let paths = git
                     .search_files(wid, q, limit)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
+                let files: Vec<Value> = paths
+                    .into_iter()
+                    .map(|p| {
+                        let size = wt_root
+                            .as_ref()
+                            .and_then(|r| std::fs::metadata(r.join(&p)).ok())
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        json!({ "path": p, "size": size })
+                    })
+                    .collect();
                 Ok(json!({ "files": files }))
             }
         });
@@ -2562,26 +2582,130 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         server.register_method("automation.listTriggers", move |ctx, raw| async move {
-            let owner = raw.get("ownerId").and_then(Value::as_str).unwrap_or("");
+            let owner = raw
+                .get("ownerId")
+                .or_else(|| raw.get("repoId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let triggers = ctx
                 .server
                 .store
                 .list_automation_triggers(owner)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            Ok(json!({ "triggers": triggers }))
+            let wire: Vec<Value> = triggers
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "ownerId": t.owner_id,
+                        "repoId": t.owner_id,
+                        "name": t.name,
+                        "triggerKind": t.trigger_kind,
+                        "kind": t.trigger_kind,
+                        "scheduleOrPattern": t.schedule_or_pattern,
+                        "spec": t.schedule_or_pattern,
+                        "prompt": t.prompt,
+                        "provider": "codex",
+                        "enabled": t.enabled,
+                        "maxBudgetUsd": t.max_budget_usd,
+                        "lastRunAt": t.last_run_at,
+                        "lastStatus": t.last_status,
+                        "createdAt": t.last_run_at,
+                    })
+                })
+                .collect();
+            Ok(json!({ "triggers": wire }))
         });
     }
     {
         server.register_method("automation.upsertTrigger", move |ctx, raw| async move {
-            let trigger: AutomationTrigger = serde_json::from_value(
-                raw.get("trigger").cloned().unwrap_or(raw),
-            )
-            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let p = raw.get("trigger").unwrap_or(&raw);
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let prompt = p
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() || prompt.is_empty() {
+                return Err(RpcError::invalid_params("trigger name and prompt are required"));
+            }
+            let id = p
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("trg_{}", chrono::Utc::now().timestamp_millis()));
+            let owner_id = p
+                .get("ownerId")
+                .or_else(|| p.get("repoId"))
+                .or_else(|| p.get("roleId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let trigger_kind = p
+                .get("triggerKind")
+                .or_else(|| p.get("kind"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("cron")
+                .to_string();
+            let schedule_or_pattern = p
+                .get("scheduleOrPattern")
+                .or_else(|| p.get("spec"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let trigger = AutomationTrigger {
+                id,
+                owner_id,
+                name,
+                trigger_kind,
+                schedule_or_pattern,
+                prompt,
+                enabled: p.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                max_budget_usd: p
+                    .get("maxBudgetUsd")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                last_run_at: p
+                    .get("lastRunAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                last_status: p
+                    .get("lastStatus")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            };
             ctx.server
                 .store
                 .upsert_automation_trigger(&trigger)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            Ok(json!({ "trigger": trigger }))
+            Ok(json!({
+                "trigger": {
+                    "id": trigger.id,
+                    "ownerId": trigger.owner_id,
+                    "repoId": trigger.owner_id,
+                    "name": trigger.name,
+                    "triggerKind": trigger.trigger_kind,
+                    "kind": trigger.trigger_kind,
+                    "scheduleOrPattern": trigger.schedule_or_pattern,
+                    "spec": trigger.schedule_or_pattern,
+                    "prompt": trigger.prompt,
+                    "provider": p.get("provider").and_then(Value::as_str).unwrap_or("codex"),
+                    "enabled": trigger.enabled,
+                    "lastRunAt": trigger.last_run_at,
+                    "lastStatus": trigger.last_status,
+                    "createdAt": chrono::Utc::now().to_rfc3339(),
+                }
+            }))
         });
     }
     {
@@ -2674,6 +2798,386 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .await
                     .map_err(RpcError::internal)?;
                 Ok(json!({ "comments": comments }))
+            }
+        });
+    }
+
+    // ========================================================================
+    // First-Class Bots & Rover Chief-of-Staff Unified Context Hub
+    // ========================================================================
+    {
+        server.register_method("bot.list", move |ctx, _| async move {
+            let bots = ctx
+                .server
+                .store
+                .list_bots()
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({ "bots": bots }))
+        });
+    }
+    {
+        server.register_method("bot.upsert", move |ctx, raw| async move {
+            let payload = raw.get("bot").unwrap_or(&raw);
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return Err(RpcError::invalid_params("bot name is required"));
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("bot_{}", chrono::Utc::now().timestamp_millis()));
+            let existing = ctx.server.store.get_bot(&id).ok();
+            let bot = BotConfig {
+                id,
+                name,
+                description: payload
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.description.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                icon: payload
+                    .get("icon")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.icon.as_str())
+                            .unwrap_or("bot")
+                    })
+                    .to_string(),
+                system_prompt: payload
+                    .get("systemPrompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.system_prompt.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                repo_id: payload
+                    .get("repoId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.repo_id.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                base_branch: payload
+                    .get("baseBranch")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.base_branch.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                provider: payload
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.provider.as_str())
+                            .unwrap_or("codex")
+                    })
+                    .to_string(),
+                model: payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.model.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                profile_id: payload
+                    .get("profileId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.profile_id.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                policy: normalize_policy(
+                    payload
+                        .get("policy")
+                        .and_then(Value::as_str)
+                        .unwrap_or_else(|| {
+                            existing
+                                .as_ref()
+                                .map(|b| b.policy.as_str())
+                                .unwrap_or(POLICY_AUTO)
+                        }),
+                )
+                .to_string(),
+                schedule_every: payload
+                    .get("scheduleEvery")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.schedule_every.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                trigger_kind: payload
+                    .get("triggerKind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.trigger_kind.as_str())
+                            .unwrap_or("")
+                    })
+                    .to_string(),
+                enabled: payload
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| existing.as_ref().map(|b| b.enabled).unwrap_or(true)),
+                thread_id: payload
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|b| b.thread_id.clone())
+                            .unwrap_or_default()
+                    }),
+                created_at: existing
+                    .as_ref()
+                    .map(|b| b.created_at.clone())
+                    .unwrap_or_else(|| now.clone()),
+                updated_at: now,
+            };
+            ctx.server
+                .store
+                .upsert_bot(bot.clone())
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({ "bot": bot }))
+        });
+    }
+    {
+        server.register_method("bot.delete", move |ctx, raw| async move {
+            let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
+            let deleted = ctx
+                .server
+                .store
+                .delete_bot(id)
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({ "deleted": deleted }))
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("bot.run", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
+                let prompt = raw.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
+                let mut bot = ctx
+                    .server
+                    .store
+                    .get_bot(id)
+                    .map_err(|_| RpcError::not_found(format!("bot {id} not found")))?;
+                let th = agent
+                    .ensure_bot_thread(&bot)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                if bot.thread_id != th.id {
+                    bot.thread_id = th.id.clone();
+                    bot.updated_at = chrono::Utc::now().to_rfc3339();
+                    let _ = ctx.server.store.upsert_bot(bot.clone());
+                }
+                let final_thread = if !prompt.is_empty() {
+                    agent
+                        .prompt(PromptOptions {
+                            thread_id: th.id.clone(),
+                            text: prompt.to_string(),
+                            mode: "execute".into(),
+                            trigger_provenance: format!("Bot · {}", bot.name),
+                            attachments: Vec::new(),
+                        })
+                        .await
+                        .map_err(|e| RpcError::internal(e.to_string()))?
+                } else {
+                    th
+                };
+                Ok(json!({ "bot": bot, "thread": final_thread }))
+            }
+        });
+    }
+    {
+        let h_ov = h.clone();
+        server.register_method("rover.overview", move |ctx, _| {
+            let h_ov = h_ov.clone();
+            async move { Ok(build_rover_overview(&h_ov, &ctx.server.store)) }
+        });
+    }
+    {
+        server.register_method("rover.contextHub", move |ctx, _| async move {
+            Ok(build_context_hub(&ctx.server.store))
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("rover.memory.upsert", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                let payload = raw.get("memory").unwrap_or(&raw);
+                let title = payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let content = payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if title.is_empty() || content.is_empty() {
+                    return Err(RpcError::invalid_params("title and content are required"));
+                }
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("gmem_{}", chrono::Utc::now().timestamp_millis()));
+                let entry = GlobalMemoryEntry {
+                    id,
+                    title,
+                    category: payload
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("preference")
+                        .to_string(),
+                    content,
+                    pinned: payload
+                        .get("pinned")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    source: payload
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("user")
+                        .to_string(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                };
+                ctx.server
+                    .store
+                    .upsert_global_memory(entry.clone())
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                mirror_global_memory(&agent.rover_memory_dir(), &entry);
+                Ok(json!({ "memory": entry }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("rover.memory.delete", move |ctx, raw| {
+            let agent = agent.clone();
+            async move {
+                let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
+                let deleted = ctx
+                    .server
+                    .store
+                    .delete_global_memory(id)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                if deleted {
+                    remove_global_memory_file(&agent.rover_memory_dir(), id);
+                }
+                Ok(json!({ "deleted": deleted }))
+            }
+        });
+    }
+    {
+        let agent = h.agent.clone();
+        server.register_method("rover.thread", move |_, raw| {
+            let agent = agent.clone();
+            async move {
+                let provider = raw.get("provider").and_then(Value::as_str).unwrap_or("");
+                let model = raw.get("model").and_then(Value::as_str).unwrap_or("");
+                let profile_id = raw.get("profileId").and_then(Value::as_str).unwrap_or("");
+                let th = agent
+                    .ensure_rover_thread(provider, model, profile_id)
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                Ok(json!({ "thread": th }))
+            }
+        });
+    }
+    {
+        // Local-only bridge invoked by `prover mcp` so Claude Code, Codex, and ACP
+        // agents can execute Rover Chief-of-Staff Meta-Tools (write tools approval-gated).
+        let h_meta = h.clone();
+        server.register_method("rover.metaTool", move |ctx, raw| {
+            let h_meta = h_meta.clone();
+            async move {
+                if !ctx.conn.local {
+                    return Err(RpcError::permission_denied("local MCP bridge only"));
+                }
+                let thread_id = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let tool = raw.get("tool").and_then(Value::as_str).unwrap_or("");
+                let args = raw.get("args").cloned().unwrap_or_else(|| json!({}));
+                if is_rover_write_tool(tool) {
+                    let policy = ctx
+                        .server
+                        .store
+                        .get_thread(thread_id)
+                        .map(|t| t.policy)
+                        .unwrap_or_else(|_| POLICY_AUTO.to_string());
+                    if normalize_policy(&policy) != POLICY_TURBO {
+                        let preview = serde_json::to_string(&args).unwrap_or_default();
+                        let (allowed, reason) = h_meta
+                            .agent
+                            .request_external_approval(
+                                thread_id,
+                                ACTION_MCP_TOOL,
+                                &format!("Rover · {tool}"),
+                                tool,
+                                "",
+                                &preview,
+                            )
+                            .await;
+                        if !allowed {
+                            return Err(RpcError::permission_denied(format!(
+                                "Rover action denied: {reason}"
+                            )));
+                        }
+                    }
+                }
+                let output =
+                    execute_rover_meta_tool(&h_meta, &ctx.server.store, thread_id, tool, args)
+                        .await
+                        .map_err(RpcError::internal)?;
+                Ok(json!({ "output": output }))
             }
         });
     }

@@ -35,7 +35,6 @@ import {
   ShieldAlert,
   Sparkles,
   Sun,
-  Zap,
 } from "lucide-react";
 import { Tag } from "@crackrammer/prism-design-react";
 import { useV2Store } from "@/store/useV2Store";
@@ -82,12 +81,21 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const questions = useWorkbenchStore((s) => s.questions);
   const desk = useWorkbenchStore((s) => s.desk);
   const resolvePermission = useWorkbenchStore((s) => s.resolvePermission);
-  const setInspectorTab = useWorkbenchStore((s) => s.setInspectorTab);
+  const workspaceView = useWorkbenchStore((s) => s.workspaceView);
+  const setWorkspaceView = useWorkbenchStore((s) => s.setWorkspaceView);
   const needsYouItems = useV2Store((s) => s.needsYou);
   const automationTriggers = useV2Store((s) => s.automationTriggers);
+  const bots = useV2Store((s) => s.bots);
+  const refreshBots = useV2Store((s) => s.refreshBots);
+  const refreshAutomationTriggers = useV2Store((s) => s.refreshAutomationTriggers);
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
   const [needsOpen, setNeedsOpen] = useState(true);
-  const [botsOpen, setBotsOpen] = useState(false);
+
+  useEffect(() => {
+    if (!activeNodeId) return;
+    void refreshBots();
+    void refreshAutomationTriggers();
+  }, [activeNodeId, refreshBots, refreshAutomationTriggers]);
 
   const pendingPerms = permissions.filter((p) => p.status === "pending");
   const pendingQs = questions.filter((q) => q.status === "pending");
@@ -284,6 +292,79 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         </div>
       )}
       <Outlet at="activity"/><Outlet at="sidebar"/>
+      {/* Top-Level Workspace Navigation above Projects (Image 5 clean style) */}
+      <nav
+        aria-label={locale === "zh" ? "工作台主导航" : "Workspace navigation"}
+        className="mx-2 mb-2 space-y-0.5"
+      >
+        {(
+          [
+            {
+              id: "rover" as const,
+              icon: Sparkles,
+              label: "Rover",
+              hint: locale === "zh" ? "大脑与上下文" : "Brain",
+            },
+            {
+              id: "bots" as const,
+              icon: Bot,
+              label: "Bots",
+              count: bots.length,
+            },
+            {
+              id: "automations" as const,
+              icon: Clock,
+              label: locale === "zh" ? "定时与自动化" : "Automations",
+              count: totalAutomations,
+            },
+          ] as Array<{
+            id: "rover" | "bots" | "automations";
+            icon: typeof Sparkles;
+            label: string;
+            hint?: string;
+            count?: number;
+          }>
+        ).map((item) => {
+          const Icon = item.icon;
+          const active = workspaceView === item.id;
+          return (
+            <Action
+              key={item.id}
+              type="button"
+              aria-current={active ? "page" : undefined}
+              onClick={() => {
+                setWorkspaceView(item.id);
+                onNavigate?.();
+              }}
+              className={`relative flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                active
+                  ? "bg-[var(--bg-hover)] font-semibold text-[var(--text-primary)]"
+                  : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/70 hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {active && (
+                <span
+                  aria-hidden="true"
+                  className="prism-indicator absolute inset-y-1.5 left-0.5 w-[2.5px] rounded-full"
+                />
+              )}
+              <span className="flex min-w-0 items-center gap-2.5">
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {item.count ? (
+                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                  {item.count}
+                </span>
+              ) : item.hint ? (
+                <span className="text-[10.5px] text-[var(--text-muted)]">
+                  {item.hint}
+                </span>
+              ) : null}
+            </Action>
+          );
+        })}
+      </nav>
       {/* Orca-fusion top Needs You triage section */}
       {totalNeedsYou > 0 && (
         <div className="mx-2 mb-2 rounded-xl border border-[var(--accent-amber)]/35 bg-[var(--accent-amber)]/8 p-1.5">
@@ -446,8 +527,10 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                     )}
                   </div>
                   {(() => {
-                    const repoThreads = threads.filter((th) =>
-                      repoWts.some((w) => w.id === th.worktreeId),
+                    const repoThreads = threads.filter(
+                      (th) =>
+                        th.id !== "rover_main" &&
+                        repoWts.some((w) => w.id === th.worktreeId),
                     );
                     const idSet = new Set(repoThreads.map((t) => t.id));
                     const roots = repoThreads.filter(
@@ -456,7 +539,8 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                     const childrenOf = (pid: string) =>
                       repoThreads.filter((t) => t.parentThreadId === pid);
                     const renderRow = (th: (typeof repoThreads)[number], depth: number) => {
-                      const selected = th.id === activeThreadId;
+                      const selected =
+                        workspaceView === "chat" && th.id === activeThreadId;
                       const kids = childrenOf(th.id);
                       return (
                         <div key={th.id}>
@@ -516,87 +600,6 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
             })}
           </div>
         )}
-        {/* Collapsible Bots & Automations section */}
-        <div className="mt-3 border-t border-[var(--border-subtle)] pt-2">
-          <div className="flex items-center justify-between px-1.5 py-1">
-            <Action
-              type="button"
-              aria-expanded={botsOpen}
-              onClick={() => setBotsOpen((v) => !v)}
-              className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            >
-              {botsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-              <Bot className="h-3.5 w-3.5" />
-              <span>{locale === "zh" ? "自动化与助手" : "Bots & Automations"}</span>
-              {totalAutomations > 0 && (
-                <span className="font-mono-num text-[10.5px]">· {totalAutomations}</span>
-              )}
-            </Action>
-            <Action
-              type="button"
-              title={locale === "zh" ? "打开总览面板" : "Open Home panel"}
-              onClick={() => {
-                setInspectorTab("home");
-                onNavigate?.();
-              }}
-              className="rounded-md px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              {locale === "zh" ? "总览" : "Home"}
-            </Action>
-          </div>
-          {botsOpen && (
-            <div className="mt-1 space-y-1 px-1">
-              {(desk?.jobs ?? []).map((job) => (
-                <Action
-                  key={job.id}
-                  type="button"
-                  onClick={() => {
-                    if (job.threadId) void selectThread(job.threadId);
-                    setInspectorTab("home");
-                    onNavigate?.();
-                  }}
-                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Clock className="h-3 w-3 shrink-0" />
-                    <span className="truncate">{job.name}</span>
-                  </span>
-                  <span className="font-mono-num text-[10px] text-[var(--text-muted)]">{job.every}</span>
-                </Action>
-              ))}
-              {automationTriggers.map((tr) => (
-                <Action
-                  key={tr.id}
-                  type="button"
-                  onClick={() => {
-                    setInspectorTab("home");
-                    onNavigate?.();
-                  }}
-                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Zap className="h-3 w-3 shrink-0 text-[var(--accent-sky)]" />
-                    <span className="truncate">{tr.name}</span>
-                  </span>
-                  <span className="font-mono-num text-[10px] text-[var(--text-muted)]">{tr.kind}</span>
-                </Action>
-              ))}
-              {totalAutomations === 0 && (
-                <Action
-                  type="button"
-                  onClick={() => {
-                    openSettings("schedules");
-                    onNavigate?.();
-                  }}
-                  className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <Plus className="h-3 w-3" />
-                  <span>{locale === "zh" ? "新建定时或触发器" : "New schedule or trigger"}</span>
-                </Action>
-              )}
-            </div>
-          )}
-        </div>
         {archived.length > 0 && (
           <div className="project-archive">
             <Action

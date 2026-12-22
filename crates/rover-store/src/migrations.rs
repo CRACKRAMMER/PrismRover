@@ -323,6 +323,43 @@ CREATE TABLE IF NOT EXISTS verification_reports (
 CREATE INDEX IF NOT EXISTS idx_verification_thread ON verification_reports(thread_id, created_at);
 "#,
     },
+    Migration {
+        version: 10,
+        name: "bots_and_rover_global_memories",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS bots (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  description    TEXT NOT NULL DEFAULT '',
+  icon           TEXT NOT NULL DEFAULT 'bot',
+  system_prompt  TEXT NOT NULL DEFAULT '',
+  repo_id        TEXT NOT NULL DEFAULT '',
+  base_branch    TEXT NOT NULL DEFAULT '',
+  provider       TEXT NOT NULL DEFAULT 'codex',
+  model          TEXT NOT NULL DEFAULT '',
+  profile_id     TEXT NOT NULL DEFAULT '',
+  policy         TEXT NOT NULL DEFAULT 'auto',
+  schedule_every TEXT NOT NULL DEFAULT '',
+  trigger_kind   TEXT NOT NULL DEFAULT '',
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  thread_id      TEXT NOT NULL DEFAULT '',
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bots_updated ON bots(updated_at);
+
+CREATE TABLE IF NOT EXISTS global_memories (
+  id         TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  category   TEXT NOT NULL DEFAULT 'preference',
+  content    TEXT NOT NULL DEFAULT '',
+  pinned     INTEGER NOT NULL DEFAULT 1,
+  source     TEXT NOT NULL DEFAULT 'manual',
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_global_memories_updated ON global_memories(updated_at);
+"#,
+    },
 ];
 
 impl Store {

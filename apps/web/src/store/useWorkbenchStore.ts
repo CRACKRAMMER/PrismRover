@@ -4,7 +4,7 @@ import {capture} from "@/platform/runtime";
 import { hasGit,product } from "@/platform/workspaces";
 import {terminalTabs,forgetTerminal} from "./terminalTabs";
 import type {Desk} from "@prism-rover/protocol";
-import {busyProject,projectItems,projectList,markProject,type ProjectState} from "./projects";
+import {busyProject,isVirtualThread,projectItems,projectList,markProject,type ProjectState} from "./projects";
 import {scopeOf,useDocuments,nextTabId} from "./documents";
 import {LocalDrafts, remember} from "./persistent";
 import { promptTitle, threadDrafts } from "./threadDrafts";
@@ -59,6 +59,7 @@ import {
 } from "@/transport";
 
 export type LayoutMode = "split" | "focus" | "inspector";
+export type WorkspaceView = "chat" | "rover" | "bots" | "automations";
 const desktopWorkspace = () => window.matchMedia("(min-width: 768px)").matches;
 export type InspectorTab =
   | "diff"
@@ -152,11 +153,13 @@ interface WorkbenchState {
   diffScope: DiffScope;
   lastDiagnosis: NetworkDiagnosis | null;
 
-  // UI & Layout (Codex-Minimal: Inspector collapsed by default)
+  // UI & Layout (Codex-Minimal: Inspector collapsed by default, explicit closable tabs)
+  workspaceView: WorkspaceView;
   sidebarCollapsed: boolean;
   inspectorOpen: boolean;
   layoutMode: LayoutMode;
   inspectorTab: InspectorTab;
+  openInspectorTabs: InspectorTab[];
   diffViewMode: DiffViewMode;
   selectedDiffFile: string | null;
   openBrowser:(url?:string)=>void;
@@ -200,8 +203,11 @@ interface WorkbenchState {
   selectThread: (threadId: string) => Promise<void>;
   selectWorktree: (worktreeId: string, overview?:boolean) => Promise<void>;
   setSidebarCollapsed: (v: boolean) => void;
+  setWorkspaceView: (view: WorkspaceView) => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspectorTab: (tab: InspectorTab) => void;
+  openToolTab: (tab: InspectorTab) => void;
+  closeToolTab: (tab: InspectorTab) => void;
   setLayoutMode: (mode: LayoutMode) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   setDiffViewMode: (m: DiffViewMode) => void;
@@ -562,6 +568,33 @@ function sessionList(all:Thread[],desk?:Desk){
  }
  return {threads,hiddenThreads};
 }
+export function normalizeSearchFiles(
+  raw: unknown,
+): Array<{ path: string; size?: number }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ path: string; size?: number }> = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed) out.push({ path: trimmed });
+    } else if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as { path?: unknown }).path === "string"
+    ) {
+      const path = (item as { path: string }).path.trim();
+      const size = (item as { size?: unknown }).size;
+      if (path) {
+        out.push({
+          path,
+          size: typeof size === "number" ? size : undefined,
+        });
+      }
+    }
+  }
+  return out;
+}
+
 function emptyHost(): Partial<WorkbenchState> {
   return {
     ...emptyCatalog,
@@ -570,6 +603,7 @@ function emptyHost(): Partial<WorkbenchState> {
     desk:undefined,hiddenThreads:[],grillDraft:null,editRequest:undefined, agentCommands: [], gitStatus: {}, gitDiff: {}, checkpointDiffView: null,
     ptySessions: [], activePtyId: null, portForwards: [], activePortId: null,
     apiProfiles: [], sshTargets: [], queuedComments: [], selectedDiffFile: null,
+    openInspectorTabs: [], inspectorOpen: false,
     policyRestartBanner: null,
     newWorktreeOpen: false, handoffOpen: false,
   };
@@ -621,10 +655,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   diffScope: "base",
   lastDiagnosis: null,
 
+  workspaceView: "chat",
   sidebarCollapsed: false,
   inspectorOpen: false,
   layoutMode: "split",
   inspectorTab: "diff",
+  openInspectorTabs: [],
   diffViewMode: "unified",
   selectedDiffFile: null,
 
@@ -826,7 +862,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
  }
  if(threads.some(t=>!s.worktrees.some(w=>w.id===t.worktreeId)&&s.repos.some(r=>r.id===t.repoId)))return void s.refreshAll();
  const active=s.activeThreadId&&threads.some(t=>t.id===s.activeThreadId)?s.activeThreadId:null;
- set({desk:res.desk,hiddenThreads,threads:threads.filter(t=>s.worktrees.some(w=>w.id===t.worktreeId)),activeThreadId:active,threadEvents:events})
+ set({desk:res.desk,hiddenThreads,threads:threads.filter(t=>s.worktrees.some(w=>w.id===t.worktreeId)||isVirtualThread(t)),activeThreadId:active,threadEvents:events})
  }catch(err){if(transport===get().transport)get().showToast(String(err),"error")}
  },
   refreshAll: async () => {
@@ -878,9 +914,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const saved = activeNodeId && !previous ? lastSelection.get(activeNodeId) : undefined;
       const selected = worktrees.find(w => w.id === (previous ?? saved?.activeWorktreeId));
       const wanted = activeThreadId ?? saved?.activeThreadId;
-      const activeThread = threads.find(t => t.id === wanted && (!selected || t.worktreeId === selected.id))
-        ?? (selected ? null : threads[0]);
-      const activeWorktreeId = selected?.id ?? activeThread?.worktreeId ?? worktrees[0]?.id ?? null;
+      const activeThread =
+        threads.find(
+          (t) =>
+            t.id === wanted &&
+            (isVirtualThread(t) || !selected || t.worktreeId === selected.id),
+        ) ??
+        (selected
+          ? null
+          : (threads.find((t) => t.id !== "rover_main") ?? threads[0]));
+      const activeWorktreeId =
+        selected?.id ??
+        (activeThread && !isVirtualThread(activeThread)
+          ? activeThread.worktreeId
+          : undefined) ??
+        worktrees[0]?.id ??
+        null;
       if (activeNodeId && activeWorktreeId) {
         lastSelection.set(activeNodeId,{activeWorktreeId,activeThreadId:activeThread?.id ?? null});
       }
@@ -965,17 +1014,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       events.push(...page.events);
       count=page.events.length;
     }
-    if(transport!==get().transport||!get().threads.some(t=>t.id===threadId))return;
-    const ids = new Set(events.map(e=>e.id));
-    set((s) => ({
-      threads: s.threads.map((t) => (t.id === threadId ? {...res.thread,title:s.desk?.sessions[t.id]?.title||res.thread.title,...(s.threadEvents[threadId]!==before.threadEvents[threadId]?{status:t.status}:{})} : t)),
-      threadEvents: { ...s.threadEvents, [threadId]: [...events,...(s.threadEvents[threadId]??[]).filter(e=>!ids.has(e.id))] },
-      checkpoints: { ...s.checkpoints, [threadId]: res.checkpoints },
-      questions:s.questions!==before.questions?s.questions:[
-        ...s.questions.filter((q) => q.threadId !== threadId),
-        ...(res.pendingQuestions ?? []),
-      ],
-    }));
+      if(transport!==get().transport)return;
+      const isSpecialThread = threadId === "rover_main" || res.thread.roleId?.startsWith("bot:");
+      if(!isSpecialThread && !get().threads.some(t=>t.id===threadId))return;
+      const ids = new Set(events.map(e=>e.id));
+      set((s) => {
+        const exists = s.threads.some((t) => t.id === threadId);
+        const updatedThread = {
+          ...res.thread,
+          title: s.desk?.sessions[threadId]?.title || res.thread.title,
+        };
+        return {
+          threads: exists
+            ? s.threads.map((t) =>
+                t.id === threadId
+                  ? {
+                      ...updatedThread,
+                      ...(s.threadEvents[threadId] !== before.threadEvents[threadId]
+                        ? { status: t.status }
+                        : {}),
+                    }
+                  : t,
+              )
+            : [...s.threads, updatedThread],
+          threadEvents: { ...s.threadEvents, [threadId]: [...events,...(s.threadEvents[threadId]??[]).filter(e=>!ids.has(e.id))] },
+          checkpoints: { ...s.checkpoints, [threadId]: res.checkpoints },
+          questions:s.questions!==before.questions?s.questions:[
+            ...s.questions.filter((q) => q.threadId !== threadId),
+            ...(res.pendingQuestions ?? []),
+          ],
+        };
+      });
   },
 
   setLocale: (locale) => {
@@ -1016,6 +1085,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const host=get().activeNodeId;
     if(host) lastSelection.set(host,{activeThreadId:threadId,activeWorktreeId:t.worktreeId});
     set({
+      workspaceView: threadId === "rover_main" ? "rover" : "chat",
       activeThreadId: threadId,
       activeWorktreeId: t.worktreeId,
       checkpointDiffView: null,
@@ -1034,6 +1104,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const host=get().activeNodeId;
     if(host) lastSelection.set(host,{activeThreadId:t?.id ?? null,activeWorktreeId:worktreeId});
     set({
+      workspaceView: "chat",
       activeWorktreeId: worktreeId,
       activeThreadId: t?.id ?? null,
       checkpointDiffView: null,
@@ -1048,20 +1119,85 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
-  setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
+  setWorkspaceView: (workspaceView) =>
+    set({ workspaceView, mobileDrawerOpen: false, onboardingDismissed: true }),
+  setInspectorOpen: (inspectorOpen) => {
+    if (!inspectorOpen) {
+      set({ inspectorOpen: false });
+      return;
+    }
+    const s = get();
+    const docsInScope = useDocuments
+      .getState()
+      .tabs.filter((t) => t.scope === scopeOf(s));
+    if (s.openInspectorTabs.length === 0 && docsInScope.length === 0) {
+      const hasChanges = s.activeWorktreeId
+        ? (s.gitDiff[s.activeWorktreeId]?.files.length ?? 0) > 0
+        : false;
+      const fallback: InspectorTab = hasChanges ? "diff" : "files";
+      set({
+        inspectorOpen: true,
+        inspectorTab: fallback,
+        openInspectorTabs: [fallback],
+      });
+    } else {
+      set({ inspectorOpen: true });
+    }
+  },
   toggleInspectorTab: (tab) => {
     const s = get();
     const docs = useDocuments.getState();
-    if (s.inspectorOpen && s.inspectorTab === tab &&
-        !docs.tabs.some(t => t.id === docs.active && t.scope === scopeOf(s))) {
-      set({ inspectorOpen:false });
-    } else get().setInspectorTab(tab);
+    if (
+      s.inspectorOpen &&
+      s.inspectorTab === tab &&
+      s.openInspectorTabs.includes(tab) &&
+      !docs.tabs.some((t) => t.id === docs.active && t.scope === scopeOf(s))
+    ) {
+      set({ inspectorOpen: false });
+    } else {
+      get().setInspectorTab(tab);
+    }
+  },
+  openToolTab: (tab) => {
+    get().setInspectorTab(tab);
+  },
+  closeToolTab: (tab) => {
+    const s = get();
+    const nextTabs = s.openInspectorTabs.filter((t) => t !== tab);
+    const docs = useDocuments.getState();
+    const scope = scopeOf(s);
+    const docsInScope = docs.tabs.filter((d) => d.scope === scope);
+    const activeDocInScope = docsInScope.some((d) => d.id === docs.active);
+
+    if (nextTabs.length === 0 && docsInScope.length === 0) {
+      set({ openInspectorTabs: [], inspectorOpen: false });
+      return;
+    }
+    if (!activeDocInScope && s.inspectorTab === tab) {
+      if (nextTabs.length > 0) {
+        set({
+          openInspectorTabs: nextTabs,
+          inspectorTab: nextTabs[nextTabs.length - 1],
+        });
+      } else {
+        docs.focus(docsInScope[docsInScope.length - 1].id);
+        set({ openInspectorTabs: [] });
+      }
+      return;
+    }
+    set({ openInspectorTabs: nextTabs });
   },
   setLayoutMode: (layoutMode) =>
     set({ layoutMode, inspectorOpen: layoutMode !== "focus" }),
   setInspectorTab: (inspectorTab) => {
     if (desktopWorkspace()) useDocuments.getState().focus();
-    set({ inspectorTab, inspectorOpen: true });
+    set((s) => ({
+      inspectorTab,
+      openInspectorTabs: s.openInspectorTabs.includes(inspectorTab)
+        ? s.openInspectorTabs
+        : [...s.openInspectorTabs, inspectorTab],
+      inspectorOpen: true,
+    }));
   },
   setDiffViewMode: (diffViewMode) => set({ diffViewMode }),
   setSelectedDiffFile: (selectedDiffFile) => set({ selectedDiffFile }),
@@ -1270,7 +1406,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const requests = [activeWorktreeId,...folders.map(w=>w.id)].map(async (worktreeId,i)=>{
         const result=await transport.call("fs.searchFiles",{worktreeId,query,limit:40}).catch(()=>null);
         const w=folders[i-1];
-        return (result?.files??[]).map(f=>w?{...f,folderId:w.id,label:folderName(w)+"/"+f.path}:f);
+        return normalizeSearchFiles(result?.files).map(f=>w?{...f,folderId:w.id,label:folderName(w)+"/"+f.path}:f);
       });
       const groups=await Promise.all(requests);
       return Array.from({length:40},(_,i)=>groups.flatMap(g=>g.slice(i,i+1))).flat().slice(0,80);

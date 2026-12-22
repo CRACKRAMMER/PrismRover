@@ -71,6 +71,14 @@ export function projectList(
   };
 }
 
+export function isVirtualThread(th: Pick<Thread, "id" | "worktreeId" | "roleId">): boolean {
+  return (
+    th.id === "rover_main" ||
+    th.worktreeId === "wt_rover_main" ||
+    Boolean(th.roleId?.startsWith("bot:"))
+  );
+}
+
 export function projectItems(
   repos: Repository[],
   trees: Worktree[],
@@ -79,5 +87,8 @@ export function projectItems(
   const ids = new Set(repos.map((r) => r.id));
   const worktrees = trees.filter((w) => ids.has(w.repoId));
   const visible = new Set(worktrees.map((w) => w.id));
-  return { worktrees, threads: all.filter((th) => visible.has(th.worktreeId)) };
+  return {
+    worktrees,
+    threads: all.filter((th) => visible.has(th.worktreeId) || isVirtualThread(th)),
+  };
 }

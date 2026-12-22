@@ -142,6 +142,93 @@ pub fn local_mcp_tool_list() -> Value {
                     "deltaY": { "type": "number" }
                 }
             }
+        },
+        {
+            "name": "rover_workbench_overview",
+            "description": "Read-only: inspect all registered repos, worktrees, active/blocked threads, pending approvals, bots, schedules, and memory counts across PrismRover.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "rover_list_context",
+            "description": "Read-only: list unified context across PrismRover (global personal memories, cross-repo .prover/memory/, discovered AGENTS.md/CLAUDE.md/prover.yaml, skills, MCP tools).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "rover_search_threads",
+            "description": "Read-only: search threads across all projects by keyword or status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "status": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "rover_save_memory",
+            "description": "Write (approval-gated): save or update a persistent global personal memory in Rover's unified context hub.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["title", "content"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "category": { "type": "string" },
+                    "content": { "type": "string" },
+                    "pinned": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "rover_create_schedule",
+            "description": "Write (approval-gated): create a recurring 5-field cron automation trigger.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "spec", "prompt"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "spec": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "repoId": { "type": "string" },
+                    "provider": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "rover_upsert_bot",
+            "description": "Write (approval-gated): create or update a reusable PrismRover Bot.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "systemPrompt"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "icon": { "type": "string" },
+                    "systemPrompt": { "type": "string" },
+                    "repoId": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "policy": { "type": "string" },
+                    "scheduleEvery": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "rover_dispatch_worker",
+            "description": "Write (approval-gated): spawn a child thread (optionally in an isolated worktree) in a repository and send an initial prompt.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["repoId", "prompt"],
+                "properties": {
+                    "repoId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "worktreeId": { "type": "string" }
+                }
+            }
         }
     ])
 }

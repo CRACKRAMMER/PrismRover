@@ -1,16 +1,22 @@
 import { create } from "zustand";
 import type {
+  AgentProvider,
   AutomationTrigger,
+  BotConfig,
   ContextCompactionRecord,
+  ContextHubSnapshot,
   DagTree,
   DesignPickResult,
   DiscoveredPort,
   ExternalIssue,
+  GlobalMemoryEntry,
   NeedsYouItem,
   OrchestratorTask,
   PolicyRules,
   RacingSession,
   RepoMemoryEntry,
+  RoverOverview,
+  Thread,
   UsageSummary,
   VerificationReport,
 } from "@prism-rover/protocol";
@@ -56,6 +62,9 @@ interface V2State {
   dagTree: DagTree | null;
   repoMemories: RepoMemoryEntry[];
   automationTriggers: AutomationTrigger[];
+  bots: BotConfig[];
+  roverOverview: RoverOverview | null;
+  contextHub: ContextHubSnapshot | null;
   externalIssues: ExternalIssue[];
   discoveredPorts: DiscoveredPort[];
   lastDesignPick: DesignPickResult | null;
@@ -125,6 +134,23 @@ interface V2State {
   enqueueOffline: (item: Omit<OfflineQueueItem, "id" | "createdAt">) => void;
   removeOfflineItem: (id: string) => void;
   flushOfflineQueue: () => Promise<number>;
+
+  // First-Class Bots & Rover Chief-of-Staff Unified Context Hub
+  refreshBots: () => Promise<void>;
+  upsertBot: (params: Partial<BotConfig> & { name: string }) => Promise<BotConfig | null>;
+  deleteBot: (id: string) => Promise<void>;
+  runBot: (id: string, prompt?: string) => Promise<Thread | null>;
+  refreshRoverOverview: () => Promise<void>;
+  refreshContextHub: () => Promise<void>;
+  upsertGlobalMemory: (
+    params: Partial<GlobalMemoryEntry> & { title: string; content: string },
+  ) => Promise<GlobalMemoryEntry | null>;
+  deleteGlobalMemory: (id: string) => Promise<void>;
+  ensureRoverThread: (opts?: {
+    provider?: AgentProvider;
+    model?: string;
+    profileId?: string;
+  }) => Promise<Thread | null>;
 }
 
 const wb = () => useWorkbenchStore.getState();
@@ -140,6 +166,9 @@ export const useV2Store = create<V2State>((set, get) => ({
   dagTree: null,
   repoMemories: [],
   automationTriggers: [],
+  bots: [],
+  roverOverview: null,
+  contextHub: null,
   externalIssues: [],
   discoveredPorts: [],
   lastDesignPick: null,
@@ -644,5 +673,165 @@ export const useV2Store = create<V2State>((set, get) => ({
       }
     }
     return sent;
+  },
+
+  refreshBots: async () => {
+    try {
+      const res = await wb().transport.call("bot.list", undefined);
+      set({ bots: res.bots ?? [] });
+    } catch {
+      // daemon offline or older build
+    }
+  },
+
+  upsertBot: async (params) => {
+    set((s) => ({ loading: { ...s.loading, bot: true } }));
+    try {
+      await wb().ensureLocalConnection();
+      const res = await wb().transport.call("bot.upsert", params);
+      set((s) => ({
+        bots: [res.bot, ...s.bots.filter((b) => b.id !== res.bot.id)],
+      }));
+      wb().showToast(
+        wb().locale === "zh" ? `Bot「${res.bot.name}」已保存` : `Bot "${res.bot.name}" saved`,
+        "success",
+      );
+      return res.bot;
+    } catch (err) {
+      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return null;
+    } finally {
+      set((s) => ({ loading: { ...s.loading, bot: false } }));
+    }
+  },
+
+  deleteBot: async (id) => {
+    try {
+      await wb().transport.call("bot.delete", { id });
+      set((s) => ({ bots: s.bots.filter((b) => b.id !== id) }));
+      wb().showToast(
+        wb().locale === "zh" ? "Bot 已删除" : "Bot deleted",
+        "info",
+      );
+    } catch (err) {
+      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  },
+
+  runBot: async (id, prompt) => {
+    set((s) => ({ loading: { ...s.loading, botRun: true } }));
+    try {
+      await wb().ensureLocalConnection();
+      const res = await wb().transport.call("bot.run", { id, prompt });
+      set((s) => ({
+        bots: [res.bot, ...s.bots.filter((b) => b.id !== res.bot.id)],
+      }));
+      useWorkbenchStore.setState((s) => ({
+        threads: [
+          res.thread,
+          ...s.threads.filter((t) => t.id !== res.thread.id),
+        ],
+        activeThreadId: res.thread.id,
+        activeWorktreeId: res.thread.worktreeId || s.activeWorktreeId,
+        workspaceView: "chat",
+        onboardingDismissed: true,
+      }));
+      await wb().loadThread(res.thread.id);
+      return res.thread;
+    } catch (err) {
+      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return null;
+    } finally {
+      set((s) => ({ loading: { ...s.loading, botRun: false } }));
+    }
+  },
+
+  refreshRoverOverview: async () => {
+    try {
+      const overview = await wb().transport.call("rover.overview", undefined);
+      set({ roverOverview: overview });
+    } catch {
+      // ignore if disconnected
+    }
+  },
+
+  refreshContextHub: async () => {
+    set((s) => ({ loading: { ...s.loading, contextHub: true } }));
+    try {
+      const hub = await wb().transport.call("rover.contextHub", undefined);
+      set({ contextHub: hub });
+    } catch {
+      // ignore if disconnected
+    } finally {
+      set((s) => ({ loading: { ...s.loading, contextHub: false } }));
+    }
+  },
+
+  upsertGlobalMemory: async (params) => {
+    try {
+      await wb().ensureLocalConnection();
+      const res = await wb().transport.call("rover.memory.upsert", params);
+      set((s) => {
+        const hub = s.contextHub;
+        if (!hub) return s;
+        return {
+          contextHub: {
+            ...hub,
+            globalMemories: [
+              res.memory,
+              ...hub.globalMemories.filter((m) => m.id !== res.memory.id),
+            ],
+          },
+        };
+      });
+      void get().refreshContextHub();
+      void get().refreshRoverOverview();
+      wb().showToast(
+        wb().locale === "zh" ? "全局记忆已保存并同步至 Rover" : "Global memory saved to Rover",
+        "success",
+      );
+      return res.memory;
+    } catch (err) {
+      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return null;
+    }
+  },
+
+  deleteGlobalMemory: async (id) => {
+    try {
+      await wb().transport.call("rover.memory.delete", { id });
+      set((s) => {
+        const hub = s.contextHub;
+        if (!hub) return s;
+        return {
+          contextHub: {
+            ...hub,
+            globalMemories: hub.globalMemories.filter((m) => m.id !== id),
+          },
+        };
+      });
+      void get().refreshRoverOverview();
+    } catch (err) {
+      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  },
+
+  ensureRoverThread: async (opts) => {
+    try {
+      await wb().ensureLocalConnection();
+      const res = await wb().transport.call("rover.thread", opts);
+      useWorkbenchStore.setState((s) => ({
+        threads: [
+          ...s.threads.filter((t) => t.id !== res.thread.id),
+          res.thread,
+        ],
+        activeThreadId: res.thread.id,
+      }));
+      await wb().loadThread(res.thread.id);
+      return res.thread;
+    } catch (err) {
+      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return null;
+    }
   },
 }));

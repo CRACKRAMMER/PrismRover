@@ -1,8 +1,8 @@
 use crate::{bool_to_i64, now_utc, Store, StoreError, StoreResult};
 use rover_protocol::{
-    AutomationTrigger, ContextCompactionRecord, DagEdge, OrchestratorTask, ProviderUsageBreakdown,
-    RacingCandidate, RacingSession, RepoMemoryEntry, UsageEntry, UsageSummary,
-    VerificationCheckOutcome, VerificationReport,
+    AutomationTrigger, BotConfig, ContextCompactionRecord, DagEdge, GlobalMemoryEntry,
+    OrchestratorTask, ProviderUsageBreakdown, RacingCandidate, RacingSession, RepoMemoryEntry,
+    UsageEntry, UsageSummary, VerificationCheckOutcome, VerificationReport,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeMap;
@@ -540,6 +540,208 @@ impl Store {
         }
         Ok(out)
     }
+
+    // ========================================================================
+    // First-Class Bots (SQLite v10)
+    // ========================================================================
+
+    pub fn upsert_bot(&self, mut bot: BotConfig) -> StoreResult<BotConfig> {
+        let now = now_utc();
+        if bot.created_at.is_empty() {
+            bot.created_at = now.clone();
+        }
+        bot.updated_at = now;
+        if bot.icon.is_empty() {
+            bot.icon = "bot".to_string();
+        }
+        if bot.provider.is_empty() {
+            bot.provider = "codex".to_string();
+        }
+        if bot.policy.is_empty() {
+            bot.policy = "auto".to_string();
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO bots (id, name, description, icon, system_prompt, repo_id, base_branch, provider, model, profile_id, policy, schedule_every, trigger_kind, enabled, thread_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               icon = excluded.icon,
+               system_prompt = excluded.system_prompt,
+               repo_id = excluded.repo_id,
+               base_branch = excluded.base_branch,
+               provider = excluded.provider,
+               model = excluded.model,
+               profile_id = excluded.profile_id,
+               policy = excluded.policy,
+               schedule_every = excluded.schedule_every,
+               trigger_kind = excluded.trigger_kind,
+               enabled = excluded.enabled,
+               thread_id = excluded.thread_id,
+               updated_at = excluded.updated_at",
+            params![
+                bot.id,
+                bot.name,
+                bot.description,
+                bot.icon,
+                bot.system_prompt,
+                bot.repo_id,
+                bot.base_branch,
+                bot.provider,
+                bot.model,
+                bot.profile_id,
+                bot.policy,
+                bot.schedule_every,
+                bot.trigger_kind,
+                bool_to_i64(bot.enabled),
+                bot.thread_id,
+                bot.created_at,
+                bot.updated_at,
+            ],
+        )?;
+        Ok(bot)
+    }
+
+    pub fn list_bots(&self) -> StoreResult<Vec<BotConfig>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, icon, system_prompt, repo_id, base_branch, provider, model, profile_id, policy, schedule_every, trigger_kind, enabled, thread_id, created_at, updated_at
+             FROM bots ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let enabled: i64 = r.get(13)?;
+            Ok(BotConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                icon: r.get(3)?,
+                system_prompt: r.get(4)?,
+                repo_id: r.get(5)?,
+                base_branch: r.get(6)?,
+                provider: r.get(7)?,
+                model: r.get(8)?,
+                profile_id: r.get(9)?,
+                policy: r.get(10)?,
+                schedule_every: r.get(11)?,
+                trigger_kind: r.get(12)?,
+                enabled: enabled != 0,
+                thread_id: r.get(14)?,
+                created_at: r.get(15)?,
+                updated_at: r.get(16)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_bot(&self, id: &str) -> StoreResult<BotConfig> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, icon, system_prompt, repo_id, base_branch, provider, model, profile_id, policy, schedule_every, trigger_kind, enabled, thread_id, created_at, updated_at
+             FROM bots WHERE id = ?1",
+        )?;
+        stmt.query_row(params![id], |r| {
+            let enabled: i64 = r.get(13)?;
+            Ok(BotConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                icon: r.get(3)?,
+                system_prompt: r.get(4)?,
+                repo_id: r.get(5)?,
+                base_branch: r.get(6)?,
+                provider: r.get(7)?,
+                model: r.get(8)?,
+                profile_id: r.get(9)?,
+                policy: r.get(10)?,
+                schedule_every: r.get(11)?,
+                trigger_kind: r.get(12)?,
+                enabled: enabled != 0,
+                thread_id: r.get(14)?,
+                created_at: r.get(15)?,
+                updated_at: r.get(16)?,
+            })
+        })
+        .optional()?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub fn delete_bot(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.lock_conn();
+        let n = conn.execute("DELETE FROM bots WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    // ========================================================================
+    // Rover Global Memories (SQLite v10)
+    // ========================================================================
+
+    pub fn upsert_global_memory(&self, mut m: GlobalMemoryEntry) -> StoreResult<GlobalMemoryEntry> {
+        m.updated_at = now_utc();
+        if m.category.is_empty() {
+            m.category = "preference".to_string();
+        }
+        if m.source.is_empty() {
+            m.source = "manual".to_string();
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO global_memories (id, title, category, content, pinned, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               category = excluded.category,
+               content = excluded.content,
+               pinned = excluded.pinned,
+               source = excluded.source,
+               updated_at = excluded.updated_at",
+            params![
+                m.id,
+                m.title,
+                m.category,
+                m.content,
+                bool_to_i64(m.pinned),
+                m.source,
+                m.updated_at,
+            ],
+        )?;
+        Ok(m)
+    }
+
+    pub fn list_global_memories(&self) -> StoreResult<Vec<GlobalMemoryEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, category, content, pinned, source, updated_at
+             FROM global_memories ORDER BY pinned DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pinned: i64 = r.get(4)?;
+            Ok(GlobalMemoryEntry {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                category: r.get(2)?,
+                content: r.get(3)?,
+                pinned: pinned != 0,
+                source: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_global_memory(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.lock_conn();
+        let n = conn.execute("DELETE FROM global_memories WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -817,5 +1019,38 @@ INSERT INTO remote_listener VALUES (41123);
         })
         .unwrap();
         assert_eq!(s.devices().unwrap().len(), 1);
+
+        // SQLite v10 Bots & Global Memories CRUD.
+        let bot = s
+            .upsert_bot(BotConfig {
+                id: "bot_scout".into(),
+                name: "Scout".into(),
+                description: "Daily repo health check".into(),
+                icon: "compass".into(),
+                system_prompt: "Inspect repos and summarize blockers.".into(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                policy: "auto".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s.list_bots().unwrap().len(), 1);
+        assert_eq!(s.get_bot(&bot.id).unwrap().name, "Scout");
+        assert!(s.delete_bot(&bot.id).unwrap());
+
+        let gm = s
+            .upsert_global_memory(GlobalMemoryEntry {
+                id: "gm_1".into(),
+                title: "Zero CGO Rust".into(),
+                category: "preference".into(),
+                content: "Always prefer zero-CGO pure Rust crates.".into(),
+                pinned: true,
+                source: "rover".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s.list_global_memories().unwrap().len(), 1);
+        assert!(s.delete_global_memory(&gm.id).unwrap());
     }
 }
