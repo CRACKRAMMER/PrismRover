@@ -11,4 +11,4 @@ javac --release 11 -cp "$sdk" -d "$dir" e2e/android/Distributor.java
 (cd "$dir"; zip -q push.apk classes.dex)
 keytool -genkeypair -keyalg RSA -keystore "$dir/test.p12" -storepass android -alias smoke -dname CN=OfflineSmoke -validity 1 >/dev/null
 "$tools/apksigner" sign --ks "$dir/test.p12" --ks-pass pass:android "$dir/push.apk"
-adb install "$dir/push.apk"
+adb install --no-incremental "$dir/push.apk"

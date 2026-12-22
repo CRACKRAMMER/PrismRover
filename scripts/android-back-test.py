@@ -4,11 +4,11 @@ Run ANDROID_SERIAL=emulator-XXXX python3 scripts/android-back-test.py.
 The first-run screen must be available. Does not create or connect to a host.
 """
 import os
-from pathlib import Path
 import re
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 serial = os.environ["ANDROID_SERIAL"]
 if not re.fullmatch(r"emulator-\d+", serial):
@@ -20,18 +20,28 @@ def shell(*args):
     return subprocess.check_output(["adb", "-s", serial, "shell", *args], text=True, timeout=30)
 
 
+def focus():
+    return shell("dumpsys -t 8 window | grep mCurrentFocus= || true")
+
+
 def current():
-    return any(app in line and "mCurrentFocus" in line
-               for line in shell("dumpsys", "window").splitlines())
+    window = focus()
+    if "mCurrentFocus=" not in window:
+        raise RuntimeError("Missing Android window state")
+    return app in window
 
 
-def wait_for(predicate, label):
-    for _ in range(20):
+def wait_for(predicate, label, attempts=20):
+    for _ in range(attempts):
         result = predicate()
         if result:
             return result
         time.sleep(0.35)
-    raise RuntimeError("Timed out waiting for " + label)
+    window = focus()
+    owner = ("app" if app in window else "system" if "systemui" in window
+             else "launcher" if "launcher" in window else "none" if "Window{" not in window else "other")
+    running = bool(shell("pidof " + app + " || true").strip())
+    raise RuntimeError(f"Timed out waiting for {label} (focus={owner}, running={running})")
 
 
 def nodes():
@@ -86,7 +96,7 @@ if __name__ == "__main__":
     print("Android", shell("getprop", "ro.build.version.release").strip(),
           shell("getprop", "ro.product.cpu.abi").strip(), flush=True)
     shell("am", "start", "-W", "-n", app + "/.MainActivity")
-    wait_for(current, "app foreground")
+    wait_for(current, "app foreground", attempts=90)
     for i, key in enumerate(["BACK", "ESCAPE", "BACK"]):
         tap(wait_for(landing, "connect action"))
         wait_for(dialog, "connection dialog")

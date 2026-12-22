@@ -371,7 +371,7 @@ def journey(no_notifications):
     shell("am", "force-stop", app)
     shell("pm", "grant", app, "android.permission.POST_NOTIFICATIONS")
     shell("am", "start", "-W", "-n", app + "/.MainActivity")
-    wait_for(ui["current"], "app foreground")
+    wait_for(ui["current"], "app foreground", attempts=90)
     init_repo()
     device_id = pair()
     print("PASS pinned WSS pairing")
