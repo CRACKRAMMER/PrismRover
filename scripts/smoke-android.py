@@ -43,7 +43,9 @@ def rpc(method, **params):
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         )
         while True:
-            result = json.loads(client.recv(timeout=90))
+            result = json.loads(
+                client.recv(timeout=180 if method == "permission.request" else 15)
+            )
             if result.get("id") == 1:
                 if "error" in result:
                     raise RuntimeError(
@@ -94,8 +96,6 @@ def hit(*labels):
 
 
 def pair():
-    invitation = json.loads(rpc("device.invite")["code"])
-    invitation["urls"] = [runtime["localWsUrl"].replace("127.0.0.1", "10.0.2.2")]
     if not ui["dialog"]():
         tap(wait_for(ui["landing"], "connection"))
 
@@ -110,6 +110,10 @@ def pair():
     field = wait_for(invitation_field, "invite field")
     tap(field)
     wait_for(ui["ime_visible"], "pairing keyboard")
+    # Issue only once the editor is ready. Software-rendered CI emulators
+    # dispatch each character as key events. Stay inside the 5 minute expiry.
+    invitation = json.loads(rpc("device.invite")["code"])
+    invitation["urls"] = [runtime["localWsUrl"].replace("127.0.0.1", "10.0.2.2")]
     raw = json.dumps(invitation, separators=(",", ":"))
     chunks = (raw[i : i + 32].replace(" ", "%s") for i in range(0, len(raw), 32))
     # Keep the transient pairing code out of the command line and test output.
@@ -120,7 +124,9 @@ def pair():
         ),
         text=True,
         check=True,
-        timeout=45,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=180,
     )
     if ui["ime_visible"]():
         shell("input", "keyevent", "BACK")
