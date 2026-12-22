@@ -11,6 +11,7 @@ base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
 notify.workspace = true
+process-wrap = { version = "8.2.1", features = ["tokio1"] }
 rand.workspace = true
 regex.workspace = true
 rover-crypto.workspace = true

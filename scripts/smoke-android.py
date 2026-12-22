@@ -1,5 +1,6 @@
 """Dedicated emulator only. Real pinned WSS to a private direct-only host."""
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -269,7 +270,7 @@ def click_notification():
     tap(wait_for(notification, "blind notification"))
 
 
-def approve():
+def approve(no_notifications):
     target = next(
         t for t in rpc("thread.list")["threads"] if t["title"] == "Review target"
     )
@@ -298,26 +299,66 @@ def approve():
                     and "id=2042" in line
                 ]
 
-            assert len(wait_for(records, "wake notification")) == 1, (
-                "expected a single host wakeup"
-            )
-            click_notification()
+            if no_notifications:
+                time.sleep(1)
+                assert not records()
+                shell("am", "start", "-W", "-n", app + "/.MainActivity")
+                wait_for(ui["current"], "cold re-open")
+            else:
+                assert len(wait_for(records, "wake notification")) == 1, (
+                    "expected a single host wakeup"
+                )
+                click_notification()
             wait_for(
                 lambda: find(["Android-SMOKE"]), "approval summary from paired host"
             )
             assert not exact("放行一次", "Allow once")
             hit("查看详情", "Review")
-            hit("放行一次", "Allow once")
-            assert task.result(timeout=10)["allowed"]
+            if no_notifications:
+                hit("拒绝", "Deny")
+            else:
+                hit("放行一次", "Allow once")
+            assert task.result(timeout=10)["allowed"] is (not no_notifications)
             assert not rpc("permission.list", status="pending")["permissions"]
         finally:
             if not task.done():
                 for p in rpc("permission.list", status="pending")["permissions"]:
                     rpc("permission.resolve", permissionId=p["id"], decision="deny")
-    print("PASS Android wake notification, WSS readback, cross-session approval")
+    if no_notifications:
+        print("PASS no notification, manual reopen, rejection confirmed by host")
+    else:
+        print("PASS Android wake notification, WSS readback, cross-session approval")
 
 
-def journey():
+def verify_rotation():
+    field = wait_for(
+        lambda: next(
+            (
+                n
+                for n in nodes()
+                if n["class"] == "android.widget.EditText" and n["password"] == "false"
+            ),
+            None,
+        ),
+        "composer",
+    )
+    tap(field)
+    shell("input", "text", "UnsavedDraft")
+    wait_for(lambda: find(["UnsavedDraft"]), "draft")
+    if ui["ime_visible"]():
+        shell("input", "keyevent", "BACK")
+    original = shell("wm", "user-rotation").strip()
+    try:
+        for orientation in ("1", "0"):
+            shell("wm", "user-rotation", "lock", orientation)
+            time.sleep(1)
+            wait_for(lambda: find(["UnsavedDraft"]), "draft on rotation")
+    finally:
+        shell("wm", "user-rotation", *original.split())
+    print("PASS draft across rotation")
+
+
+def journey(no_notifications):
     assert shell("getprop", "ro.kernel.qemu").strip() == "1"
     # The preceding Back test can still be finishing its activity on the launcher.
     # Start the pairing journey cold. The later wake test only uses am kill.
@@ -333,6 +374,8 @@ def journey():
     hit("关闭", "Close")
     register()
     print("PASS distributor registration")
+    if no_notifications:
+        verify_rotation()
     shell("input", "keyevent", "HOME")
     wait_for(lambda: not ui["current"](), "launcher in foreground")
 
@@ -343,13 +386,21 @@ def journey():
         return app not in shell("ps", "-A")
 
     wait_for(reclaim, "background process reclamation")
-    approve()
+    if no_notifications:
+        shell("pm", "revoke", app, "android.permission.POST_NOTIFICATIONS")
+    try:
+        approve(no_notifications)
+    finally:
+        if no_notifications:
+            shell("pm", "grant", app, "android.permission.POST_NOTIFICATIONS")
     hit("设置", "Settings")
     hit("协调服务", "Coordinator")
     hit("注销", "Unregister")
     time.sleep(0.8)
     assert not deliver()
     hit("关闭", "Close")
+    if no_notifications:
+        return
     create_recorder("echo1")
     create_recorder("echo2")
     verify_keys()
@@ -372,6 +423,9 @@ def journey():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-notifications", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="rover-android-") as home:
         env = {
             "PATH": "/usr/bin:/bin",
@@ -401,7 +455,7 @@ if __name__ == "__main__":
         try:
             wait_for(lambda: (Path(home) / "data/daemon.json").exists(), "private host")
             setup(home)
-            journey()
+            journey(args.no_notifications)
         finally:
             daemon.terminate()
             try:

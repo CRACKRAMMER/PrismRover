@@ -10,6 +10,7 @@ pub mod handoff_bundle;
 pub mod manager;
 pub mod memory;
 pub mod review_tour;
+pub mod shell;
 pub mod space_cleanup;
 pub mod verification;
 

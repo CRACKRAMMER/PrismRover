@@ -3,13 +3,9 @@
 
 use crate::config::rand_hex;
 use crate::manager::{now_utc, GitError, GitResult};
-use rover_protocol::{
-    VerificationCheckOutcome, VerificationProjectConfig, VerificationReport,
-};
+use rover_protocol::{VerificationCheckOutcome, VerificationProjectConfig, VerificationReport};
 use std::path::Path;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 const MAX_OUTPUT_TAIL_CHARS: usize = 4000;
 
@@ -29,45 +25,30 @@ pub async fn run_verification_gates(
         let timeout_sec = if check.timeout_sec <= 0 {
             120
         } else {
-            check.timeout_sec as u64
+            check.timeout_sec.min(300) as u64
         };
         let started = Instant::now();
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = Command::new("cmd");
-            c.args(["/C", &check.command]);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = Command::new("/bin/sh");
-            c.args(["-c", &check.command]);
-            c
-        };
-        cmd.current_dir(worktree_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let (passed, exit_code, combined) = match tokio::time::timeout(
+        let (passed, exit_code, combined) = match crate::shell::run(
+            worktree_path,
+            &check.command,
             Duration::from_secs(timeout_sec),
-            cmd.output(),
+            crate::shell::Capture::Tail,
         )
         .await
         {
-            Ok(Ok(out)) => {
-                let code = out.status.code().unwrap_or(-1);
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&out.stderr);
+            Ok((stdout, stderr, status)) => {
+                let code = status.code().unwrap_or(-1);
+                let mut text = String::from_utf8_lossy(&stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&stderr);
                 if !stderr.is_empty() {
                     if !text.is_empty() && !text.ends_with('\n') {
                         text.push('\n');
                     }
                     text.push_str(&stderr);
                 }
-                (out.status.success(), code, text)
+                (status.success(), code, text)
             }
-            Ok(Err(e)) => {
+            Err(e) if e.kind() != std::io::ErrorKind::TimedOut => {
                 return Err(GitError::GitCommand(format!(
                     "spawn verification check {}: {e}",
                     check.name
@@ -76,7 +57,10 @@ pub async fn run_verification_gates(
             Err(_) => (
                 false,
                 124,
-                format!("verification check '{}' timed out after {timeout_sec}s", check.name),
+                format!(
+                    "verification check '{}' timed out after {timeout_sec}s",
+                    check.name
+                ),
             ),
         };
 

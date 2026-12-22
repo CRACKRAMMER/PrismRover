@@ -69,6 +69,7 @@ Use a clean build of the desktop app with matching sidecars. On Linux the WebDri
 npm --prefix apps/native run build -- --bundles deb,appimage
 cargo test --locked --manifest-path apps/native/src-tauri/Cargo.toml --lib
 node scripts/smoke-engine.mjs apps/native/src-tauri/target/release
+python3 scripts/smoke-rtc.py
 python3 scripts/smoke-desktop.py apps/native/src-tauri/target/release/prism-rover-native
 python3 scripts/linux-window-test.py apps/native/src-tauri/target/release/bundle/appimage/*.AppImage
 ```
@@ -81,6 +82,8 @@ bash scripts/install-smoke-distributor.sh
 python3 scripts/android-back-test.py
 python3 scripts/smoke-android.py
 ```
+
+On a separate fresh disposable emulator, run `python3 scripts/smoke-android.py --no-notifications` to exercise draft rotation, notification permission denial, manual reopen and rejection of an approval request.
 
 The distributor is a test-only APK without network permission. The emulator reaches a temporary local WSS host via 10.0.2.2. A signed coordinator test captures the webhook body independently. No production push provider, FCM delivery, OEM background policy or internet traversal is exercised. Pull requests run the Android build and back-stack checks. Main, manual and scheduled runs also execute the paired journey.
 

@@ -1267,7 +1267,11 @@ impl AgentManager {
             })
         });
 
-        let rules = project_cfg.as_ref().and_then(|c| c.policy.as_ref());
+        let effective = crate::policy::effective_rules(
+            &self.cfg.lock().expect("cfg lock").policy,
+            project_cfg.as_ref().and_then(|c| c.policy.as_ref()),
+        );
+        let rules = Some(&effective);
         let (cli_overrides, instance_env) = self.resolve_thread_instance_runtime(&th);
         let custom_provider = self
             .list_custom_providers()
@@ -1597,9 +1601,13 @@ impl AgentManager {
             }
 
             // Optional post-turn Verification Gates from prover.yaml (+ bounded Auto-Fix loop)!
-            if let Some(ver_cfg) = project_cfg.as_ref().and_then(|c| c.verification.as_ref()) {
+            if let Some(mut verification) = project_cfg.and_then(|c| c.verification) {
+                verification.max_auto_fix_rounds = verification.max_auto_fix_rounds.clamp(0, 3);
+                let ver_cfg = &verification;
                 if ver_cfg.run_after_turn && !ver_cfg.checks.is_empty() {
-                    if let Ok(rep) = run_verification_gates(
+                    if let Err(reason) = approve_verification(&th.policy, &effective, ver_cfg, &approve).await {
+                        self.emit_thread_event(&th.id, turn, "verification_skipped", json!({ "reason": reason }));
+                    } else if let Ok(rep) = run_verification_gates(
                         wt_path,
                         &wt.id,
                         &th.id,
@@ -1942,7 +1950,11 @@ impl AgentManager {
         file_path: &str,
         description: &str,
     ) -> Result<(), String> {
-        let scope_key = format!("{thread_id}:{action_kind}");
+        let scope_key = if action_kind == "verification" {
+            format!("{thread_id}:verification:{worktree_id}:{description}:{command}")
+        } else {
+            format!("{thread_id}:{action_kind}")
+        };
         if self
             .always_allowed
             .lock()
@@ -1967,18 +1979,18 @@ impl AgentManager {
             created_at: Utc::now().to_rfc3339(),
             ..Default::default()
         };
-        let _ = self.store.upsert_permission(req.clone());
+        let (tx, rx) = oneshot::channel();
+        {
+            // Do not expose a resolvable request before registering its receiver.
+            let mut waiters = self.pending_perms.lock().expect("pending_perms poisoned");
+            self.store.upsert_permission(req.clone()).map_err(|e| e.to_string())?;
+            waiters.insert(req.id.clone(), PendingPermWaiter { tx });
+        }
         if let Ok(mut th) = self.get_thread(thread_id) {
             th.status = "blocked".to_string();
             let _ = self.store.upsert_thread(th.clone());
             self.publish_thread_updated(&th);
         }
-
-        let (tx, rx) = oneshot::channel();
-        self.pending_perms
-            .lock()
-            .expect("pending_perms poisoned")
-            .insert(req.id.clone(), PendingPermWaiter { tx });
 
         let _ = self.bus.publish_durable(
             &format!("thread:{thread_id}"),
@@ -3056,6 +3068,39 @@ impl AgentManager {
     }
 }
 
+async fn approve_verification(
+    policy: &str,
+    rules: &rover_protocol::PolicyRuleSet,
+    cfg: &rover_protocol::VerificationProjectConfig,
+    approve: &ApprovalGateFn,
+) -> Result<(), String> {
+    use crate::policy::{evaluate_policy, PolicyDecision, ACTION_SHELL, POLICY_TURBO};
+    if cfg.checks.len() > 32 {
+        return Err("Too many post-turn checks (maximum 32)".into());
+    }
+    let mut needs_review = normalize_policy(policy) != POLICY_TURBO;
+    for check in &cfg.checks {
+        match evaluate_policy(policy, ACTION_SHELL, &check.command, "", "", Some(rules)) {
+            PolicyDecision::Deny { reason } => return Err(reason),
+            PolicyDecision::RequireApproval { .. } => needs_review = true,
+            PolicyDecision::Allow => {}
+        }
+    }
+    if !needs_review {
+        return Ok(());
+    }
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(cfg).map_err(|e| e.to_string())?));
+    let commands = cfg.checks.iter().map(|c| c.command.as_str()).collect::<Vec<_>>().join("\n");
+    approve(
+        "verification".into(),
+        "Run project verification checks".into(),
+        commands,
+        "prover.yaml".into(),
+        format!("{} checks, up to {} auto-fix rounds · SHA-256 {hash}", cfg.checks.len(), cfg.max_auto_fix_rounds),
+    ).await
+}
+
 fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
@@ -3070,6 +3115,39 @@ mod tests {
     use crate::policy::{evaluate_policy, scan_for_secrets, PolicyDecision, ACTION_SHELL};
     use crate::profiles::UpsertProfileInput;
     use rover_protocol::PolicyRuleSet;
+
+    #[tokio::test]
+    async fn verification_checks_respect_policy_and_bind_approval_to_preview() {
+        use rover_protocol::{VerificationCheckConfig, VerificationProjectConfig};
+        let mut cfg = VerificationProjectConfig {
+            checks: vec![VerificationCheckConfig {
+                command: "cargo test".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let requests = log.clone();
+        let gate: ApprovalGateFn = Arc::new(move |kind, _, cmd, path, desc| {
+            assert_eq!((kind.as_str(), path.as_str()), ("verification", "prover.yaml"));
+            requests.lock().unwrap().push((cmd, desc));
+            Box::pin(async { Err("declined".into()) })
+        });
+        let rules = PolicyRuleSet {
+            deny_commands: vec!["blocked".into()],
+            ..Default::default()
+        };
+        assert!(approve_verification("auto", &rules, &cfg, &gate).await.is_err());
+        cfg.checks[0].timeout_sec = 30;
+        assert!(approve_verification("request_review", &rules, &cfg, &gate).await.is_err());
+        assert!(approve_verification("turbo", &rules, &cfg, &gate).await.is_ok());
+        cfg.checks[0].command = "blocked".into();
+        assert!(approve_verification("turbo", &rules, &cfg, &gate).await.is_err());
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "cargo test");
+        assert_ne!(requests[0].1, requests[1].1);
+    }
 
     #[test]
     fn policy_rules_secret_scanner_l1_clearing_and_quota_detection() {

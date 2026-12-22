@@ -181,6 +181,8 @@ mod tests {
     fn git_init(dir: &Path) {
         for args in [
             vec!["init", "-b", "main"],
+            // Compare checkpoint bytes independently of the runner’s checkout policy.
+            vec!["config", "core.autocrlf", "false"],
             vec!["config", "user.name", "Test"],
             vec!["config", "user.email", "test@example.com"],
         ] {
@@ -323,7 +325,12 @@ mod tests {
                 },
                 VerificationCheckConfig {
                     name: "fail".into(),
-                    command: "echo BAD_LINT >&2; exit 2".into(),
+                    command: if cfg!(windows) {
+                        "echo BAD_LINT 1>&2 & exit /b 2"
+                    } else {
+                        "echo BAD_LINT >&2; exit 2"
+                    }
+                    .into(),
                     timeout_sec: 10,
                     required: true,
                 },

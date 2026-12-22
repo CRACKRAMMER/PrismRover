@@ -221,7 +221,7 @@ pub async fn dial(vault: &NativeVault, route: &Route, pin: &str) -> Result<Peer,
 }
 
 #[tokio::test]
-#[ignore = "started by Go TestNativeInterop"]
+#[ignore = "requires the isolated host in scripts/smoke-rtc.py"]
 async fn native_interop() -> Result<(), Failure> {
     let env = std::env::var;
     let vault = NativeVault::open(env("RTC_DIR")?.into())?;
@@ -266,10 +266,8 @@ async fn native_interop() -> Result<(), Failure> {
         if i == 0 {
             assert_eq!(response["result"]["id"], "interop");
         } else {
-            assert!(response["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("access denied"));
+            assert_eq!(response["error"]["code"], rover_protocol::ERR_CODE_PERMISSION_DENIED);
+            assert!(response.get("result").is_none_or(Value::is_null));
         }
     }
     peer.pc.close().await?;

@@ -1,6 +1,6 @@
 name: PrismRover Release Build (Manual Only)
 
-# Strictly manual trigger — pushing commits or tags will NEVER automatically run CI.
+# Manual packaging only. The separate CI gate also runs on push.
 on:
   workflow_dispatch:
     inputs:
@@ -60,6 +60,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       FORMATS: ${{ matrix.os == 'windows-2025' && 'nsis' || matrix.os == 'ubuntu-24.04' && 'deb,appimage' || 'dmg' }}
       VERSION: ${{ inputs.version }}
       NO_STRIP: "true"

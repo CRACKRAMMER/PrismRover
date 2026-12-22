@@ -65,7 +65,11 @@ def tap(node):
 
 
 def ime_visible():
-    return "mInputShown=true" in shell("dumpsys", "input_method")
+    # Filter on device. Only read the IME state, never transfer its full dump.
+    state = shell("dumpsys -t 8 input_method | grep -o 'mInputShown=[a-z]*' || true")
+    if "mInputShown=" not in state:
+        raise RuntimeError("Missing Android input method state")
+    return "mInputShown=true" in state
 
 
 def dialog():

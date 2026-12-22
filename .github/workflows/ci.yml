@@ -118,6 +118,7 @@ jobs:
           cargo test --manifest-path apps/native/src-tauri/Cargo.toml --lib --locked
       - name: Real WebView, vault and packaged engine
         run: |
+          python3 scripts/smoke-rtc.py
           node scripts/smoke-engine.mjs apps/native/src-tauri/target/release
           python3 scripts/smoke-desktop.py apps/native/src-tauri/target/release/prism-rover-native
 
@@ -127,6 +128,7 @@ jobs:
     env:
       ANDROID_BUILD_TOOLS: 36.0.0
       NDK_VERSION: 29.0.14206865
+      PYTHONSAFEPATH: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -163,5 +165,8 @@ jobs:
           arch: x86_64
           target: google_apis
           profile: pixel_6
+          ram-size: 3072M
+          cores: 3
+          emulator-options: -no-window -gpu off -feature -Vulkan -no-snapshot -no-audio -no-boot-anim
           disable-animations: true
           script: bash scripts/ci-android.sh

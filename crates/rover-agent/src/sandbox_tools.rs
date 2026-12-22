@@ -5,9 +5,7 @@ use rover_crypto::atomic;
 use rover_protocol::{QuestionItem, QuestionOption};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 
 pub fn sandbox_tool_definitions() -> Vec<Value> {
     vec![
@@ -435,56 +433,9 @@ pub async fn execute_sandbox_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(60)
                 .clamp(1, 300);
-            #[cfg(windows)]
-            let mut cmd = {
-                let mut c = Command::new("cmd");
-                c.args(["/C", command]);
-                c
-            };
-            #[cfg(not(windows))]
-            let mut cmd = {
-                let mut c = Command::new("/bin/sh");
-                c.args(["-c", command]);
-                c
-            };
-            cmd.current_dir(worktree_root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut wrapped = process_wrap::tokio::TokioCommandWrap::from(cmd);
-            wrapped.wrap(process_wrap::tokio::KillOnDrop);
-            #[cfg(unix)]
-            wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
-            #[cfg(windows)]
-            wrapped.wrap(process_wrap::tokio::JobObject);
-            let mut child = OwnedShell(Some(
-                wrapped.spawn().map_err(|e| format!("spawn shell: {e}"))?,
-            ));
-            let proc = child.0.as_mut().unwrap();
-            let stdout = proc.stdout().take().unwrap();
-            let stderr = proc.stderr().take().unwrap();
-            let result = tokio::time::timeout(Duration::from_secs(timeout_sec), async {
-                tokio::try_join!(
-                    drain_pipe(stdout),
-                    drain_pipe(stderr),
-                    std::pin::Pin::from(proc.wait())
-                )
-            })
-            .await;
-            let (stdout, stderr, status) = match result {
-                Ok(Ok(result)) => result,
-                other => {
-                    if let Some(mut proc) = child.0.take() {
-                        let _ = proc.start_kill();
-                        let _ = std::pin::Pin::from(proc.wait()).await;
-                    }
-                    return Err(match other {
-                        Ok(Err(e)) => e.to_string(),
-                        _ => format!("command timed out after {timeout_sec}s"),
-                    });
-                }
-            };
-            child.0.take();
+            let (stdout, stderr, status) = rover_git::shell::run(
+                worktree_root, command, Duration::from_secs(timeout_sec), rover_git::shell::Capture::Head,
+            ).await.map_err(|e| e.to_string())?;
             let code = status.code().unwrap_or(-1);
             let mut text = String::from_utf8_lossy(&stdout).into_owned();
             let stderr = String::from_utf8_lossy(&stderr);
@@ -505,34 +456,6 @@ pub async fn execute_sandbox_tool(
             Ok(format!("exit_code={code}\n{text}"))
         }
         other => Err(format!("unknown sandbox tool: {other}")),
-    }
-}
-
-// A cancelled turn drops this future without traversing the timeout branch.
-struct OwnedShell(Option<Box<dyn process_wrap::tokio::TokioChildWrapper>>);
-impl Drop for OwnedShell {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.start_kill();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let _ = std::pin::Pin::from(child.wait()).await;
-                });
-            }
-        }
-    }
-}
-
-async fn drain_pipe(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let mut result = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = pipe.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(result);
-        }
-        result.extend_from_slice(&buf[..n.min(24 * 1024 + 1 - result.len())]);
     }
 }
 

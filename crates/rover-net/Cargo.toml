@@ -36,4 +36,5 @@ url.workspace = true
 webrtc.workspace = true
 
 [dev-dependencies]
+rover-coord-core = { path = "../rover-coord-core" }
 tempfile.workspace = true

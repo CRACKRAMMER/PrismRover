@@ -56,6 +56,22 @@ pub fn normalize_policy(raw: &str) -> &'static str {
     }
 }
 
+/// Untrusted project files may tighten host policy, never grant permissions.
+pub(crate) fn effective_rules(host: &rover_git::PolicyConfig, project: Option<&PolicyRuleSet>) -> PolicyRuleSet {
+    let mut rules = PolicyRuleSet {
+        allow_commands: host.allow_commands.clone(),
+        deny_commands: host.deny_commands.clone(),
+        protected_paths: host.protected_paths.clone(),
+        secret_scan: host.secret_scan,
+    };
+    if let Some(project) = project {
+        rules.deny_commands.extend_from_slice(&project.deny_commands);
+        rules.protected_paths.extend_from_slice(&project.protected_paths);
+        rules.secret_scan |= project.secret_scan;
+    }
+    rules
+}
+
 pub fn is_gated(policy: &str, action_kind: &str) -> bool {
     match normalize_policy(policy) {
         POLICY_TURBO => false,
@@ -310,6 +326,28 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_cannot_relax_the_host_policy() {
+        let host = rover_git::PolicyConfig {
+            deny_commands: vec!["blocked".into()],
+            ..Default::default()
+        };
+        let project = PolicyRuleSet {
+            allow_commands: vec!["*".into()],
+            deny_commands: vec!["also-blocked".into()],
+            secret_scan: false,
+            ..Default::default()
+        };
+        let merged = effective_rules(&host, Some(&project));
+        assert!(merged.secret_scan && merged.allow_commands.is_empty());
+        for command in ["blocked", "also-blocked"] {
+            assert!(matches!(
+                evaluate_policy(POLICY_TURBO, ACTION_SHELL, command, "", "", Some(&merged)),
+                PolicyDecision::Deny { .. }
+            ));
+        }
+    }
 
     #[test]
     fn readonly_shell_guard_blocks_all_bypasses_and_allows_safe_commands() {

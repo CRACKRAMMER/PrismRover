@@ -516,37 +516,33 @@ impl GitManager {
     ) -> GitResult<(String, Vec<String>)> {
         let repo = self.store.get_repository(repo_id)?;
         let repo_path = Path::new(&repo.path);
-        let actual_sha = crate::config::prover_yaml_sha256(repo_path)
+        let (config, actual_sha) = crate::config::project_snapshot(repo_path)
+            .map_err(GitError::InvalidParams)?
             .ok_or_else(|| GitError::NotFound("prover.yaml not found in repository".into()))?;
-        if !expected_sha256.trim().is_empty()
-            && !actual_sha.eq_ignore_ascii_case(expected_sha256.trim())
-        {
+        if !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
             return Err(GitError::Conflict(
                 "prover.yaml changed since preview; please review again".into(),
             ));
+        }
+        let target = worktree_id.filter(|s| !s.trim().is_empty())
+            .map(|wid| self.get_worktree(wid)).transpose()?;
+        if target.as_ref().is_some_and(|wt| wt.repo_id != repo.id) {
+            return Err(GitError::InvalidParams("worktree does not belong to repo".into()));
         }
         let key = Self::setup_trust_meta_key(repo_path);
         self.store.set_meta(&key, &actual_sha)?;
 
         let mut logs = Vec::new();
-        if let Some(wid) = worktree_id.filter(|s| !s.trim().is_empty()) {
-            let wt = self.get_worktree(wid)?;
-            if wt.repo_id != repo.id {
-                return Err(GitError::InvalidParams("worktree does not belong to repo".into()));
-            }
-            if let Ok(Some(pc)) = load_project_config(repo_path) {
-                if let Some(wt_cfg) = pc.worktree {
-                    let wt_path = Path::new(&wt.path);
-                    for setup_cmd in &wt_cfg.setup_commands {
-                        let trimmed = setup_cmd.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        match run_shell_command(wt_path, trimmed, Duration::from_secs(300)).await {
-                            Ok(out) => logs.push(format!("$ {trimmed}\n{out}")),
-                            Err(err) => logs.push(format!("[setup failed] $ {trimmed}: {err}")),
-                        }
-                    }
+        if let (Some(wt), Some(wt_cfg)) = (target, config.worktree) {
+            let wt_path = Path::new(&wt.path);
+            for setup_cmd in &wt_cfg.setup_commands {
+                let trimmed = setup_cmd.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match run_shell_command(wt_path, trimmed, Duration::from_secs(300)).await {
+                    Ok(out) => logs.push(format!("$ {trimmed}\n{out}")),
+                    Err(err) => logs.push(format!("[setup failed] $ {trimmed}: {err}")),
                 }
             }
         }
@@ -589,7 +585,10 @@ impl GitManager {
             opts.base_branch.trim().to_string()
         };
 
-        let project_cfg = load_project_config(Path::new(&repo.path)).ok().flatten();
+        let (project_cfg, yaml_sha) = crate::config::project_snapshot(Path::new(&repo.path))
+            .map_err(GitError::InvalidParams)?
+            .map(|(cfg, hash)| (Some(cfg), hash))
+            .unwrap_or_default();
         let wt_base = project_cfg
             .as_ref()
             .and_then(|c| c.worktree.as_ref())
@@ -682,14 +681,8 @@ impl GitManager {
                     .collect();
                 if !cmds.is_empty() {
                     let repo_path = Path::new(&repo.path);
-                    let yaml_sha = crate::config::prover_yaml_sha256(repo_path).unwrap_or_default();
-                    let trusted = if opts.trust_setup && !yaml_sha.is_empty() {
-                        let key = Self::setup_trust_meta_key(repo_path);
-                        let _ = self.store.set_meta(&key, &yaml_sha);
-                        true
-                    } else {
-                        self.is_repo_setup_trusted(repo_path, &yaml_sha)
-                    };
+                    // A legacy boolean is not proof that this configuration was reviewed.
+                    let trusted = self.is_repo_setup_trusted(repo_path, &yaml_sha);
                     if trusted {
                         for trimmed in &cmds {
                             match run_shell_command(&canonical_wt, trimmed, Duration::from_secs(300)).await {
@@ -1607,27 +1600,12 @@ fn remove_shared_link(path: &Path) -> std::io::Result<()> {
 }
 
 async fn run_shell_command(cwd: &Path, command: &str, timeout: Duration) -> GitResult<String> {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", command]);
-        c
-    };
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| GitError::GitCommand(format!("setup command timed out: {command}")))?
-        .map_err(|e| GitError::GitCommand(e.to_string()))?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let (stdout, stderr, status) = crate::shell::run(cwd, command, timeout, crate::shell::Capture::Tail)
+        .await.map_err(|e| GitError::GitCommand(e.to_string()))?;
+    if !status.success() {
+        return Err(GitError::GitCommand(format!("{status}: {}", String::from_utf8_lossy(&stderr))));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -1693,10 +1671,12 @@ mod tests {
                 name: "wt-untrusted".into(),
                 target_id: "local".into(),
                 run_setup: true,
-                trust_setup: false,
+                trust_setup: true,
             })
             .await
             .unwrap();
+        assert!(mgr.trust_repo_setup(&repo.id, "", Some(&res1.worktree.id)).await.is_err());
+        assert!(mgr.trust_repo_setup(&repo.id, "stale", Some(&res1.worktree.id)).await.is_err());
         let req1 = res1
             .setup_trust_required
             .expect("untrusted setupCommands must prompt");

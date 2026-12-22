@@ -39,7 +39,7 @@ pub struct TelemetryBudgetConfig {
     pub judge_profile_id: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -50,6 +50,17 @@ pub struct PolicyConfig {
     pub protected_paths: Vec<String>,
     #[serde(default = "default_true")]
     pub secret_scan: bool,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
+            protected_paths: Vec::new(),
+            secret_scan: true,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -226,12 +237,18 @@ pub fn save_daemon_config(dir: &Path, cfg: &DaemonConfig) -> Result<(), String> 
 
 /// Parses `<repo_root>/prover.yaml` if present; returns `Ok(None)` when absent.
 pub fn load_project_config(repo_root: &Path) -> Result<Option<ProverProjectConfig>, String> {
+    Ok(project_snapshot(repo_root)?.map(|(config, _)| config))
+}
+
+/// Bind the previewed commands and their trust key to one read.
+pub(crate) fn project_snapshot(repo_root: &Path) -> Result<Option<(ProverProjectConfig, String)>, String> {
+    use sha2::{Digest, Sha256};
     let path = repo_root.join(PROJECT_CONFIG_FILE);
     match std::fs::read_to_string(&path) {
         Ok(raw) => {
             let pc: ProverProjectConfig = serde_yaml_ng::from_str(&raw)
                 .map_err(|e| format!("parse {}: {e}", path.display()))?;
-            Ok(Some(pc))
+            Ok(Some((pc, hex::encode(Sha256::digest(raw.as_bytes())))))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("read {}: {e}", path.display())),

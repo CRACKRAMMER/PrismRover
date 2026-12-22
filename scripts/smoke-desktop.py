@@ -173,9 +173,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[2] == "--inside":
         check(app)
     else:
-        with tempfile.TemporaryDirectory(
-            prefix="rover-native-", ignore_cleanup_errors=True
-        ) as home:
+        with tempfile.TemporaryDirectory(prefix="rover-native-") as home:
             root = Path(home)
             env = {
                 key: os.environ[key]
@@ -197,9 +195,23 @@ if __name__ == "__main__":
                 PRISM_ROVER_DATA_DIR=home + "/data",
             )
             (root / "run").mkdir(mode=0o700)
+            # No activation directory. Host portal services can otherwise mount
+            # a FUSE document store in our temporary XDG_RUNTIME_DIR during exit.
+            bus = root / "smoke.conf"
+            bus.write_text("""<busconfig>
+                <type>session</type>
+                <listen>unix:tmpdir=/tmp</listen>
+                <auth>EXTERNAL</auth>
+                <policy context="default">
+                    <allow send_destination="*"/>
+                    <allow receive_sender="*"/>
+                    <allow own="*"/>
+                </policy>
+            </busconfig>""")
             subprocess.run(
                 [
                     "dbus-run-session",
+                    "--config-file=" + str(bus),
                     "--",
                     "xvfb-run",
                     "-a",
