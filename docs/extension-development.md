@@ -14,7 +14,8 @@ npm run protocol:check
 npm run design:check
 npm --prefix apps/web run test
 npm --prefix apps/web run build
-(cd apps/daemon && go test -race ./...)
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 [BI 验收](bi-harness-integration.md) 给出了真实外部消费者的入口。Rover 的通用仓库不包含该业务插件。

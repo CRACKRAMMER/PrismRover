@@ -1,95 +1,94 @@
-# PrismRover Multi-Platform Build & Deployment Guide
+# PrismRover Multi-Platform Build & Deployment Guide (Rust v2)
 
-PrismRover targets **four native client platforms** (**Windows**, **macOS**, **Linux**, **Android**) powered by **Tauri v2**, plus **zero-CGO Go host & control-plane binaries** (`prover`, `proverd`, `prover-coord`).
+PrismRover targets **four native client platforms** (**Windows**, **macOS**, **Linux**, **Android**) powered by **Tauri v2**, backed by **pure-Rust zero-CGO host, engine & control-plane binaries** (`prover`, `proverd`, `prover-coord`, `rover-engine`).
 
 ---
 
 ## 1. Prerequisites
 
-- **Go 1.27.4 (see apps/daemon/go.mod)** (builds all Go binaries with `CGO_ENABLED=0` — zero C compiler needed)
-- **Node.js 22** and **npm 10+** (builds `apps/web` React 19 UI bundle)
-- **Rust stable 1.92+** (`rustup`, `cargo`) for the Rust engine in `apps/engine` and Tauri v2 desktop and mobile packaging in `apps/native`
-- **Linux desktop build deps**: `webkit2gtk-4.1`, `gtk+-3.0`, `libayatana-appindicator3` (or `libappindicator3`)
-- **Android APK build deps** (optional) include JDK 17 or 21, Android SDK 36 (`ANDROID_HOME`), Build Tools 36.0.0 and NDK 29.0.14206865 (`NDK_HOME`).
+- **Rust stable 1.92+** (`rustup`, `cargo`) — builds the entire 15-crate Rust workspace (`prover`, `proverd`, `prover-coord`, `rover-engine`) and Tauri v2 native shells.
+- **Node.js 22** and **npm 10+** — builds `apps/web` React 19 UI bundle and runs protocol/version/smoke scripts.
+- **Linux desktop build deps**: `webkit2gtk-4.1`, `gtk+-3.0`, `libayatana-appindicator3` (or `libappindicator3`).
+- **Android APK build deps** (optional): JDK 17 or 21, Android SDK 36 (`ANDROID_HOME`), Build Tools 36.0.0, and NDK 29.0.14206865 (`NDK_HOME`).
 
 ---
 
-## 2. Building Go Binaries (`prover`, `proverd`, `prover-coord`)
+## 2. Building & Testing Rust Binaries (`prover`, `proverd`, `prover-coord`, `rover-engine`)
 
 ```bash
 npm run design:check
 npm ci
 npm ci --prefix apps/native
 node scripts/check-versions.mjs
+node --test scripts/package-digests.test.mjs
+npm run protocol:check
 
-# Run full pure-Go unit & integration tests (CGO_ENABLED=0)
+# Run full Rust workspace unit & integration tests (zero CGO)
 make test
 
-# Run race detector across all Go packages
-make test-race
+# Run strict clippy across all targets (-D warnings)
+make lint
 
-# Build all 3 binaries for the current host into ./bin/
+# Build all 4 release binaries into ./bin/
 make build
 
-# Cross-compile all 3 binaries for linux/darwin/windows + UI bundle + SHA256SUMS.txt
-./scripts/build-all.sh
+# Run frontend typecheck, Vitest suite, and production bundle
+npm --prefix apps/web run typecheck
+npm --prefix apps/web run test
+make build-web
 
-# Same binary matrix and checksums, without rebuilding the web UI
-make build-all
+# Run end-to-end smoke check with empty PATH against compiled binaries
+node scripts/smoke-engine.mjs target/release
 ```
 
-The build produces `prover`, `proverd` and `prover-coord` for Linux amd64/arm64, Darwin amd64/arm64 and Windows amd64 under `bin/dist/`. Verify with `(cd bin/dist && sha256sum -c SHA256SUMS.txt)` on Linux.
+---
 
-## 3. Native packages
+## 3. Native Packages (Desktop & Android)
 
-Keep local installers and a single `SHA256SUMS.txt` directly in `releases/`. After verifying a Linux x64 build (AppImage and deb) or a signed universal APK, run `npm run release:collect -- linux android` from the repository root. Omit any platform you did not build. This replaces matching filenames and retains the other platforms. For verified Windows and macOS downloads, copy the `PrismRover-*.exe` and `PrismRover-*.dmg` files directly into `releases/` and run `npm run release:collect` without arguments to refresh checksums. Keep logs and screenshots outside this directory.
+Keep local installers and a single `SHA256SUMS.txt` directly in `releases/`. After verifying a Linux x64 build (AppImage and `.deb`) or a signed APK, run `npm run release:collect -- linux android` from the repository root (omitting any platform you did not build).
 
-The web, desktop and Android builds write to separate directories under `apps/web` (`dist`, `dist-desktop` and `dist-android`). The native builds also use separate Vite caches. Run one build per target at a time. Keep the desktop configuration flag when calling Tauri directly so it embeds the matching assets and sidecars.
-
-Run in the repository root after both npm installs. Use a native runner for each desktop OS. The desktop build invokes `apps/native/sidecars.mjs` for the current architecture. Use `nsis` on Windows or `dmg` on macOS in place of the Linux bundle list.
+The web, desktop, and Android builds write to separate output directories under `apps/web` (`dist`, `dist-desktop`, and `dist-android`). Run one target build at a time.
 
 ```bash
+# Run native Tauri Rust unit tests
 (cd apps/native/src-tauri && cargo test --locked)
-(cd apps/daemon && PRISM_TEST_NATIVE=1 go test -count=1 -run TestNativeInterop ./internal/p2p)
+
+# Build Linux .deb and AppImage (invokes apps/native/sidecars.mjs automatically)
 NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1 npm --prefix apps/native run build -- --bundles deb,appimage
+
+# Verify unpacked AppImage binaries & digests
 node scripts/smoke-engine.mjs apps/native/src-tauri/target/release/bundle/appimage/*/usr/bin
 node scripts/package-digests.mjs apps/native/src-tauri/target/release/bundle
 ```
 
-For Linux window lifecycle tests, install KWin Wayland, qdbus6, Python D-Bus bindings and PyGObject. Run the following from the repository root. It starts a private desktop and session bus, checks direct exit without a panel, checks background operation with a tray and then simulates the panel disappearing before close.
+### Windows and macOS on GitHub Actions (Manual Dispatch Only)
+
+`.github/workflows/release.yml` is strictly **`workflow_dispatch`** (pushing `main` or tags never auto-triggers CI). To build Windows NSIS and macOS DMG manually:
 
 ```bash
-python3 scripts/linux-window-test.py apps/native/src-tauri/target/release/bundle/appimage/*.AppImage
+gh workflow run release.yml --ref main -f version=0.2.0 -f windows_macos_only=true -f build_android=false
 ```
 
-### Windows and macOS on GitHub Actions
+### Android APK
 
-Run **PrismRover Release Build (Manual Only)** from the revision you want to verify. Select `windows_macos_only` to limit the build to Windows x64, macOS Apple Silicon and macOS Intel. This option skips the standalone Go cross-build, Linux and Android, even if `build_android` is checked. Leave it unchecked for the full matrix.
-
-```bash
-gh workflow run release.yml --ref "$(git branch --show-current)" -f version=0.2.0 -f windows_macos_only=true -f build_android=false
-```
-
-The Windows runner installs the NSIS package into a temporary directory. Each macOS runner mounts the DMG read-only and checks the architecture of all four executables. The runners start the packaged tools with an isolated home and empty PATH, check the RPC protocol and compare the running host and engine build numbers. Download each artifact into its own directory and verify `SHA256SUMS.txt` against the enclosed package. These jobs do not publish a release, test GUI upgrades or perform distribution signing or notarization.
-
-### Android
-
-Initialize the generated project once per clean checkout. Keep signing configuration outside the repository. The following creates a debug APK for testing on arm64 and x86_64.
+Keep signing keystores (`keystore/`, `*.jks`, `keystore.properties`) strictly outside Git:
 
 ```bash
 rustup target add aarch64-linux-android x86_64-linux-android
 cd apps/native
 npm run android:init -- --ci
-npm run android:build -- --apk --target aarch64 --target x86_64 --debug
+npm run android:build -- --apk --target aarch64
 ```
 
-The manual release workflow builds an explicitly unsigned Android arm64 artifact. It excludes debug APKs. Run `node --test scripts/package-digests.test.mjs` to check artifact selection. For a locally signed build, call `node scripts/package-digests.mjs apps/native/src-tauri/gen/android/app/build/outputs/apk` without the CI-only `apk` argument, then use `apksigner verify --verbose` on the APK. Keep one release output per format in the input directory. Treat the resulting artifacts as candidates until signing, upgrade and device tests have been recorded. See [acceptance notes](implementation-acceptance.md).
+Verify signed release APKs with `apksigner verify --verbose --print-certs <apk>`.
+
+---
 
 ## 4. Deploying `prover-coord` on a VPS (Systemd + Zero-Log Nginx/Caddy)
 
 ```bash
 # 1. Install binary and hardened systemd unit
-sudo install -m 0755 bin/dist/prover-coord-linux-amd64 /usr/local/bin/prover-coord
+sudo install -m 0755 bin/prover-coord /usr/local/bin/prover-coord
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin prover-coord
 sudo mkdir -p /etc/prism-rover
 sudo cp docs/deploy/prover-coord.yaml.example /etc/prism-rover/prover-coord.yaml
@@ -104,7 +103,7 @@ CITADEL_HEADER_HMAC_SECRET=replace-me
 EOF
 sudo chmod 0600 /etc/prism-rover/prover-coord.env
 
-# 3. Enable & start service
+# 3. Enable & start service (supports atomic config hot-reload via SIGHUP or `prover-coord reload`)
 sudo systemctl daemon-reload
 sudo systemctl enable --now prover-coord
 
@@ -127,9 +126,6 @@ prover up --bind auto --tls --direct-only
 # Option B: Bind host to prover-coord (Citadel OAuth2 PKCE, PAT, or 5-min pairing token)
 prover login --coord https://coord.example.com --pairing-token ptk_...
 prover up --bind auto --tls --coord https://coord.example.com
-
-# Optional embedded Tailscale tsnet mode (disabled by default; never preempts host tailscaled)
-prover up --tsnet --hostname my-workstation
 ```
 
 ### Project-Level `prover.yaml` (Repository Root)
@@ -137,15 +133,16 @@ prover up --tsnet --hostname my-workstation
 ```yaml
 worktree:
   # Linked via Symlink on Linux/macOS and Directory Junction on Windows.
-  # Automatically excluded from hidden Git Checkpoints (refs/prover/checkpoints/*).
+  # Automatically excluded from hidden Git Checkpoints and Worktree Space Cleanup.
   sharedDirectories:
     - node_modules
     - .venv
     - .cache
+  # Requires explicit per-SHA-256 user trust confirmation before execution.
   setupCommands:
-    - go mod download
+    - cargo fetch
 ```
 
-### Host-Local API Profiles (`~/.local/share/prism-rover/api_profiles.json`, `0600`)
+### Host-Local Encrypted API Profiles
 
-Configure named `openai_compat`, `anthropic`, or `gemini` profiles in PrismRover's **Settings → API Profiles** tab. Raw keys are stored strictly on the host (`0600`), support `${ENV_VAR}` references, are masked in all client responses, and optionally pass through as environment variables to `claude_code` and `codex` CLI subprocesses.
+Configure named `openai_compat`, `anthropic`, or `gemini` profiles in **Settings → API Profiles**. Raw API keys are encrypted at rest inside the host's `DeviceVault` (AES-256-GCM + OS KeyStore), never written in plaintext to `api_profiles.json`, support `${ENV_VAR}` references, and are always masked in client responses.

@@ -4,7 +4,7 @@
 
 ## Rust 引擎与会话服务
 
-桌面端使用独立 Rust 进程 `rover-engine` 执行浏览器和桌面操作、查询部分 CLI 登录状态并记录操作。Go 服务 `proverd` 继续持有 SQLite、终端、助手、转发、Git 和配对连接，保留原有 RPC 协议。当前属于分阶段 Rust 重构。
+桌面端使用独立 Rust 进程 `rover-engine` 执行三端 Browser Use（CDP v2.5）与 Computer Use（Linux AT-SPI+Xauthority、macOS AXUIElement、Windows UIA），并由纯 Rust 会话守护进程 `proverd` 持有 SQLite（v13）、终端、助手、端口转发、Git 和配对连接，保持单一 JSON-RPC 2.0 协议与双代热升级能力。
 
 设置 → 通用显示 Rust 构建号、备用代、会话服务构建号、等待原因和重试按钮。新版 Rust 进程通过受管实例的本地认证连接注册。编号更高的构建接收后续调用，上一代保持待命。正在执行的自动化会话在停止后切换。新引擎异常断开后，有备用代时回退。桌面窗口存活期间按退避策略尝试重启，最多启动四次。不会重放已经发出的点击或填写操作。引擎异常退出时，原自动化授权失效。
 
@@ -25,7 +25,7 @@
 ### 复验
 
 - 用 `node scripts/upgrade-engine.mjs <旧版proverd> <新版proverd>` 在独立临时目录里验证终端 PID 与环境变量、延迟模型请求、会话摘要、主机身份、API 配置、凭据轮换和同构建重复启动。新版需使用 `apps/native/sidecars.mjs` 生成构建号。脚本要求 Linux、Git 和支持 WebSocket 的 Node。
-- `apps/daemon/internal/daemon/upgrade_test.go`、`transport/drain_test.go` 和 `agent/agent_test.go` 检查旧实例、远控、终端、审批与并发请求。前端 `apps/web/test/route.test.ts` 验证旧端口失效后凭据和游标的切换。
+- `cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 与 `apps/web/test/route.test.ts` 验证双代升级、远控鉴权、PTY 单控者、审批与并发请求。
 - Linux 虚拟 Wayland 会话中启动上一版受管服务和新版 Tauri 客户端，实测客户端触发进程更替并建立指向新端口的连接。未覆盖 Windows、macOS 安装器、断电或第三方进程强制退出。
 
 ## Browser Use 和 Computer Use

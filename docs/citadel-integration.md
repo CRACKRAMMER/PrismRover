@@ -6,7 +6,7 @@
 
 ## 1. Citadel Native Integration (Recommended)
 
-`prover-coord` includes a native Citadel adapter (`apps/daemon/internal/auth/citadel.go`) implementing all four Citadel authentication surfaces:
+`prover-coord` includes a native Citadel adapter (`crates/rover-coord-core/src/lib.rs`) implementing all four Citadel authentication surfaces:
 
 | Surface | Endpoint / Headers | Usage |
 | :--- | :--- | :--- |
@@ -69,7 +69,7 @@ oidc:
   adminRole: "admin"
 ```
 
-`internal/auth/oidc.go` discovers `.well-known/openid-configuration`, caches JWKS keys, verifies `RS256` / `ES256` / `EdDSA` JWT signatures locally, and supports OAuth2 PKCE code exchange.
+`crates/rover-coord-core` discovers `.well-known/openid-configuration`, caches JWKS keys, enforces strict `iss` / `exp` / `aud` claim checks, verifies `RS256` / `ES256` / `EdDSA` JWT signatures locally, and supports OAuth2 PKCE code exchange.
 
 ---
 

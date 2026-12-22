@@ -1,5 +1,7 @@
 # PrismRover 0.2.0 实施与验收记录
 
+> **架构演进说明**：本页下方主体记录保留自 Go v1 阶段（基线 `57ce6c0`，已归档至 `legacy-go-v1` 标签）。当前 `main` 分支已全面升级为 **Rust v2（15 Crates + Tauri v2）**，请按 [build-guide.md](build-guide.md) 使用 `make test && make lint && make build` 与 `node scripts/smoke-engine.mjs target/release` 执行复验。
+
 2026-12-18，基线为 `57ce6c0`，以下结果来自其上的本地工作区。应用和内置程序版本为 0.2.0，RPC 为 1.0.0。当前提供开发验证包，正式发布仍需完成下方平台验收。
 
 最新记录见 [会话、工作面板和 Plasma 文件选择](chat-workspace-verification-2026-12-20.md)、[Windows 与 macOS 原生打包验证](github-actions-verification-2026-12-20.md) 和 [Linux 与 Android 发布前复验](pre-release-verification-2026-12-20.md)。下方平台表保留早期测试范围。原生运行器现已覆盖 Windows 静默安装、两种 macOS 架构的镜像挂载，以及包内工具和引擎启动。图形界面升级和正式签名另行验收。

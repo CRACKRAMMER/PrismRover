@@ -1,65 +1,52 @@
 # PrismRover (`prover`)
 
-PrismRover is a local-first development workbench for Windows, macOS and Linux, with a companion Android client. The desktop package includes a Rust automation engine, a persistent Go session service and the CLI. Local work needs no PrismRover account, coordination service or AI provider.
+PrismRover is a pure-Rust, local-first remote development and multi-Coding Agent orchestration workbench for **Windows, macOS, Linux, and Android** (powered by **Tauri v2**). The desktop bundle ships the Rust host daemon (`proverd`), CLI (`prover`), zero-log coordination server (`prover-coord`), and 3-OS automation engine (`rover-engine`). Local work requires no account, coordination server, or AI provider.
 
-## Platform 1.1.0
+## Core Capabilities (Rust v2)
 
-The first-party SDK supports independent desktop products. See the [architecture review](docs/platform-architecture.md), [extension API](docs/extension-api.md), [development guide](docs/extension-development.md), [product configuration](docs/product-profile.md), [service lifecycle](docs/service-manager.md), [permissions](docs/permission-model.md), [SDK versioning](docs/platform-versioning.md) and [BI Harness verification](docs/bi-harness-integration.md).
+- **Strict Control-Plane / Data-Plane Separation (Fail-Closed No-TURN)**: Direct LAN / Tailscale / ZeroTier pinned-TLS WSS takes priority; cross-Internet traffic uses pure WebRTC DataChannel P2P (`webrtc-rs` + mandatory DTLS SHA-256 pinning, 16 KiB chunking, zero TURN relay). Optional `prover-coord` holds only device public keys & 5-minute pairing tokens with zero business logs.
+- **OS KeyStore Envelope Encryption (`DeviceVault`)**: Local device secrets and host API Profile keys are AES-256-GCM encrypted at rest via macOS Keychain, Windows DPAPI, Linux Secret Service, or Android Keystore (with transparent legacy plaintext migration).
+- **Git Worktrees, Safety-Hold Space Cleanup & Guided Code Review**: Parallel isolated worktrees with `prover.yaml` `sharedDirectories` (Symlink / Windows Junction), SHA-256 setup-command trust prompts, hidden per-turn Git checkpoints (`refs/prover/checkpoints/*`), Fail-Closed Worktree disk cleanup (skipping shared symlinks, recognizing squash-merges), and narrative-ordered **AI Guided Code Review Tours** (`Tour` mode with per-stop read tracking and Agent follow-up).
+- **Multi-Agent Control Plane & Ecosystem Features**:
+  - Supports Claude Code, Codex CLI, OpenCode, Pi, Gemini CLI, generic ACP, and built-in sandboxed `api` profiles (with dynamic model discovery & `api/<profile>/<model>` picker).
+  - **Shared MCP Process Pool**: Deduplicates identical MCP stdio servers across parallel worktrees/racing via `sha256(cmd, args, sanitized_env)` with AppImage/session env stripping and a 10s failed-start circuit breaker.
+  - **Interactive MCP Apps**: Sandboxed `<iframe sandbox="allow-scripts">` tool canvases with strict CSP and 16 KiB reverse model context (`mcp_app_<itemId>`).
+  - **Cross-Host Peer Thread Handoff**: Single-Live Lock state machine transferring conversation history + uncommitted Git patches across paired hosts (blocking `.lfsconfig` smuggling & path traversal).
+  - **AI Vault FTS5 Search**: Incremental SQLite FTS5 full-text search across PrismRover threads, memories, and external Claude Code / Codex JSONL logs (`Cmd/Ctrl+K`).
+  - **Durable Resumable Workflows**: Multi-step SQLite-checkpointed pipelines (`worktree_create`, `agent_prompt`, `shell_verify`, `human_signal` up to 7 days, `git_commit`) that resume cleanly across restarts.
+  - **Safe Passive Rate-Limit Guard (Default OFF)**: Zero background OAuth polling; passively tracks 429 errors & HTTP response headers, offers one-click manual switching for CLI instances, and optional opt-in failover for compliant API Profiles.
+  - **Hybrid Speech Dictation**: Zero-CGO Web Speech live dictation + Whisper `/audio/transcriptions` API fallback with CN/EN filler cleanup and technical glossary normalization.
+  - **Resource Attribution & Hang Watchdog**: Per-`(component, operation)` latency/byte attribution, dismissible host pressure alerts, and an OS-thread Tokio runtime stall watchdog with 128-entry ring breadcrumbs.
+- **3-OS Browser Use & Computer Use**: CDP v2.5 Browser Use (DNS-level SSRF + redirect guards, multi-tab, live Screencast stream) and native Computer Use (Linux `0600` Xauthority + AT-SPI, macOS `AXUIElement` + `screencapture -l`, Windows `UIA` + `PrintWindow`), with password-manager blocklists and high-risk shortcut guards.
+- **Android Companion**: Touch-first approval flow, terminal virtual key bar, UnifiedPush (ntfy-compatible) zero-content offline blind wakeup with Android 13+ `POST_NOTIFICATIONS` runtime prompt, and optional foreground keep-alive service.
 
-## Getting started
+## Platform 1.4 SDK
 
-1. Launch the desktop application and open a local folder or Git repository. Use the editor, Git review and terminals directly. Install Git for repository operations. Configure an assistant only when needed.
-2. To continue on another device, enable remote access in Settings and create a short-lived invitation. Import it on the other device, then approve the device on the host.
-3. Grant view or development access. A developer explicitly takes control of each terminal before typing. The host can downgrade or revoke access during a session.
-4. Keep the engine running when leaving the desktop to preserve live work. The host must stay awake and reachable.
+First-party extensions and independent desktop products are documented in [platform architecture](docs/platform-architecture.md), [extension API](docs/extension-api.md), [development guide](docs/extension-development.md), [product configuration](docs/product-profile.md), [service lifecycle](docs/service-manager.md), [permissions](docs/permission-model.md), [SDK versioning](docs/platform-versioning.md), and [BI Harness verification](docs/bi-harness-integration.md).
 
-Direct connections use pinned TLS. Optional coordination supports WebRTC signaling and STUN. When direct routes fail, clients retry without relaying workspace content through the coordination server. See the [implementation and verification record (中文)](docs/implementation-acceptance.md) for coverage and limits.
+## Development & Verification
 
-Desktop Rust engine upgrades preserve terminal and agent sessions. Updating the session service itself waits for an idle managed host. [引擎升级与验证](docs/engine-upgrades.md)
-
-Open **Automation** on the desktop to test a local HTTP preview in a fresh Chromium profile. On Linux, **Computer Use** targets a single accessible application window. The built-in API agent needs a separate thread grant and approval for each interaction. [授权范围与验收步骤](docs/engine-upgrades.md#browser-use-和-computer-use)
-
-## Worktrees and folders
-
-**New Worktree** checks out an existing branch or creates one from the base branch. Review any setup commands before opting in. The new worktree opens without a session. The first message starts a chat with the current assistant and model defaults.
-
-Use **Project options → Project folders** to share a directory across a project's worktrees and sessions. Use **Session actions → Session folders** for one conversation. Inherited folders are managed at project level. You can link an existing folder on the host or register a new one from the desktop. Registration also adds it to the host's project list.
-
-The file tree and `@` search include linked folders. Git and Terminal let you choose a working folder. The host passes direct links to supported agents at the start of each turn. Existing approvals and agent restrictions still apply. Unlinking leaves files and running tasks intact. It does not erase earlier chat context or stop terminals.
-
-## Files and browser
-
-Open **Files** to search the worktree and open documents in tabs. Edit source, Markdown, HTML, images, CSV, TSV and XLSX, read PDFs or play supported media. Save a workspace copy or download the file. **Browser** opens local development pages and embeddable HTTPS sites. [格式支持与保存规则](docs/workspace-documents.md)
-
-## Agents
-
-Open **Settings → Agents** to discover Claude Code, Codex, OpenCode, Antigravity and Pi on the active host. Add custom ACP, interactive CLI or Pi RPC commands on the host. Android uses the paired host’s catalog. Choose **Model** below the prompt to search host options or enter a model ID. Switch after a turn finishes to keep the same conversation and worktree. [助手配置、权限与验证说明](docs/agents.md)
-
-## Appearance
-
-Open **Settings → Appearance** to preview the original Rover style or six PrismDesign presets, import a workshop `prism.json`, and opt in to appearance sync with a paired host. [外观、备份与个人设备同步](docs/appearance.md)
-
-## Development
-
-Run from the repository root with the [build prerequisites](docs/build-guide.md).
+Run from the repository root with the [build prerequisites](docs/build-guide.md):
 
 ```bash
 npm run design:check
 npm ci
 npm ci --prefix apps/native
 node scripts/check-versions.mjs
+node --test scripts/package-digests.test.mjs
 npm run protocol:check
+npm --prefix apps/web run typecheck
 npm --prefix apps/web run test
 make build-web
 make test
-make test-race
+make lint
 make build
-(cd apps/engine && cargo test --locked)
 (cd apps/native/src-tauri && cargo test --locked)
+node scripts/smoke-engine.mjs target/release
 npm --prefix apps/native run build
 ```
 
-The desktop build packages both Go tools and `rover-engine` from `apps/engine`. For development, make the locally built `bin/proverd` available on PATH before running `npm --prefix apps/native run dev`. The standalone web development server lacks the native transport.
+The desktop build packages pure-Rust binaries (`prover`, `proverd`, `prover-coord`, `rover-engine`) via `apps/native/sidecars.mjs`. For local Tauri development, build `bin/proverd` with `make build` before running `npm --prefix apps/native run dev`.
 
 ## Documentation
 
@@ -68,6 +55,8 @@ The desktop build packages both Go tools and `rover-engine` from `apps/engine`. 
 - [Citadel & Generic OIDC Integration Guide](docs/citadel-integration.md)
 - [Multi-Platform Build & VPS Deployment Guide](docs/build-guide.md)
 - [Zero-Log Deploy Templates](docs/deploy/) (`nginx-prover-coord.conf`, `Caddyfile.coord`, `prover-coord.service`, `prover-coord.yaml.example`)
+- [Desktop Engine Upgrades & Automation](docs/engine-upgrades.md)
+- [Agents & Permissions](docs/agents.md)
 
 ## License
 

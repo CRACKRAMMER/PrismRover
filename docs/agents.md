@@ -122,4 +122,4 @@ CLI 适配依赖终端输入、输出与空闲状态识别，适合持续运行�
 - OpenCode、Pi 使用隔离测试环境。当前 Antigravity 1.6.1 可以完成 ACP 初始化，未登录的空目录在创建会话时收到认证要求。测试不读取现有凭据或向模型发送提示。
 - 在 320、390、768 和 1366 像素宽度下验证自定义助手、模型列表、搜索和在设置里维护模型 ID。390 像素下用本地模拟 API 验证两轮请求收到不同的模型 ID、会话与草稿保留，以及交接 Pi。
 - APK 通过签名、对齐和双架构检查。该次未覆盖 Android 真机、外部付费模型或所有第三方扩展。
-- 复现界面验证前构建前端，设置 `PROVERD` 和 `PLAYWRIGHT_PATH` 指向引擎文件和 Playwright 模块，执行 `node scripts/agents-browser.mjs`。在 `apps/daemon` 执行 `PRISM_TEST_INSTALLED=1 PRISM_TEST_AGY=1 go test -count=1 -run '^TestInstalledAgents$' ./internal/agent` 可复现真实进程测试。需提供对应 CLI，并使用独立测试环境。
+- **Rust v2 复验命令**：在仓库根目录运行 `cargo test -p rover-agent --locked` 与 `npm --prefix apps/web run test`；旧版 Go `apps/daemon` 已归档至 `legacy-go-v1` 标签。
