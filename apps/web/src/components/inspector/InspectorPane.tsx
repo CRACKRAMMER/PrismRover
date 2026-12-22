@@ -4,16 +4,18 @@ import { hasGit, allowed, activeGit, features } from "@/platform/workspaces";
 import { folderName } from "@/store/folders";
 import { Choice } from "../ui/Controls";
 import {
-  BookOpen,
-  Files,
-  GitCompare,
+  BookMarked,
+  FolderTree,
+  GitCompareArrows,
   GitFork,
-  Home,
+  LayoutDashboard,
   Network,
   Plug,
-  Terminal,
+  ScanLine,
+  SquareTerminal,
   Trophy,
 } from "lucide-react";
+import { AutomationDockView } from "../Automation";
 import {
   DocumentStage,
   type ToolTabDescriptor,
@@ -116,36 +118,52 @@ export function InspectorPane() {
           {
             id: "home" as InspectorTab,
             label: zh ? "总览" : "Home",
-            icon: <Home size={14} />,
+            icon: <LayoutDashboard size={13} />,
+            tone: "sky" as const,
             badge: homeCount || undefined,
           },
           {
             id: "files" as InspectorTab,
             label: t("inspector.files"),
-            icon: <Files size={14} />,
+            icon: <FolderTree size={13} />,
+            tone: "sky" as const,
           },
+          ...(features.automation
+            ? [
+                {
+                  id: "automation" as InspectorTab,
+                  label: zh ? "Browser Use" : "Browser Use",
+                  icon: <ScanLine size={13} />,
+                  tone: "violet" as const,
+                },
+              ]
+            : []),
           {
             id: "connectors" as InspectorTab,
             label: zh ? "连接器" : "Connectors",
-            icon: <Plug size={14} />,
+            icon: <Plug size={13} />,
+            tone: "sky" as const,
           },
         ]
       : [
           {
             id: "files" as InspectorTab,
             label: t("inspector.files"),
-            icon: <Files size={14} />,
+            icon: <FolderTree size={13} />,
+            tone: "sky" as const,
           },
           {
             id: "diff" as InspectorTab,
             label: t("inspector.diff"),
-            icon: <GitCompare size={14} />,
+            icon: <GitCompareArrows size={13} />,
+            tone: "amber" as const,
             badge: changes || undefined,
           },
           {
             id: "pty" as InspectorTab,
             label: t("inspector.pty"),
-            icon: <Terminal size={14} />,
+            icon: <SquareTerminal size={13} />,
+            tone: "emerald" as const,
             badge: running || undefined,
             live: commands > 0,
             title: commands
@@ -154,36 +172,52 @@ export function InspectorPane() {
                 : `${commands} running commands`
               : t("inspector.pty"),
           },
+          ...(features.automation
+            ? [
+                {
+                  id: "automation" as InspectorTab,
+                  label: "Browser Use",
+                  icon: <ScanLine size={13} />,
+                  tone: "violet" as const,
+                },
+              ]
+            : []),
           {
             id: "home" as InspectorTab,
             label: zh ? "总览" : "Home",
-            icon: <Home size={14} />,
+            icon: <LayoutDashboard size={13} />,
+            tone: "sky" as const,
             badge: homeCount || undefined,
           },
           {
             id: "dag" as InspectorTab,
             label: zh ? "会话拓扑" : "DAG",
-            icon: <GitFork size={14} />,
+            icon: <GitFork size={13} />,
+            tone: "violet" as const,
           },
           {
             id: "memory" as InspectorTab,
             label: zh ? "上下文记忆" : "Memory",
-            icon: <BookOpen size={14} />,
+            icon: <BookMarked size={13} />,
+            tone: "emerald" as const,
           },
           {
             id: "racing" as InspectorTab,
             label: zh ? "并行竞速" : "Racing",
-            icon: <Trophy size={14} />,
+            icon: <Trophy size={13} />,
+            tone: "amber" as const,
           },
           {
             id: "connectors" as InspectorTab,
             label: zh ? "PR / 工单" : "Connectors",
-            icon: <Plug size={14} />,
+            icon: <Plug size={13} />,
+            tone: "sky" as const,
           },
           {
             id: "ports" as InspectorTab,
             label: t("inspector.ports"),
-            icon: <Network size={14} />,
+            icon: <Network size={13} />,
+            tone: "emerald" as const,
             badge: ports || undefined,
           },
         ]
@@ -252,6 +286,7 @@ export function InspectorPane() {
             )}
             {activeTool === "files" && <FileBrowserEditor key={scope} />}
             {activeTool === "pty" && <PtyPanel folderId={extra} />}
+            {activeTool === "automation" && <AutomationDockView />}
             {activeTool === "ports" && <PortPreviewPanel />}
             {activeTool === "home" && <RoleHomePanel />}
             {activeTool === "dag" && <SessionDagPanel />}

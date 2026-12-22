@@ -107,6 +107,14 @@ pub struct DeskEditRequest {
     pub thread_id: String,
     #[serde(default)]
     pub state: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub days: Option<i32>,
+    #[serde(default)]
+    pub confirm: Option<bool>,
+    #[serde(default)]
+    pub prompt: Option<Value>,
 }
 
 pub struct OrchestratorDesk {
@@ -241,10 +249,110 @@ impl OrchestratorDesk {
                 purge_thread = req.thread_id;
             }
             "session.state" => {
-                st.sessions.insert(
-                    req.thread_id,
-                    serde_json::json!({ "state": req.state }),
-                );
+                let entry = st
+                    .sessions
+                    .entry(req.thread_id)
+                    .or_insert_with(|| serde_json::json!({ "queue": [], "paused": false }));
+                if let Some(obj) = entry.as_object_mut() {
+                    if req.state.is_empty() {
+                        obj.remove("state");
+                    } else {
+                        obj.insert("state".into(), Value::String(req.state));
+                    }
+                    obj.entry("queue".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    obj.entry("paused".to_string())
+                        .or_insert_with(|| Value::Bool(false));
+                }
+            }
+            "session.title" => {
+                if !req.thread_id.is_empty() {
+                    let entry = st
+                        .sessions
+                        .entry(req.thread_id)
+                        .or_insert_with(|| serde_json::json!({ "queue": [], "paused": false }));
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("title".into(), Value::String(req.text));
+                        obj.entry("queue".to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        obj.entry("paused".to_string())
+                            .or_insert_with(|| Value::Bool(false));
+                    }
+                }
+            }
+            "queue" | "steer" => {
+                if req.thread_id.is_empty() {
+                    return Err("threadId required".into());
+                }
+                let qtext = req
+                    .prompt
+                    .as_ref()
+                    .and_then(|p| p.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&req.text)
+                    .trim()
+                    .to_string();
+                if qtext.is_empty() {
+                    return Err("prompt text required".into());
+                }
+                let item_id = if req.id.is_empty() {
+                    format!("q_{}", rand_hex(5))
+                } else {
+                    req.id.clone()
+                };
+                let entry = st
+                    .sessions
+                    .entry(req.thread_id)
+                    .or_insert_with(|| serde_json::json!({ "queue": [], "paused": false }));
+                if let Some(obj) = entry.as_object_mut() {
+                    let queue = obj
+                        .entry("queue".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(arr) = queue.as_array_mut() {
+                        if !arr.iter().any(|x| x.get("id").and_then(Value::as_str) == Some(item_id.as_str())) {
+                            arr.push(serde_json::json!({
+                                "id": item_id,
+                                "text": qtext,
+                                "sending": false,
+                                "prompt": req.prompt,
+                            }));
+                        }
+                    }
+                    obj.entry("paused".to_string())
+                        .or_insert_with(|| Value::Bool(false));
+                }
+            }
+            "withdraw" => {
+                if let Some(obj) = st
+                    .sessions
+                    .get_mut(&req.thread_id)
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(arr) = obj.get_mut("queue").and_then(Value::as_array_mut) {
+                        arr.retain(|x| x.get("id").and_then(Value::as_str) != Some(req.id.as_str()));
+                    }
+                }
+            }
+            "resume" => {
+                if let Some(obj) = st
+                    .sessions
+                    .get_mut(&req.thread_id)
+                    .and_then(Value::as_object_mut)
+                {
+                    obj.insert("paused".into(), Value::Bool(false));
+                }
+            }
+            "heartbeat" | "revoke" | "interrupt" => {
+                // Lightweight control signals that do not mutate persisted desk state.
+                return Ok(st.clone());
+            }
+            "retention" => {
+                if let Some(days) = req.days {
+                    st.retention = days.clamp(0, 3650);
+                }
+            }
+            "power" => {
+                st.power = req.text;
             }
             other => return Err(format!("unknown desk action: {other}")),
         }
@@ -282,6 +390,71 @@ impl OrchestratorDesk {
         let now_ts = now_dt.timestamp();
         let cur_min = now_ts / 60;
         let mut fired = 0usize;
+
+        // 0. Drain queued follow-up prompts on threads that are now idle.
+        let queued_ready: Vec<(String, Value)> = {
+            let mut st = self.state.lock().expect("desk lock poisoned");
+            let mut ready = Vec::new();
+            let mut changed = false;
+            for (tid, entry) in st.sessions.iter_mut() {
+                let paused = entry.get("paused").and_then(Value::as_bool).unwrap_or(false);
+                if paused {
+                    continue;
+                }
+                let is_idle = agent
+                    .get_thread(tid)
+                    .map(|th| th.status != "working" && th.status != "blocked")
+                    .unwrap_or(false);
+                if !is_idle {
+                    continue;
+                }
+                if let Some(arr) = entry.get_mut("queue").and_then(Value::as_array_mut) {
+                    if !arr.is_empty() {
+                        let first = arr.remove(0);
+                        ready.push((tid.clone(), first));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                st.version += 1;
+                let mut jobs_map = serde_json::Map::new();
+                for j in &st.jobs {
+                    if let Ok(v) = serde_json::to_value(j) {
+                        jobs_map.insert(j.id.clone(), v);
+                    }
+                }
+                let persisted = PersistedDeskData {
+                    sessions: st.sessions.clone(),
+                    retention: st.retention,
+                    jobs: Value::Object(jobs_map),
+                    power: st.power.clone(),
+                    version: st.version,
+                    folders: st.folders.clone(),
+                };
+                if let Ok(encoded) = serde_json::to_string(&persisted) {
+                    let _ = self.store.save_desk(DESK_META_KEY, &encoded, "");
+                }
+            }
+            ready
+        };
+        for (tid, item) in queued_ready {
+            let prompt_val = item.get("prompt").cloned().unwrap_or_else(|| {
+                serde_json::json!({
+                    "threadId": tid,
+                    "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
+                    "mode": "execute",
+                })
+            });
+            if let Ok(mut opts) = serde_json::from_value::<rover_agent::PromptOptions>(prompt_val) {
+                if opts.thread_id.is_empty() {
+                    opts.thread_id = tid;
+                }
+                if agent.prompt(opts).await.is_ok() {
+                    fired += 1;
+                }
+            }
+        }
 
         // 1. Desk Schedules (`job.save`)
         let due_jobs: Vec<(String, String, String, String)> = {

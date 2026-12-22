@@ -32,8 +32,8 @@ pub use policy::{
 };
 pub use profiles::{mask_api_key, resolve_api_key, ProfileStore, StoredApiProfile, UpsertProfileInput};
 pub use providers::{
-    discover_providers, list_agent_commands, list_provider_models, run_llm_judge,
-    AutomationToolHook, MetaToolHook, ProviderInfo,
+    discover_provider_models, discover_providers, list_agent_commands, list_provider_models,
+    run_llm_judge, AutomationToolHook, MetaToolHook, ModelCatalogResult, ModelInfo, ProviderInfo,
 };
 pub use sandbox_tools::{
     execute_sandbox_tool, is_rover_meta_tool, is_rover_write_tool, parse_grill_me_questions,

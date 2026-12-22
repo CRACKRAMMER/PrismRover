@@ -7,8 +7,11 @@ import {
   Globe,
   PanelRightOpen,
   RefreshCw,
+  ScanLine,
   SquareArrowOutUpRight,
 } from "lucide-react";
+import { openBrowserUse } from "../Automation";
+import { features } from "@/platform/workspaces";
 import { Action, Field } from "../ui/Controls";
 import { platform } from "@/platform";
 import { useWorkbenchStore as useStore } from "@/store/useWorkbenchStore";
@@ -118,6 +121,19 @@ export function Browser({ tab }: { tab: DocumentTab }) {
             <ArrowRight size={15} />
           </Action>
         </label>
+        {features.automation && (
+          <Action
+            type="button"
+            title={t(
+              "在内置 Browser Use 中打开（突破 X-Frame-Options 嵌入限制并支持独立虚拟光标与 Agent 操控）",
+              "Open in built-in Browser Use tab (bypasses X-Frame-Options with virtual cursor & Agent control)",
+            )}
+            onClick={() => openBrowserUse({ url: url || input.trim() || undefined })}
+          >
+            <ScanLine size={15} />
+            <span>Browser Use</span>
+          </Action>
+        )}
       </form>
       {error && (
         <p role="alert" className="doc-warning">
@@ -157,7 +173,18 @@ export function Browser({ tab }: { tab: DocumentTab }) {
       )}
       {url && (
         <footer className="doc-bar browser-footer">
-          <span>{t("部分站点限制嵌入", "Some sites block embedding")}</span>
+          <span>
+            {t(
+              "若页面被禁止嵌入，可一键切换至内置 Browser Use（隔离 Chromium）",
+              "If a site blocks iframes, switch to built-in Browser Use",
+            )}
+          </span>
+          {features.automation && (
+            <Action onClick={() => openBrowserUse({ url })}>
+              <ScanLine size={14} />
+              {t("用 Browser Use 打开", "Open in Browser Use")}
+            </Action>
+          )}
           {native && (
             <Action
               onClick={() =>

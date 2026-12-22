@@ -12,6 +12,10 @@ type State = {
   instance?: string;
   remote?: boolean;
   busy?: boolean;
+  activeTurns?: number;
+  activePtys?: number;
+  activeGit?: boolean;
+  activeAutomation?: boolean;
   scheduled?: boolean;
   failed?: boolean;
 };
@@ -45,21 +49,29 @@ export function QuitController() {
           const state = await initialTransport.call(
             "engine.status",
             undefined,
-            { nodeId },
+            { nodeId, timeoutMs: 4000 },
           );
           if (state.managed) {
-            if (state.scheduled) state.busy = true;
-            if (state.busy || state.remote || changes())
-              return show({ ...state, nodeId });
+            const hasBusy = !!(state.busy || state.scheduled);
+            if (hasBusy || state.remote || changes()) {
+              show({ ...state, busy: hasBusy, nodeId });
+              return;
+            }
             const { accepted } = await initialTransport.call(
               "engine.quit",
               { instance: state.instance, force: false },
-              { nodeId },
+              { nodeId, timeoutMs: 4000 },
             );
-            if (!accepted) return show({ nodeId, failed: true });
+            if (!accepted) {
+              show({ nodeId, failed: true });
+              return;
+            }
           }
         }
-        if (changes()) return show({ nodeId });
+        if (changes()) {
+          show({ nodeId });
+          return;
+        }
         await platform.native.exit?.();
       } catch {
         show({ nodeId, failed: true });
@@ -82,12 +94,20 @@ export function QuitController() {
           request.instance &&
           (force || (!request.busy && !request.remote))
         ) {
-          const { accepted } = await initialTransport.call(
+          const callQuit = initialTransport.call(
             "engine.quit",
             { instance: request.instance, force },
-            { nodeId: request.nodeId },
+            { nodeId: request.nodeId, timeoutMs: 3000 },
           );
-          if (!accepted) throw new Error("quit rejected");
+          if (force) {
+            await Promise.race([
+              callQuit.catch(() => ({ accepted: true })),
+              new Promise((r) => setTimeout(r, 2500)),
+            ]);
+          } else {
+            const { accepted } = await callQuit;
+            if (!accepted) throw new Error("quit rejected");
+          }
         }
         await platform.native.exit?.();
       }}
@@ -112,6 +132,33 @@ export function QuitDialog({
   const [pending, setPending] = useState(false);
   const [failed, fail] = useState(request.failed);
   const active = request.busy || request.remote;
+  const reasons: string[] = [];
+  if ((request.activeTurns ?? 0) > 0) {
+    reasons.push(
+      zh
+        ? `${request.activeTurns} 个运行中的 Agent 任务`
+        : `${request.activeTurns} running agent turn(s)`,
+    );
+  }
+  if ((request.activePtys ?? 0) > 0) {
+    reasons.push(
+      zh
+        ? `${request.activePtys} 个活跃终端会话`
+        : `${request.activePtys} active terminal session(s)`,
+    );
+  }
+  if (request.activeAutomation) {
+    reasons.push(zh ? "Browser/Computer 自动化运行中" : "Automation session active");
+  }
+  if (request.activeGit) {
+    reasons.push(zh ? "Git 操作进行中" : "Git operation in progress");
+  }
+  if (request.scheduled) {
+    reasons.push(zh ? "已启用定时任务" : "Scheduled jobs enabled");
+  }
+  if (request.remote) {
+    reasons.push(zh ? "远程访问已开启" : "Remote access enabled");
+  }
   const leave = async (force: boolean) => {
     if (pending || saving) return;
     setPending(true);
@@ -171,6 +218,12 @@ export function QuitDialog({
                       "Return to the workspace to save changes, or quit now.",
                     )}
           </p>
+          {reasons.length > 0 && !failed && (
+            <p className="font-mono-num text-[11.5px] text-[var(--text-muted)]">
+              {zh ? "当前活跃项：" : "Active: "}
+              {reasons.join(" · ")}
+            </p>
+          )}
           {request.scheduled && !failed && (
             <p>
               {confirm

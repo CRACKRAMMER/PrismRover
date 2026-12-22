@@ -91,6 +91,7 @@ export function TerminalView({
   className,
 }: TerminalViewProps) {
   const [attachError, setAttachError] = useState(false);
+  const [sessionGone, setSessionGone] = useState(false);
   const retry = useRef(() => {});
   const [missing, setMissing] = useState(0);
   const [controlling, setControl] = useState(false);
@@ -211,6 +212,7 @@ export function TerminalView({
       const request = ++generation;
       const previousControl = ++ownership;
       setAttachError(false);
+      setSessionGone(false);
       attached = false;
       pending = [];
       control(false);
@@ -231,8 +233,42 @@ export function TerminalView({
         pending = [];
         attached = true;
         control(false);
+        const msg = String(err);
+        const missingSession = /session not found|not found/i.test(msg);
         setAttachError(true);
-        term.write("[pty.attach] " + String(err) + "\r\n");
+        setSessionGone(missingSession);
+        if (missingSession) {
+          // Stale session from a prior daemon run: sync PTY/thread state automatically instead of dumping raw RpcCallError.
+          const st = useWorkbenchStore.getState();
+          void transport
+            .call("pty.list", undefined)
+            .then((r) => {
+              useWorkbenchStore.setState((prev) => ({
+                ptySessions: r.sessions ?? [],
+                activePtyId:
+                  prev.activePtyId === sessionId
+                    ? (r.sessions?.[0]?.id ?? null)
+                    : prev.activePtyId,
+              }));
+            })
+            .catch(() => {});
+          if (
+            st.activeThreadId &&
+            st.threads.some(
+              (th) =>
+                th.id === st.activeThreadId && th.ptySessionId === sessionId,
+            )
+          ) {
+            void st.loadThread(st.activeThreadId);
+          }
+          term.write(
+            (zh
+              ? "\r\n[终端会话已结束或宿主机服务已重启，请关闭此标签或重新打开终端]\r\n"
+              : "\r\n[Terminal session expired after host restart. Reopen or create a new terminal.]\r\n"),
+          );
+        } else {
+          term.write("[pty.attach] " + msg + "\r\n");
+        }
       }
     };
     retry.current = () => void attach();
@@ -288,9 +324,13 @@ export function TerminalView({
           className="absolute right-3 top-1 z-10 rounded bg-[var(--bg-elevated)] px-3 py-1 text-xs"
         >
           {attachError
-            ? zh
-              ? "重试连接"
-              : "Retry attachment"
+            ? sessionGone
+              ? zh
+                ? "会话已失效 · 重试"
+                : "Session expired · Retry"
+              : zh
+                ? "重试连接"
+                : "Retry attachment"
             : viewOnly
               ? zh
                 ? "只读"

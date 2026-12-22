@@ -5,12 +5,12 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   ChevronDown,
+  ClipboardList,
   Files,
   FileSpreadsheet,
   FileText,
   FolderOpen,
   Globe,
-  ListChecks,
   Network,
   Image,
   Maximize2,
@@ -35,13 +35,30 @@ import { FileDocument } from "./FileDocument";
 import { image, delimited, excel, leaf } from "./formats";
 import "./documents.css";
 
+export type TabIconTone = "sky" | "amber" | "emerald" | "violet";
+
 export interface ToolTabDescriptor {
   id: InspectorTab;
   label: string;
   icon: ReactNode;
+  tone?: TabIconTone;
   badge?: number;
   live?: boolean;
   title?: string;
+}
+
+export function SpecialTabBadge({
+  tone,
+  children,
+}: {
+  tone?: TabIconTone;
+  children: ReactNode;
+}) {
+  return (
+    <span className="tab-special-icon" data-tone={tone ?? "sky"}>
+      {children}
+    </span>
+  );
 }
 export function FileIcon({ path }: { path: string }) {
   const Icon = image.test(path)
@@ -63,10 +80,24 @@ export function FileIcon({ path }: { path: string }) {
   );
 }
 function TabIcon({ tab }: { tab: DocumentTab }) {
-  if (tab.kind === "plan") return <ListChecks size={15} />;
-  if (tab.kind === "port") return <Network size={15} />;
+  if (tab.kind === "plan") {
+    return (
+      <SpecialTabBadge tone="violet">
+        <ClipboardList size={13} />
+      </SpecialTabBadge>
+    );
+  }
+  if (tab.kind === "port") {
+    return (
+      <SpecialTabBadge tone="emerald">
+        <Network size={13} />
+      </SpecialTabBadge>
+    );
+  }
   return tab.kind === "browser" ? (
-    <Globe size={15} />
+    <SpecialTabBadge tone="sky">
+      <Globe size={13} />
+    </SpecialTabBadge>
   ) : (
     <FileIcon path={tab.path} />
   );
@@ -230,7 +261,9 @@ export function DocumentStage({
                     onSelectToolTab?.(tool.id);
                   }}
                 >
-                  {tool.icon}
+                  <SpecialTabBadge tone={tool.tone}>
+                    {tool.icon}
+                  </SpecialTabBadge>
                   {tool.live && (
                     <i
                       className="command-live"
@@ -284,7 +317,9 @@ export function DocumentStage({
               {current ? (
                 <TabIcon tab={current} />
               ) : activeTool ? (
-                activeTool.icon
+                <SpecialTabBadge tone={activeTool.tone}>
+                  {activeTool.icon}
+                </SpecialTabBadge>
               ) : (
                 <Files size={15} />
               )}
@@ -345,7 +380,9 @@ export function DocumentStage({
                         onSelectToolTab?.(tool.id);
                       }}
                     >
-                      {tool.icon}
+                      <SpecialTabBadge tone={tool.tone}>
+                        {tool.icon}
+                      </SpecialTabBadge>
                       <span className="tool-tab-menu-label">{tool.label}</span>
                       {!!tool.badge && (
                         <small className="tool-tab-badge">{tool.badge}</small>
@@ -368,7 +405,9 @@ export function DocumentStage({
                     useStore.getState().openBrowser();
                   }}
                 >
-                  <Globe size={15} />
+                  <SpecialTabBadge tone="sky">
+                    <Globe size={13} />
+                  </SpecialTabBadge>
                   <span className="tool-tab-menu-label">
                     {t("新浏览器标签", "New browser tab")}
                   </span>
@@ -431,7 +470,9 @@ export function DocumentStage({
                   onSelectToolTab?.(tool.id);
                 }}
               >
-                {tool.icon}
+                <SpecialTabBadge tone={tool.tone}>
+                  {tool.icon}
+                </SpecialTabBadge>
                 <span>{tool.label}</span>
                 {!!tool.badge && <b>{tool.badge}</b>}
               </Action>

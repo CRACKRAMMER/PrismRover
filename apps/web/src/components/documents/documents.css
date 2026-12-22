@@ -613,3 +613,38 @@
   margin: 4px 6px;
   background: var(--border-subtle);
 }
+
+/* Distinct semantic icon badges for special workspace tabs (Files, Plan, Terminal, Diff, Browser Use, etc.) */
+.tab-special-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  flex: none;
+  border: 1px solid transparent;
+}
+.tab-special-icon[data-tone="sky"] {
+  background: color-mix(in srgb, var(--accent-sky) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent-sky) 28%, transparent);
+  color: var(--accent-sky);
+}
+.tab-special-icon[data-tone="amber"] {
+  background: color-mix(in srgb, var(--accent-amber) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent-amber) 28%, transparent);
+  color: var(--accent-amber);
+}
+.tab-special-icon[data-tone="emerald"] {
+  background: color-mix(in srgb, var(--accent-emerald) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent-emerald) 28%, transparent);
+  color: var(--accent-emerald);
+}
+.tab-special-icon[data-tone="violet"] {
+  background: color-mix(in srgb, var(--accent-violet) 15%, transparent);
+  border-color: color-mix(in srgb, var(--accent-violet) 28%, transparent);
+  color: var(--accent-violet);
+}
+.document-tabs > div[aria-current="true"] .tab-special-icon {
+  box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 22%, transparent);
+}

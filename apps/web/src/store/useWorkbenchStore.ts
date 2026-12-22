@@ -66,6 +66,7 @@ export type InspectorTab =
   | "files"
   | "pty"
   | "ports"
+  | "automation"
   | "home"
   | "connectors"
   | "dag"
@@ -408,7 +409,22 @@ function attachTransportListeners(
 
         if(event.kind==="user_message"){nextThreads=s.threads.map(t=>t.id===tid?{...t,turnCount:Math.max(t.turnCount,event.turn)}:t);}
         else if (event.kind === "status_changed") {
-          nextThreads = s.threads.map((t) => (t.id === tid ? { ...t, status: event.payload.current, updatedAt: event.timestamp } : t));
+          const pushed = (event.payload as { thread?: Thread }).thread;
+          nextThreads = s.threads.map((t) =>
+            t.id === tid
+              ? {
+                  ...t,
+                  ...(pushed
+                    ? {
+                        ...pushed,
+                        title: s.desk?.sessions[t.id]?.title || pushed.title || t.title,
+                      }
+                    : {}),
+                  status: event.payload.current,
+                  updatedAt: event.timestamp,
+                }
+              : t,
+          );
         } else if (event.kind === "assistant_message") {
           nextThreads = s.threads.map((t) =>
             t.id === tid

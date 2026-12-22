@@ -5,7 +5,7 @@ use crate::rover_hub::{
     remove_global_memory_file,
 };
 use rover_agent::{
-    discover_providers, is_rover_write_tool, list_agent_commands, list_provider_models,
+    discover_provider_models, discover_providers, is_rover_write_tool, list_agent_commands,
     normalize_policy, AgentManager, CreateThreadOptions, CustomProviderConfig, HandoffOptions,
     InlineCommentInput, PromptOptions, UpsertProfileInput, ACTION_MCP_TOOL, POLICY_AUTO,
     POLICY_TURBO,
@@ -67,10 +67,11 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let h = h.clone();
             async move {
                 let core = ctx.server.engine.status().await;
-                let busy = h.agent.has_active_work()
-                    || h.git.has_work()
-                    || ctx.server.pty.active_count() > 0
-                    || ctx.server.engine.busy().await;
+                let active_turns = h.agent.active_turn_count();
+                let active_ptys = ctx.server.pty.active_count();
+                let active_git = h.git.has_work();
+                let active_automation = ctx.server.engine.busy().await;
+                let busy = active_turns > 0 || active_git || active_ptys > 0 || active_automation;
                 let scheduled = h.desk.has_enabled_schedules();
                 Ok(json!({
                     "managed": h.desktop_managed,
@@ -78,6 +79,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     "build": h.desktop_build,
                     "desktopBuild": h.desktop_build,
                     "busy": busy,
+                    "activeTurns": active_turns,
+                    "activePtys": active_ptys,
+                    "activeGit": active_git,
+                    "activeAutomation": active_automation,
                     "remote": ctx.server.remote_enabled(),
                     "scheduled": scheduled,
                     "core": core,
@@ -217,6 +222,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let scheduled = h.desk.has_enabled_schedules();
                 if !force && (busy || (scheduled && !upgrade)) {
                     return Err(RpcError::conflict("work is still active"));
+                }
+                if force {
+                    h.agent.cancel_all();
+                    ctx.server.pty.close_all();
                 }
                 let tx = h.shutdown_tx.clone();
                 tokio::spawn(async move {
@@ -1170,8 +1179,16 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let agent = agent.clone();
             async move {
                 let provider = raw.get("provider").and_then(Value::as_str).unwrap_or("api");
-                let models = list_provider_models(provider, &agent.profiles);
-                Ok(json!({ "models": models }))
+                let refresh = raw.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+                let custom = agent.list_custom_providers();
+                let catalog =
+                    discover_provider_models(provider, &agent.profiles, &custom, refresh).await;
+                Ok(json!({
+                    "models": catalog.models,
+                    "currentModel": catalog.current_model,
+                    "currentReasoningEffort": catalog.current_reasoning_effort,
+                    "source": catalog.source,
+                }))
             }
         });
     }
@@ -1656,11 +1673,26 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     // Desk, Appearance, References & Pairing
     {
         let desk = h.desk.clone();
+        let agent = h.agent.clone();
         server.register_method("desk.edit", move |_, raw| {
             let desk = desk.clone();
+            let agent = agent.clone();
             async move {
                 let req: DeskEditRequest = serde_json::from_value(raw)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if req.action == "interrupt" && !req.thread_id.is_empty() {
+                    let _ = agent.cancel_turn(&req.thread_id);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if let Some(prompt_val) = req.prompt.clone() {
+                        if let Ok(mut opts) = serde_json::from_value::<PromptOptions>(prompt_val) {
+                            if opts.thread_id.is_empty() {
+                                opts.thread_id = req.thread_id.clone();
+                            }
+                            let _ = agent.prompt(opts).await;
+                        }
+                    }
+                    return Ok(json!({ "ok": true, "desk": desk.snapshot() }));
+                }
                 let state = desk.edit(req).map_err(RpcError::invalid_params)?;
                 Ok(json!({ "ok": true, "desk": state }))
             }

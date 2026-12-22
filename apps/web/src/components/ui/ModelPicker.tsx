@@ -26,9 +26,11 @@ export interface Selection {
 }
 interface Option {
   id: string;
+  name?: string;
   profileId?: string;
   profileName?: string;
   reasoningEfforts?: string[];
+  isDefault?: boolean;
 }
 interface Props {
   provider: string;
@@ -64,6 +66,9 @@ function useCatalog(provider: string, threadId?: string) {
   const [data, setData] = useState<{
     provider: string;
     options: Option[];
+    currentModel?: string;
+    currentReasoningEffort?: string;
+    source?: string;
     failed?: boolean;
   }>();
   useEffect(() => {
@@ -71,9 +76,16 @@ function useCatalog(provider: string, threadId?: string) {
     setData(undefined);
     if (provider)
       void transport
-        .call("agent.listModels", { provider, threadId })
-        .then(({ models }) => {
-          if (active) setData({ provider, options: models ?? [] });
+        .call("agent.listModels", { provider, threadId, refresh: attempt > 0 })
+        .then((res) => {
+          if (active)
+            setData({
+              provider,
+              options: res.models ?? [],
+              currentModel: res.currentModel,
+              currentReasoningEffort: res.currentReasoningEffort,
+              source: res.source,
+            });
         })
         .catch(() => {
           if (active) setData({ provider, options: [], failed: true });
@@ -92,6 +104,10 @@ function useCatalog(provider: string, threadId?: string) {
   }
   return {
     options,
+    currentModel: data?.provider === provider ? data.currentModel : undefined,
+    currentReasoningEffort:
+      data?.provider === provider ? data.currentReasoningEffort : undefined,
+    source: data?.provider === provider ? data.source : undefined,
     loading: !!provider && data?.provider !== provider,
     failed: data?.failed,
     refresh: () => retry((n) => n + 1),
@@ -143,7 +159,12 @@ function ModelList({
     s.agents.find((a) => a.id === provider),
   );
   const [query, setQuery] = useState("");
-  const { options, loading, failed, refresh } = catalog;
+  const { options, currentModel, loading, failed, refresh } = catalog;
+  const detectedDefault =
+    currentModel ||
+    options.find((o) => o.isDefault)?.id ||
+    agent?.defaultModel ||
+    "";
   const needle = query.trim().toLowerCase();
   const current = applied === undefined ? value : applied;
   const matchesModel = (o: Option, selection?: Selection | null) =>
@@ -151,7 +172,9 @@ function ModelList({
     sameModel(selection, { model: o.id, profileId: o.profileId });
   const selected = (o: Option) => matchesModel(o, current);
   const matches = options.filter((o) =>
-    (o.id + " " + (o.profileName ?? "")).toLowerCase().includes(needle),
+    (o.id + " " + (o.name ?? "") + " " + (o.profileName ?? ""))
+      .toLowerCase()
+      .includes(needle),
   );
   const pick = (o: Option, hover = false) => {
     const next: Selection = {
@@ -172,7 +195,7 @@ function ModelList({
       type="button"
       key={JSON.stringify([o.profileId, o.id])}
       className="model-row"
-      title={o.id || undefined}
+      title={o.id || detectedDefault || undefined}
       aria-pressed={selected(o)}
       data-browsing={matchesModel(o, browsing) || undefined}
       onPointerMove={(e) => {
@@ -187,7 +210,15 @@ function ModelList({
     >
       <span className="model-name">
         {o.id || (zh ? "使用助手默认模型" : "Agent default")}
-        {o.profileName && <small>{o.profileName}</small>}
+        {!o.id && detectedDefault && (
+          <small>
+            {zh ? `当前: ${detectedDefault}` : `Current: ${detectedDefault}`}
+          </small>
+        )}
+        {o.id && o.profileName && <small>{o.profileName}</small>}
+        {o.id && !o.profileName && (o.isDefault || o.id === detectedDefault) && (
+          <small>{zh ? "主机当前默认" : "Host default"}</small>
+        )}
       </span>
       {selected(o) && <Check size={16} />}
       {commit &&
@@ -415,8 +446,15 @@ export function ModelPicker({
     s.apiProfiles.find((p) => p.id === value.profileId),
   );
   const name = profile?.name || current?.label || provider;
+  const detectedHostModel =
+    (target === provider ? catalog.currentModel : undefined) ||
+    current?.defaultModel ||
+    "";
   const model =
-    value.model || profile?.model || (zh ? "默认模型" : "Default model");
+    value.model ||
+    profile?.model ||
+    detectedHostModel ||
+    (zh ? "默认模型" : "Default model");
   const effort = value.reasoningEffort
     ? effortLabel(zh, value.reasoningEffort)
     : current?.reasoningEfforts?.length

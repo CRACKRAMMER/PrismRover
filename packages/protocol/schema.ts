@@ -396,6 +396,7 @@ export interface AgentInfo {
   available: boolean;
   custom: boolean;
   supportsModel: boolean;
+  defaultModel?: string;
   reasoningEfforts?: string[];
   supportsPolicy: boolean;
   readOnly?: boolean;
@@ -1168,7 +1169,22 @@ export interface RpcMethodMap {
   "device.access": { params: undefined; result: { access: "control" | "view" } };
   "device.list": { params: undefined; result: { devices: { id: string; name: string; access: "pending" | "view" | "control" }[]; endpoints: string[] } };
   "device.setAccess": { params: { id: string; access: "control" | "view" | "revoke" }; result: { updated: boolean } };
-  "engine.status": { params: undefined; result: { core?:{build:number; standby:number; waiting:number; active:string; paused:boolean; error:string}; build?:string; managed: boolean; instance: string; busy: boolean; scheduled?:boolean; remote: boolean } };
+  "engine.status": {
+    params: undefined;
+    result: {
+      core?: { build: number; standby: number; waiting: number; active: string; paused: boolean; error: string };
+      build?: string;
+      managed: boolean;
+      instance: string;
+      busy: boolean;
+      activeTurns?: number;
+      activePtys?: number;
+      activeGit?: boolean;
+      activeAutomation?: boolean;
+      scheduled?: boolean;
+      remote: boolean;
+    };
+  };
   "engine.quit": { params: { instance: string; force: boolean }; result: { accepted: boolean } };
   "node.info": {
     params: Record<string, never> | undefined;
@@ -1717,8 +1733,20 @@ export interface RpcMethodMap {
     };
   };
   "agent.listModels": {
-    params: { provider: AgentProvider; threadId?: string };
-    result: { models: { id: string; profileId?: string; profileName?: string; reasoningEfforts?: string[] }[] };
+    params: { provider: AgentProvider; threadId?: string; refresh?: boolean };
+    result: {
+      models: {
+        id: string;
+        name?: string;
+        profileId?: string;
+        profileName?: string;
+        reasoningEfforts?: string[];
+        isDefault?: boolean;
+      }[];
+      currentModel?: string;
+      currentReasoningEffort?: string;
+      source?: string;
+    };
   };
   "agent.listProviders": {
     params: undefined;

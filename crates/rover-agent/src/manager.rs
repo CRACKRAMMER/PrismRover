@@ -120,9 +120,13 @@ pub struct HandoffOptions {
     pub thread_id: String,
     pub to_provider: String,
     #[serde(default)]
-    pub to_model: String,
+    pub to_model: Option<String>,
     #[serde(default)]
-    pub to_profile_id: String,
+    pub to_profile_id: Option<String>,
+    #[serde(default)]
+    pub to_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub to_role_id: Option<String>,
     #[serde(default)]
     pub instructions: String,
 }
@@ -148,6 +152,25 @@ struct PendingQuestionWaiter {
 }
 
 pub type BlindPushHook = Arc<dyn Fn(String) + Send + Sync>;
+
+/// RAII guard that guarantees `active_turns` is decremented and `running_tasks`
+/// is cleaned up whenever a spawned turn exits — including on `cancel_turn` / abort!
+struct ActiveTurnGuard {
+    manager: Arc<AgentManager>,
+    thread_id: String,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        let prev = self.manager.active_turns.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 0 {
+            self.manager.active_turns.store(0, Ordering::Release);
+        }
+        if let Ok(mut tasks) = self.manager.running_tasks.lock() {
+            tasks.remove(&self.thread_id);
+        }
+    }
+}
 
 pub struct AgentManager {
     pub store: Arc<Store>,
@@ -472,6 +495,76 @@ impl AgentManager {
         self.active_turns.load(Ordering::Acquire) > 0
     }
 
+    pub fn active_turn_count(&self) -> i64 {
+        self.active_turns.load(Ordering::Acquire).max(0)
+    }
+
+    pub fn is_thread_running(&self, thread_id: &str) -> bool {
+        self.running_tasks
+            .lock()
+            .map(|m| m.contains_key(thread_id))
+            .unwrap_or(false)
+    }
+
+    /// Cancels all running turns & releases pending approval/question waiters (used on forced quit).
+    pub fn cancel_all(&self) {
+        let handles: Vec<(String, tokio::task::AbortHandle)> = {
+            let mut guard = self.running_tasks.lock().expect("tasks lock poisoned");
+            guard.drain().collect()
+        };
+        for (tid, h) in handles {
+            h.abort();
+            if let Ok(mut th) = self.store.get_thread(&tid) {
+                if th.status == "working" || th.status == "blocked" {
+                    th.status = "idle".to_string();
+                    th.updated_at = Utc::now().to_rfc3339();
+                    let _ = self.store.upsert_thread(th);
+                }
+            }
+        }
+        if let Ok(mut perms) = self.pending_perms.lock() {
+            for (_, w) in perms.drain() {
+                let _ = w.tx.send((DECISION_DENY.to_string(), "daemon shutting down".into()));
+            }
+        }
+        if let Ok(mut qs) = self.pending_questions.lock() {
+            qs.clear();
+        }
+    }
+
+    /// Cleans stale persisted PTY references or stuck `working` status when no live
+    /// runtime backs them (e.g., after daemon restart or exited Raw CLI PTY).
+    fn sanitize_thread(&self, mut th: Thread) -> Thread {
+        let mut changed = false;
+        if !th.pty_session_id.is_empty() {
+            let live = self
+                .pty
+                .get(&th.pty_session_id)
+                .ok()
+                .map(|s| s.metadata().status == "running")
+                .unwrap_or(false);
+            if !live {
+                th.pty_session_id.clear();
+                if th.view_mode == "raw_cli" {
+                    th.view_mode = "chat".to_string();
+                }
+                changed = true;
+            }
+        } else if th.view_mode == "raw_cli" {
+            th.view_mode = "chat".to_string();
+            changed = true;
+        }
+        if th.status == "working" && !self.is_thread_running(&th.id) {
+            th.status = "idle".to_string();
+            changed = true;
+        }
+        if changed {
+            th.updated_at = Utc::now().to_rfc3339();
+            let _ = self.store.upsert_thread(th.clone());
+        }
+        th
+    }
+
     pub fn update_config(&self, cfg: DaemonConfig) {
         *self.cfg.lock().expect("cfg lock poisoned") = cfg;
     }
@@ -537,14 +630,19 @@ impl AgentManager {
     }
 
     pub fn list_threads(&self, worktree_id: &str, repo_id: &str) -> AgentResult<Vec<Thread>> {
-        Ok(self.store.list_threads(worktree_id, repo_id)?)
+        let threads = self.store.list_threads(worktree_id, repo_id)?;
+        Ok(threads
+            .into_iter()
+            .map(|th| self.sanitize_thread(th))
+            .collect())
     }
 
     pub fn get_thread(&self, thread_id: &str) -> AgentResult<Thread> {
-        self.store.get_thread(thread_id).map_err(|e| match e {
+        let th = self.store.get_thread(thread_id).map_err(|e| match e {
             StoreError::NotFound => AgentError::NotFound(format!("thread {thread_id} not found")),
             other => AgentError::Store(other),
-        })
+        })?;
+        Ok(self.sanitize_thread(th))
     }
 
     pub fn thread_events(
@@ -567,39 +665,67 @@ impl AgentManager {
         Ok(th)
     }
 
-    /// Switches seamlessly between `chat` and `raw_cli` view modes without dropping state.
+    /// Switches seamlessly between `chat` and `raw_cli` view modes without leaking locks or PTYs.
     pub fn set_view_mode(&self, thread_id: &str, mode: &str) -> AgentResult<Thread> {
         let mut th = self.get_thread(thread_id)?;
         let next = if mode == "raw_cli" { "raw_cli" } else { "chat" };
-        th.view_mode = next.to_string();
-        if next == "raw_cli" && th.pty_session_id.is_empty() {
-            if let Ok(wt) = self.resolve_worktree_or_virtual(&th) {
-                let (command, args) = match th.provider.as_str() {
-                    "codex" if !th.codex_thread_id.is_empty() => (
-                        "codex".to_string(),
-                        vec!["resume".to_string(), th.codex_thread_id.clone()],
-                    ),
-                    "claude_code" if !th.claude_session_id.is_empty() => (
-                        "claude".to_string(),
-                        vec!["--resume".to_string(), th.claude_session_id.clone()],
-                    ),
-                    _ => (String::new(), Vec::new()),
-                };
-                let mut env = self.passthrough_env(&th.profile_id);
-                env.insert("PRISM_ROVER_THREAD_ID".into(), th.id.clone());
-                env.insert("PRISM_ROVER_WORKTREE_ID".into(), wt.id.clone());
-                if let Ok(sess) = self.pty.create(PtyCreateOptions {
-                    worktree_id: wt.id,
-                    title: format!("{} · {}", th.provider, th.title),
-                    cwd: wt.path,
-                    shell: command,
-                    args,
-                    env,
-                    ..Default::default()
-                }) {
-                    th.pty_session_id = sess.id().to_string();
+        if next == "chat" {
+            // Release any active raw_cli PTY immediately so Codex/Claude drops its exclusive
+            // rollout writer lock and `pty.active_count()` returns to 0 for clean exit!
+            if !th.pty_session_id.is_empty() {
+                let _ = self.pty.kill(&th.pty_session_id);
+                th.pty_session_id.clear();
+            }
+            th.view_mode = "chat".to_string();
+        } else {
+            // Cancel any active Chat UI turn first so `codex app-server` releases the writer lock.
+            if self.is_thread_running(&th.id) {
+                let _ = self.cancel_turn(&th.id);
+            }
+            let pty_alive = !th.pty_session_id.is_empty()
+                && self
+                    .pty
+                    .get(&th.pty_session_id)
+                    .ok()
+                    .map(|s| s.metadata().status == "running")
+                    .unwrap_or(false);
+            if !pty_alive {
+                th.pty_session_id.clear();
+                if let Ok(wt) = self.resolve_worktree_or_virtual(&th) {
+                    let (command, args) = match th.provider.as_str() {
+                        "codex" if !th.codex_thread_id.is_empty() => (
+                            "codex".to_string(),
+                            vec!["resume".to_string(), th.codex_thread_id.clone()],
+                        ),
+                        "codex" => ("codex".to_string(), Vec::new()),
+                        "claude_code" if !th.claude_session_id.is_empty() => (
+                            "claude".to_string(),
+                            vec!["--resume".to_string(), th.claude_session_id.clone()],
+                        ),
+                        "claude_code" => ("claude".to_string(), Vec::new()),
+                        _ => (String::new(), Vec::new()),
+                    };
+                    let mut env = self.passthrough_env(&th.profile_id);
+                    env.insert("PRISM_ROVER_THREAD_ID".into(), th.id.clone());
+                    env.insert("PRISM_ROVER_WORKTREE_ID".into(), wt.id.clone());
+                    if let Ok(sess) = self.pty.create(PtyCreateOptions {
+                        worktree_id: wt.id,
+                        title: format!("{} · {}", th.provider, th.title),
+                        cwd: wt.path,
+                        shell: command,
+                        args,
+                        env,
+                        ..Default::default()
+                    }) {
+                        th.pty_session_id = sess.id().to_string();
+                    }
                 }
             }
+            th.view_mode = if th.pty_session_id.is_empty() {
+                "chat".to_string()
+            } else {
+                "raw_cli".to_string()
+            };
         }
         th.updated_at = Utc::now().to_rfc3339();
         self.store.upsert_thread(th.clone())?;
@@ -666,20 +792,26 @@ impl AgentManager {
             }),
         );
 
+        if self.is_thread_running(&th.id) {
+            return Err(AgentError::InvalidParams(
+                "thread already has an active turn; cancel or queue instead".into(),
+            ));
+        }
+
         let this = self.clone();
         let tid = th.id.clone();
         let prompt_text = opts.text.clone();
         let attachments = opts.attachments.clone();
 
         self.active_turns.fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveTurnGuard {
+            manager: self.clone(),
+            thread_id: tid.clone(),
+        };
         let handle = tokio::spawn(async move {
+            let _guard = guard;
             this.execute_turn(&tid, turn, prompt_text, attachments, 0)
                 .await;
-            this.active_turns.fetch_sub(1, Ordering::AcqRel);
-            this.running_tasks
-                .lock()
-                .expect("tasks lock poisoned")
-                .remove(&tid);
         });
         self.running_tasks
             .lock()
@@ -720,6 +852,23 @@ impl AgentManager {
         let Ok(mut th) = self.get_thread(thread_id) else {
             return;
         };
+        // Ensure any lingering raw_cli PTY on this thread exits cleanly before starting a
+        // Chat UI turn so Codex/Claude does not reject with `already has an active writer`.
+        if !th.pty_session_id.is_empty() {
+            let old_id = std::mem::take(&mut th.pty_session_id);
+            th.view_mode = "chat".to_string();
+            if let Ok(sess) = self.pty.get(&old_id) {
+                let _ = sess.kill();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(1200),
+                    sess.wait_done(),
+                )
+                .await;
+            }
+            th.updated_at = Utc::now().to_rfc3339();
+            let _ = self.store.upsert_thread(th.clone());
+            self.publish_thread_updated(&th);
+        }
         let Ok(wt) = self.resolve_worktree_or_virtual(&th) else {
             self.fail_thread(&mut th, turn, "worktree not found");
             return;
@@ -875,6 +1024,7 @@ impl AgentManager {
                     &th.id,
                     &th.worktree_id,
                     &th.model,
+                    &th.reasoning_effort,
                     &th.policy,
                     &th.codex_thread_id,
                     &full_prompt,
@@ -1003,6 +1153,11 @@ impl AgentManager {
         }
         if let Some(csid) = outcome.claude_session_id.clone() {
             th.claude_session_id = csid;
+        }
+        if th.model.is_empty() {
+            if let Some(ref eff) = outcome.effective_model {
+                th.model = eff.clone();
+            }
         }
         if outcome.session_rebuilt {
             self.emit_thread_event(
@@ -1295,48 +1450,109 @@ impl AgentManager {
         })
     }
 
-    /// Switches provider mid-worktree while preserving branch, checkpoint, and compact handoff context.
+    /// Switches provider, model, reasoning effort, or role mid-worktree while preserving
+    /// native session state when staying on the same provider or carrying compact handoff
+    /// context when changing providers.
     pub async fn handoff(&self, opts: HandoffOptions) -> AgentResult<Thread> {
         let mut th = self.get_thread(&opts.thread_id)?;
-        let wt = self.resolve_worktree_or_virtual(&th)?;
-        let recent = self.store.recent_conversation(&th.id)?;
-        let cps = self.store.list_checkpoints(&th.id).unwrap_or_default();
-        let summary = build_handoff_summary(
-            &th,
-            &wt.name,
-            &wt.branch,
-            &wt.path,
-            &recent,
-            cps.last(),
-            "",
-            &opts.to_provider,
-            &opts.instructions,
-            None,
-        );
         let from_provider = th.provider.clone();
-        th.provider = opts.to_provider.clone();
-        if !opts.to_model.is_empty() {
-            th.model = opts.to_model;
+        let next_provider = if opts.to_provider.trim().is_empty() {
+            from_provider.clone()
+        } else {
+            opts.to_provider.trim().to_string()
+        };
+        let provider_changed = next_provider != from_provider;
+
+        if provider_changed {
+            let wt = self.resolve_worktree_or_virtual(&th)?;
+            let recent = self.store.recent_conversation(&th.id)?;
+            let cps = self.store.list_checkpoints(&th.id).unwrap_or_default();
+            let summary = build_handoff_summary(
+                &th,
+                &wt.name,
+                &wt.branch,
+                &wt.path,
+                &recent,
+                cps.last(),
+                "",
+                &next_provider,
+                &opts.instructions,
+                None,
+            );
+            if !th.pty_session_id.is_empty() {
+                let _ = self.pty.kill(&th.pty_session_id);
+                th.pty_session_id.clear();
+                th.view_mode = "chat".to_string();
+            }
+            th.provider = next_provider;
+            th.model = opts
+                .to_model
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            th.profile_id = opts
+                .to_profile_id
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            th.reasoning_effort = opts
+                .to_reasoning_effort
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if let Some(rid) = opts.to_role_id {
+                th.role_id = rid.trim().to_string();
+            }
+            th.codex_thread_id.clear();
+            th.claude_session_id.clear();
+            th.status = "idle".to_string();
+            th.updated_at = Utc::now().to_rfc3339();
+            self.store.upsert_thread(th.clone())?;
+
+            self.emit_thread_event(
+                &th.id,
+                th.turn_count,
+                "handoff",
+                json!({
+                    "fromProvider": from_provider,
+                    "toProvider": th.provider,
+                    "toModel": th.model,
+                    "toProfileId": th.profile_id,
+                    "toReasoningEffort": th.reasoning_effort,
+                    "summary": summary,
+                }),
+            );
+            self.publish_thread_updated(&th);
+            return Ok(th);
         }
-        if !opts.to_profile_id.is_empty() {
-            th.profile_id = opts.to_profile_id;
+
+        // Same provider: update model / profile / reasoning effort / role cleanly without
+        // wiping the native Codex/Claude conversation session!
+        th.model = opts
+            .to_model
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if let Some(pid) = opts.to_profile_id {
+            th.profile_id = pid.trim().to_string();
+        } else if th.provider == "api" {
+            th.profile_id.clear();
         }
-        th.codex_thread_id.clear();
-        th.claude_session_id.clear();
-        th.status = "idle".to_string();
+        th.reasoning_effort = opts
+            .to_reasoning_effort
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if let Some(rid) = opts.to_role_id {
+            th.role_id = rid.trim().to_string();
+        }
         th.updated_at = Utc::now().to_rfc3339();
         self.store.upsert_thread(th.clone())?;
-
-        self.emit_thread_event(
-            &th.id,
-            th.turn_count,
-            "handoff",
-            json!({
-                "fromProvider": from_provider,
-                "toProvider": th.provider,
-                "summary": summary,
-            }),
-        );
         self.publish_thread_updated(&th);
         Ok(th)
     }
@@ -1675,6 +1891,11 @@ impl AgentManager {
                     "summaryMarkdown": summary,
                 }),
             );
+        }
+        if !th.pty_session_id.is_empty() {
+            let _ = self.pty.kill(&th.pty_session_id);
+            th.pty_session_id.clear();
+            th.view_mode = "chat".to_string();
         }
         th.codex_thread_id.clear();
         th.claude_session_id.clear();
@@ -2138,5 +2359,111 @@ for line in sys.stdin:
         assert_eq!(outcome.assistant_text, "ACP OK: allow_once");
         assert_eq!(*deltas.lock().unwrap(), "ACP OK: allow_once");
         assert_eq!(tools.lock().unwrap().as_slice(), &["cargo test:allow_once:true"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn view_mode_cleanup_orphan_recovery_and_active_turn_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rover.db");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let profiles_path = dir.path().join("profiles.json");
+        let profiles = Arc::new(ProfileStore::open(Some(&profiles_path)).unwrap());
+        let bus = Arc::new(rover_net::EventBus::new(store.clone()));
+        let pty = Arc::new(PtyManager::new(
+            64 * 1024,
+            "/bin/sh".to_string(),
+            rover_pty::PtyCallbacks::default(),
+        ));
+        let mut cfg = DaemonConfig::default_for_product("prism-rover").unwrap();
+        cfg.data_dir = dir.path().to_string_lossy().into_owned();
+        let git = Arc::new(GitManager::new(
+            store.clone(),
+            cfg.clone(),
+            Product::default(),
+            None,
+        ));
+        let mgr = AgentManager::new(
+            store.clone(),
+            profiles,
+            git,
+            pty.clone(),
+            bus,
+            Product::default(),
+            cfg,
+        );
+
+        let th = mgr.ensure_rover_thread("api", "", "").unwrap();
+        // 1. Persisted stale pty_session_id & stuck working status recover on startup & get_thread.
+        let mut stale = th.clone();
+        stale.status = "working".into();
+        stale.view_mode = "raw_cli".into();
+        stale.pty_session_id = "pty_dead_from_old_run".into();
+        stale.codex_thread_id = "01a2971e-075b-71b1-8eb2-b60806226fd0".into();
+        store.upsert_thread(stale).unwrap();
+        store.mark_orphan_ptys_exited().unwrap();
+        let recovered = mgr.get_thread(&th.id).unwrap();
+        assert_eq!(recovered.status, "idle");
+        assert_eq!(recovered.view_mode, "chat");
+        assert!(recovered.pty_session_id.is_empty());
+
+        // 2. Switching raw_cli -> chat kills the PTY and returns pty.active_count() to 0.
+        let raw = mgr.set_view_mode(&th.id, "raw_cli").unwrap();
+        assert_eq!(raw.view_mode, "raw_cli");
+        assert!(!raw.pty_session_id.is_empty());
+        assert_eq!(pty.active_count(), 1);
+        let back = mgr.set_view_mode(&th.id, "chat").unwrap();
+        assert_eq!(back.view_mode, "chat");
+        assert!(back.pty_session_id.is_empty());
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(pty.active_count(), 0);
+
+        // 3. ActiveTurnGuard decrements active_turns even when aborted.
+        mgr.active_turns.fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveTurnGuard {
+            manager: mgr.clone(),
+            thread_id: th.id.clone(),
+        };
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        mgr.running_tasks
+            .lock()
+            .unwrap()
+            .insert(th.id.clone(), handle.abort_handle());
+        assert_eq!(mgr.active_turn_count(), 1);
+        let _ = mgr.cancel_turn(&th.id).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(mgr.active_turn_count(), 0);
+        assert!(!mgr.has_active_work());
+
+        // 4. Same-provider handoff updates model & effort (and clears model to default) without dropping codex_thread_id.
+        let updated = mgr
+            .handoff(HandoffOptions {
+                thread_id: th.id.clone(),
+                to_provider: "api".into(),
+                to_model: Some("gpt-6.3-astra".into()),
+                to_reasoning_effort: Some("high".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.model, "gpt-6.3-astra");
+        assert_eq!(updated.reasoning_effort, "high");
+        assert_eq!(updated.codex_thread_id, "01a2971e-075b-71b1-8eb2-b60806226fd0");
+
+        let cleared = mgr
+            .handoff(HandoffOptions {
+                thread_id: th.id.clone(),
+                to_provider: "api".into(),
+                to_model: None,
+                to_reasoning_effort: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(cleared.model.is_empty());
+        assert!(cleared.reasoning_effort.is_empty());
     }
 }

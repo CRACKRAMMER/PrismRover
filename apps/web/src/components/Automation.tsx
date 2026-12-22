@@ -6,12 +6,15 @@ import {
   Bug,
   Camera,
   Crosshair,
+  ExternalLink,
   Globe,
   Laptop,
   Minus,
   Monitor,
   MousePointerClick,
+  PanelRight,
   Pause,
+  PictureInPicture2,
   Play,
   RefreshCw,
   RotateCw,
@@ -35,27 +38,55 @@ import { Action, Choice, Field } from "./ui/Controls";
 import "./automation.css";
 
 type Request = RpcParams<"automation.run">;
-const usePanel = create<{ open: boolean; port?: number; mini: boolean }>(
-  () => ({ open: false, mini: false }),
-);
+const usePanel = create<{
+  open: boolean;
+  docked: boolean;
+  port?: number;
+  initialUrl?: string;
+  mini: boolean;
+}>(() => ({ open: false, docked: true, mini: false }));
+
+/** Opens Browser Use / Computer Use directly inside PrismRover's built-in right-panel tab (desktop) or floating sheet (mobile). */
+export function openBrowserUse(opts?: {
+  url?: string;
+  port?: number;
+  docked?: boolean;
+}) {
+  const desktop =
+    typeof window !== "undefined" &&
+    window.matchMedia("(min-width: 768px)").matches;
+  const dock = opts?.docked ?? desktop;
+  usePanel.setState({
+    open: true,
+    docked: dock,
+    mini: false,
+    port: opts?.port,
+    initialUrl: opts?.url,
+  });
+  if (dock) {
+    useStore.getState().setInspectorTab("automation");
+  }
+}
 
 export function AutomationButton({
   port,
+  url,
   compact,
 }: {
   port?: number;
+  url?: string;
   compact?: boolean;
 }) {
   const zh = useStore((s) => s.locale === "zh"),
     canControl = useStore((s) => s.canManageAgents || s.access === "control");
-  const label = zh ? "自动化" : "Automation";
+  const label = zh ? "Browser Use / 自动化" : "Browser Use";
   return canControl ? (
     <Action
       className="wb-automation-trigger"
       title={label}
       aria-label={label}
       type="button"
-      onClick={() => usePanel.setState({ open: true, mini: false, port })}
+      onClick={() => openBrowserUse({ port, url })}
     >
       <ScanLine size={16} />
       {!compact && label}
@@ -156,12 +187,21 @@ export function EngineCard() {
 export function AutomationPanel() {
   const host = useStore((s) => s.activeNodeId),
     canControl = useStore((s) => s.canManageAgents || s.access === "control"),
-    open = usePanel((s) => s.open);
-  return open && canControl ? <Session key={host} /> : null;
+    open = usePanel((s) => s.open),
+    docked = usePanel((s) => s.docked);
+  // Render floating panel only when explicitly popped out or on narrow screens.
+  return open && !docked && canControl ? <Session key={host} docked={false} /> : null;
 }
 
-function Session() {
-  const { port, mini } = usePanel();
+export function AutomationDockView() {
+  const host = useStore((s) => s.activeNodeId),
+    canControl = useStore((s) => s.canManageAgents || s.access === "control");
+  if (!canControl) return null;
+  return <Session key={`dock:${host}`} docked />;
+}
+
+function Session({ docked = false }: { docked?: boolean }) {
+  const { port, initialUrl, mini } = usePanel();
   const zh = useStore((s) => s.locale === "zh"),
     localHost = useStore((s) => s.canManageAgents),
     transport = useStore((s) => s.transport);
@@ -249,16 +289,26 @@ function Session() {
   }, [transport, localHost]);
 
   useEffect(() => {
-    if (!active.current && port && browserMode === "dev") {
+    if (!active.current && initialUrl) {
+      const trimmed = initialUrl.trim();
+      if (trimmed) {
+        const isLocal =
+          /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(trimmed);
+        choose("browser");
+        setBrowserMode(isLocal ? "dev" : "standalone");
+        setUrl(trimmed);
+      }
+    } else if (!active.current && port && browserMode === "dev") {
       setUrl("http://127.0.0.1:" + port);
     }
-  }, [port, browserMode]);
+  }, [initialUrl, port, browserMode]);
 
   useEffect(() => {
     if (!live && !active.current && share !== thread?.id) grant("");
   }, [thread?.id, live]);
 
   useEffect(() => {
+    if (docked) return;
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (expanded) expand(false);
@@ -267,7 +317,7 @@ function Session() {
     };
     document.addEventListener("keydown", esc);
     return () => document.removeEventListener("keydown", esc);
-  }, [expanded, mini, live, busy]);
+  }, [docked, expanded, mini, live, busy]);
 
   useEffect(
     () => () => {
@@ -524,7 +574,21 @@ function Session() {
 
   const item = snap.items?.find((i) => i.id === target);
   const pendingItem = snap.items?.find((i) => i.id === pending?.action.target);
-  const close = () => usePanel.setState({ open: false, mini: false });
+  const close = () => {
+    usePanel.setState({ open: false, mini: false });
+    if (docked) {
+      useStore.getState().closeToolTab("automation");
+    }
+  };
+  const toggleDock = () => {
+    if (docked) {
+      usePanel.setState({ open: true, docked: false, mini: false });
+      useStore.getState().closeToolTab("automation");
+    } else {
+      usePanel.setState({ open: true, docked: true, mini: false });
+      useStore.getState().setInspectorTab("automation");
+    }
+  };
   const imgMime = snap.imageFormat === "png" ? "image/png" : "image/jpeg";
   const [resW, resH] = resolution.split("x").map((n) => parseInt(n, 10) || 1280);
   const profileChoices = caps?.browserProfiles?.length
@@ -534,12 +598,23 @@ function Session() {
   return (
     <aside
       className={
-        "auto-panel" + (mini ? " minimized" : expanded ? " expanded" : "")
+        "auto-panel" +
+        (docked
+          ? " docked"
+          : mini
+            ? " minimized"
+            : expanded
+              ? " expanded"
+              : "")
       }
       aria-label={t("自动化", "Automation")}
     >
       <header>
-        <Action onClick={() => usePanel.setState({ mini: !mini })}>
+        <Action
+          onClick={() => {
+            if (!docked) usePanel.setState({ mini: !mini });
+          }}
+        >
           <ScanLine size={17} />
           {live
             ? browser
@@ -547,9 +622,24 @@ function Session() {
               : snap.isolated
                 ? t("独立虚拟屏", "Isolated Screen")
                 : "Computer Use"
-            : t("自动化 v2", "Automation v2")}
-          {!mini && <Minus size={14} />}
+            : t("Browser Use / 自动化", "Browser Use / Automation")}
+          {!docked && !mini && <Minus size={14} />}
         </Action>
+        {live && browser && (navUrl || url) && (
+          <Action
+            title={t("在内置浏览器标签打开", "Open in built-in Browser tab")}
+            onClick={() => {
+              try {
+                useStore.getState().openBrowser(navUrl || url);
+              } catch {
+                /* ignore invalid url */
+              }
+            }}
+          >
+            <ExternalLink size={13} />
+            {t("内置预览", "Iframe")}
+          </Action>
+        )}
         {live && (
           <>
             <Action
@@ -565,13 +655,23 @@ function Session() {
             </Action>
           </>
         )}
-        {!live && (
+        <Action
+          title={
+            docked
+              ? t("弹出为浮动窗口", "Pop out floating panel")
+              : t("停靠到内置标签页", "Dock in built-in tab")
+          }
+          onClick={toggleDock}
+        >
+          {docked ? <PictureInPicture2 size={14} /> : <PanelRight size={14} />}
+        </Action>
+        {!live && !docked && (
           <Action aria-label={t("关闭", "Close")} onClick={close}>
             <X size={15} />
           </Action>
         )}
       </header>
-      {!mini && (
+      {(docked || !mini) && (
         <div className="auto-body">
           {!live ? (
             <>

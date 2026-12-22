@@ -63,6 +63,20 @@ pub struct ModelInfo {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalogResult {
+    pub models: Vec<ModelInfo>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub current_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub current_reasoning_effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +87,8 @@ pub struct TurnOutcome {
     pub output_tokens: i64,
     pub codex_thread_id: Option<String>,
     pub claude_session_id: Option<String>,
+    pub effective_model: Option<String>,
+    pub effective_reasoning_effort: Option<String>,
     pub session_rebuilt: bool,
     pub quota_failure: Option<QuotaFailure>,
 }
@@ -120,8 +136,8 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
             raw_cli: true,
             supports_policy: true,
             native_compact: true,
-            def_model: "gpt-5.3-codex",
-            efforts: &["low", "medium", "high", "xhigh"],
+            def_model: "",
+            efforts: &["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
         },
         BuiltinProviderSpec {
             id: "opencode",
@@ -159,6 +175,10 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
     ];
 
     if product.features.coding_agents {
+        let codex_local = read_codex_local_config();
+        let claude_local = read_claude_local_config();
+        let opencode_local = read_opencode_local_config();
+        let gemini_local = read_gemini_local_config();
         for s in specs {
             let BuiltinProviderSpec {
                 id,
@@ -172,6 +192,19 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
                 efforts,
             } = *s;
             let resolved = find_in_path(bin).unwrap_or_default();
+            let detected_model = match id {
+                "codex" => codex_local.model.clone().unwrap_or_default(),
+                "claude_code" => claude_local
+                    .0
+                    .clone()
+                    .unwrap_or_else(|| def_model.to_string()),
+                "opencode" => opencode_local.0.clone().unwrap_or_default(),
+                "gemini_cli" => gemini_local
+                    .0
+                    .clone()
+                    .unwrap_or_else(|| def_model.to_string()),
+                _ => def_model.to_string(),
+            };
             out.push(ProviderInfo {
                 id: id.to_string(),
                 label: name.to_string(),
@@ -188,7 +221,7 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
                 supports_mcp: true,
                 supports_raw_cli: raw_cli,
                 supports_native_compact: native_compact,
-                default_model: def_model.to_string(),
+                default_model: detected_model,
                 reasoning_efforts: efforts.iter().map(|s| (*s).to_string()).collect(),
             });
         }
@@ -221,7 +254,15 @@ pub fn discover_providers(product: &Product, profiles: &ProfileStore) -> Vec<Pro
 }
 
 pub fn list_provider_models(provider: &str, profiles: &ProfileStore) -> Vec<ModelInfo> {
-    let mk = |id: &str, name: &str, prov: &str, efforts: &[&str]| ModelInfo {
+    fallback_provider_models(provider, profiles, &[])
+}
+
+fn fallback_provider_models(
+    provider: &str,
+    profiles: &ProfileStore,
+    custom_providers: &[crate::CustomProviderConfig],
+) -> Vec<ModelInfo> {
+    let mk = |id: &str, name: &str, prov: &str, efforts: &[&str], is_default: bool| ModelInfo {
         id: id.into(),
         name: name.into(),
         provider: prov.into(),
@@ -229,7 +270,16 @@ pub fn list_provider_models(provider: &str, profiles: &ProfileStore) -> Vec<Mode
         profile_name: String::new(),
         protocol: String::new(),
         reasoning_efforts: efforts.iter().map(|s| (*s).to_string()).collect(),
+        is_default,
     };
+    if let Some(cp) = custom_providers.iter().find(|c| c.id == provider) {
+        return cp
+            .models
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| mk(m, m, &cp.id, &[], idx == 0))
+            .collect();
+    }
     match provider {
         "api" => profiles
             .list()
@@ -242,27 +292,907 @@ pub fn list_provider_models(provider: &str, profiles: &ProfileStore) -> Vec<Mode
                 profile_name: p.name,
                 protocol: p.protocol,
                 reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                is_default: true,
             })
             .collect(),
-        "codex" => vec![
-            mk("gpt-5.3-codex", "GPT-5.3 Codex", "codex", &["low", "medium", "high", "xhigh"]),
-            mk("gpt-5.2-codex", "GPT-5.2 Codex", "codex", &["low", "medium", "high", "xhigh"]),
-            mk("gpt-5-codex", "GPT-5 Codex", "codex", &["low", "medium", "high"]),
-            mk("o3", "o3", "codex", &["low", "medium", "high"]),
-            mk("o4-mini", "o4-mini", "codex", &["low", "medium", "high"]),
-        ],
-        "claude_code" => vec![
-            mk("claude-sonnet-4-6", "Claude Sonnet 4.6", "claude_code", &["low", "medium", "high"]),
-            mk("claude-opus-4-6", "Claude Opus 4.6", "claude_code", &["low", "medium", "high"]),
-            mk("claude-sonnet-4-5", "Claude Sonnet 4.5", "claude_code", &["low", "medium", "high"]),
-            mk("claude-haiku-4-5", "Claude Haiku 4.5", "claude_code", &[]),
-        ],
-        "gemini_cli" => vec![
-            mk("gemini-2.5-pro", "Gemini 2.5 Pro", "gemini_cli", &[]),
-            mk("gemini-2.5-flash", "Gemini 2.5 Flash", "gemini_cli", &[]),
-        ],
+        "codex" => {
+            let local = read_codex_local_config();
+            let mut list = Vec::new();
+            let codex_efforts = &["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+            if let Some(ref cur) = local.model {
+                list.push(mk(cur, cur, "codex", codex_efforts, true));
+            }
+            for extra in local.extra_models {
+                if !list.iter().any(|m| m.id == extra) {
+                    list.push(mk(&extra, &extra, "codex", codex_efforts, false));
+                }
+            }
+            for (id, label, effs) in [
+                ("gpt-5.3-codex", "GPT-5.3 Codex", &["low", "medium", "high", "xhigh"][..]),
+                ("gpt-5.2-codex", "GPT-5.2 Codex", &["low", "medium", "high", "xhigh"][..]),
+                ("gpt-5-codex", "GPT-5 Codex", &["low", "medium", "high"][..]),
+                ("o3", "o3", &["low", "medium", "high"][..]),
+                ("o4-mini", "o4-mini", &["low", "medium", "high"][..]),
+            ] {
+                if !list.iter().any(|m| m.id == id) {
+                    list.push(mk(id, label, "codex", effs, list.is_empty()));
+                }
+            }
+            list
+        }
+        "claude_code" => {
+            let (cur, extras) = read_claude_local_config();
+            let mut list = Vec::new();
+            if let Some(ref m) = cur {
+                list.push(mk(m, m, "claude_code", &["low", "medium", "high"], true));
+            }
+            for m in extras {
+                if !list.iter().any(|x| x.id == m) {
+                    list.push(mk(&m, &m, "claude_code", &["low", "medium", "high"], false));
+                }
+            }
+            for (id, label, effs) in [
+                ("claude-sonnet-4-6", "Claude Sonnet 4.6", &["low", "medium", "high"][..]),
+                ("claude-opus-4-6", "Claude Opus 4.6", &["low", "medium", "high"][..]),
+                ("claude-sonnet-4-5", "Claude Sonnet 4.5", &["low", "medium", "high"][..]),
+                ("claude-haiku-4-5", "Claude Haiku 4.5", &[][..]),
+            ] {
+                if !list.iter().any(|x| x.id == id) {
+                    list.push(mk(id, label, "claude_code", effs, list.is_empty()));
+                }
+            }
+            list
+        }
+        "opencode" => read_opencode_local_config().1,
+        "gemini_cli" => {
+            let (cur, extras) = read_gemini_local_config();
+            let mut list = Vec::new();
+            if let Some(ref m) = cur {
+                list.push(mk(m, m, "gemini_cli", &[], true));
+            }
+            for m in extras {
+                if !list.iter().any(|x| x.id == m) {
+                    list.push(mk(&m, &m, "gemini_cli", &[], false));
+                }
+            }
+            for (id, label) in [
+                ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+                ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+            ] {
+                if !list.iter().any(|x| x.id == id) {
+                    list.push(mk(id, label, "gemini_cli", &[], list.is_empty()));
+                }
+            }
+            list
+        }
         _ => Vec::new(),
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CodexLocalConfig {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub extra_models: Vec<String>,
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+pub(crate) fn parse_codex_config_toml(raw: &str) -> CodexLocalConfig {
+    let mut cfg = CodexLocalConfig::default();
+    let mut section = String::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().trim_matches('"').trim_matches('\'');
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        if val.is_empty() {
+            continue;
+        }
+        if section.is_empty() {
+            if key == "model" && cfg.model.is_none() {
+                cfg.model = Some(val);
+            } else if key == "model_reasoning_effort" && cfg.reasoning_effort.is_none() {
+                cfg.reasoning_effort = Some(val);
+            }
+        } else if section.starts_with("profiles.") {
+            if key == "model" && !cfg.extra_models.contains(&val) {
+                cfg.extra_models.push(val);
+            }
+        } else if section == "notice.model_migrations" && !cfg.extra_models.contains(&val) {
+            cfg.extra_models.push(val);
+        }
+    }
+    cfg
+}
+
+pub(crate) fn read_codex_local_config() -> CodexLocalConfig {
+    let mut cfg = CodexLocalConfig::default();
+    let base = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| user_home_dir().map(|h| h.join(".codex")));
+    if let Some(dir) = base {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("config.toml")) {
+            cfg = parse_codex_config_toml(&raw);
+        }
+    }
+    if let Ok(env_m) = std::env::var("CODEX_MODEL") {
+        let trimmed = env_m.trim();
+        if !trimmed.is_empty() {
+            cfg.model = Some(trimmed.to_string());
+        }
+    }
+    cfg
+}
+
+fn read_claude_local_config() -> (Option<String>, Vec<String>) {
+    let mut current: Option<String> = None;
+    let mut extras = Vec::new();
+    for var in ["CLAUDE_MODEL", "CLAUDE_CODE_MODEL", "ANTHROPIC_MODEL"] {
+        if let Ok(v) = std::env::var(var) {
+            let t = v.trim();
+            if !t.is_empty() {
+                if current.is_none() {
+                    current = Some(t.to_string());
+                } else if !extras.contains(&t.to_string()) {
+                    extras.push(t.to_string());
+                }
+            }
+        }
+    }
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| user_home_dir().map(|h| h.join(".claude")));
+    if let Some(dir) = dir {
+        for name in ["settings.local.json", "settings.json"] {
+            if let Ok(raw) = std::fs::read_to_string(dir.join(name)) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if current.is_none() {
+                        if let Some(m) = val
+                            .get("model")
+                            .or_else(|| val.pointer("/env/ANTHROPIC_MODEL"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            current = Some(m.to_string());
+                        }
+                    }
+                    for ptr in [
+                        "/env/ANTHROPIC_DEFAULT_SONNET_MODEL",
+                        "/env/ANTHROPIC_DEFAULT_OPUS_MODEL",
+                        "/env/ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    ] {
+                        if let Some(m) = val
+                            .pointer(ptr)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !extras.iter().any(|x| x == m) {
+                                extras.push(m.to_string());
+                            }
+                        }
+                    }
+                    if let Some(arr) = val.get("availableModels").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(m) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                if !extras.iter().any(|x| x == m) {
+                                    extras.push(m.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (current, extras)
+}
+
+pub(crate) fn strip_jsonc(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            no_comments.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            no_comments.push(c);
+            i += 1;
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+        } else {
+            no_comments.push(c);
+            i += 1;
+        }
+    }
+    // Strip trailing commas before `}` or `]` outside strings.
+    let c2: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    esc = false;
+    while j < c2.len() {
+        let c = c2[j];
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            j += 1;
+        } else if c == ',' {
+            let mut k = j + 1;
+            while k < c2.len() && c2[k].is_whitespace() {
+                k += 1;
+            }
+            if k < c2.len() && (c2[k] == '}' || c2[k] == ']') {
+                j += 1;
+            } else {
+                out.push(c);
+                j += 1;
+            }
+        } else {
+            out.push(c);
+            j += 1;
+        }
+    }
+    out
+}
+
+fn read_opencode_local_config() -> (Option<String>, Vec<ModelInfo>) {
+    let mut current: Option<String> = None;
+    let mut list: Vec<ModelInfo> = Vec::new();
+    let Some(home) = user_home_dir() else {
+        return (current, list);
+    };
+    for path in [
+        home.join(".config/opencode/opencode.json"),
+        home.join(".config/opencode/opencode.jsonc"),
+        home.join(".opencode/opencode.json"),
+    ] {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let cleaned = strip_jsonc(&raw);
+        let Ok(val) = serde_json::from_str::<Value>(&cleaned) else {
+            continue;
+        };
+        if current.is_none() {
+            if let Some(m) = val.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                current = Some(m.to_string());
+            }
+        }
+        if let Some(provs) = val.get("provider").and_then(Value::as_object) {
+            for (prov_id, prov_val) in provs {
+                let prov_name = prov_val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(prov_id);
+                if let Some(models) = prov_val.get("models").and_then(Value::as_object) {
+                    for (mid, mval) in models {
+                        let full_id = format!("{prov_id}/{mid}");
+                        let display = mval
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(mid);
+                        if !list.iter().any(|x| x.id == full_id) {
+                            list.push(ModelInfo {
+                                id: full_id.clone(),
+                                name: format!("{display} ({prov_name})"),
+                                provider: "opencode".to_string(),
+                                profile_id: String::new(),
+                                profile_name: prov_name.to_string(),
+                                protocol: "acp".to_string(),
+                                reasoning_efforts: Vec::new(),
+                                is_default: current.as_deref() == Some(full_id.as_str()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if current.is_none() {
+        current = list.first().map(|m| m.id.clone());
+    }
+    (current, list)
+}
+
+fn read_gemini_local_config() -> (Option<String>, Vec<String>) {
+    let mut current: Option<String> = std::env::var("GEMINI_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let extras = Vec::new();
+    if let Some(home) = user_home_dir() {
+        if let Ok(raw) = std::fs::read_to_string(home.join(".gemini/settings.json")) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if current.is_none() {
+                    if let Some(m) = val
+                        .pointer("/model/name")
+                        .or_else(|| val.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        current = Some(m.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (current, extras)
+}
+
+static MODEL_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, (std::time::Instant, ModelCatalogResult)>>,
+> = std::sync::OnceLock::new();
+
+fn model_cache() -> &'static std::sync::Mutex<HashMap<String, (std::time::Instant, ModelCatalogResult)>> {
+    MODEL_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+async fn probe_codex_live_models() -> Result<ModelCatalogResult, String> {
+    let bin = find_in_path("codex").ok_or_else(|| "codex not in PATH".to_string())?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["app-server", "--listen", "stdio://"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("spawn codex app-server: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("codex stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("codex stdout unavailable")?;
+    let mut reader = BufReader::new(stdout);
+
+    let fut = async {
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"prismrover","version":env!("CARGO_PKG_VERSION")}}}),
+        )
+        .await?;
+        let _ = read_rpc_reply(&mut reader, 1).await?;
+        send_json_line(&mut stdin, &json!({"jsonrpc":"2.0","method":"initialized"})).await?;
+
+        // Read live active Codex configuration (reflects ~/.codex/config.toml & overrides).
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":2,"method":"config/read","params":{}}),
+        )
+        .await?;
+        let cfg_res = read_rpc_reply(&mut reader, 2).await.unwrap_or(Value::Null);
+        let cfg_obj = cfg_res.get("config").unwrap_or(&cfg_res);
+        let mut current_model = cfg_obj
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let current_effort = cfg_obj
+            .get("model_reasoning_effort")
+            .or_else(|| cfg_obj.get("modelReasoningEffort"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        // Query live available models from Codex (`model/list`, following pagination up to 3 pages).
+        let mut models: Vec<ModelInfo> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for page in 0..3u64 {
+            let req_id = 3 + page;
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            send_json_line(
+                &mut stdin,
+                &json!({"jsonrpc":"2.0","id":req_id,"method":"model/list","params":params}),
+            )
+            .await?;
+            let res = read_rpc_reply(&mut reader, req_id).await?;
+            if let Some(arr) = res.get("data").and_then(Value::as_array) {
+                for item in arr {
+                    let id = item
+                        .get("id")
+                        .or_else(|| item.get("model"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let hidden = item.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+                    if hidden && id != current_model {
+                        continue;
+                    }
+                    let display = item
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(id);
+                    let item_default = item.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+                    if current_model.is_empty() && item_default {
+                        current_model = id.to_string();
+                    }
+                    let effs: Vec<String> = item
+                        .get("supportedReasoningEfforts")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|e| {
+                                    e.get("reasoningEffort")
+                                        .or_else(|| e.get("effort"))
+                                        .and_then(Value::as_str)
+                                        .or_else(|| e.as_str())
+                                        .map(str::to_string)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !models.iter().any(|m| m.id == id) {
+                        models.push(ModelInfo {
+                            id: id.to_string(),
+                            name: display.to_string(),
+                            provider: "codex".to_string(),
+                            profile_id: String::new(),
+                            profile_name: String::new(),
+                            protocol: "cli".to_string(),
+                            reasoning_efforts: effs,
+                            is_default: item_default || id == current_model,
+                        });
+                    }
+                }
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        // Ensure current configured model is present and placed first.
+        if !current_model.is_empty() {
+            if let Some(pos) = models.iter().position(|m| m.id == current_model) {
+                let mut m = models.remove(pos);
+                m.is_default = true;
+                models.insert(0, m);
+            } else {
+                models.insert(
+                    0,
+                    ModelInfo {
+                        id: current_model.clone(),
+                        name: current_model.clone(),
+                        provider: "codex".to_string(),
+                        profile_id: String::new(),
+                        profile_name: String::new(),
+                        protocol: "cli".to_string(),
+                        reasoning_efforts: vec![
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                            "xhigh".into(),
+                            "max".into(),
+                        ],
+                        is_default: true,
+                    },
+                );
+            }
+        }
+        Ok::<ModelCatalogResult, String>(ModelCatalogResult {
+            models,
+            current_model,
+            current_reasoning_effort: current_effort,
+            source: "codex_app_server".to_string(),
+        })
+    };
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(6), fut).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    match res {
+        Ok(Ok(cat)) if !cat.models.is_empty() => Ok(cat),
+        Ok(Ok(_)) => Err("codex app-server returned empty model list".into()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("codex app-server model/list timed out".into()),
+    }
+}
+
+async fn fetch_profile_live_models(profile: StoredApiProfile) -> Vec<ModelInfo> {
+    let mut out = vec![ModelInfo {
+        id: profile.model.clone(),
+        name: format!("{} ({})", profile.name, profile.model),
+        provider: "api".to_string(),
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        protocol: profile.protocol.clone(),
+        reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+        is_default: true,
+    }];
+    let base = profile.base_url.trim_end_matches('/');
+    if base.is_empty() {
+        return out;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    else {
+        return out;
+    };
+    let discovered: Vec<String> = match profile.protocol.as_str() {
+        API_PROTOCOL_ANTHROPIC => {
+            let url = format!("{base}/v1/models");
+            let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
+            if !profile.api_key.is_empty() {
+                req = req.header("x-api-key", &profile.api_key);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("data").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                                .take(80)
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        }
+        API_PROTOCOL_GEMINI => {
+            let url = if profile.api_key.is_empty() {
+                format!("{base}/v1beta/models")
+            } else {
+                format!("{base}/v1beta/models?key={}", profile.api_key)
+            };
+            match client.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("models").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    m.get("name")
+                                        .and_then(Value::as_str)
+                                        .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                                })
+                                .take(80)
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        }
+        _ => {
+            let url = if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            };
+            let mut req = client.get(&url);
+            if !profile.api_key.is_empty() {
+                req = req.bearer_auth(&profile.api_key);
+            }
+            let resp = match req.send().await {
+                Ok(r) if r.status().is_success() => Some(r),
+                _ if !base.ends_with("/v1") => {
+                    let mut fallback_req = client.get(format!("{base}/models"));
+                    if !profile.api_key.is_empty() {
+                        fallback_req = fallback_req.bearer_auth(&profile.api_key);
+                    }
+                    fallback_req.send().await.ok().filter(|r| r.status().is_success())
+                }
+                _ => None,
+            };
+            if let Some(r) = resp {
+                r.json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("data").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                                .take(80)
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    for mid in discovered {
+        if !mid.is_empty() && !out.iter().any(|m| m.id == mid && m.profile_id == profile.id) {
+            out.push(ModelInfo {
+                id: mid.clone(),
+                name: format!("{} ({mid})", profile.name),
+                provider: "api".to_string(),
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                protocol: profile.protocol.clone(),
+                reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                is_default: false,
+            });
+        }
+    }
+    out
+}
+
+/// Live dynamic model discovery across CLI providers (`codex app-server model/list` +
+/// `config/read`, `~/.codex/config.toml`, `~/.claude/settings.json`, `opencode.json` +
+/// `opencode models`, `~/.gemini/settings.json`) and configured API Profiles (`/v1/models`),
+/// with 60s caching (`force_refresh` bypasses cache) and graceful fallback.
+pub async fn discover_provider_models(
+    provider: &str,
+    profiles: &ProfileStore,
+    custom_providers: &[crate::CustomProviderConfig],
+    force_refresh: bool,
+) -> ModelCatalogResult {
+    let cache_key = if provider == "api" {
+        let sig: Vec<String> = profiles
+            .list()
+            .into_iter()
+            .map(|p| format!("{}:{}:{}", p.id, p.model, p.updated_at))
+            .collect();
+        format!("api:{}", sig.join("|"))
+    } else {
+        provider.to_string()
+    };
+    if !force_refresh {
+        if let Ok(guard) = model_cache().lock() {
+            if let Some((at, cached)) = guard.get(&cache_key) {
+                if at.elapsed() < std::time::Duration::from_secs(60) {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+
+    let result = match provider {
+        "codex" => match probe_codex_live_models().await {
+            Ok(mut cat) => {
+                let local = read_codex_local_config();
+                if cat.current_model.is_empty() {
+                    cat.current_model = local.model.unwrap_or_default();
+                }
+                if cat.current_reasoning_effort.is_empty() {
+                    cat.current_reasoning_effort = local.reasoning_effort.unwrap_or_default();
+                }
+                cat
+            }
+            Err(_) => {
+                let local = read_codex_local_config();
+                let models = fallback_provider_models("codex", profiles, custom_providers);
+                let cur = local
+                    .model
+                    .or_else(|| models.first().map(|m| m.id.clone()))
+                    .unwrap_or_default();
+                ModelCatalogResult {
+                    models,
+                    current_model: cur,
+                    current_reasoning_effort: local.reasoning_effort.unwrap_or_default(),
+                    source: "local_config".to_string(),
+                }
+            }
+        },
+        "claude_code" => {
+            let (cur, _) = read_claude_local_config();
+            let mut models = fallback_provider_models("claude_code", profiles, custom_providers);
+            let mut source = "local_config".to_string();
+            // Optionally enrich from Anthropic /v1/models when an Anthropic key or profile exists.
+            let anth_creds = profiles
+                .list()
+                .into_iter()
+                .filter(|p| p.protocol == API_PROTOCOL_ANTHROPIC)
+                .find_map(|p| profiles.get_raw(&p.id))
+                .map(|p| (p.base_url, p.api_key))
+                .or_else(|| {
+                    std::env::var("ANTHROPIC_API_KEY")
+                        .ok()
+                        .filter(|k| !k.trim().is_empty())
+                        .map(|k| {
+                            (
+                                std::env::var("ANTHROPIC_BASE_URL")
+                                    .unwrap_or_else(|_| "https://api.anthropic.com".to_string()),
+                                k,
+                            )
+                        })
+                });
+            if let Some((base, key)) = anth_creds {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(4))
+                    .build()
+                {
+                    let url = format!("{}/v1/models", base.trim_end_matches('/'));
+                    if let Ok(resp) = client
+                        .get(&url)
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01")
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(val) = resp.json::<Value>().await {
+                                if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                                    source = "anthropic_api".to_string();
+                                    for item in arr.iter().take(40) {
+                                        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                                        let display = item
+                                            .get("display_name")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(id);
+                                        if !id.is_empty() && !models.iter().any(|m| m.id == id) {
+                                            models.push(ModelInfo {
+                                                id: id.to_string(),
+                                                name: display.to_string(),
+                                                provider: "claude_code".to_string(),
+                                                profile_id: String::new(),
+                                                profile_name: String::new(),
+                                                protocol: "cli".to_string(),
+                                                reasoning_efforts: vec![
+                                                    "low".into(),
+                                                    "medium".into(),
+                                                    "high".into(),
+                                                ],
+                                                is_default: cur.as_deref() == Some(id),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let current_model = cur
+                .or_else(|| models.first().map(|m| m.id.clone()))
+                .unwrap_or_default();
+            ModelCatalogResult {
+                models,
+                current_model,
+                current_reasoning_effort: String::new(),
+                source,
+            }
+        }
+        "opencode" => {
+            let (cur, mut models) = read_opencode_local_config();
+            let mut source = "local_config".to_string();
+            if let Some(bin) = find_in_path("opencode") {
+                let mut cmd = Command::new(bin);
+                cmd.arg("models")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                if let Ok(Ok(out)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(4), cmd.output()).await
+                {
+                    if out.status.success() {
+                        let txt = String::from_utf8_lossy(&out.stdout);
+                        for line in txt.lines() {
+                            let id = line.trim();
+                            if !id.is_empty()
+                                && !id.contains(' ')
+                                && id.contains('/')
+                                && !models.iter().any(|m| m.id == id)
+                            {
+                                source = "opencode_cli".to_string();
+                                models.push(ModelInfo {
+                                    id: id.to_string(),
+                                    name: id.to_string(),
+                                    provider: "opencode".to_string(),
+                                    profile_id: String::new(),
+                                    profile_name: String::new(),
+                                    protocol: "acp".to_string(),
+                                    reasoning_efforts: Vec::new(),
+                                    is_default: cur.as_deref() == Some(id),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let current_model = cur
+                .or_else(|| models.first().map(|m| m.id.clone()))
+                .unwrap_or_default();
+            ModelCatalogResult {
+                models,
+                current_model,
+                current_reasoning_effort: String::new(),
+                source,
+            }
+        }
+        "api" => {
+            let raw_profiles: Vec<StoredApiProfile> = profiles
+                .list()
+                .into_iter()
+                .filter_map(|p| profiles.get_raw(&p.id))
+                .collect();
+            let futs = raw_profiles.into_iter().map(fetch_profile_live_models);
+            let nested = futures_util::future::join_all(futs).await;
+            let models: Vec<ModelInfo> = nested.into_iter().flatten().collect();
+            let current_model = models.first().map(|m| m.id.clone()).unwrap_or_default();
+            ModelCatalogResult {
+                models,
+                current_model,
+                current_reasoning_effort: String::new(),
+                source: "api_live".to_string(),
+            }
+        }
+        _ => {
+            let models = fallback_provider_models(provider, profiles, custom_providers);
+            let current_model = models.first().map(|m| m.id.clone()).unwrap_or_default();
+            ModelCatalogResult {
+                models,
+                current_model,
+                current_reasoning_effort: String::new(),
+                source: "local_config".to_string(),
+            }
+        }
+    };
+
+    if let Ok(mut guard) = model_cache().lock() {
+        guard.insert(cache_key, (std::time::Instant::now(), result.clone()));
+    }
+    result
 }
 
 pub fn list_agent_commands(worktree_path: &Path, provider: &str) -> Vec<AgentCommandItem> {
@@ -936,8 +1866,19 @@ pub fn resolve_prover_binary() -> Option<String> {
     find_in_path("prover")
 }
 
+pub(crate) fn is_codex_active_writer_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("already has an active writer") || low.contains("active writer")
+}
+
+fn is_codex_missing_rollout_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("no rollout found") || low.contains("thread not found")
+}
+
 /// Runs a native Codex turn via `codex app-server --listen stdio://` with
-/// `thread/resume`, bidirectional tool approval bridging, live tool events,
+/// `thread/resume`, automatic recovery from stale active-writer locks or deleted
+/// rollouts, bidirectional tool approval bridging, live tool events,
 /// reverse MCP (`prover mcp`) auto-injection, and streaming deltas.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_codex_turn(
@@ -945,6 +1886,7 @@ pub async fn run_codex_turn(
     thread_id: &str,
     worktree_id: &str,
     model: &str,
+    reasoning_effort: &str,
     policy: &str,
     existing_codex_thread_id: &str,
     prompt_text: &str,
@@ -970,7 +1912,8 @@ pub async fn run_codex_turn(
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -988,7 +1931,7 @@ pub async fn run_codex_turn(
     // 1. initialize
     send_json_line(
         &mut stdin,
-        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"prismrover","version":"0.2.0"}}}),
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"prismrover","version":env!("CARGO_PKG_VERSION")}}}),
     )
     .await?;
     let _ = read_rpc_reply(&mut reader, 1).await?;
@@ -1005,7 +1948,16 @@ pub async fn run_codex_turn(
         thread_params["model"] = json!(model);
     }
 
-    let codex_tid = if !existing_codex_thread_id.is_empty() {
+    let extract_effective_model = |val: &Value| -> Option<String> {
+        val.pointer("/model")
+            .or_else(|| val.pointer("/thread/model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let (mut codex_tid, mut effective_model) = if !existing_codex_thread_id.is_empty() {
         let mut res_p = thread_params.clone();
         res_p["threadId"] = json!(existing_codex_thread_id);
         send_json_line(
@@ -1014,12 +1966,58 @@ pub async fn run_codex_turn(
         )
         .await?;
         match read_rpc_reply(&mut reader, 2).await {
-            Ok(res) => res
-                .pointer("/thread/id")
-                .and_then(Value::as_str)
-                .unwrap_or(existing_codex_thread_id)
-                .to_string(),
-            Err(err) if err.contains("no rollout found") || err.contains("thread not found") => {
+            Ok(res) => (
+                res.pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(existing_codex_thread_id)
+                    .to_string(),
+                extract_effective_model(&res),
+            ),
+            Err(err) if is_codex_active_writer_error(&err) => {
+                // Retry once after brief settle in case a just-terminated PTY or prior turn is releasing its lock.
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                send_json_line(
+                    &mut stdin,
+                    &json!({"jsonrpc":"2.0","id":20,"method":"thread/resume","params":res_p}),
+                )
+                .await?;
+                match read_rpc_reply(&mut reader, 20).await {
+                    Ok(res) => (
+                        res.pointer("/thread/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(existing_codex_thread_id)
+                            .to_string(),
+                        extract_effective_model(&res),
+                    ),
+                    Err(retry_err)
+                        if is_codex_active_writer_error(&retry_err)
+                            || is_codex_missing_rollout_error(&retry_err) =>
+                    {
+                        // External process still holds the writer lock; transparently start a clean
+                        // Codex rollout with compact PrismRover context so the user is never bricked.
+                        session_rebuilt = true;
+                        send_json_line(
+                            &mut stdin,
+                            &json!({"jsonrpc":"2.0","id":3,"method":"thread/start","params":thread_params}),
+                        )
+                        .await?;
+                        let started = read_rpc_reply(&mut reader, 3).await?;
+                        (
+                            started
+                                .pointer("/thread/id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            extract_effective_model(&started),
+                        )
+                    }
+                    Err(retry_err) => {
+                        let _ = child.kill().await;
+                        return Err(retry_err);
+                    }
+                }
+            }
+            Err(err) if is_codex_missing_rollout_error(&err) => {
                 session_rebuilt = true;
                 send_json_line(
                     &mut stdin,
@@ -1027,11 +2025,14 @@ pub async fn run_codex_turn(
                 )
                 .await?;
                 let started = read_rpc_reply(&mut reader, 3).await?;
-                started
-                    .pointer("/thread/id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()
+                (
+                    started
+                        .pointer("/thread/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    extract_effective_model(&started),
+                )
             }
             Err(err) => {
                 let _ = child.kill().await;
@@ -1045,37 +2046,51 @@ pub async fn run_codex_turn(
         )
         .await?;
         let started = read_rpc_reply(&mut reader, 2).await?;
-        started
-            .pointer("/thread/id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
+        (
+            started
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            extract_effective_model(&started),
+        )
     };
 
     // 3. turn/start (with compact rebuilt context if session was rebuilt)
-    let input_text = if session_rebuilt && !fallback_context.is_empty() {
-        format!("[Session context rebuilt after local rollout reset]\n{fallback_context}\n\nUser request:\n{prompt_text}")
-    } else {
-        prompt_text.to_string()
+    let build_turn_params = |tid_arg: &str, rebuilt: bool| -> Value {
+        let input_text = if rebuilt && !fallback_context.is_empty() {
+            format!("[Session context rebuilt after local rollout reset]\n{fallback_context}\n\nUser request:\n{prompt_text}")
+        } else {
+            prompt_text.to_string()
+        };
+        let mut p = json!({
+            "threadId": tid_arg,
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
+            "input": [{ "type": "text", "text": input_text }],
+        });
+        if !reasoning_effort.is_empty() {
+            p["effort"] = json!(reasoning_effort);
+        }
+        p
     };
+
+    let mut turn_req_id: u64 = 4;
+    let mut retried_turn_on_lock = false;
     send_json_line(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
-            "id": 4,
+            "id": turn_req_id,
             "method": "turn/start",
-            "params": {
-                "threadId": codex_tid,
-                "approvalPolicy": approval_policy,
-                "sandbox": sandbox,
-                "input": [{ "type": "text", "text": input_text }],
-            }
+            "params": build_turn_params(&codex_tid, session_rebuilt),
         }),
     )
     .await?;
 
     let mut outcome = TurnOutcome {
-        codex_thread_id: Some(codex_tid),
+        codex_thread_id: Some(codex_tid.clone()),
+        effective_model: effective_model.clone(),
         session_rebuilt,
         ..Default::default()
     };
@@ -1084,6 +2099,58 @@ pub async fn run_codex_turn(
         let trimmed = line.trim();
         if let Ok(frame) = serde_json::from_str::<Value>(trimmed) {
             let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+            // Handle RPC error response to `turn/start` (e.g. active writer lock on turn/start).
+            if frame.get("id").and_then(Value::as_u64) == Some(turn_req_id) && method.is_empty() {
+                if let Some(err) = frame.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("codex turn/start failed")
+                        .to_string();
+                    if is_codex_active_writer_error(&msg) && !retried_turn_on_lock {
+                        retried_turn_on_lock = true;
+                        send_json_line(
+                            &mut stdin,
+                            &json!({"jsonrpc":"2.0","id":5,"method":"thread/start","params":thread_params}),
+                        )
+                        .await?;
+                        let started = read_rpc_reply(&mut reader, 5).await?;
+                        codex_tid = started
+                            .pointer("/thread/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if let Some(m) = extract_effective_model(&started) {
+                            effective_model = Some(m);
+                        }
+                        outcome.codex_thread_id = Some(codex_tid.clone());
+                        outcome.effective_model = effective_model.clone();
+                        outcome.session_rebuilt = true;
+                        turn_req_id = 6;
+                        send_json_line(
+                            &mut stdin,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": turn_req_id,
+                                "method": "turn/start",
+                                "params": build_turn_params(&codex_tid, true),
+                            }),
+                        )
+                        .await?;
+                        line.clear();
+                        continue;
+                    }
+                    if let Some(qf) = detect_quota_exhausted(&msg) {
+                        outcome.quota_failure = Some(qf);
+                        break;
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(msg);
+                }
+                line.clear();
+                continue;
+            }
             // Handle bidirectional Codex server-to-client approval requests!
             if let (Some(req_id), false) = (frame.get("id").cloned(), method.is_empty()) {
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1288,7 +2355,8 @@ pub async fn run_claude_turn(
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1304,6 +2372,17 @@ pub async fn run_claude_turn(
             if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
                 if !sid.is_empty() {
                     outcome.claude_session_id = Some(sid.to_string());
+                }
+            }
+            if outcome.effective_model.is_none() {
+                if let Some(m) = val
+                    .get("model")
+                    .or_else(|| val.pointer("/message/model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    outcome.effective_model = Some(m.to_string());
                 }
             }
             match val.get("type").and_then(Value::as_str).unwrap_or("") {
@@ -1411,7 +2490,8 @@ pub async fn run_acp_turn(
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1637,4 +2717,57 @@ pub fn find_in_path(bin: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_codex_config_toml_active_model_and_effort() {
+        let raw = r#"
+# user config
+model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
+
+[profiles.fast]
+model = "gpt-6-luna"
+
+[notice.model_migrations]
+"gpt-5.3-codex" = "gpt-5.4"
+"#;
+        let parsed = parse_codex_config_toml(raw);
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(parsed.reasoning_effort.as_deref(), Some("medium"));
+        assert!(parsed.extra_models.contains(&"gpt-6-luna".to_string()));
+        assert!(parsed.extra_models.contains(&"gpt-5.4".to_string()));
+    }
+
+    #[test]
+    fn strips_jsonc_comments_and_trailing_commas() {
+        let raw = r#"{
+          // comment
+          "provider": {
+            "nvidia": {
+              "models": {
+                "z-ai/glm4.7": { "name": "GLM-4.7" },
+              },
+            }
+          }
+        }"#;
+        let cleaned = strip_jsonc(raw);
+        let parsed: Value = serde_json::from_str(&cleaned).expect("valid json after jsonc strip");
+        assert_eq!(
+            parsed.pointer("/provider/nvidia/models/z-ai~1glm4.7/name").and_then(Value::as_str),
+            Some("GLM-4.7")
+        );
+    }
+
+    #[test]
+    fn detects_codex_active_writer_error() {
+        assert!(is_codex_active_writer_error(
+            "thread 01a2971e-075b-71b1-8eb2-b60806226fd0 already has an active writer"
+        ));
+        assert!(!is_codex_active_writer_error("rate limit exceeded"));
+    }
 }

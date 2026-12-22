@@ -487,9 +487,20 @@ impl Store {
 
     pub fn mark_orphan_ptys_exited(&self) -> StoreResult<()> {
         let conn = self.lock_conn();
+        let now = now_utc();
         conn.execute(
             "UPDATE pty_sessions SET status = 'exited', exited_at = ?1 WHERE status = 'running'",
-            params![now_utc()],
+            params![&now],
+        )?;
+        // Recover threads that were mid-turn or bound to a dead PTY before restart so
+        // prompts never route to an orphaned queue and raw_cli never attaches dead PTYs.
+        conn.execute(
+            "UPDATE threads SET status = 'idle', updated_at = ?1 WHERE status IN ('working', 'blocked')",
+            params![&now],
+        )?;
+        conn.execute(
+            "UPDATE threads SET pty_session_id = '', view_mode = 'chat', updated_at = ?1 WHERE pty_session_id != '' OR view_mode = 'raw_cli'",
+            params![&now],
         )?;
         Ok(())
     }

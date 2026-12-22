@@ -4,12 +4,12 @@ import { ExpandSidebar, ResumePanel } from "./WorkspaceStart";
 import { AutomationButton } from "../Automation";
 import { Action } from "@/components/ui/Controls";
 import {
-  FileCode2,
+  FolderTree,
   GitBranch,
-  GitCompare,
+  GitCompareArrows,
   Globe,
   MessageSquare,
-  Terminal,
+  SquareTerminal,
 } from "lucide-react";
 import type { Thread, Worktree } from "@prism-rover/protocol";
 import { ThreadStatusDot } from "@/components/ui/Badges";
@@ -38,18 +38,18 @@ export function ThreadControlBar({
 
   const drawerButtons: Array<{
     id: InspectorTab | "browser";
-    icon: typeof GitCompare;
+    icon: typeof GitCompareArrows;
     label: string;
     badge?: number;
   }> = [
     {
       id: "diff",
-      icon: GitCompare,
+      icon: GitCompareArrows,
       label: t("inspector.diff"),
       badge: diffFiles,
     },
-    { id: "files", icon: FileCode2, label: t("inspector.files") },
-    { id: "pty", icon: Terminal, label: t("inspector.pty") },
+    { id: "files", icon: FolderTree, label: t("inspector.files") },
+    { id: "pty", icon: SquareTerminal, label: t("inspector.pty") },
     {
       id: "browser",
       icon: Globe,
@@ -104,7 +104,7 @@ export function ThreadControlBar({
           {thread.viewMode === "raw_cli" ? (
             <MessageSquare className="h-3.5 w-3.5" />
           ) : (
-            <Terminal className="h-3.5 w-3.5" />
+            <SquareTerminal className="h-3.5 w-3.5" />
           )}
           <span className="hidden sm:inline">
             {thread.viewMode === "raw_cli"
