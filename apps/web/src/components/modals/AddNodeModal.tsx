@@ -9,6 +9,7 @@ import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 export function AddNodeModal() {
   const t = useT();
+  const zh = useWorkbenchStore((s) => s.locale === "zh");
   const open = useWorkbenchStore((s) => s.addNodeOpen);
   const setModal = useWorkbenchStore((s) => s.setModal);
   const addNode = useWorkbenchStore((s) => s.addNode);
@@ -34,6 +35,10 @@ export function AddNodeModal() {
   const [error, setError] = useState<string | null>(null);
 
   const close = () => {
+    setToken("");
+    setSshPassword("");
+    setSshPrivateKeyPem("");
+    setPinnedFingerprint("");
     setLogs([]);
     setError(null);
     setModal("addNodeOpen", false);
@@ -170,9 +175,9 @@ export function AddNodeModal() {
                 className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
               />
             </div>
-            <div>
+            {platform.kind === "tauri" && <div>
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-                TLS SHA-256 Certificate Pin (Optional · Zero-CA Direct LAN/Tailscale/ZeroTier)
+                {zh ? "TLS SHA-256 证书指纹（首次直连必填）" : "TLS SHA-256 fingerprint (required on first direct connection)"}
               </label>
               <Field
                 type="text"
@@ -181,7 +186,7 @@ export function AddNodeModal() {
                 placeholder="sha-256 AA:BB:CC:..."
                 className="font-mono-num prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
               />
-            </div>
+            </div>}
           </>
         ) : (
           <>

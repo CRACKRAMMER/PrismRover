@@ -276,9 +276,10 @@ export class LiveRoverTransport implements RoverTransport {
     const linkKind = rtc ? "webrtc" : inferLinkKind(url);
     const start = performance.now();
     const managed = linkKind === "local" && req.kind === "local" && !platform.isMobileOS;
-    const pinnedFingerprint = managed && !url.startsWith("wss:") ? undefined :
+    const plainLocal = managed && /^(?:http|ws):/i.test(url);
+    const pinnedFingerprint = plainLocal ? undefined :
       req.pinnedFingerprint ?? (await platform.native.listPinnedHosts())[url];
-    if (!managed && !pinnedFingerprint) throw new Error("Confirm the host fingerprint before connecting");
+    if (!plainLocal && !pinnedFingerprint) throw new Error("Confirm the host fingerprint before connecting");
     const queued: NativeRpcEventEnvelope[] = [];
     this.handshakes.set(handle, queued);
     try {
@@ -294,7 +295,7 @@ export class LiveRoverTransport implements RoverTransport {
       if (!info.id) throw new Error("Host identity missing");
       if (req.expectedHost && req.expectedHost !== info.id) throw new Error("Unexpected host identity");
       if (retry && this.routes.get(info.id) !== retry) throw new Error("Connection removed");
-      if (info.id === this.localId && linkKind !== "local") throw new Error("Local host already connected");
+      if (info.id === this.localId && !managed) throw new Error("Local host already connected");
       let recovery:{host:string;count:number;gap:boolean}|undefined;
       if (req.expectedHost || linkKind === "local") {
         let cursor = this.cursors.get(info.id) ?? 0;
@@ -339,7 +340,7 @@ export class LiveRoverTransport implements RoverTransport {
       }
       const prior = this.handleFor(info.id);
       const fp = pinnedFingerprint ?? info.dtlsFingerprint;
-      if (fp && !rtc && linkKind !== "local") await platform.native.pinHostFingerprint(url, fp);
+      if (fp && !rtc && !managed) await platform.native.pinHostFingerprint(url, fp);
       const node: TargetNode = {
         id: info.id,
         name: req.name || info.name || info.hostname,
@@ -366,7 +367,7 @@ export class LiveRoverTransport implements RoverTransport {
       this.routes.set(info.id, { ...req, url, pinnedFingerprint: fp });
       this.handles.set(handle, info.id);
       this.nativeNodes.set(info.id, node);
-      if (linkKind === "local") this.localId = node.id;
+      if (managed) this.localId = node.id;
       this.emitNodes();
       for (const event of queued) this.deliver(event);
       this.setState({ phase: "open", latencyMs: node.rttMs,recovery });

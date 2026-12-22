@@ -138,3 +138,11 @@ it("refuses a remote connection with no pin before sharing a credential", async(
   await expect(transport.addNode({kind:"tailscale",name:"untrusted",url:"wss://host/ws",token:"dummy"})).rejects.toThrow(/fingerprint/);
   expect(api.connectNode).not.toHaveBeenCalled();
 });
+
+it("keeps forwarded loopback peers separate from the managed local engine", async () => {
+  const transport = new LiveRoverTransport();
+  api.rpcCall.mockResolvedValueOnce({id:"peer"}).mockResolvedValueOnce({latestEventId:0,missedEvents:[]});
+  await transport.addNode({kind:"tailscale", name:"peer", url:"wss://127.0.0.1:7443/ws", pinnedFingerprint:"AB".repeat(32)});
+  expect(transport.localId).toBeUndefined();
+  expect(api.pinHostFingerprint).toHaveBeenCalledOnce();
+});

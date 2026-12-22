@@ -148,6 +148,7 @@ impl NativeTransportManager {
                     .map_err(|e| e.to_string())?,
             );
         } else {
+            let connector = direct_connector(&params.ws_url, params.pinned_fingerprint.as_deref())?;
             let mut req = params
                 .ws_url
                 .clone()
@@ -163,8 +164,6 @@ impl NativeTransportManager {
                     .map_err(|e| format!("invalid auth token header: {e}"))?;
                 req.headers_mut().insert("Authorization", hdr);
             }
-
-            let connector = direct_connector(&params.ws_url, params.pinned_fingerprint.as_deref())?;
 
             let (ws_stream, _) = timeout(
                 Duration::from_secs(10),
@@ -792,6 +791,13 @@ mod tests {
 
 fn direct_connector(raw: &str, pin: Option<&str>) -> Result<Option<Connector>, String> {
     let url = url::Url::parse(raw).map_err(|_| "invalid node URL")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("provide credentials through the authentication header".into());
+    }
     let pin = pin.filter(|value| !value.trim().is_empty());
     match url.scheme() {
         "wss" => Ok(Some(Connector::Rustls(build_pinned_tls_config(
@@ -818,6 +824,7 @@ async fn native_pinned_wss_accepts_only_original_identity() {
     assert!(direct_connector("wss://127.0.0.1/ws", None).is_err());
     assert!(direct_connector("ws://127.0.0.1/ws", Some(&fp)).is_err());
     assert!(direct_connector("ws://192.0.2.1/ws", None).is_err());
+    assert!(direct_connector("wss://host/ws?token=dummy", Some(&fp)).is_err());
     for case in 0..3 {
         if case == 2 {
             host.rotate_dtls_cert().unwrap();
