@@ -164,6 +164,45 @@ pub const METHOD_CONNECTORS_PULL_PR_COMMENTS: &str = "connectors.pullPrComments"
 pub const METHOD_WOL_WAKE: &str = "wol.wake";
 pub const METHOD_DESIGN_MODE_PICK: &str = "designMode.pick";
 
+// Ecosystem Absorption v2 RPC methods (MCP Pool, Worktree Space/Cleanup, Vault FTS5,
+// Peer Handoff, Review Tour, Passive Rate-Limit Guard, Diagnostics/Watchdog,
+// Durable Workflows, Interactive MCP Apps, Hybrid Speech Dictation)
+pub const METHOD_MCP_POOL_STATUS: &str = "mcp.poolStatus";
+pub const METHOD_MCP_POOL_RESTART: &str = "mcp.poolRestart";
+pub const METHOD_MCP_POOL_EVICT: &str = "mcp.poolEvict";
+pub const METHOD_WORKTREE_SPACE_ANALYSIS: &str = "worktree.spaceAnalysis";
+pub const METHOD_WORKTREE_CLEANUP_EXECUTE: &str = "worktree.cleanupExecute";
+pub const METHOD_VAULT_SEARCH: &str = "vault.search";
+pub const METHOD_VAULT_REINDEX: &str = "vault.reindex";
+pub const METHOD_VAULT_STATS: &str = "vault.stats";
+pub const METHOD_THREAD_HANDOFF_EXPORT: &str = "thread.handoffExport";
+pub const METHOD_THREAD_HANDOFF_IMPORT: &str = "thread.handoffImport";
+pub const METHOD_THREAD_HANDOFF_STATUS: &str = "thread.handoffStatus";
+pub const METHOD_THREAD_HANDOFF_ABORT: &str = "thread.handoffAbort";
+pub const METHOD_REVIEW_BUILD_TOUR: &str = "review.buildTour";
+pub const METHOD_REVIEW_MARK_STOP_READ: &str = "review.markStopRead";
+pub const METHOD_REVIEW_ASK_STOP: &str = "review.askStop";
+pub const METHOD_RATE_LIMIT_STATUS: &str = "rateLimit.status";
+pub const METHOD_RATE_LIMIT_SET_CONFIG: &str = "rateLimit.setConfig";
+pub const METHOD_RATE_LIMIT_CLEAR_COOLDOWN: &str = "rateLimit.clearCooldown";
+pub const METHOD_DIAGNOSTICS_TELEMETRY: &str = "diagnostics.telemetry";
+pub const METHOD_DIAGNOSTICS_BREADCRUMBS: &str = "diagnostics.breadcrumbs";
+pub const METHOD_DIAGNOSTICS_DISMISS_PRESSURE: &str = "diagnostics.dismissPressure";
+pub const METHOD_WORKFLOW_LIST: &str = "workflow.list";
+pub const METHOD_WORKFLOW_UPSERT: &str = "workflow.upsert";
+pub const METHOD_WORKFLOW_DELETE: &str = "workflow.delete";
+pub const METHOD_WORKFLOW_START: &str = "workflow.start";
+pub const METHOD_WORKFLOW_RUNS: &str = "workflow.runs";
+pub const METHOD_WORKFLOW_SIGNAL: &str = "workflow.signal";
+pub const METHOD_WORKFLOW_CANCEL: &str = "workflow.cancel";
+pub const METHOD_MCP_APP_READ_RESOURCE: &str = "mcpApp.readResource";
+pub const METHOD_MCP_APP_CALL_TOOL: &str = "mcpApp.callTool";
+pub const METHOD_MCP_APP_UPDATE_MODEL_CONTEXT: &str = "mcpApp.updateModelContext";
+pub const METHOD_MCP_APP_LIST_CONTEXT: &str = "mcpApp.listContext";
+pub const METHOD_SPEECH_TRANSCRIBE: &str = "speech.transcribe";
+pub const METHOD_SPEECH_GET_CONFIG: &str = "speech.getConfig";
+pub const METHOD_SPEECH_SET_CONFIG: &str = "speech.setConfig";
+
 // Server -> Client Push notifications
 pub const EVENT_PTY_OUTPUT: &str = "pty.output";
 pub const EVENT_PTY_EXIT: &str = "pty.exit";
@@ -185,3 +224,5 @@ pub const EVENT_RACING_UPDATED: &str = "racing.updated";
 pub const EVENT_PORTS_DISCOVERED: &str = "port.discovered";
 pub const EVENT_PROVIDERS_UPDATED: &str = "providers.updated";
 pub const EVENT_AUTOMATION_FRAME: &str = "automation.frame";
+pub const EVENT_RATE_LIMIT_UPDATED: &str = "rateLimit.updated";
+pub const EVENT_WORKFLOW_UPDATED: &str = "workflow.updated";

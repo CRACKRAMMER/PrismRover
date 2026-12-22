@@ -294,6 +294,20 @@ fn is_paired_read_method(method: &str) -> bool {
             | "session.listExternal"
             | "rover.overview"
             | "rover.contextHub"
+            | "mcp.poolStatus"
+            | "worktree.spaceAnalysis"
+            | "vault.search"
+            | "vault.stats"
+            | "thread.handoffStatus"
+            | "review.buildTour"
+            | "rateLimit.status"
+            | "diagnostics.telemetry"
+            | "diagnostics.breadcrumbs"
+            | "workflow.list"
+            | "workflow.runs"
+            | "mcpApp.readResource"
+            | "mcpApp.listContext"
+            | "speech.getConfig"
     )
 }
 
@@ -364,6 +378,27 @@ fn is_paired_control_method(method: &str) -> bool {
             | "rover.memory.upsert"
             | "rover.memory.delete"
             | "rover.thread"
+            | "mcp.poolRestart"
+            | "mcp.poolEvict"
+            | "worktree.cleanupExecute"
+            | "vault.reindex"
+            | "thread.handoffExport"
+            | "thread.handoffImport"
+            | "thread.handoffAbort"
+            | "review.markStopRead"
+            | "review.askStop"
+            | "rateLimit.setConfig"
+            | "rateLimit.clearCooldown"
+            | "diagnostics.dismissPressure"
+            | "workflow.upsert"
+            | "workflow.delete"
+            | "workflow.start"
+            | "workflow.signal"
+            | "workflow.cancel"
+            | "mcpApp.callTool"
+            | "mcpApp.updateModelContext"
+            | "speech.transcribe"
+            | "speech.setConfig"
     )
 }
 
@@ -482,5 +517,40 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
         "rover.memory.upsert",
         "rover.memory.delete",
         "rover.thread",
+        "mcp.poolStatus",
+        "worktree.spaceAnalysis",
+        "vault.search",
+        "vault.stats",
+        "thread.handoffStatus",
+        "review.buildTour",
+        "rateLimit.status",
+        "diagnostics.telemetry",
+        "diagnostics.breadcrumbs",
+        "workflow.list",
+        "workflow.runs",
+        "mcpApp.readResource",
+        "mcpApp.listContext",
+        "speech.getConfig",
+        "mcp.poolRestart",
+        "mcp.poolEvict",
+        "worktree.cleanupExecute",
+        "vault.reindex",
+        "thread.handoffExport",
+        "thread.handoffImport",
+        "thread.handoffAbort",
+        "review.markStopRead",
+        "review.askStop",
+        "rateLimit.setConfig",
+        "rateLimit.clearCooldown",
+        "diagnostics.dismissPressure",
+        "workflow.upsert",
+        "workflow.delete",
+        "workflow.start",
+        "workflow.signal",
+        "workflow.cancel",
+        "mcpApp.callTool",
+        "mcpApp.updateModelContext",
+        "speech.transcribe",
+        "speech.setConfig",
     ]
 }

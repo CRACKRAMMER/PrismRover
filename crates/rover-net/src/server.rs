@@ -97,6 +97,7 @@ pub struct RpcServer {
     pub engine: Arc<EngineBridge>,
     pub product: Product,
     pub pty_control: Arc<PtyControlRegistry>,
+    pub diagnostics: Arc<crate::watchdog::HostDiagnostics>,
     telemetry: Arc<TelemetrySampler>,
     started_at: DateTime<Utc>,
     options: RwLock<ServerOptions>,
@@ -119,6 +120,10 @@ impl RpcServer {
         let initial_remote = !options.listen_addr.starts_with("127.0.0.1:")
             && !options.listen_addr.starts_with("[::1]:")
             && !options.listen_addr.starts_with("localhost:");
+        let diagnostics = crate::watchdog::HostDiagnostics::new();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            diagnostics.start_hang_watchdog(rt);
+        }
         let srv = Arc::new(Self {
             store,
             pty,
@@ -126,6 +131,7 @@ impl RpcServer {
             engine: EngineBridge::new(),
             product,
             pty_control: Arc::new(PtyControlRegistry::default()),
+            diagnostics,
             telemetry: TelemetrySampler::start(),
             started_at: Utc::now(),
             options: RwLock::new(options),
@@ -138,6 +144,10 @@ impl RpcServer {
         });
         srv.register_core_methods();
         srv
+    }
+
+    pub fn telemetry_snapshot(&self) -> crate::telemetry::HostMetrics {
+        self.telemetry.snapshot()
     }
 
     pub fn options_snapshot(&self) -> ServerOptions {
@@ -501,13 +511,35 @@ impl RpcServer {
             server: self.clone(),
         };
         let params = req.params.unwrap_or_else(|| json!({}));
+        let started = std::time::Instant::now();
+        let req_bytes = text.len() as u64;
         let outcome = handler(ctx, params).await;
-        if !is_notification {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let is_err = outcome.is_err();
+        let resp_bytes = if !is_notification {
             let resp = match outcome {
                 Ok(val) => Response::ok(req_id, val),
                 Err(err) => Response::err(req_id, err),
             };
+            let approx = serde_json::to_string(&resp).map(|s| s.len() as u64).unwrap_or(0);
             let _ = conn.queue_json(&resp).await;
+            approx
+        } else {
+            0
+        };
+        self.diagnostics.record_op(
+            "rpc",
+            &req.method,
+            elapsed_ms,
+            req_bytes.saturating_add(resp_bytes),
+            is_err,
+        );
+        if is_err || elapsed_ms >= 500 {
+            self.diagnostics.push_breadcrumb(
+                "rpc",
+                &req.method,
+                &format!("{}ms err={is_err} bytes={}", elapsed_ms, req_bytes + resp_bytes),
+            );
         }
     }
 

@@ -1,5 +1,6 @@
 package com.crackrammer.prismrover
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +22,8 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
@@ -40,6 +44,7 @@ private const val APPROVAL_CHANNEL_ID = "prismrover_approvals"
 private const val KEEPALIVE_CHANNEL_ID = "prismrover_keepalive"
 private const val EXTRA_WAKEUP_DEVICE_ID = "prismrover_wakeup_device_id"
 private const val EXTRA_WAKEUP_EVENT_TYPE = "prismrover_wakeup_event_type"
+private const val REQ_POST_NOTIFICATIONS = 4201
 
 private object AndroidVaultKeystore {
   private const val TAG = "PrismRoverVault"
@@ -276,6 +281,52 @@ class MainActivity : TauriActivity() {
         )
       }
     }
+
+    fun dispatchNotificationPermission(granted: Boolean) {
+      val act = activeActivity ?: return
+      act.runOnUiThread {
+        act.browser?.evaluateJavascript(
+          "window.dispatchEvent(new CustomEvent('prismrover-notification-permission', { detail: { granted: $granted } }))",
+          null
+        )
+      }
+    }
+  }
+
+  private fun hasPostNotificationsPermission(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+    return ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.POST_NOTIFICATIONS
+    ) == PackageManager.PERMISSION_GRANTED
+  }
+
+  private fun ensureNotificationPermission() {
+    if (hasPostNotificationsPermission()) {
+      dispatchNotificationPermission(true)
+      return
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      runOnUiThread {
+        ActivityCompat.requestPermissions(
+          this,
+          arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+          REQ_POST_NOTIFICATIONS
+        )
+      }
+    }
+  }
+
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == REQ_POST_NOTIFICATIONS) {
+      val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+      dispatchNotificationPermission(granted)
+    }
   }
 
   private var browser: WebView? = null
@@ -311,7 +362,18 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
+    fun hasNotificationPermission(): Boolean {
+      return hasPostNotificationsPermission()
+    }
+
+    @JavascriptInterface
+    fun requestNotificationPermission() {
+      ensureNotificationPermission()
+    }
+
+    @JavascriptInterface
     fun registerUnifiedPush(distributorPkg: String) {
+      ensureNotificationPermission()
       val pkg = distributorPkg.trim().ifEmpty { "io.heckel.ntfy" }
       getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
         .edit()
@@ -358,6 +420,9 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun setKeepAlive(enabled: Boolean) {
+      if (enabled) {
+        ensureNotificationPermission()
+      }
       getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
         .edit()
         .putBoolean(PREF_KEEP_ALIVE, enabled)

@@ -11,6 +11,7 @@ import {Extensions} from "./Extensions";
 import { EngineCard } from "../Automation";
 import { AgentSettings } from "./AgentSettings";
 import { EnvironmentDoctorPanel } from "./EnvironmentDoctorPanel";
+import { EcosystemSettingsPanel } from "./EcosystemSettingsPanel";
 import { TelemetryPolicyTab } from "./TelemetryPolicyTab";
 import { Checkbox, Dialog } from "@crackrammer/prism-design-react";
 import { Action, Field, Choice } from "@/components/ui/Controls";
@@ -149,6 +150,11 @@ export function SettingsManagementModal() {
       ? window.AndroidPush?.isKeepAliveEnabled() ?? false
       : false,
   );
+  const [androidNotifGranted, setAndroidNotifGranted] = useState(() =>
+    typeof window !== "undefined"
+      ? window.AndroidPush?.hasNotificationPermission?.() ?? true
+      : true,
+  );
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.AndroidPush) return;
@@ -157,8 +163,17 @@ export function SettingsManagementModal() {
         (e as CustomEvent<{ endpoint?: string }>).detail?.endpoint ?? "",
       );
     };
+    const onPerm = (e: Event) => {
+      setAndroidNotifGranted(
+        Boolean((e as CustomEvent<{ granted?: boolean }>).detail?.granted),
+      );
+    };
     window.addEventListener("prismrover-push-endpoint", onEp);
-    return () => window.removeEventListener("prismrover-push-endpoint", onEp);
+    window.addEventListener("prismrover-notification-permission", onPerm);
+    return () => {
+      window.removeEventListener("prismrover-push-endpoint", onEp);
+      window.removeEventListener("prismrover-notification-permission", onPerm);
+    };
   }, []);
 
 
@@ -529,7 +544,10 @@ export function SettingsManagementModal() {
                 <AgentSettings key={activeHost} />
               </Activity>
               {tab === "doctor" && (
-                <EnvironmentDoctorPanel key={activeHost} close={close} />
+                <div className="space-y-4">
+                  <EnvironmentDoctorPanel key={activeHost} close={close} />
+                  <EcosystemSettingsPanel key={`eco-${activeHost}`} />
+                </div>
               )}
               {tab === "appearance" && (
                 <div className="space-y-4">
@@ -893,6 +911,22 @@ export function SettingsManagementModal() {
                           ? "锁屏/杀后台后仅通过 UnifiedPush (兼容自建 ntfy) 发送空载荷唤醒通知，点开后 P2P 直连宿主机拉取真实审批卡片。"
                           : "Sends zero-content wakeup pings via UnifiedPush (ntfy/NextPush compatible) when backgrounded; tapping reconnects P2P to fetch the approval card."}
                       </p>
+                      {!androidNotifGranted && (
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--accent-amber)]/40 bg-[var(--accent-amber)]/10 px-2.5 py-2 text-[11px] text-[var(--accent-amber)]">
+                          <span>
+                            {zh
+                              ? "Android 13+ 需要授予通知权限（POST_NOTIFICATIONS）才能弹出审批唤醒提醒。"
+                              : "Android 13+ requires POST_NOTIFICATIONS permission to display wakeup alerts."}
+                          </span>
+                          <Action
+                            type="button"
+                            onClick={() => window.AndroidPush?.requestNotificationPermission?.()}
+                            className="shrink-0 rounded border border-[var(--accent-amber)]/50 bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)]"
+                          >
+                            {zh ? "授予权限" : "Grant"}
+                          </Action>
+                        </div>
+                      )}
                       <div className="flex flex-wrap items-center gap-2">
                         <Field
                           value={androidPushDistributor}

@@ -188,6 +188,12 @@ pub struct AgentManager {
     pub bus: Arc<EventBus>,
     pub product: Product,
     pub cfg: Mutex<DaemonConfig>,
+    pub mcp_pool: Arc<crate::mcp_pool::SharedMcpPool>,
+    pub mcp_apps: Arc<crate::mcp_apps::McpAppBridge>,
+    pub peer_handoff: Arc<crate::peer_handoff::PeerHandoffCoordinator>,
+    pub rate_limits: Arc<crate::rate_limit_guard::RateLimitGuard>,
+    pub vault_indexer: Arc<crate::vault_indexer::VaultIndexer>,
+    pub speech: Arc<crate::speech::SpeechService>,
     active_turns: AtomicI64,
     running_tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pending_perms: Mutex<HashMap<String, PendingPermWaiter>>,
@@ -208,6 +214,21 @@ impl AgentManager {
         product: Product,
         cfg: DaemonConfig,
     ) -> Arc<Self> {
+        let data_path = PathBuf::from(&cfg.data_dir);
+        let data_opt = if cfg.data_dir.trim().is_empty() {
+            None
+        } else {
+            Some(data_path.as_path())
+        };
+        let mcp_pool = Arc::new(crate::mcp_pool::SharedMcpPool::new());
+        let mcp_apps = crate::mcp_apps::McpAppBridge::new(store.clone(), mcp_pool.clone());
+        let peer_handoff = Arc::new(crate::peer_handoff::PeerHandoffCoordinator::new());
+        let rate_limits = Arc::new(crate::rate_limit_guard::RateLimitGuard::open(
+            store.clone(),
+            data_opt,
+        ));
+        let vault_indexer = Arc::new(crate::vault_indexer::VaultIndexer::new(store.clone()));
+        let speech = crate::speech::SpeechService::open(profiles.clone(), data_opt);
         Arc::new(Self {
             store,
             profiles,
@@ -216,6 +237,12 @@ impl AgentManager {
             bus,
             product,
             cfg: Mutex::new(cfg),
+            mcp_pool,
+            mcp_apps,
+            peer_handoff,
+            rate_limits,
+            vault_indexer,
+            speech,
             active_turns: AtomicI64::new(0),
             running_tasks: Mutex::new(HashMap::new()),
             pending_perms: Mutex::new(HashMap::new()),
@@ -907,6 +934,9 @@ impl AgentManager {
         if opts.text.trim().is_empty() {
             return Err(AgentError::InvalidParams("prompt text is required".into()));
         }
+        if let Err(lock_msg) = self.peer_handoff.check_writable(&opts.thread_id) {
+            return Err(AgentError::InvalidParams(lock_msg));
+        }
         let mut th = self.get_thread(&opts.thread_id)?;
         let cfg_snap = self.cfg.lock().expect("cfg lock poisoned").clone();
         if cfg_snap.telemetry.pause_on_budget_exceeded
@@ -969,7 +999,12 @@ impl AgentManager {
 
         let this = self.clone();
         let tid = th.id.clone();
-        let prompt_text = opts.text.clone();
+        let mcp_ctx_prefix = self.mcp_apps.format_prompt_context(&th.id);
+        let prompt_text = if mcp_ctx_prefix.is_empty() {
+            opts.text.clone()
+        } else {
+            format!("{mcp_ctx_prefix}{}", opts.text)
+        };
         let attachments = opts.attachments.clone();
 
         self.active_turns.fetch_add(1, Ordering::AcqRel);
@@ -1348,8 +1383,50 @@ impl AgentManager {
             );
         }
 
-        // Handle 429 Quota exhaustion cleanly by marking blocked & emitting alert.
+        // Handle 429 Quota exhaustion cleanly by marking blocked, passively recording
+        // cooldown (zero active OAuth probing), & offering controlled switch options.
         if let Some(qf) = outcome.quota_failure.clone() {
+            let mut failover_profile_id: Option<String> = None;
+            let mut manual_alternatives: Vec<serde_json::Value> = Vec::new();
+            if th.provider == "api" && !th.profile_id.is_empty() {
+                let mut hdrs = HashMap::new();
+                if !qf.retry_after.trim().is_empty() {
+                    hdrs.insert("retry-after".into(), qf.retry_after.clone());
+                }
+                let _ = self.rate_limits.observe_http_response(
+                    &th.profile_id,
+                    "api",
+                    429,
+                    &hdrs,
+                );
+                if let Some(next_prof) = self
+                    .rate_limits
+                    .pick_api_failover_profile(&self.profiles, &th.profile_id)
+                {
+                    failover_profile_id = Some(next_prof.clone());
+                    th.profile_id = next_prof;
+                }
+            } else {
+                let target = if th.instance_id.is_empty() {
+                    th.provider.as_str()
+                } else {
+                    th.instance_id.as_str()
+                };
+                let _ = self
+                    .rate_limits
+                    .observe_cli_output(target, &th.provider, &qf.reason);
+                let all_inst = self.list_provider_instances(&th.provider);
+                manual_alternatives = self
+                    .rate_limits
+                    .manual_cli_alternatives(&all_inst, &th.instance_id, &th.provider)
+                    .into_iter()
+                    .map(|i| json!({ "id": i.id, "name": i.name, "driver": i.driver }))
+                    .collect();
+            }
+            self.bus.publish_ephemeral(
+                rover_protocol::EVENT_RATE_LIMIT_UPDATED,
+                &serde_json::to_value(self.rate_limits.status()).unwrap_or_else(|_| json!({})),
+            );
             th.status = "blocked".to_string();
             th.updated_at = Utc::now().to_rfc3339();
             let _ = self.store.upsert_thread(th.clone());
@@ -1363,11 +1440,22 @@ impl AgentManager {
                     "httpStatus": qf.http_status,
                     "retryAfter": qf.retry_after,
                     "provider": th.provider,
+                    "failoverProfileId": failover_profile_id,
+                    "manualAlternatives": manual_alternatives,
                 }),
             );
             self.publish_thread_updated(&th);
             self.fire_blind_push("quota_exhausted");
             return;
+        }
+
+        // Refresh FTS5 AI Vault entry for this thread in the background.
+        {
+            let idx = self.vault_indexer.clone();
+            let tid_idx = th.id.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = idx.index_thread(&tid_idx);
+            });
         }
 
         // Persist token / cached-input / USD cost telemetry.
@@ -2201,9 +2289,12 @@ impl AgentManager {
             let def_id = format!("{}{}", crate::instances::DEFAULT_CLI_INSTANCE_PREFIX, th.provider);
             self.store.get_provider_instance(&def_id).ok()
         };
-        if let Some(inst) = inst_opt {
+        if let Some(mut inst) = inst_opt {
             if !inst.binary_override.trim().is_empty() {
                 overrides.insert(th.provider.clone(), inst.binary_override.trim().to_string());
+            }
+            if !self.rate_limits.config().managed_envs_enabled {
+                inst.config_home.clear();
             }
             let merged_env = crate::instances::build_instance_env(&inst, &base_env);
             (overrides, merged_env)
@@ -2555,7 +2646,7 @@ impl AgentManager {
                 "{profile_count} 个 API Profile · {} 个 Provider 实例",
                 instances.len()
             ),
-            detail: "所有 API Key 仅存储在宿主机 0600 权限的 api_profiles.json 中，不会外泄。".into(),
+            detail: "所有 API Key 均通过宿主机 DeviceVault (AES-256-GCM) 信封加密存储，api_profiles.json 仅存非敏感元数据且永不外泄。".into(),
             resolved_path: String::new(),
             resolution_source: "local_store".into(),
             fix_action: Some(DoctorFixAction {

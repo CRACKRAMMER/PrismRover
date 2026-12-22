@@ -6,10 +6,17 @@
 //! Telemetry, Verification Gates, Orchestrator Tasks, Session DAG, Racing,
 //! Automations, and Repo Memory.
 
+mod ecosystem;
+mod fts;
 mod migrations;
 mod queries;
 mod v2;
 
+pub use ecosystem::{
+    DurableWorkflowDef, DurableWorkflowRunRecord, DurableWorkflowStepRecord, EnvCooldownRecord,
+    McpAppModelContextEntry, PressureDismissalRecord, MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+};
+pub use fts::{build_safe_fts5_query, VaultDocInput, VaultDocStat, VaultFtsStats, VaultSearchHit};
 pub use queries::ForkMessage;
 
 use chrono::Utc;

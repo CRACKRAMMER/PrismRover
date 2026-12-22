@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import {
   Check,
   Columns2,
+  Compass,
   Download,
   GitCommit,
   MessageSquarePlus,
@@ -21,6 +22,7 @@ import {
 import type { GitDiffHunk, GitDiffLine, GitFileDiff } from "@prism-rover/protocol";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { useV2Store } from "@/store/useV2Store";
+import { ReviewTourView } from "./ReviewTourView";
 
 function buildSingleHunkPatch(file: GitFileDiff, hunk: GitDiffHunk): string {
   const oldPath = file.oldPath || file.path;
@@ -239,6 +241,7 @@ export function DiffReviewer({folderId}:{folderId?:string}={}) {
   const [review,setReview] = useState<{snapshot:typeof gitStatusMap[string];push:boolean;message:string}>();
   const [committing, setCommitting] = useState(false);
   const [imgSplit, setImgSplit] = useState(50);
+  const [tourMode, setTourMode] = useState(false);
 
   const ignoreWhitespace = useV2Store((s) => s.diffIgnoreWhitespace);
   const setIgnoreWhitespace = useV2Store((s) => s.setDiffIgnoreWhitespace);
@@ -469,10 +472,13 @@ export function DiffReviewer({folderId}:{folderId?:string}={}) {
           <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[10.5px]">
             <Action
               type="button"
-              aria-pressed={diffViewMode === "unified"}
-              onClick={() => setDiffViewMode("unified")}
+              aria-pressed={!tourMode && diffViewMode === "unified"}
+              onClick={() => {
+                setTourMode(false);
+                setDiffViewMode("unified");
+              }}
               className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
-                diffViewMode === "unified"
+                !tourMode && diffViewMode === "unified"
                   ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
@@ -482,10 +488,13 @@ export function DiffReviewer({folderId}:{folderId?:string}={}) {
             </Action>
             <Action
               type="button"
-              aria-pressed={diffViewMode === "split"}
-              onClick={() => setDiffViewMode("split")}
+              aria-pressed={!tourMode && diffViewMode === "split"}
+              onClick={() => {
+                setTourMode(false);
+                setDiffViewMode("split");
+              }}
               className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
-                diffViewMode === "split"
+                !tourMode && diffViewMode === "split"
                   ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
@@ -493,12 +502,28 @@ export function DiffReviewer({folderId}:{folderId?:string}={}) {
               <Columns2 className="h-3 w-3" />
               <span>{t("inspector.split")}</span>
             </Action>
+            {!checkpointDiffView && activeWorktreeId && (
+              <Action
+                type="button"
+                aria-pressed={tourMode}
+                onClick={() => setTourMode((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                  tourMode
+                    ? "bg-[var(--bg-surface)] text-[var(--accent-sky)] shadow-xs"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Compass className="h-3 w-3" />
+                <span>{zh ? "导览" : "Tour"}</span>
+              </Action>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Changed files selector */}
-      {diff && diff.files.length > 0 ? (
+      {tourMode && !checkpointDiffView && activeWorktreeId ? (
+        <ReviewTourView worktreeId={activeWorktreeId} threadId={activeThreadId} />
+      ) : diff && diff.files.length > 0 ? (
         <>
           <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 p-1.5">
             {diff.files.map((f) => {

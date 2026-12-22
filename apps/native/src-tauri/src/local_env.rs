@@ -881,6 +881,9 @@ mod tests {
     #[test]
     fn hanging_version_command_is_reaped_and_failed_probes_have_no_version() {
         use std::time::{Duration, Instant};
+        // Warm up the one-time login-shell PATH hydration cache outside the
+        // child-reaping deadline so slow user rc files never flake this test.
+        let _ = rover_platform::cli_env::child_path_for_binary(Some("/bin/sleep"), false);
         let started = Instant::now();
         let version =
             command_version_with_timeout(Path::new("/bin/sleep"), "10", Duration::from_millis(80));

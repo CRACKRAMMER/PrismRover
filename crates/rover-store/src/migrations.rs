@@ -403,6 +403,122 @@ DROP TABLE paired_devices;
 ALTER TABLE paired_devices_new RENAME TO paired_devices;
 "#,
     },
+    Migration {
+        version: 13,
+        name: "ecosystem_capabilities_v2",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS vault_fts_docs (
+  doc_id      TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL,
+  ref_id      TEXT NOT NULL DEFAULT '',
+  thread_id   TEXT NOT NULL DEFAULT '',
+  title       TEXT NOT NULL DEFAULT '',
+  file_path   TEXT NOT NULL DEFAULT '',
+  mtime_ms    INTEGER NOT NULL DEFAULT 0,
+  size_bytes  INTEGER NOT NULL DEFAULT 0,
+  indexed_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vault_fts_docs_source ON vault_fts_docs(source_kind, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vault_fts_docs_path ON vault_fts_docs(file_path);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS vault_fts USING fts5(
+  doc_id UNINDEXED,
+  title,
+  body,
+  source_kind UNINDEXED,
+  ref_id UNINDEXED,
+  thread_id UNINDEXED,
+  tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS review_tour_progress (
+  tour_key    TEXT NOT NULL,
+  stop_id     TEXT NOT NULL,
+  repo_id     TEXT NOT NULL DEFAULT '',
+  worktree_id TEXT NOT NULL DEFAULT '',
+  head_sha    TEXT NOT NULL DEFAULT '',
+  read_at     TEXT NOT NULL,
+  PRIMARY KEY (tour_key, stop_id)
+);
+CREATE INDEX IF NOT EXISTS idx_review_tour_wt ON review_tour_progress(worktree_id, head_sha);
+
+CREATE TABLE IF NOT EXISTS env_cooldowns (
+  target_key         TEXT PRIMARY KEY,
+  target_kind        TEXT NOT NULL,
+  provider           TEXT NOT NULL DEFAULT '',
+  cooldown_until     TEXT NOT NULL DEFAULT '',
+  remaining_requests INTEGER NOT NULL DEFAULT -1,
+  remaining_tokens   INTEGER NOT NULL DEFAULT -1,
+  reason             TEXT NOT NULL DEFAULT '',
+  updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS durable_workflows (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  description  TEXT NOT NULL DEFAULT '',
+  repo_id      TEXT NOT NULL DEFAULT '',
+  base_branch  TEXT NOT NULL DEFAULT '',
+  steps_json   TEXT NOT NULL DEFAULT '[]',
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_durable_workflows_updated ON durable_workflows(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS durable_workflow_runs (
+  id              TEXT PRIMARY KEY,
+  workflow_id     TEXT NOT NULL,
+  workflow_name   TEXT NOT NULL DEFAULT '',
+  repo_id         TEXT NOT NULL DEFAULT '',
+  worktree_id     TEXT NOT NULL DEFAULT '',
+  status          TEXT NOT NULL DEFAULT 'running',
+  current_step    INTEGER NOT NULL DEFAULT 0,
+  context_json    TEXT NOT NULL DEFAULT '{}',
+  waiting_signal  TEXT NOT NULL DEFAULT '',
+  signal_prompt   TEXT NOT NULL DEFAULT '',
+  signal_deadline TEXT NOT NULL DEFAULT '',
+  last_error      TEXT NOT NULL DEFAULT '',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  completed_at    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_durable_workflow_runs_status ON durable_workflow_runs(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS durable_workflow_steps (
+  run_id       TEXT NOT NULL,
+  step_index   INTEGER NOT NULL,
+  step_id      TEXT NOT NULL,
+  step_kind    TEXT NOT NULL,
+  title        TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'pending',
+  output_json  TEXT NOT NULL DEFAULT '{}',
+  error_text   TEXT NOT NULL DEFAULT '',
+  started_at   TEXT NOT NULL DEFAULT '',
+  completed_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (run_id, step_index)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_app_model_context (
+  thread_id  TEXT NOT NULL,
+  item_id    TEXT NOT NULL,
+  server     TEXT NOT NULL DEFAULT '',
+  tool       TEXT NOT NULL DEFAULT '',
+  text       TEXT NOT NULL DEFAULT '',
+  turn_seq   INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (thread_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_app_ctx_thread ON mcp_app_model_context(thread_id, turn_seq);
+
+CREATE TABLE IF NOT EXISTS host_pressure_dismissals (
+  alert_key    TEXT PRIMARY KEY,
+  dismissed_at TEXT NOT NULL,
+  expires_at   TEXT NOT NULL DEFAULT ''
+);
+"#,
+    },
 ];
 
 impl Store {

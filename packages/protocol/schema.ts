@@ -2118,6 +2118,179 @@ export interface RpcMethodMap {
     params: { provider?: AgentProvider; model?: string; profileId?: string } | undefined;
     result: { thread: Thread };
   };
+  // Ecosystem Absorption v2 RPCs
+  "mcp.poolStatus": {
+    params: Record<string, never> | undefined;
+    result: McpPoolSnapshot;
+  };
+  "mcp.poolRestart": {
+    params: { fingerprint: string };
+    result: { entry: McpPoolEntryStatus };
+  };
+  "mcp.poolEvict": {
+    params: { fingerprint: string };
+    result: { evicted: boolean };
+  };
+  "worktree.spaceAnalysis": {
+    params: { repoId?: string } | undefined;
+    result: { reports: WorktreeSpaceReport[] };
+  };
+  "worktree.cleanupExecute": {
+    params: {
+      worktreeId: string;
+      mode: "prune_artifacts" | "remove_worktree";
+      acknowledgedHolds?: string[];
+    };
+    result: CleanupExecuteResult;
+  };
+  "vault.search": {
+    params: { query: string; sourceKind?: "thread" | "memory" | "external_session"; limit?: number };
+    result: { hits: VaultSearchHit[] };
+  };
+  "vault.reindex": {
+    params: { deadlineMs?: number; force?: boolean } | undefined;
+    result: VaultReindexResult;
+  };
+  "vault.stats": {
+    params: Record<string, never> | undefined;
+    result: VaultFtsStats;
+  };
+  "thread.handoffExport": {
+    params: { threadId: string; targetNode?: string; includeGitChanges?: boolean };
+    result: { bundle: PeerThreadHandoffBundle };
+  };
+  "thread.handoffImport": {
+    params: { repoId: string; worktreeId: string; bundle: PeerThreadHandoffBundle };
+    result: PeerHandoffImportResult;
+  };
+  "thread.handoffStatus": {
+    params: { threadId: string };
+    result: ThreadHandoffStatus;
+  };
+  "thread.handoffAbort": {
+    params: { threadId: string; markTransferred?: boolean };
+    result: ThreadHandoffStatus;
+  };
+  "review.buildTour": {
+    params: { worktreeId: string; staged?: boolean };
+    result: ReviewTour;
+  };
+  "review.markStopRead": {
+    params: {
+      tourKey: string;
+      stopId: string;
+      repoId?: string;
+      worktreeId?: string;
+      headSha?: string;
+      read?: boolean;
+    };
+    result: { tourKey: string; stopId: string; read: boolean };
+  };
+  "review.askStop": {
+    params: { threadId: string; stopId: string; question: string };
+    result: { thread: Thread };
+  };
+  "rateLimit.status": {
+    params: Record<string, never> | undefined;
+    result: RateLimitGuardStatus;
+  };
+  "rateLimit.setConfig": {
+    params: Partial<RateLimitGuardConfig>;
+    result: { config: RateLimitGuardConfig };
+  };
+  "rateLimit.clearCooldown": {
+    params: { targetKey: string };
+    result: { cleared: boolean };
+  };
+  "diagnostics.telemetry": {
+    params: Record<string, never> | undefined;
+    result: DiagnosticsSnapshot;
+  };
+  "diagnostics.breadcrumbs": {
+    params: { limit?: number } | undefined;
+    result: { breadcrumbs: BreadcrumbEntry[] };
+  };
+  "diagnostics.dismissPressure": {
+    params: { alertKey: string; hours?: number };
+    result: { dismissal: { alertKey: string; dismissedAt: string; expiresAt: string } };
+  };
+  "workflow.list": {
+    params: Record<string, never> | undefined;
+    result: { workflows: DurableWorkflowView[] };
+  };
+  "workflow.upsert": {
+    params: {
+      id?: string;
+      name: string;
+      description?: string;
+      repoId?: string;
+      baseBranch?: string;
+      steps: WorkflowStepSpec[];
+      enabled?: boolean;
+    };
+    result: { workflow: DurableWorkflowView };
+  };
+  "workflow.delete": {
+    params: { id: string };
+    result: { deleted: boolean };
+  };
+  "workflow.start": {
+    params: { workflowId: string; worktreeId?: string; context?: Record<string, unknown> };
+    result: DurableWorkflowRunView;
+  };
+  "workflow.runs": {
+    params: { workflowId?: string; limit?: number } | undefined;
+    result: { runs: DurableWorkflowRunView[] };
+  };
+  "workflow.signal": {
+    params: { runId: string; approved: boolean; response?: string };
+    result: DurableWorkflowRunView;
+  };
+  "workflow.cancel": {
+    params: { runId: string };
+    result: DurableWorkflowRunView;
+  };
+  "mcpApp.readResource": {
+    params: { threadId: string; itemId: string; uri?: string };
+    result: { uri: string; mimeType: string; text: string; csp: string };
+  };
+  "mcpApp.callTool": {
+    params: {
+      threadId: string;
+      itemId: string;
+      name: string;
+      arguments?: Record<string, unknown>;
+      userApproved?: boolean;
+    };
+    result: { result: unknown };
+  };
+  "mcpApp.updateModelContext": {
+    params: {
+      threadId: string;
+      itemId: string;
+      server?: string;
+      tool?: string;
+      text: string;
+      turnSeq?: number;
+    };
+    result: { entries: FormattedMcpAppContext[] };
+  };
+  "mcpApp.listContext": {
+    params: { threadId: string };
+    result: { entries: FormattedMcpAppContext[] };
+  };
+  "speech.getConfig": {
+    params: Record<string, never> | undefined;
+    result: SpeechDictationConfig;
+  };
+  "speech.setConfig": {
+    params: SpeechDictationConfig;
+    result: SpeechDictationConfig;
+  };
+  "speech.transcribe": {
+    params: { audioBase64: string; mimeType?: string; profileId?: string };
+    result: { rawText: string; cleanedText: string; backend: string };
+  };
 }
 
 export type RpcMethodName = keyof RpcMethodMap;
@@ -2194,6 +2367,8 @@ export interface PushEventMap {
     instanceId?: string;
     timestamp?: string;
   };
+  "rateLimit.updated": RateLimitGuardStatus;
+  "workflow.updated": DurableWorkflowRunView;
 }
 
 export type PushEventName = keyof PushEventMap;
@@ -2325,6 +2500,41 @@ export const RpcMethods = {
   RoverMemoryUpsert: "rover.memory.upsert",
   RoverMemoryDelete: "rover.memory.delete",
   RoverThread: "rover.thread",
+  McpPoolStatus: "mcp.poolStatus",
+  McpPoolRestart: "mcp.poolRestart",
+  McpPoolEvict: "mcp.poolEvict",
+  WorktreeSpaceAnalysis: "worktree.spaceAnalysis",
+  WorktreeCleanupExecute: "worktree.cleanupExecute",
+  VaultSearch: "vault.search",
+  VaultReindex: "vault.reindex",
+  VaultStats: "vault.stats",
+  ThreadHandoffExport: "thread.handoffExport",
+  ThreadHandoffImport: "thread.handoffImport",
+  ThreadHandoffStatus: "thread.handoffStatus",
+  ThreadHandoffAbort: "thread.handoffAbort",
+  ReviewBuildTour: "review.buildTour",
+  ReviewMarkStopRead: "review.markStopRead",
+  ReviewAskStop: "review.askStop",
+  RateLimitStatus: "rateLimit.status",
+  RateLimitSetConfig: "rateLimit.setConfig",
+  RateLimitClearCooldown: "rateLimit.clearCooldown",
+  DiagnosticsTelemetry: "diagnostics.telemetry",
+  DiagnosticsBreadcrumbs: "diagnostics.breadcrumbs",
+  DiagnosticsDismissPressure: "diagnostics.dismissPressure",
+  WorkflowList: "workflow.list",
+  WorkflowUpsert: "workflow.upsert",
+  WorkflowDelete: "workflow.delete",
+  WorkflowStart: "workflow.start",
+  WorkflowRuns: "workflow.runs",
+  WorkflowSignal: "workflow.signal",
+  WorkflowCancel: "workflow.cancel",
+  McpAppReadResource: "mcpApp.readResource",
+  McpAppCallTool: "mcpApp.callTool",
+  McpAppUpdateModelContext: "mcpApp.updateModelContext",
+  McpAppListContext: "mcpApp.listContext",
+  SpeechGetConfig: "speech.getConfig",
+  SpeechSetConfig: "speech.setConfig",
+  SpeechTranscribe: "speech.transcribe",
 } as const satisfies Record<string, RpcMethodName>;
 
 export const PushEvents = {
@@ -2347,6 +2557,8 @@ export const PushEvents = {
   PortDiscovered: "port.discovered",
   AutomationFrame: "automation.frame",
   ProvidersUpdated: "providers.updated",
+  RateLimitUpdated: "rateLimit.updated",
+  WorkflowUpdated: "workflow.updated",
 } as const satisfies Record<string, PushEventName>;
 
 export function isJsonRpcResponse(
@@ -2379,4 +2591,323 @@ export interface AppearanceSnapshot {
   value: unknown;
   devices?: Record<string, boolean>;
   writable: boolean;
+}
+
+// ============================================================================
+// 7. Ecosystem Absorption v2 Domain Types
+// ============================================================================
+
+export interface McpPoolEntryStatus {
+  fingerprint: string;
+  name: string;
+  command: string;
+  args: string[];
+  state: "running" | "circuit_open" | "stopped";
+  pid?: number;
+  totalRequests: number;
+  activeRequests: number;
+  startedAt: string;
+  lastUsedAt: string;
+  cooldownRemainingMs: number;
+  lastError: string;
+}
+
+export interface McpPoolSnapshot {
+  entries: McpPoolEntryStatus[];
+  failedStartCooldownMs: number;
+}
+
+export interface ArtifactDirBreakdown {
+  relPath: string;
+  bytes: number;
+  fileCount: number;
+}
+
+export interface WorktreeSafetyHold {
+  code: string;
+  severity: "hard" | "soft";
+  message: string;
+}
+
+export interface WorktreeSpaceEntry {
+  worktreeId: string;
+  repoId: string;
+  name: string;
+  branch: string;
+  path: string;
+  isMain: boolean;
+  exists: boolean;
+  totalBytes: number;
+  artifactBytes: number;
+  fileCount: number;
+  skippedSharedDirs: string[];
+  artifacts: ArtifactDirBreakdown[];
+  holds: WorktreeSafetyHold[];
+  canPruneArtifacts: boolean;
+  canRemoveWorktree: boolean;
+}
+
+export interface WorktreeSpaceReport {
+  repoId: string;
+  defaultBranch: string;
+  totalBytes: number;
+  totalReclaimableBytes: number;
+  entries: WorktreeSpaceEntry[];
+}
+
+export interface CleanupExecuteResult {
+  worktreeId: string;
+  mode: "prune_artifacts" | "remove_worktree";
+  reclaimedBytes: number;
+  removedPaths: string[];
+  removedWorktree: boolean;
+}
+
+export interface VaultSearchHit {
+  docId: string;
+  sourceKind: "thread" | "memory" | "external_session" | string;
+  refId: string;
+  threadId: string;
+  title: string;
+  snippet: string;
+  filePath: string;
+  updatedAt: string;
+  rank: number;
+}
+
+export interface VaultFtsStats {
+  totalDocs: number;
+  threadDocs: number;
+  memoryDocs: number;
+  externalDocs: number;
+  lastIndexedAt: string;
+}
+
+export interface VaultReindexResult {
+  indexed: number;
+  skipped: number;
+  elapsedMs: number;
+  complete: boolean;
+  stats: VaultFtsStats;
+}
+
+export interface ThreadHandoffStatus {
+  threadId: string;
+  state: "idle" | "draining_turn" | "locked_read_only" | "transferred";
+  targetNode: string;
+  lockedAt: string;
+  reason: string;
+}
+
+export interface PeerThreadHandoffBundle {
+  bundleVersion: number;
+  sourceNode: string;
+  exportedAt: string;
+  thread: Thread;
+  events: ThreadEvent[];
+  handoffSummary: string;
+  gitBundle?: {
+    branch: string;
+    headSha: string;
+    stagedPatch: string;
+    unstagedPatch: string;
+    untrackedFiles: Array<{ relPath: string; contentBase64: string; sizeBytes: number }>;
+    skippedFiles: string[];
+    lfsBlocked: boolean;
+  };
+  checksumSha256: string;
+}
+
+export interface PeerHandoffImportResult {
+  thread: Thread;
+  importedEvents: number;
+  gitApplied?: {
+    appliedStaged: boolean;
+    appliedUnstaged: boolean;
+    restoredUntracked: number;
+    warnings: string[];
+  };
+}
+
+export interface ReviewGuideExcerpt {
+  path: string;
+  language: string;
+  startLine: number;
+  header: string;
+  lines: string[];
+  additions: number;
+  deletions: number;
+}
+
+export interface ReviewTourStop {
+  stopId: string;
+  index: number;
+  category: string;
+  title: string;
+  summary: string;
+  riskLevel: "high" | "medium" | "low";
+  files: string[];
+  additions: number;
+  deletions: number;
+  read: boolean;
+  excerpts: ReviewGuideExcerpt[];
+}
+
+export interface ReviewTour {
+  tourKey: string;
+  repoId: string;
+  worktreeId: string;
+  headSha: string;
+  totalFiles: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  readCount: number;
+  stops: ReviewTourStop[];
+}
+
+export interface RateLimitGuardConfig {
+  managedEnvsEnabled: boolean;
+  apiAutoFailover: boolean;
+  defaultCooldownSecs: number;
+}
+
+export interface ActiveCooldownView {
+  targetKey: string;
+  targetKind: "api_profile" | "cli_instance" | string;
+  provider: string;
+  cooldownUntil: string;
+  remainingSecs: number;
+  active: boolean;
+  remainingRequests: number;
+  remainingTokens: number;
+  reason: string;
+  updatedAt: string;
+}
+
+export interface RateLimitGuardStatus {
+  config: RateLimitGuardConfig;
+  cooldowns: ActiveCooldownView[];
+  passiveOnly: boolean;
+}
+
+export interface OperationAttribution {
+  component: string;
+  operation: string;
+  calls: number;
+  errors: number;
+  totalMs: number;
+  maxMs: number;
+  p95Ms: number;
+  logicalBytes: number;
+}
+
+export interface BreadcrumbEntry {
+  seq: number;
+  timestamp: string;
+  component: string;
+  message: string;
+  detail: string;
+}
+
+export interface HostPressureAlert {
+  alertKey: string;
+  severity: "warn" | "critical";
+  title: string;
+  detail: string;
+  value: number;
+  threshold: number;
+  dismissed: boolean;
+}
+
+export interface DiagnosticsSnapshot {
+  watchdog: {
+    running: boolean;
+    stallCount: number;
+    maxLagMs: number;
+    lastLagMs: number;
+    thresholdMs: number;
+  };
+  diskFreeBytes: number;
+  memoryUsedPct: number;
+  pressureAlerts: HostPressureAlert[];
+  attributions: OperationAttribution[];
+}
+
+export interface WorkflowStepSpec {
+  id: string;
+  kind: "worktree_create" | "agent_prompt" | "shell_verify" | "human_signal" | "git_commit";
+  title: string;
+  prompt?: string;
+  command?: string;
+  branch?: string;
+  signalName?: string;
+  signalTimeoutHours?: number;
+  commitMessage?: string;
+  provider?: string;
+  model?: string;
+}
+
+export interface DurableWorkflowView {
+  id: string;
+  name: string;
+  description: string;
+  repoId: string;
+  baseBranch: string;
+  steps: WorkflowStepSpec[];
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DurableWorkflowStepRecord {
+  runId: string;
+  stepIndex: number;
+  stepId: string;
+  stepKind: string;
+  title: string;
+  status: string;
+  outputJson: string;
+  errorText: string;
+  startedAt: string;
+  completedAt: string;
+}
+
+export interface DurableWorkflowRunRecord {
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  repoId: string;
+  worktreeId: string;
+  status: "running" | "waiting_signal" | "completed" | "failed" | "cancelled";
+  currentStep: number;
+  contextJson: string;
+  waitingSignal: string;
+  signalPrompt: string;
+  signalDeadline: string;
+  lastError: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string;
+}
+
+export interface DurableWorkflowRunView {
+  run: DurableWorkflowRunRecord;
+  steps: DurableWorkflowStepRecord[];
+}
+
+export interface FormattedMcpAppContext {
+  key: string;
+  server: string;
+  tool: string;
+  text: string;
+  updatedAt: string;
+}
+
+export interface SpeechDictationConfig {
+  mode: "hybrid" | "web_speech" | "whisper_api";
+  whisperProfileId: string;
+  whisperModel: string;
+  language: string;
+  fillerCleanup: boolean;
+  customWords: Record<string, string>;
 }

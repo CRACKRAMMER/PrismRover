@@ -63,3 +63,4 @@ Thumbs.db
 *.swo
 
 /apps/native/src-tauri/binaries/
+/examples/

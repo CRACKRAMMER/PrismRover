@@ -8,6 +8,8 @@ import {
   BookmarkPlus,
   CornerDownRight,
   LoaderCircle,
+  Mic,
+  MicOff,
   Pencil,
   RefreshCw,
   Square,
@@ -34,6 +36,7 @@ import { useV2Store } from "@/store/useV2Store";
 import { PolicyPicker } from "../ui/PolicyPicker";
 import { ContextMeter } from "../ui/ContextMeter";
 import { PromptMode } from "../ui/PromptMode";
+import { useSpeechDictation } from "@/hooks/useSpeechDictation";
 export function Composer({ thread }: { thread: Thread }) {
   const t = useT(),
     locale = useWorkbenchStore((s) => s.locale),
@@ -92,6 +95,18 @@ export function Composer({ thread }: { thread: Thread }) {
     mode: "plan" | "execute";
   } | undefined>(() => threadDrafts.get(key)?.previous);
   const [revision, refreshEditor] = useState(0);
+  const dictation = useSpeechDictation((cleaned) => {
+    if (!cleaned || viewOnly) return;
+    edit((prev) => {
+      const sep = prev.text && !prev.text.endsWith(" ") && !prev.text.endsWith("\n") ? " " : "";
+      return restoreMessage({
+        text: `${prev.text}${sep}${cleaned}`,
+        attachments: prev.attachments,
+        grillMe: prev.grillMe,
+      });
+    });
+    refreshEditor((n) => n + 1);
+  });
   const pendingTerminalAtt = useTerminalDrawer(
     (s) => s.pendingComposerAttachment,
   );
@@ -623,6 +638,37 @@ export function Composer({ thread }: { thread: Thread }) {
             </div>
 
             <div className="compose-send">
+              {dictation.backend !== "none" && !viewOnly && (
+                <Action
+                  type="button"
+                  disabled={dictation.transcribing}
+                  aria-pressed={dictation.listening}
+                  title={
+                    dictation.listening
+                      ? zh
+                        ? "停止语音听写"
+                        : "Stop dictation"
+                      : zh
+                        ? "语音听写（自动口语清洗与技术词典纠偏）"
+                        : "Voice dictation (auto filler cleanup & glossary)"
+                  }
+                  aria-label={zh ? "语音听写" : "Voice dictation"}
+                  onClick={() => void dictation.toggle()}
+                  className={`rounded-md p-1.5 transition-colors ${
+                    dictation.listening
+                      ? "bg-[var(--accent-rose)]/15 text-[var(--accent-rose)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {dictation.transcribing ? (
+                    <LoaderCircle className="motion-safe:animate-spin" size={15} />
+                  ) : dictation.listening ? (
+                    <MicOff size={15} />
+                  ) : (
+                    <Mic size={15} />
+                  )}
+                </Action>
+              )}
               {isWorking && (
                 <Action
                   type="button"

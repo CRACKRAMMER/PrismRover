@@ -4,6 +4,7 @@
 //! adding the Native Context Engine, Orca-fusion Orchestrator, Verification
 //! Gates, Parallel Racing, Session DAG, Repo Memory, and Fail-Closed WebRTC P2P.
 
+mod ecosystem_rpc;
 mod provider_watcher;
 mod rover_hub;
 mod rpc;
@@ -284,7 +285,8 @@ async fn main() {
         Some(Arc::new(BusPublisher(bus.clone()))),
     ));
     let profiles = Arc::new(
-        ProfileStore::open(Some(&data_dir)).unwrap_or_else(|_| ProfileStore::open(None).unwrap()),
+        ProfileStore::open_with_vault(Some(&data_dir), Some(vault.clone()))
+            .unwrap_or_else(|_| ProfileStore::open(None).unwrap()),
     );
     let agent = AgentManager::new(
         store.clone(),
@@ -310,6 +312,8 @@ async fn main() {
         agent.clone(),
         bus.clone(),
     ));
+    let workflows =
+        ecosystem_rpc::build_durable_workflow_engine(store.clone(), git.clone(), agent.clone());
 
     let listener = match TcpListener::bind(&cfg.listen_addr).await {
         Ok(l) => l,
@@ -436,6 +440,7 @@ async fn main() {
         agent: agent.clone(),
         desk: desk.clone(),
         racing,
+        workflows: workflows.clone(),
         shutdown_tx: shutdown_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
     });
@@ -478,6 +483,18 @@ async fn main() {
     // 3. Start Desk / Cron background scheduler loop (15s tick, graceful shutdown).
     desk.clone()
         .spawn_scheduler_loop(agent.clone(), shutdown_rx.clone());
+
+    // 4. Resume unfinished Durable Workflows + warm up AI Vault FTS5 index asynchronously.
+    {
+        let wf_recover = workflows.clone();
+        tokio::spawn(async move {
+            let _ = wf_recover.recover_unfinished_runs().await;
+        });
+        let vault_idx = agent.vault_indexer.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = vault_idx.run_pass(500, false);
+        });
+    }
 
     let rt_info = RuntimeInfo {
         desktop_build: if desktop_managed {
@@ -551,6 +568,7 @@ async fn main() {
         serve_http(listener, router, shutdown_rx).await
     };
 
+    agent.mcp_pool.shutdown_all().await;
     platform_host.close().await;
     git.stop_watchers();
     ports.close_all();

@@ -10,6 +10,7 @@ pub mod netroute;
 pub mod p2p;
 pub mod server;
 pub mod telemetry;
+pub mod watchdog;
 
 pub use access::{ClientConn, ClientRole, PtyControlRegistry};
 pub use coord_client::{BlindNotifyRequest, CoordClient, SignalEnvelope};

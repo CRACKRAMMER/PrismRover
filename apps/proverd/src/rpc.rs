@@ -53,6 +53,7 @@ pub struct DaemonHandles {
     pub agent: Arc<AgentManager>,
     pub desk: Arc<OrchestratorDesk>,
     pub racing: Arc<RacingOrchestrator>,
+    pub workflows: Arc<rover_orchestrator::workflows::DurableWorkflowEngine>,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
@@ -807,8 +808,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let git = h.git.clone();
+        let agent = h.agent.clone();
         server.register_method("checkpoint.rollback", move |_, raw| {
             let git = git.clone();
+            let agent = agent.clone();
             async move {
                 let cid = raw.get("checkpointId").and_then(Value::as_str).unwrap_or("");
                 let cp = git
@@ -816,6 +819,9 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
                 let restored_turn = cp.turn;
+                agent
+                    .mcp_apps
+                    .on_checkpoint_rollback(&cp.thread_id, restored_turn as i64);
                 Ok(json!({ "checkpoint": cp, "restoredTurn": restored_turn }))
             }
         });
@@ -3457,6 +3463,8 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             }
         });
     }
+
+    crate::ecosystem_rpc::register_ecosystem_methods(server, h);
 }
 
 #[cfg(test)]
@@ -3521,6 +3529,11 @@ mod tests {
             agent.clone(),
             bus.clone(),
         ));
+        let workflows = crate::ecosystem_rpc::build_durable_workflow_engine(
+            store.clone(),
+            git.clone(),
+            agent.clone(),
+        );
         let server = RpcServer::new(
             store,
             pty,
@@ -3544,6 +3557,7 @@ mod tests {
             agent,
             desk,
             racing,
+            workflows,
             shutdown_tx,
             shutdown_rx,
         });

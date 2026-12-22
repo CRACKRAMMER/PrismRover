@@ -1,15 +1,16 @@
-//! Host-local `0600` named API Profiles (`api_profiles.json`).
-//! Keys are masked in all RPC responses and never leave the host daemon.
+//! Host-local named API Profiles (`api_profiles.json` metadata + `DeviceVault` AES-256-GCM secrets).
+//! Keys are masked in all RPC responses, encrypted at rest in `DeviceVault` when attached,
+//! and never leave the host daemon.
 
 use chrono::Utc;
 use rand::RngCore;
 use regex::Regex;
-use rover_crypto::atomic;
+use rover_crypto::{atomic, DeviceVault};
 use rover_protocol::ApiProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 pub const API_PROTOCOL_OPENAI_COMPAT: &str = "openai_compat";
 pub const API_PROTOCOL_ANTHROPIC: &str = "anthropic";
@@ -29,6 +30,8 @@ pub struct StoredApiProfile {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_in_vault: bool,
     pub model: String,
     #[serde(default)]
     pub max_tokens: i32,
@@ -152,36 +155,81 @@ pub fn default_base_url(protocol: &str) -> &'static str {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn vault_secret_key(profile_id: &str) -> String {
+    format!("api_profile_key:{profile_id}")
+}
+
+fn is_env_var_ref(raw: &str) -> bool {
+    ENV_VAR_REF_RE.is_match(raw.trim())
+}
+
 pub struct ProfileStore {
     file_path: Option<PathBuf>,
+    vault: Option<Arc<DeviceVault>>,
     profiles: RwLock<HashMap<String, StoredApiProfile>>,
 }
 
 impl ProfileStore {
     pub fn open(dir: Option<&Path>) -> Result<Self, String> {
+        Self::open_with_vault(dir, None)
+    }
+
+    pub fn open_with_vault(
+        dir: Option<&Path>,
+        vault: Option<Arc<DeviceVault>>,
+    ) -> Result<Self, String> {
         let mut map = HashMap::new();
         let file_path = dir
             .filter(|d| !d.as_os_str().is_empty())
             .map(|d| d.join(API_PROFILES_FILE));
+        let mut migrated = false;
         if let Some(ref p) = file_path {
             match std::fs::read_to_string(p) {
                 Ok(raw) => {
                     let list: Vec<StoredApiProfile> = serde_json::from_str(&raw)
                         .map_err(|e| format!("parse {}: {e}", p.display()))?;
-                    for item in list {
-                        if !item.id.is_empty() {
-                            map.insert(item.id.clone(), item);
+                    for mut item in list {
+                        if item.id.is_empty() {
+                            continue;
                         }
+                        if let Some(ref v) = vault {
+                            let trimmed = item.api_key.trim().to_string();
+                            if !trimmed.is_empty() && !is_env_var_ref(&trimmed) {
+                                // Transparently migrate legacy plaintext key into DeviceVault.
+                                v.secret_set(&vault_secret_key(&item.id), &trimmed)?;
+                                item.api_key = trimmed;
+                                item.key_in_vault = true;
+                                migrated = true;
+                            } else if item.key_in_vault || trimmed.is_empty() {
+                                if let Some(secret) = v.secret_get(&vault_secret_key(&item.id))? {
+                                    if !secret.trim().is_empty() {
+                                        item.api_key = secret;
+                                        item.key_in_vault = true;
+                                    }
+                                }
+                            }
+                        }
+                        map.insert(item.id.clone(), item);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("read {}: {e}", p.display())),
             }
         }
-        Ok(Self {
+        let store = Self {
             file_path,
+            vault,
             profiles: RwLock::new(map),
-        })
+        };
+        if migrated {
+            let guard = store.profiles.read().expect("profiles lock poisoned");
+            store.save_locked(&guard)?;
+        }
+        Ok(store)
     }
 
     pub fn list(&self) -> Vec<ApiProfile> {
@@ -228,12 +276,24 @@ impl ProfileStore {
         } else {
             input.base_url.trim().trim_end_matches('/').to_string()
         };
+        let key_in_vault = if let Some(ref v) = self.vault {
+            if !api_key.is_empty() && !is_env_var_ref(&api_key) {
+                v.secret_set(&vault_secret_key(&id), &api_key)?;
+                true
+            } else {
+                let _ = v.secret_delete(&vault_secret_key(&id));
+                false
+            }
+        } else {
+            false
+        };
         let stored = StoredApiProfile {
             id: id.clone(),
             name: input.name.trim().to_string(),
             protocol: proto.to_string(),
             base_url,
             api_key,
+            key_in_vault,
             model: input.model.trim().to_string(),
             max_tokens: if input.max_tokens <= 0 {
                 8192
@@ -262,6 +322,9 @@ impl ProfileStore {
         let mut guard = self.profiles.write().expect("profiles lock poisoned");
         let removed = guard.remove(id).is_some();
         if removed {
+            if let Some(ref v) = self.vault {
+                let _ = v.secret_delete(&vault_secret_key(id));
+            }
             self.save_locked(&guard)?;
         }
         Ok(removed)
@@ -274,7 +337,16 @@ impl ProfileStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create profiles dir: {e}"))?;
         }
-        let mut list: Vec<&StoredApiProfile> = map.values().collect();
+        let mut list: Vec<StoredApiProfile> = map
+            .values()
+            .map(|p| {
+                let mut sanitized = p.clone();
+                if self.vault.is_some() && sanitized.key_in_vault {
+                    sanitized.api_key.clear();
+                }
+                sanitized
+            })
+            .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         let raw = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
         atomic::replace_private(path, &raw).map_err(|e| format!("save profiles: {e}"))
@@ -285,4 +357,91 @@ fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn vault_backed_profiles_never_write_plaintext_and_migrate_legacy() {
+        let dir = tempdir().unwrap();
+        let vault = Arc::new(DeviceVault::open_host(dir.path().to_path_buf(), "test-host").unwrap());
+
+        // 1. Seed a legacy plaintext api_profiles.json
+        let legacy_json = r#"[{
+            "id": "prof_legacy1",
+            "name": "Legacy OpenAI",
+            "protocol": "openai_compat",
+            "baseUrl": "https://api.openai.com/v1",
+            "apiKey": "sk-legacy-super-secret-value",
+            "model": "gpt-4o",
+            "maxTokens": 8192,
+            "contextWindow": 128000,
+            "cliPassthrough": false,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }]"#;
+        std::fs::write(dir.path().join(API_PROFILES_FILE), legacy_json).unwrap();
+
+        // 2. Open with DeviceVault -> plaintext migrates into encrypted vault & disk JSON is scrubbed
+        let store = ProfileStore::open_with_vault(Some(dir.path()), Some(vault.clone())).unwrap();
+        let raw = store.get_raw("prof_legacy1").unwrap();
+        assert_eq!(raw.resolved_api_key(), "sk-legacy-super-secret-value");
+        assert!(raw.key_in_vault);
+        let disk_after_migrate = std::fs::read_to_string(dir.path().join(API_PROFILES_FILE)).unwrap();
+        assert!(!disk_after_migrate.contains("sk-legacy-super-secret-value"));
+        assert!(disk_after_migrate.contains("\"keyInVault\": true"));
+
+        // 3. Upsert a new profile -> encrypted in DeviceVault, absent from api_profiles.json
+        let created = store
+            .upsert(UpsertProfileInput {
+                id: String::new(),
+                name: "Vaulted Anthropic".into(),
+                protocol: API_PROTOCOL_ANTHROPIC.into(),
+                base_url: String::new(),
+                api_key: Some("sk-ant-very-secret-key-9999".into()),
+                model: "claude-sonnet-4-5".into(),
+                max_tokens: 4096,
+                context_window: 200_000,
+                cli_passthrough: true,
+            })
+            .unwrap();
+        assert!(created.has_api_key);
+        let disk_after_upsert = std::fs::read_to_string(dir.path().join(API_PROFILES_FILE)).unwrap();
+        assert!(!disk_after_upsert.contains("sk-ant-very-secret-key-9999"));
+
+        // 4. Env var references stay as metadata without entering vault
+        let env_prof = store
+            .upsert(UpsertProfileInput {
+                id: String::new(),
+                name: "Env Ref".into(),
+                protocol: API_PROTOCOL_OPENAI_COMPAT.into(),
+                base_url: String::new(),
+                api_key: Some("${MY_CUSTOM_API_KEY}".into()),
+                model: "gpt-4o-mini".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(env_prof.api_key_masked, "${MY_CUSTOM_API_KEY}");
+
+        // 5. Re-open from disk + vault -> secrets hydrate intact
+        let reopened = ProfileStore::open_with_vault(Some(dir.path()), Some(vault.clone())).unwrap();
+        assert_eq!(
+            reopened.get_raw(&created.id).unwrap().resolved_api_key(),
+            "sk-ant-very-secret-key-9999"
+        );
+        assert_eq!(
+            reopened.get_raw("prof_legacy1").unwrap().resolved_api_key(),
+            "sk-legacy-super-secret-value"
+        );
+
+        // 6. Deleting removes the secret from DeviceVault too
+        assert!(reopened.delete(&created.id).unwrap());
+        assert_eq!(
+            vault.secret_get(&vault_secret_key(&created.id)).unwrap(),
+            None
+        );
+    }
 }

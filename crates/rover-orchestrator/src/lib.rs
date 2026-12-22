@@ -10,6 +10,7 @@ pub mod connectors;
 pub mod dag;
 pub mod needs_you;
 pub mod racing;
+pub mod workflows;
 
 pub use automations::{
     cron_matches_now, DeskEditRequest, DeskSchedule, DeskState, OrchestratorDesk,

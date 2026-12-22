@@ -10,13 +10,19 @@ pub mod catalog_cache;
 pub mod context_engine;
 pub mod instances;
 pub mod manager;
+pub mod mcp_apps;
+pub mod mcp_pool;
 pub mod mcp_server;
+pub mod peer_handoff;
 pub mod policy;
 pub mod profiles;
 pub mod providers;
+pub mod rate_limit_guard;
 pub mod sandbox_tools;
 pub mod session_adopt;
+pub mod speech;
 pub mod telemetry;
+pub mod vault_indexer;
 
 pub use catalog_cache::{
     compute_input_stamp, invalidate_stamped_cache, load_disk_status_cache, save_disk_status_cache,

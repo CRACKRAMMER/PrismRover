@@ -6,8 +6,11 @@ pub mod checkpoint;
 pub mod config;
 pub mod diff_parser;
 pub mod fs;
+pub mod handoff_bundle;
 pub mod manager;
 pub mod memory;
+pub mod review_tour;
+pub mod space_cleanup;
 pub mod verification;
 
 pub use checkpoint::RollbackPreview;

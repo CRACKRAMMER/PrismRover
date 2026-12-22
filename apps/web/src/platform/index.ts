@@ -22,6 +22,8 @@ export interface AndroidPushBridge {
   consumePendingWakeup(): string;
   isKeepAliveEnabled(): boolean;
   setKeepAlive(enabled: boolean): void;
+  hasNotificationPermission?(): boolean;
+  requestNotificationPermission?(): void;
 }
 
 declare global {

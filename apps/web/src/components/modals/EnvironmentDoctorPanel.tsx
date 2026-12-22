@@ -11,7 +11,12 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
-import type { DoctorCheckItem, DoctorReport } from "@prism-rover/protocol";
+import type {
+  BreadcrumbEntry,
+  DiagnosticsSnapshot,
+  DoctorCheckItem,
+  DoctorReport,
+} from "@prism-rover/protocol";
 import { Action } from "@/components/ui/Controls";
 import { AdoptCliSessionModal } from "./AdoptCliSessionModal";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
@@ -30,6 +35,8 @@ export function EnvironmentDoctorPanel({ close }: { close: () => void }) {
   const showToast = useWorkbenchStore((s) => s.showToast);
 
   const [report, setReport] = useState<DoctorReport | null>(null);
+  const [diag, setDiag] = useState<DiagnosticsSnapshot | null>(null);
+  const [crumbs, setCrumbs] = useState<BreadcrumbEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [adoptOpen, setAdoptOpen] = useState(false);
@@ -39,8 +46,15 @@ export function EnvironmentDoctorPanel({ close }: { close: () => void }) {
       setLoading(true);
       setError("");
       try {
-        const res = await probeDoctor(refresh);
+        const transport = useWorkbenchStore.getState().transport;
+        const [res, diagRes, crumbRes] = await Promise.all([
+          probeDoctor(refresh),
+          transport.call("diagnostics.telemetry", undefined).catch(() => null),
+          transport.call("diagnostics.breadcrumbs", { limit: 24 }).catch(() => null),
+        ]);
         setReport(res);
+        setDiag(diagRes);
+        setCrumbs(crumbRes?.breadcrumbs ?? []);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -252,6 +266,86 @@ export function EnvironmentDoctorPanel({ close }: { close: () => void }) {
           })}
         </div>
       )}
+      {diag && (
+        <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <strong className="text-[var(--text-primary)]">
+              {zh
+                ? "细粒度资源归因与主循环卡顿看门狗"
+                : "Resource Attribution & Runtime Hang Watchdog"}
+            </strong>
+            <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+              Watchdog: {diag.watchdog.running ? "ON" : "OFF"} · stalls={diag.watchdog.stallCount} · maxLag={diag.watchdog.maxLagMs}ms · RAM={diag.memoryUsedPct}%
+            </span>
+          </div>
+
+          {diag.pressureAlerts.filter((a) => !a.dismissed).length > 0 && (
+            <div className="space-y-1.5">
+              {diag.pressureAlerts
+                .filter((a) => !a.dismissed)
+                .map((alert) => (
+                  <div
+                    key={alert.alertKey}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--accent-amber)]/40 bg-[var(--accent-amber)]/10 px-2.5 py-2 text-[11px] text-[var(--accent-amber)]"
+                  >
+                    <div>
+                      <strong>{alert.title}</strong> · {alert.detail}
+                    </div>
+                    <Action
+                      type="button"
+                      onClick={async () => {
+                        await useWorkbenchStore
+                          .getState()
+                          .transport.call("diagnostics.dismissPressure", {
+                            alertKey: alert.alertKey,
+                            hours: 24,
+                          });
+                        void runProbe(false);
+                      }}
+                      className="rounded border border-[var(--accent-amber)]/40 px-2 py-0.5 text-[10.5px] text-[var(--text-primary)]"
+                    >
+                      {zh ? "静默 24h" : "Dismiss 24h"}
+                    </Action>
+                  </div>
+                ))}
+            </div>
+          )}
+
+          {diag.attributions.length > 0 && (
+            <div className="max-h-36 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono-num text-[10.5px]">
+              {diag.attributions.slice(0, 12).map((op) => (
+                <div
+                  key={`${op.component}:${op.operation}`}
+                  className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]/50 py-1 last:border-0"
+                >
+                  <span className="truncate text-[var(--text-primary)]">
+                    {op.component}/{op.operation}
+                  </span>
+                  <span className="shrink-0 text-[var(--text-muted)]">
+                    {op.calls} calls · p95={op.p95Ms}ms · max={op.maxMs}ms · {(op.logicalBytes / 1024).toFixed(1)} KiB
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {crumbs.length > 0 && (
+            <details className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+              <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-secondary)]">
+                {zh ? `环形诊断日志 Breadcrumbs (${crumbs.length})` : `Ring Breadcrumbs (${crumbs.length})`}
+              </summary>
+              <div className="mt-1.5 max-h-32 space-y-1 overflow-auto font-mono-num text-[10.5px] text-[var(--text-muted)]">
+                {crumbs.map((c) => (
+                  <div key={c.seq} className="truncate">
+                    #{c.seq} [{c.component}] {c.message} · {c.detail}
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
+
       <AdoptCliSessionModal
         open={adoptOpen}
         onClose={() => {

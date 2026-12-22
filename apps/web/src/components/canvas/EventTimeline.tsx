@@ -47,6 +47,7 @@ type Expansion = { open: boolean; toggle: () => void };
 
 import { LiveStatus, MessageActions, ProgressNote, Reply, streamingText } from "./ChatParts";
 import { TimelineMinimap } from "./TimelineMinimap";
+import { McpAppFrame } from "./McpAppFrame";
 import { ThreadFindBar } from "./ThreadFindBar";
 import {
   buildMinimapTicks,
@@ -245,6 +246,28 @@ function ToolCallRow({
                   {cleanOutput}
                 </pre>
               )}
+              {(() => {
+                const rawRes = resultEv?.payload as
+                  | (Record<string, unknown> & {
+                      _meta?: { ui?: { resourceUri?: string } };
+                      uiHtml?: string;
+                    })
+                  | undefined;
+                const resUri = rawRes?._meta?.ui?.resourceUri;
+                const uiHtml = typeof rawRes?.uiHtml === "string" ? rawRes.uiHtml : undefined;
+                if (!resUri && !uiHtml) return null;
+                return (
+                  <McpAppFrame
+                    threadId={callEv.threadId}
+                    itemId={callEv.payload.callId || callEv.id}
+                    server={callEv.payload.source}
+                    tool={callEv.payload.toolName}
+                    resourceUri={resUri}
+                    inlineHtml={uiHtml}
+                    turnSeq={callEv.turn}
+                  />
+                );
+              })()}
             </>
           )}
         </div>
@@ -867,6 +890,38 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                         {ev.payload.quotaExhausted && (
                           <p className="mt-1 text-[11.5px] text-[var(--text-secondary)]">{t("timeline.quotaHint")}</p>
                         )}
+                        {ev.payload.quotaExhausted &&
+                          Array.isArray((ev.payload as unknown as { manualAlternatives?: Array<{ id: string; name: string; driver: string }> }).manualAlternatives) &&
+                          (ev.payload as unknown as { manualAlternatives: Array<{ id: string; name: string; driver: string }> }).manualAlternatives.length > 0 && (
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                {zh ? "手动切换到备用隔离环境:" : "Switch to backup environment:"}
+                              </span>
+                              {(ev.payload as unknown as { manualAlternatives: Array<{ id: string; name: string; driver: string }> }).manualAlternatives.map((alt) => (
+                                <Action
+                                  key={alt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    void useWorkbenchStore
+                                      .getState()
+                                      .handoffThread(
+                                        thread.id,
+                                        alt.driver as Parameters<ReturnType<typeof useWorkbenchStore.getState>["handoffThread"]>[1],
+                                        undefined,
+                                        undefined,
+                                        undefined,
+                                        undefined,
+                                        undefined,
+                                        alt.id,
+                                      )
+                                  }
+                                  className="rounded-md border border-[var(--accent-amber)]/45 bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                                >
+                                  {alt.name}
+                                </Action>
+                              ))}
+                            </div>
+                          )}
                       </div>
                     </div>
                     {ev.payload.quotaExhausted && (
@@ -882,14 +937,16 @@ export function EventTimeline({ thread }: { thread: Thread }) {
                 </div>
               );
 
-            case "system":
-              if(ev.payload.message.startsWith("Thread created (")) return null;
+            case "system": {
+              const sysMsg = typeof ev.payload?.message === "string" ? ev.payload.message : "";
+              if (!sysMsg || sysMsg.startsWith("Thread created (")) return null;
               return (
                 <div key={ev.id} className="flex items-center gap-2 px-1 text-[11.5px] text-[var(--text-muted)]">
                   <Wrench className="h-3 w-3 shrink-0" />
-                  <span>{ev.payload.message}</span>
+                  <span>{sysMsg}</span>
                 </div>
               );
+            }
 
             default:
               return null;
