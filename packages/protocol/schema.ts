@@ -624,6 +624,7 @@ export interface PolicyRules {
   denyCommands: string[];
   protectedPaths: string[];
   secretScanEnabled: boolean;
+  computerUseEnabled?: boolean;
   maxAutoFixRetries: number;
   dailyBudgetUsd: number;
   compactionProfileId?: string;
@@ -1131,7 +1132,10 @@ export interface AutomationSnapshot {
   backend?: string;
   display?: string;
   isolated?: boolean;
+  active?: boolean;
   allowSessionClicks?: boolean;
+  allowAgentControl?: boolean;
+  computerUseEnabled?: boolean;
   url?: string;
   image?: string;
   imageBase64?: string;
@@ -1176,6 +1180,7 @@ export interface RpcMethodMap {
       profile?: string;
       allowedOrigins?: string[];
       allowSessionClicks?: boolean;
+      enabled?: boolean;
       command?: string;
       args?: string[];
       cwd?: string;
@@ -1753,6 +1758,10 @@ export interface RpcMethodMap {
     params: { threadId: string };
     result: { thread: Thread };
   };
+  "thread.rename": {
+    params: { threadId: string; title: string };
+    result: { thread: Thread };
+  };
   "thread.create": {
     params: {
       history?: {role:"user"|"assistant"; text:string}[];
@@ -2328,6 +2337,11 @@ export interface PushEventMap {
   "thread.event": {
     event: ThreadEvent;
   };
+  "thread.stalled": {
+    threadId: string;
+    turn: number;
+    silentSec: number;
+  };
   "permission.requested": {
     permission: PermissionRequest;
   };
@@ -2448,6 +2462,7 @@ export const RpcMethods = {
   SessionAdoptExternal: "session.adoptExternal",
   ThreadFork: "thread.fork",
   ThreadPromote: "thread.promote",
+  ThreadRename: "thread.rename",
   ThreadCreate: "thread.create",
   ThreadList: "thread.list",
   ThreadGet: "thread.get",
@@ -2548,6 +2563,7 @@ export const PushEvents = {
   PtyChanged: "pty.changed",
   PtyExit: "pty.exit",
   ThreadEvent: "thread.event",
+  ThreadStalled: "thread.stalled",
   PermissionRequested: "permission.requested",
   PermissionResolved: "permission.resolved",
   QuestionRequested: "question.requested",

@@ -23,7 +23,7 @@ export function MobileDrawer() {
         </span>
       }
     >
-      <SidebarContent onNavigate={() => setOpen(false)} />
+      <SidebarContent mobileDrawer onNavigate={() => setOpen(false)} />
     </Dialog>
   ) : null;
 }

@@ -10,9 +10,11 @@ const handle = 8;
 export function WorkspaceSplit({
   children,
   sidebar = false,
+  sheet = false,
 }: {
   children: [ReactNode, ReactNode];
   sidebar?: boolean;
+  sheet?: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, measure] = useState(0);
@@ -25,27 +27,39 @@ export function WorkspaceSplit({
     return () => observer.disconnect();
   }, []);
   const tools = useWorkbenchStore((s) => s.inspectorOpen);
+  const setInspectorOpen = useWorkbenchStore((s) => s.setInspectorOpen);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const key = sidebar ? "projects" : "tools";
   const [size, resize] = useState(() => widths.get(key)?.px);
+  const viewportWidth =
+    typeof window !== "undefined" ? window.innerWidth : width + handle;
   const open = sidebar
-    ? !collapsed && !(tools && width + handle < 1050)
-    : tools;
+    ? !collapsed && !(tools && viewportWidth < 1050)
+    : tools && !sheet;
+  const sheetOpen = !sidebar && sheet && tools;
   // Preserve the requested size when a temporary window resize clamps either pane.
   const limit = sidebar
-    ? Math.min(480, width - (tools ? 768 : 410))
+    ? Math.min(480, width - (tools ? 724 : 410))
     : width - 320;
   const min = sidebar ? 210 : Math.min(360, width * 0.43);
   const preferred = sidebar ? (width < 952 ? 210 : 256) : width / 2;
   const first = sidebar ? (size ?? preferred) : width - (size ?? preferred);
   const ratio = (px: number) => (width ? (100 * px) / width : 50);
   return (
-    <div className="min-w-0 flex-1 h-full" ref={box}>
+    <div className="min-w-0 flex-1 h-full relative" ref={box}>
+      {sheetOpen && (
+        <div
+          aria-hidden="true"
+          className="inspector-sheet-backdrop"
+          onClick={() => setInspectorOpen(false)}
+        />
+      )}
       <Splitter
         className="workspace-split"
         data-side={key}
         data-collapsed={!open || undefined}
+        data-sheet={sheetOpen ? "" : undefined}
         label={
           sidebar
             ? zh

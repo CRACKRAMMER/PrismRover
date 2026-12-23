@@ -166,6 +166,7 @@ test.describe("07 · Custom Agent CRUD, API Model Picker, Attachments, Token Met
         },
       ]);
       await expect(box.locator("[data-rover-ref=external]")).toHaveCount(2);
+      await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
       await box.press("Enter");
 
       await expect(page.getByText("ATTACHMENTS_RECEIVED_OK")).toBeVisible();

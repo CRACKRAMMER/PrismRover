@@ -6,9 +6,8 @@ import { allowed,activeGit,hasGit,features } from "@/platform/workspaces";
 import { agentAvailable } from "@/store/agentAvailability";
 import {PromptInput} from "./PromptInput";
 import type {Message} from "./PromptExtras";
-import {useKeys} from "../modals/Shortcuts";
+import { useKeys } from "../modals/Shortcuts";
 import { ContextMeter } from "../ui/ContextMeter";
-import { AutomationButton } from "../Automation";
 import { PromptMode } from "@/components/ui/PromptMode";
 import { useState } from "react";
 import {
@@ -25,7 +24,6 @@ import {
 } from "lucide-react";
 import { PolicyPicker } from "../ui/PolicyPicker";
 import type { PermissionPolicy, Worktree } from "@prism-rover/protocol";
-import { useTerminalDrawer } from "@/store/terminalDrawer";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { Action, Choice } from "@/components/ui/Controls";
 import { ModelPicker, type Selection } from "@/components/ui/ModelPicker";
@@ -52,7 +50,7 @@ export function WorkspaceTools() {
             key === "pty"
               ? window.innerWidth < 768
                 ? useWorkbenchStore.getState().setMobileTab("pty")
-                : useTerminalDrawer.getState().toggle()
+                : inspect("pty")
               : inspect(key)
           }
         >
@@ -64,7 +62,6 @@ export function WorkspaceTools() {
         <Globe size={17} />
         {zh ? "浏览器" : "Browser"}
       </Action>
-      {features.automation && <AutomationButton />}
     </div>
   );
 }
@@ -326,7 +323,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
               onClick={() =>
                 window.innerWidth < 768
                   ? store().setMobileTab("pty")
-                  : useTerminalDrawer.getState().toggle()
+                  : store().toggleInspectorTab("pty")
               }
             >
               <Terminal size={18} />

@@ -60,6 +60,7 @@ pub fn local_mcp_tool_list() -> Value {
         {
             "name": "read_diff_comments",
             "description": "Read pending inline diff review comments attached to the current worktree/thread.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -80,6 +81,7 @@ pub fn local_mcp_tool_list() -> Value {
         {
             "name": "read_repo_memory",
             "description": "Read project-level persistent conventions, decisions, and pitfalls from .prover/memory/.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -102,7 +104,7 @@ pub fn local_mcp_tool_list() -> Value {
         },
         {
             "name": "browser_use",
-            "description": "Drive the authorized Browser Use v2 session (Dev or Standalone Web) with an independent virtual cursor. Supports inspect, visual_snapshot (returns image), console_logs, design_pick, click, fill, press_key, select, hover, scroll, navigate, back, forward, reload, set_viewport, wait_for, and assert.",
+            "description": "Inspect or drive PrismRover's live built-in right-pane browser with an independent virtual cursor. Read-only ops (inspect, visual_snapshot, console_logs, assert, list_tabs) are allowed immediately whenever the user has a browser tab open; interactive ops (click, fill, press_key, select, hover, scroll, navigate, back, forward, reload, set_viewport, design_pick, wait_for) require user approval or the browser toolbar's Agent Control toggle.",
             "inputSchema": {
                 "type": "object",
                 "required": ["op"],
@@ -126,7 +128,7 @@ pub fn local_mcp_tool_list() -> Value {
         },
         {
             "name": "computer_use",
-            "description": "Drive the authorized Computer Use v2 session (Isolated Virtual Display with zero host interference, or Background A11y window). Supports inspect, visual_snapshot (returns image), move, click, fill, press_key, scroll, and assert.",
+            "description": "On-demand approval-gated desktop automation (Isolated Virtual Display or Background A11y window; requires Computer Use enabled in Settings). Supports inspect, visual_snapshot (returns image), move, click, fill, press_key, scroll, and assert.",
             "inputSchema": {
                 "type": "object",
                 "required": ["op"],
@@ -146,16 +148,19 @@ pub fn local_mcp_tool_list() -> Value {
         {
             "name": "rover_workbench_overview",
             "description": "Read-only: inspect all registered repos, worktrees, active/blocked threads, pending approvals, bots, schedules, and memory counts across PrismRover.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "rover_list_context",
             "description": "Read-only: list unified context across PrismRover (global personal memories, cross-repo .prover/memory/, discovered AGENTS.md/CLAUDE.md/prover.yaml, skills, MCP tools).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "rover_search_threads",
             "description": "Read-only: search threads across all projects by keyword or status.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {

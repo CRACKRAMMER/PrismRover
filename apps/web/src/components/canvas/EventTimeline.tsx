@@ -10,7 +10,9 @@ import { Action } from "@/components/ui/Controls";
 import { createElement, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUpRight,
   ListChecks,
   CheckCircle2,
   ChevronDown,
@@ -23,6 +25,7 @@ import {
   Play,
   ShieldAlert,
   Sparkles,
+  Square,
   Terminal,
   Wrench,
   XCircle,
@@ -46,6 +49,7 @@ import { PlanCard, PlanLink, conversationPlans, stripQuestionBlock } from "../in
 type Expansion = { open: boolean; toggle: () => void };
 
 import { LiveStatus, MessageActions, ProgressNote, Reply, streamingText } from "./ChatParts";
+import { AssistantSelectionBar } from "./AssistantSelectionBar";
 import { TimelineMinimap } from "./TimelineMinimap";
 import { McpAppFrame } from "./McpAppFrame";
 import { ThreadFindBar } from "./ThreadFindBar";
@@ -437,16 +441,26 @@ function StreamingMessages({ threadId, worktreeId, follow }: { threadId: string;
 import {WorkspaceTools} from "./WorkspaceStart";
 import {PrismBeam} from "@/components/ui/PrismLogo";
 
+const AT_BOTTOM_THRESHOLD = 24;
+
 export function EventTimeline({ thread }: { thread: Thread }) {
   const t = useT();
   const permissions = useWorkbenchStore(s=>s.permissions);
   const questions = useWorkbenchStore(s=>s.questions);
   const events = useWorkbenchStore((s) => s.threadEvents[thread.id] ?? EMPTY_EVENTS);
+  const stalled = useWorkbenchStore((s) => s.stalledThreads[thread.id]);
   const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
   const toggleInspectorTab = useWorkbenchStore((s) => s.toggleInspectorTab);
+  const cancelTurn = useWorkbenchStore((s) => s.cancelTurn);
+  const handoffToTerminal = useWorkbenchStore((s) => s.handoffToTerminal);
+  const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const setModal = useWorkbenchStore((s) => s.setModal);
   const viewport = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const lastProgrammaticTopRef = useRef(0);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
   const [expanded, setExpanded] = useState(() => new Set<string>());
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -497,8 +511,13 @@ export function EventTimeline({ thread }: { thread: Thread }) {
         setFindOpen(true);
       }
     };
+    const onOpenFind = () => setFindOpen(true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("rover-find-in-thread", onOpenFind);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("rover-find-in-thread", onOpenFind);
+    };
   }, []);
   function expansion(id: string): Expansion {
     return {
@@ -577,10 +596,33 @@ export function EventTimeline({ thread }: { thread: Thread }) {
   },[events]);
 
   // A stream can grow without changing the number of messages. Follow new
-  // content only if the reader was at the end before the update.
+  // content only if the reader was near the end before the update (HiDPI safe).
   const follow = useCallback(() => {
     const view = viewport.current;
-    if (view && following.current) view.scrollTop = view.scrollHeight;
+    if (!view) return;
+    if (following.current) {
+      programmaticScrollRef.current = true;
+      view.scrollTop = view.scrollHeight;
+      lastProgrammaticTopRef.current = view.scrollTop;
+      requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    } else if (view.scrollHeight - view.clientHeight - view.scrollTop > AT_BOTTOM_THRESHOLD) {
+      setHasUnreadBelow(true);
+    }
+  }, []);
+  const jumpToBottom = useCallback(() => {
+    const view = viewport.current;
+    if (!view) return;
+    following.current = true;
+    setIsAtBottom(true);
+    setHasUnreadBelow(false);
+    programmaticScrollRef.current = true;
+    lastProgrammaticTopRef.current = Math.max(0, view.scrollHeight - view.clientHeight);
+    view.scrollTo({ top: view.scrollHeight, behavior: "smooth" });
+    window.setTimeout(() => {
+      programmaticScrollRef.current = false;
+    }, 260);
   }, []);
   useLayoutEffect(follow, [events, follow]);
   const lastPrompt=events.findLast(e=>e.kind==="user_message");
@@ -634,7 +676,19 @@ export function EventTimeline({ thread }: { thread: Thread }) {
       <div
         ref={viewport}
         onScroll={({ currentTarget: view }) => {
-          following.current = view.scrollHeight - view.clientHeight - view.scrollTop <= 2;
+          const dist = view.scrollHeight - view.clientHeight - view.scrollTop;
+          const atBottom = dist <= AT_BOTTOM_THRESHOLD;
+          // Never ignore an authentic upward user scroll even during the same rAF as follow().
+          if (
+            programmaticScrollRef.current &&
+            (atBottom || view.scrollTop >= lastProgrammaticTopRef.current - 2)
+          ) {
+            return;
+          }
+          programmaticScrollRef.current = false;
+          following.current = atBottom;
+          setIsAtBottom(atBottom);
+          if (atBottom) setHasUnreadBelow(false);
         }}
         className="thread-events bg-[var(--bg-canvas)] flex-1 overflow-y-auto px-4 py-5 sm:px-6"
       >
@@ -948,16 +1002,100 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               );
             }
 
-            default:
-              return null;
+            default: {
+              const kind = String((ev as { kind?: unknown }).kind ?? "");
+              if (
+                !kind ||
+                kind === "status_changed" ||
+                kind === "assistant_delta"
+              ) {
+                return null;
+              }
+              return (
+                <div
+                  key={ev.id}
+                  className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]"
+                >
+                  <Wrench className="h-3 w-3 shrink-0" />
+                  <span className="font-mono-num truncate">
+                    {zh ? `暂不支持的事件类型: ${kind}` : `Unsupported event: ${kind}`}
+                  </span>
+                </div>
+              );
+            }
           }
         })}
 
         {/* Active streaming delta */}
         {thread.status==="working"&&<LiveStatus threadId={thread.id}/>}
+        {thread.status === "working" && stalled && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent-amber)]/40 bg-[var(--accent-amber)]/10 px-3 py-2 text-[12px] text-[var(--text-primary)]"
+          >
+            <span className="flex items-center gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[var(--accent-amber)]" />
+              <span>
+                {zh
+                  ? `已超过 ${stalled.silentSec}s 无输出，可能正在等待隐式输入或网络挂起`
+                  : `No output for ${stalled.silentSec}s — agent may be stalled or awaiting input`}
+              </span>
+            </span>
+            {!viewOnly && (
+              <div className="flex items-center gap-1.5">
+                <Action
+                  type="button"
+                  onClick={() => void cancelTurn()}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-rose)]/40 bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--accent-rose)] hover:bg-[var(--bg-hover)]"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>{zh ? "中止" : "Stop"}</span>
+                </Action>
+                {["codex", "claude_code", "opencode", "gemini_cli", "gemini"].includes(
+                  thread.provider,
+                ) && (
+                  <Action
+                    type="button"
+                    onClick={() => void handoffToTerminal(thread.id)}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <ArrowUpRight className="h-3 w-3" />
+                    <span>{zh ? "终端接续" : "CLI Terminal"}</span>
+                  </Action>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <StreamingMessages threadId={thread.id} worktreeId={thread.worktreeId} follow={follow} />
       </div>
       </div>
+      {!isAtBottom && (
+        <Action
+          type="button"
+          onClick={jumpToBottom}
+          aria-label={zh ? "回到底部" : "Jump to bottom"}
+          className="prism-focus absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-3 py-1 text-[11.5px] font-medium text-[var(--text-primary)] shadow-md backdrop-blur-xs hover:bg-[var(--bg-hover)]"
+        >
+          {(hasUnreadBelow || thread.status === "working") && (
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 rounded-full bg-[var(--accent-sky)]"
+            />
+          )}
+          <ArrowDown className="h-3 w-3" />
+          <span>
+            {hasUnreadBelow
+              ? zh
+                ? "新消息"
+                : "New output"
+              : zh
+                ? "回到底部"
+                : "Jump to bottom"}
+          </span>
+        </Action>
+      )}
+      <AssistantSelectionBar containerRef={viewport} threadId={thread.id} />
       <TimelineMinimap
         ticks={minimapTicks}
         viewportRef={viewport}

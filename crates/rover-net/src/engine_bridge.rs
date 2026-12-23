@@ -5,11 +5,49 @@
 use crate::access::ClientConn;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex};
 
 const AUTOMATION_GRANT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// Async approval hook bridging `browser_use` write ops & on-demand `computer_use`
+/// directly into PrismRover's unified thread permission dock (`BottomInteractionDock`).
+/// Args: `(thread_id, action_kind, title, command, description) -> (allowed, reason)`.
+pub type AutomationApprovalHook = Arc<
+    dyn Fn(String, String, String, String, String) -> Pin<Box<dyn Future<Output = (bool, String)> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub fn is_browser_read_only_op(op: &str) -> bool {
+    matches!(
+        op,
+        "inspect" | "assert" | "console_logs" | "visual_snapshot" | "list_tabs"
+    )
+}
+
+pub fn is_loopback_browser_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_no_port = if host.starts_with('[') {
+        host.split(']').next().unwrap_or(host).trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    matches!(host_no_port, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+        || host_no_port.ends_with(".localhost")
+}
 
 #[derive(Clone, Default)]
 struct Generation {
@@ -44,6 +82,7 @@ struct BridgeState {
     backup: Generation,
     next: Generation,
     owner: Option<Arc<ClientConn>>,
+    agent_owned: bool,
     kind: String,
     mode: String,
     isolated_session: bool,
@@ -95,9 +134,14 @@ impl BridgeState {
         }
     }
 
+    fn has_active_session(&self) -> bool {
+        self.owner.is_some() || self.agent_owned
+    }
+
     fn clear_session(&mut self) {
         self.reject_pending();
         self.owner = None;
+        self.agent_owned = false;
         self.kind.clear();
         self.mode.clear();
         self.isolated_session = false;
@@ -114,6 +158,8 @@ impl BridgeState {
 pub struct EngineBridge {
     serial: Mutex<()>,
     state: Mutex<BridgeState>,
+    computer_use_enabled: AtomicBool,
+    approval_hook: RwLock<Option<AutomationApprovalHook>>,
 }
 
 impl EngineBridge {
@@ -121,9 +167,21 @@ impl EngineBridge {
         Arc::new(Self::default())
     }
 
+    pub fn set_computer_use_enabled(&self, enabled: bool) {
+        self.computer_use_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn computer_use_enabled(&self) -> bool {
+        self.computer_use_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_approval_hook(&self, hook: AutomationApprovalHook) {
+        *self.approval_hook.write().expect("approval_hook lock") = Some(hook);
+    }
+
     pub async fn busy(&self) -> bool {
         let st = self.state.lock().await;
-        st.owner.is_some() || st.reply_tx.is_some()
+        st.has_active_session() || st.reply_tx.is_some()
     }
 
     pub async fn status(&self) -> Value {
@@ -331,15 +389,87 @@ impl EngineBridge {
                     let out = self.invoke_locked(action).await?;
                     return Ok(Value::Object(out));
                 }
-                "start" => {
-                    if st.owner.is_some() {
-                        return Err("stop current session first".into());
+                "status" => {
+                    let remaining = st
+                        .expires
+                        .map(|e| e.saturating_duration_since(Instant::now()).as_secs())
+                        .unwrap_or(0);
+                    let pending_view = st.pending.as_ref().map(|p| PendingApprovalView {
+                        id: p.id,
+                        action: p.action.clone(),
+                    });
+                    return Ok(json!({
+                        "active": st.has_active_session(),
+                        "pending": pending_view,
+                        "paused": st.paused,
+                        "sensitive": st.sensitive,
+                        "revision": st.updates,
+                        "authorized": st.has_active_session() && (!st.thread.is_empty() || st.allow_session_clicks),
+                        "remainingSec": remaining,
+                        "kind": st.kind,
+                        "mode": st.mode,
+                        "isolated": st.isolated_session,
+                        "allowSessionClicks": st.allow_session_clicks,
+                        "allowAgentControl": st.allow_session_clicks,
+                        "computerUseEnabled": self.computer_use_enabled(),
+                    }));
+                }
+                "set_agent_control" => {
+                    if !st.has_active_session() {
+                        return Err("no active session".into());
                     }
+                    let enabled = action
+                        .get("enabled")
+                        .or_else(|| action.get("allowSessionClicks"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    st.allow_session_clicks = enabled;
+                    if enabled {
+                        if let Some(tid) = action.get("threadId").and_then(Value::as_str) {
+                            if !tid.trim().is_empty() {
+                                st.thread = tid.trim().to_string();
+                            }
+                        }
+                        st.expires = None;
+                    }
+                    st.updates += 1;
+                    return Ok(json!({
+                        "active": true,
+                        "kind": st.kind,
+                        "allowSessionClicks": st.allow_session_clicks,
+                        "allowAgentControl": st.allow_session_clicks,
+                        "revision": st.updates,
+                    }));
+                }
+                "start" => {
                     let kind = action
                         .get("kind")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    if st.has_active_session() {
+                        // Allow the same UI client to cleanly navigate an already-running browser tab,
+                        // or replace an agent-owned session without throwing an error.
+                        if st.kind == "browser" && kind == "browser" {
+                            if st.owner.is_none() {
+                                st.owner = Some(conn.clone());
+                            }
+                            if let Some(url) = action.get("url").and_then(Value::as_str) {
+                                let nav = json!({ "op": "navigate", "url": url });
+                                drop(st);
+                                let out = self.invoke_locked(nav).await?;
+                                let mut st = self.state.lock().await;
+                                st.sensitive = out.get("sensitive").and_then(Value::as_bool) == Some(true);
+                                if st.sensitive {
+                                    st.paused = true;
+                                    st.reject_pending();
+                                }
+                                st.updates += 1;
+                                return Ok(Value::Object(out));
+                            }
+                        }
+                        return Err("stop current session first".into());
+                    }
                     let mode = action
                         .get("desktopMode")
                         .or_else(|| action.get("mode"))
@@ -359,9 +489,11 @@ impl EngineBridge {
                     st.isolated_session = isolated;
                     st.allow_session_clicks = action
                         .get("allowSessionClicks")
+                        .or_else(|| action.get("enabled"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     st.owner = Some(conn.clone());
+                    st.agent_owned = false;
                     st.thread = action
                         .get("threadId")
                         .and_then(Value::as_str)
@@ -378,23 +510,27 @@ impl EngineBridge {
                     let mut st = self.state.lock().await;
                     st.sensitive = out.get("sensitive").and_then(Value::as_bool) == Some(true);
                     st.paused = st.sensitive;
-                    if !st.thread.is_empty() {
+                    if !st.thread.is_empty() && st.kind == "computer" {
                         st.expires = Some(Instant::now() + AUTOMATION_GRANT_LIFETIME);
                     }
                     st.grant += 1;
                     return Ok(Value::Object(out));
                 }
-                "status" | "revoke" | "stop" | "pause" | "resume" | "approve" | "deny"
+                "revoke" | "stop" | "pause" | "resume" | "approve" | "deny"
                 | "inspect" | "fill" | "click" | "hover" | "move" | "press_key" | "select"
                 | "scroll" | "navigate" | "back" | "forward" | "reload" | "set_viewport"
                 | "wait_for" | "assert" | "design_pick" | "console_logs" | "visual_snapshot"
                 | "new_tab" | "list_tabs" | "switch_tab" | "close_tab" | "stream_start"
                 | "stream_stop" => {
-                    if st.owner.is_none() {
+                    if !st.has_active_session() {
                         if op == "stop" {
                             return Ok(json!({"stopped": true}));
                         }
                         return Err("no active session".into());
+                    }
+                    // Allow local/control UI to seamlessly attach to an agent-started session.
+                    if st.owner.is_none() && st.agent_owned {
+                        st.owner = Some(conn.clone());
                     }
                 }
                 _ => return Err("unknown operation".into()),
@@ -413,28 +549,6 @@ impl EngineBridge {
             if op == "revoke" {
                 st.revoke();
                 return Ok(json!({"revoked": true}));
-            }
-            if op == "status" {
-                let remaining = st
-                    .expires
-                    .map(|e| e.saturating_duration_since(Instant::now()).as_secs())
-                    .unwrap_or(0);
-                let pending_view = st.pending.as_ref().map(|p| PendingApprovalView {
-                    id: p.id,
-                    action: p.action.clone(),
-                });
-                return Ok(json!({
-                    "pending": pending_view,
-                    "paused": st.paused,
-                    "sensitive": st.sensitive,
-                    "revision": st.updates,
-                    "authorized": !st.thread.is_empty(),
-                    "remainingSec": remaining,
-                    "kind": st.kind,
-                    "mode": st.mode,
-                    "isolated": st.isolated_session,
-                    "allowSessionClicks": st.allow_session_clicks,
-                }));
             }
             if op == "stop" || op == "pause" {
                 st.grant += 1;
@@ -467,7 +581,18 @@ impl EngineBridge {
         Ok(Value::Object(out))
     }
 
-    /// Invoked by an authorized Agent tool (`browser_use` / `computer_use` / `desktop_use`) during a turn.
+    /// Invoked by an Agent tool (`browser_use` / `computer_use` / `desktop_use`) during a turn.
+    ///
+    /// Security model:
+    /// - Built-in right-pane Browser **read-only** ops (`inspect`, `visual_snapshot`, `console_logs`,
+    ///   `assert`, `list_tabs`) are allowed immediately for any thread whenever a browser tab is open
+    ///   and not paused/sensitive.
+    /// - Built-in Browser **interactive/write** ops (`click`, `fill`, `navigate`, etc.) require either
+    ///   the browser toolbar's "Allow Agent Control" toggle OR an explicit approval in the thread's
+    ///   `BottomInteractionDock`.
+    /// - `computer_use` is disabled by default until enabled in Settings → Permissions & Capabilities,
+    ///   and always routes through `BottomInteractionDock` (one-time / session approval), starting an
+    ///   isolated/virtual desktop session on demand upon approval.
     pub async fn run_agent_tool(
         &self,
         thread_id: &str,
@@ -479,51 +604,172 @@ impl EngineBridge {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let (owner_id, grant_id, approval_rx) = {
+        let is_browser = tool == "browser_use";
+        let is_computer = matches!(tool, "computer_use" | "desktop_use");
+        if !is_browser && !is_computer {
+            return Err("unsupported automation tool".into());
+        }
+        if is_computer && !self.computer_use_enabled() {
+            return Err(
+                "Computer Use is disabled. Enable it in Settings → Permissions & Capabilities first."
+                    .into(),
+            );
+        }
+
+        let valid_op = matches!(
+            op.as_str(),
+            "inspect"
+                | "assert"
+                | "console_logs"
+                | "visual_snapshot"
+                | "design_pick"
+                | "wait_for"
+                | "hover"
+                | "move"
+                | "list_tabs"
+                | "click"
+                | "fill"
+                | "press_key"
+                | "select"
+                | "scroll"
+                | "navigate"
+                | "back"
+                | "forward"
+                | "reload"
+                | "set_viewport"
+                | "new_tab"
+                | "switch_tab"
+                | "close_tab"
+        );
+        if !valid_op {
+            return Err("unsupported tool operation".into());
+        }
+
+        let read_only = is_browser && is_browser_read_only_op(&op);
+        let (needs_approval, needs_autostart, grant_id, legacy_rx) = {
             let mut st = self.state.lock().await;
             st.expire_grant();
-            let tool_matches = (st.kind == "browser" && tool == "browser_use")
-                || (st.kind == "computer"
-                    && matches!(tool, "computer_use" | "desktop_use"));
-            if st.owner.is_none()
-                || thread_id.is_empty()
-                || st.thread != thread_id
-                || !tool_matches
-                || st.paused
-                || st.pending.is_some()
-            {
-                return Err("open Automation and grant this thread access on the host".into());
+            let active = st.has_active_session();
+            let matches_kind = (is_browser && st.kind == "browser")
+                || (is_computer && st.kind == "computer");
+
+            if is_browser {
+                if !active || !matches_kind {
+                    if op == "navigate"
+                        && args
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| !u.trim().is_empty())
+                    {
+                        // Navigating when no browser is open yet requires user approval, then auto-starts.
+                        (true, true, st.grant, None)
+                    } else {
+                        return Err(
+                            "No page is currently open in the built-in Browser tab. Ask the user to open a URL in the Browser tab, or call browser_use with op=\"navigate\" and a url."
+                                .into(),
+                        );
+                    }
+                } else if st.paused || st.sensitive {
+                    return Err(
+                        "The built-in Browser is paused for privacy or currently on a sensitive input field."
+                            .into(),
+                    );
+                } else if read_only || st.allow_session_clicks {
+                    (false, false, st.grant, None)
+                } else {
+                    let hook_present = self
+                        .approval_hook
+                        .read()
+                        .expect("approval_hook lock")
+                        .is_some();
+                    if hook_present && !thread_id.is_empty() {
+                        (true, false, st.grant, None)
+                    } else {
+                        if st.pending.is_some() {
+                            return Err("another browser approval is already pending".into());
+                        }
+                        st.requests += 1;
+                        let req_id = st.requests;
+                        let (tx, rx) = oneshot::channel();
+                        st.pending = Some(PendingApproval {
+                            id: req_id,
+                            action: args.clone(),
+                            decision_tx: tx,
+                        });
+                        (false, false, st.grant, Some(rx))
+                    }
+                }
+            } else {
+                // Computer Use: always approval-gated through the thread's unified approval dock.
+                if active && matches_kind && (st.paused || st.sensitive) {
+                    return Err("Computer Use session is paused or on a sensitive field.".into());
+                }
+                if active && !matches_kind {
+                    return Err(
+                        "Another automation session (browser) is currently active; close it before starting Computer Use."
+                            .into(),
+                    );
+                }
+                let hook_present = self
+                    .approval_hook
+                    .read()
+                    .expect("approval_hook lock")
+                    .is_some();
+                if !hook_present || thread_id.is_empty() {
+                    return Err(
+                        "Computer Use requires an active thread approval dock on the host.".into(),
+                    );
+                }
+                (true, !active, st.grant, None)
             }
-            let owner_id = st.owner.as_ref().unwrap().id.clone();
-            let grant_id = st.grant;
-            let rx = match op.as_str() {
-                "inspect" | "assert" | "console_logs" | "visual_snapshot" | "design_pick"
-                | "wait_for" | "hover" | "move" | "list_tabs" => None,
-                "click" | "scroll" | "set_viewport" | "back" | "forward" | "reload"
-                | "switch_tab"
-                    if st.allow_session_clicks && st.isolated_session =>
-                {
-                    None
-                }
-                "click" | "fill" | "press_key" | "select" | "scroll" | "navigate" | "back"
-                | "forward" | "reload" | "set_viewport" | "new_tab" | "switch_tab"
-                | "close_tab" => {
-                    st.requests += 1;
-                    let req_id = st.requests;
-                    let (tx, rx) = oneshot::channel();
-                    st.pending = Some(PendingApproval {
-                        id: req_id,
-                        action: args.clone(),
-                        decision_tx: tx,
-                    });
-                    Some(rx)
-                }
-                _ => return Err("unsupported tool operation".into()),
-            };
-            (owner_id, grant_id, rx)
         };
 
-        if let Some(rx) = approval_rx {
+        if needs_approval {
+            let hook = self
+                .approval_hook
+                .read()
+                .expect("approval_hook lock")
+                .clone();
+            let Some(hook) = hook else {
+                return Err("approval dock unavailable".into());
+            };
+            let action_kind = if is_browser {
+                "browser_write".to_string()
+            } else {
+                "computer_use".to_string()
+            };
+            let target_summary = args
+                .get("url")
+                .or_else(|| args.get("selector"))
+                .or_else(|| args.get("target"))
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect::<String>();
+            let title = if is_browser {
+                if target_summary.is_empty() {
+                    format!("Browser · {op}")
+                } else {
+                    format!("Browser · {op} ({target_summary})")
+                }
+            } else if target_summary.is_empty() {
+                format!("Computer Use · {op}")
+            } else {
+                format!("Computer Use · {op} ({target_summary})")
+            };
+            let desc = serde_json::to_string(&args).unwrap_or_default();
+            let (allowed, why) =
+                hook(thread_id.to_string(), action_kind, title, op.clone(), desc).await;
+            if !allowed {
+                return Err(if why.is_empty() {
+                    "action denied by user".into()
+                } else {
+                    format!("action denied: {why}")
+                });
+            }
+        } else if let Some(rx) = legacy_rx {
             let approved = tokio::time::timeout(Duration::from_secs(90), rx)
                 .await
                 .ok()
@@ -537,14 +783,68 @@ impl EngineBridge {
         }
 
         let _serial = self.serial.lock().await;
-        {
+        if needs_autostart {
+            let start_action = if is_browser {
+                let raw_url = args.get("url").and_then(Value::as_str).unwrap_or("https://example.com");
+                let mode = if is_loopback_browser_url(raw_url) {
+                    "dev"
+                } else {
+                    "standalone"
+                };
+                json!({
+                    "op": "start",
+                    "kind": "browser",
+                    "mode": mode,
+                    "url": raw_url,
+                    "profile": "ephemeral",
+                    "width": 1280,
+                    "height": 800,
+                })
+            } else {
+                let desktop_mode = args
+                    .get("desktopMode")
+                    .or_else(|| args.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("isolated");
+                json!({
+                    "op": "start",
+                    "kind": "computer",
+                    "mode": desktop_mode,
+                    "desktopMode": desktop_mode,
+                    "target": args.get("target").cloned().unwrap_or(Value::Null),
+                    "command": args.get("command").cloned().unwrap_or(Value::Null),
+                })
+            };
+            let start_out = self.invoke_locked(start_action).await?;
+            let mut st = self.state.lock().await;
+            st.kind = if is_browser { "browser" } else { "computer" }.to_string();
+            st.mode = if is_browser {
+                let raw_url = args.get("url").and_then(Value::as_str).unwrap_or("");
+                if is_loopback_browser_url(raw_url) { "dev" } else { "standalone" }
+            } else {
+                "isolated"
+            }
+            .to_string();
+            st.isolated_session = st.mode == "dev" || st.mode == "isolated";
+            st.agent_owned = true;
+            st.thread = thread_id.to_string();
+            st.sensitive = start_out.get("sensitive").and_then(Value::as_bool) == Some(true);
+            st.paused = st.sensitive;
+            st.updates += 1;
+            if is_browser && op == "navigate" {
+                let mut out = start_out;
+                out.remove("audit");
+                out.remove("logs");
+                out.remove("image");
+                out.remove("imageBase64");
+                return serde_json::to_string(&out).map_err(|e| e.to_string());
+            }
+        } else {
             let mut st = self.state.lock().await;
             st.expire_grant();
-            if st.grant != grant_id
-                || st.owner.as_ref().map(|c| c.id.as_str()) != Some(owner_id.as_str())
-                || st.paused
-                || st.thread != thread_id
-            {
+            let matches_kind = (is_browser && st.kind == "browser")
+                || (is_computer && st.kind == "computer");
+            if st.grant != grant_id || !st.has_active_session() || !matches_kind || st.paused {
                 return Err("access revoked".into());
             }
         }
@@ -584,5 +884,45 @@ impl EngineBridge {
             return Err("snapshot too large".into());
         }
         Ok(encoded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_browser_read_only_ops_and_loopback_urls() {
+        assert!(is_browser_read_only_op("inspect"));
+        assert!(is_browser_read_only_op("visual_snapshot"));
+        assert!(is_browser_read_only_op("console_logs"));
+        assert!(is_browser_read_only_op("list_tabs"));
+        assert!(!is_browser_read_only_op("click"));
+        assert!(!is_browser_read_only_op("fill"));
+        assert!(!is_browser_read_only_op("navigate"));
+
+        assert!(is_loopback_browser_url("http://127.0.0.1:3000/app"));
+        assert!(is_loopback_browser_url("http://localhost:5173"));
+        assert!(is_loopback_browser_url("http://[::1]:8080"));
+        assert!(!is_loopback_browser_url("https://github.com/"));
+        assert!(!is_loopback_browser_url("https://www.google.com/"));
+    }
+
+    #[tokio::test]
+    async fn computer_use_disabled_by_default_and_browser_reports_clear_idle_message() {
+        let bridge = EngineBridge::new();
+        assert!(!bridge.computer_use_enabled());
+
+        let cu_err = bridge
+            .run_agent_tool("th_1", "computer_use", json!({ "op": "inspect" }))
+            .await
+            .unwrap_err();
+        assert!(cu_err.contains("Computer Use is disabled"));
+
+        let br_err = bridge
+            .run_agent_tool("th_1", "browser_use", json!({ "op": "inspect" }))
+            .await
+            .unwrap_err();
+        assert!(br_err.contains("No page is currently open"));
     }
 }

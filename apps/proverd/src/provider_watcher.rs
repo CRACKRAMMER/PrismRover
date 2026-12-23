@@ -3,6 +3,7 @@
 //! hydrated PATH & model catalog caches, refreshes the atomic disk status
 //! cache, and broadcasts `providers.updated` to all connected clients.
 
+use notify::event::{EventKind, ModifyKind};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rover_agent::{invalidate_model_cache, AgentManager};
 use rover_platform::cli_env::home_dir;
@@ -66,11 +67,36 @@ fn collect_watch_dirs(data_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn is_ignored_event_path(path: &Path, data_dir: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+fn is_watched_cli_config_dir(parent: &Path) -> bool {
+    let Some(dir_name) = parent.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    // Prevent self-trigger feedback loops on SQLite WAL, engine lock, and our own cache files.
+    if matches!(dir_name, ".codex" | ".claude" | ".gemini" | "opencode") {
+        return true;
+    }
+    for env_key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && parent == Path::new(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_relevant_event_kind(kind: &EventKind) -> bool {
+    !matches!(
+        kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
+    )
+}
+
+fn is_ignored_event_path(path: &Path, data_dir: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    // Prevent self-trigger feedback loops on SQLite WAL, engine lock, logs, and cache files.
     if matches!(
         name,
         "prover.db"
@@ -80,14 +106,45 @@ fn is_ignored_event_path(path: &Path, data_dir: &Path) -> bool {
             | "engine.lock"
             | "provider_status_cache.json"
             | "shell_env_cache.json"
+            | "models_cache.json"
+            | "history.jsonl"
     ) || name.ends_with(".tmp")
         || name.starts_with(".tmp")
+        || name.ends_with(".log")
+        || name.ends_with(".sqlite")
+        || name.ends_with(".sqlite-wal")
+        || name.ends_with(".sqlite-shm")
+        || name.ends_with(".sqlite-journal")
+        || name.ends_with(".db-wal")
+        || name.ends_with(".db-shm")
+        || name.ends_with(".lock")
     {
         return true;
     }
     // Inside data_dir only watch `api_profiles.json` and `config.yaml`.
     if path.starts_with(data_dir) {
         return !matches!(name, "api_profiles.json" | "config.yaml");
+    }
+    // Inside CLI config dirs (~/.codex, ~/.claude, ~/.gemini, ~/.config/opencode),
+    // strictly allowlist user config/credential files so runtime caches, session rollouts,
+    // and model-probe side effects never cause an infinite refresh feedback loop.
+    if let Some(parent) = path.parent() {
+        if is_watched_cli_config_dir(parent) {
+            return !matches!(
+                name,
+                "config.toml"
+                    | "config.json"
+                    | "settings.json"
+                    | "settings.local.json"
+                    | "auth.json"
+                    | "credentials.json"
+                    | ".credentials.json"
+                    | "opencode.json"
+                    | "mcp.json"
+                    | "models.json"
+                    | "oauth_creds.json"
+            );
+        }
     }
     false
 }
@@ -107,6 +164,9 @@ pub fn spawn_provider_watcher(data_dir: &Path, agent: Arc<AgentManager>) {
     let watcher_res = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             let Ok(ev) = res else { return };
+            if !is_relevant_event_kind(&ev.kind) {
+                return;
+            }
             for p in &ev.paths {
                 if !is_ignored_event_path(p, &data_dir_filter) {
                     let _ = tx.try_send(p.to_string_lossy().into_owned());
@@ -159,4 +219,69 @@ pub fn spawn_provider_watcher(data_dir: &Path, agent: Arc<AgentManager>) {
             agent.publish_providers_updated("fs_watch", false, "");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_config_dir_allowlist_blocks_runtime_cache_refresh_loops() {
+        let data_dir = Path::new("/tmp/prover-data");
+        assert!(is_ignored_event_path(
+            Path::new("/home/u/.codex/models_cache.json"),
+            data_dir
+        ));
+        assert!(is_ignored_event_path(
+            Path::new("/home/u/.codex/history.jsonl"),
+            data_dir
+        ));
+        assert!(is_ignored_event_path(
+            Path::new("/home/u/.codex/state_5.sqlite-wal"),
+            data_dir
+        ));
+        assert!(is_ignored_event_path(
+            Path::new("/home/u/.codex/sessions"),
+            data_dir
+        ));
+        assert!(is_ignored_event_path(
+            Path::new("/home/u/.claude/debug.log"),
+            data_dir
+        ));
+        assert!(is_ignored_event_path(
+            Path::new("/home/u/.claude/stats-cache.json"),
+            data_dir
+        ));
+
+        assert!(!is_ignored_event_path(
+            Path::new("/home/u/.codex/config.toml"),
+            data_dir
+        ));
+        assert!(!is_ignored_event_path(
+            Path::new("/home/u/.codex/auth.json"),
+            data_dir
+        ));
+        assert!(!is_ignored_event_path(
+            Path::new("/home/u/.claude/settings.json"),
+            data_dir
+        ));
+        assert!(!is_ignored_event_path(
+            Path::new("/tmp/prover-data/api_profiles.json"),
+            data_dir
+        ));
+        assert!(is_ignored_event_path(
+            Path::new("/tmp/prover-data/prover.db-wal"),
+            data_dir
+        ));
+    }
+
+    #[test]
+    fn ignores_pure_access_and_metadata_events() {
+        use notify::event::{AccessKind, CreateKind, MetadataKind};
+        assert!(!is_relevant_event_kind(&EventKind::Access(AccessKind::Read)));
+        assert!(!is_relevant_event_kind(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::AccessTime)
+        )));
+        assert!(is_relevant_event_kind(&EventKind::Create(CreateKind::File)));
+    }
 }

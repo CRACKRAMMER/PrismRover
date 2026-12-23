@@ -5,9 +5,9 @@ import { features,hasGit } from "@/platform/workspaces";
 import {SessionRow} from "../modals/SessionSettings";
 import { createPortal } from "react-dom";
 import { useAnchoredMenu } from "../ui/useAnchoredMenu";
-import type { Worktree } from "@prism-rover/protocol";
+import type { Thread, Worktree } from "@prism-rover/protocol";
 import { Action } from "@/components/ui/Controls";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -50,7 +50,69 @@ import { AdoptCliSessionModal } from "../modals/AdoptCliSessionModal";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import type { ThemePreference } from "@/theme/useTheme";
 
-export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
+const SidebarThreadRow = memo(function SidebarThreadRow({
+  thread,
+  depth,
+  selected,
+  onSelect,
+}: {
+  thread: Thread;
+  depth: number;
+  selected: boolean;
+  onSelect: (threadId: string, alreadySelected: boolean) => void;
+}) {
+  return (
+    <SessionRow thread={thread}>
+      <Action
+        title={thread.title}
+        type="button"
+        onClick={() => onSelect(thread.id, selected)}
+        aria-current={selected}
+        className={`side-thread relative flex w-full items-center justify-between gap-2 rounded-lg py-1 pr-2 text-left transition-colors ${
+          depth > 0 ? "pl-6" : "pl-3"
+        } ${
+          selected
+            ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
+            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/70 hover:text-[var(--text-primary)]"
+        }`}
+      >
+        {selected && (
+          <span
+            aria-hidden="true"
+            className="prism-indicator absolute inset-y-1.5 left-1 w-[2px] rounded-full"
+          />
+        )}
+        {depth > 0 && (
+          <span
+            aria-hidden="true"
+            className="absolute top-0 bottom-0 left-3.5 w-px bg-[var(--border-subtle)]"
+          />
+        )}
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <ThreadStatusDot status={thread.status} />
+          <span className="truncate text-[12.5px]">{thread.title}</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {(thread.additions > 0 || thread.deletions > 0) && (
+            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+              <span className="text-[var(--accent-emerald)]">+{thread.additions}</span>{" "}
+              <span className="text-[var(--accent-rose)]">−{thread.deletions}</span>
+            </span>
+          )}
+          <ProviderBadge provider={thread.provider} />
+        </div>
+      </Action>
+    </SessionRow>
+  );
+});
+
+export function SidebarContent({
+  onNavigate,
+  mobileDrawer = false,
+}: {
+  onNavigate?: () => void;
+  mobileDrawer?: boolean;
+}) {
   const t = useT();
   const locale = useWorkbenchStore((s) => s.locale);
   const nodes = useWorkbenchStore((s) => s.nodes);
@@ -148,21 +210,35 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         ? t("settings.theme.dark")
         : t("settings.theme.system");
 
+  const handleSelectThread = useCallback(
+    (threadId: string, alreadySelected: boolean) => {
+      if (alreadySelected) {
+        window.dispatchEvent(new Event("rover-focus-composer"));
+      } else {
+        void selectThread(threadId);
+      }
+      onNavigate?.();
+    },
+    [selectThread, onNavigate],
+  );
+
   return (
     <aside className="rover-side flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
       <div className="wb-brand">
-        <PrismLogo size={26} />
-        {brandName}
+        {mobileDrawer && <PrismLogo size={20} />}
+        <span className="truncate">{brandName}</span>
         <div className="flex shrink-0 items-center gap-0.5">
-          <Action
-            type="button"
-            onClick={() => setModal("cmdKOpen", true)}
-            title="⌘K"
-            aria-label={t("modal.cmdk.title")}
-            className="prism-focus flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <Search className="h-3.5 w-3.5" />
-          </Action>
+          {mobileDrawer && (
+            <Action
+              type="button"
+              onClick={() => setModal("cmdKOpen", true)}
+              title="⌘K"
+              aria-label={t("modal.cmdk.title")}
+              className="prism-focus flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Search className="h-3.5 w-3.5" />
+            </Action>
+          )}
           <Action
             type="button"
             onClick={() => setSidebarCollapsed(true)}
@@ -295,8 +371,8 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         </div>
       )}
       <Outlet at="activity"/><Outlet at="sidebar"/>
-      {/* Top-Level Workspace Navigation above Projects (Image 5 clean style) */}
-      <nav
+      {/* Top-Level Workspace Navigation (shown in MobileDrawer; desktop uses slim 44px AppRail) */}
+      {mobileDrawer && <nav
         aria-label={locale === "zh" ? "工作台主导航" : "Workspace navigation"}
         className="mx-2 mb-2 space-y-0.5"
       >
@@ -367,7 +443,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
             </Action>
           );
         })}
-      </nav>
+      </nav>}
       {/* Orca-fusion top Needs You triage section */}
       {totalNeedsYou > 0 && (
         <div className="mx-2 mb-2 rounded-xl border border-[var(--accent-amber)]/35 bg-[var(--accent-amber)]/8 p-1.5">
@@ -568,51 +644,12 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                       const kids = childrenOf(th.id);
                       return (
                         <div key={th.id}>
-                          <SessionRow thread={th}><Action
-                            title={th.title}
-                            type="button"
-                            onClick={() => {
-                              void selectThread(th.id);
-                              onNavigate?.();
-                            }}
-                            aria-current={selected}
-                            className={`side-thread relative flex w-full items-center justify-between gap-2 rounded-lg py-1.5 pr-2 text-left transition-colors ${
-                              depth > 0 ? "pl-7" : "pl-4"
-                            } ${
-                              selected
-                                ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
-                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/70 hover:text-[var(--text-primary)]"
-                            }`}
-                          >
-                            {selected && (
-                              <span
-                                aria-hidden="true"
-                                className="prism-indicator absolute inset-y-1.5 left-1 w-[2.5px] rounded-full"
-                              />
-                            )}
-                            {depth > 0 && (
-                              <span
-                                aria-hidden="true"
-                                className="absolute top-0 bottom-0 left-4 w-px bg-[var(--border-subtle)]"
-                              />
-                            )}
-                            <div className="flex min-w-0 flex-1 items-center gap-2">
-                              <ThreadStatusDot status={th.status} />
-                              <span className="truncate text-[12.5px]">
-                                {th.title}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {(th.additions > 0 || th.deletions > 0) && (
-                                <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
-                                  <span className="text-[var(--accent-emerald)]">+{th.additions}</span>
-                                  {" "}
-                                  <span className="text-[var(--accent-rose)]">−{th.deletions}</span>
-                                </span>
-                              )}
-                              <ProviderBadge provider={th.provider} />
-                            </div>
-                          </Action></SessionRow>
+                          <SidebarThreadRow
+                            thread={th}
+                            depth={depth}
+                            selected={selected}
+                            onSelect={handleSelectThread}
+                          />
                           {kids.map((child) => renderRow(child, depth + 1))}
                         </div>
                       );
@@ -657,7 +694,8 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         )}
       </div>
 
-      {/* Bottom-Left Anchored Dock: Settings + Theme Switcher + Remote Control Status */}
+      {/* Bottom-Left Anchored Dock (MobileDrawer only; desktop uses AppRail) */}
+      {mobileDrawer && (
       <div className="shrink-0 border-t border-[var(--border-subtle)] px-2.5 py-2">
         <div className="flex items-center justify-between gap-1">
           <Action
@@ -710,6 +748,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           )}
         </div>
       </div>
+      )}
       <AdoptCliSessionModal open={adoptOpen} onClose={() => setAdoptOpen(false)} />
     </aside>
   );

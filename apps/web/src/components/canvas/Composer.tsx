@@ -1,6 +1,6 @@
 import { roleFor, RolePicker } from "../ui/RolePicker";
 import { product } from "@/platform/workspaces";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   Archive,
   ArrowUp,
@@ -21,6 +21,12 @@ import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { useOutbox, editDesk } from "@/store/outbox";
 import { usePromptStash } from "@/store/promptStash";
 import { useTerminalDrawer } from "@/store/terminalDrawer";
+import { parseBtwCommand, useBtwQuickAsk } from "@/store/btwQuickAsk";
+import {
+  buildPromptHistory,
+  navigatePromptHistory,
+  type PromptHistoryState,
+} from "@/store/promptHistory";
 import { threadDrafts } from "@/store/threadDrafts";
 import { PromptInput } from "./PromptInput";
 import {
@@ -95,6 +101,71 @@ export function Composer({ thread }: { thread: Thread }) {
     mode: "plan" | "execute";
   } | undefined>(() => threadDrafts.get(key)?.previous);
   const [revision, refreshEditor] = useState(0);
+  const threadEventList = useWorkbenchStore((s) => s.threadEvents[thread.id]);
+  const promptHistoryEntries = useMemo(
+    () =>
+      buildPromptHistory(
+        (threadEventList ?? [])
+          .filter((e) => e.kind === "user_message")
+          .map((e) => e.payload.text),
+      ),
+    [threadEventList],
+  );
+  const historyRef = useRef<PromptHistoryState>({ cursor: null, draft: "" });
+  useEffect(() => {
+    historyRef.current = { cursor: null, draft: "" };
+  }, [thread.id]);
+
+  // Listen for floating assistant selection "Quote" action.
+  useEffect(() => {
+    const onQuote = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ threadId?: string; text?: string }>).detail;
+      if (!detail || detail.threadId !== thread.id || !detail.text?.trim() || viewOnly) {
+        return;
+      }
+      const quoted = detail.text
+        .trim()
+        .split("\n")
+        .map((line) => `> ${line}`)
+        .join("\n");
+      edit((prev) => {
+        const prefix = prev.text.trim() ? `${prev.text.trimEnd()}\n\n` : "";
+        return restoreMessage({
+          text: `${prefix}${quoted}\n\n`,
+          attachments: prev.attachments,
+          grillMe: prev.grillMe,
+        });
+      });
+      historyRef.current = { cursor: null, draft: "" };
+      refreshEditor((n) => n + 1);
+    };
+    window.addEventListener("rover-quote-composer", onQuote);
+    return () => window.removeEventListener("rover-quote-composer", onQuote);
+  }, [thread.id, viewOnly]);
+
+  const handleHistoryNav = (direction: "up" | "down"): boolean => {
+    // Only enter history when empty, or keep navigating while already browsing history.
+    if (historyRef.current.cursor === null && direction === "up" && text.trim()) {
+      return false;
+    }
+    const step = navigatePromptHistory({
+      entries: promptHistoryEntries,
+      state: historyRef.current,
+      currentText: text,
+      direction,
+    });
+    if (!step) return false;
+    historyRef.current = { cursor: step.cursor, draft: step.draft };
+    edit(
+      restoreMessage({
+        text: step.text,
+        attachments: [],
+        grillMe: false,
+      }),
+    );
+    refreshEditor((n) => n + 1);
+    return true;
+  };
   const dictation = useSpeechDictation((cleaned) => {
     if (!cleaned || viewOnly) return;
     edit((prev) => {
@@ -251,6 +322,17 @@ export function Composer({ thread }: { thread: Thread }) {
     if (!canSend || inFlight.current) return;
     const s = useWorkbenchStore.getState();
     if (s.activeNodeId !== host || s.activeThreadId !== thread.id) return;
+    const btw = parseBtwCommand(text, keys.workbench);
+    if (btw) {
+      edit(emptyMessage);
+      refreshEditor((n) => n + 1);
+      if (btw.question) {
+        void useBtwQuickAsk.getState().ask(thread.id, btw.question);
+      } else {
+        useBtwQuickAsk.getState().openDraft(thread.id);
+      }
+      return;
+    }
     if (isFanOutReady && worktreeObj) {
       inFlight.current = true;
       setSending(true);
@@ -333,6 +415,7 @@ export function Composer({ thread }: { thread: Thread }) {
           );
         if (previous) restoreDraft();
         else edit((m) => (m === message ? emptyMessage : m));
+        historyRef.current = { cursor: null, draft: "" };
         if (!previous) setMode("execute");
       }
     } finally {
@@ -535,11 +618,17 @@ export function Composer({ thread }: { thread: Thread }) {
             key={revision}
             autoFocus={revision > 0}
             value={message}
-            onChange={edit}
+            onChange={(next) => {
+              if (historyRef.current.cursor !== null && next.text !== message.text) {
+                historyRef.current = { cursor: null, draft: "" };
+              }
+              edit(next);
+            }}
             plan={mode === "plan"}
             toggle={() => setMode((m) => (m === "plan" ? "execute" : "plan"))}
             submit={() => void submit()}
             onStash={handleStashCurrent}
+            onHistoryNav={handleHistoryNav}
             disabled={viewOnly || sending}
             worktree={thread.worktreeId}
             provider={thread.provider}

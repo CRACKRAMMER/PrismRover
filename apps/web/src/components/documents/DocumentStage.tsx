@@ -17,9 +17,11 @@ import {
   Minimize2,
   Plus,
   PanelRightClose,
+  RotateCcw,
   X,
 } from "lucide-react";
 import { useWorkbenchStore as useStore, type InspectorTab } from "@/store/useWorkbenchStore";
+import { useClosedTabsStore } from "@/store/closedTabsStore";
 import {
   fileDrafts,
   scopeOf,
@@ -173,7 +175,30 @@ export function DocumentStage({
     };
   }, [addMenuOpen]);
   const t = (a: string, b: string) => (zh ? a : b);
+  const lastClosed = useClosedTabsStore((s) => {
+    const stack = s.byScope[scope];
+    return stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
+  });
   const closeDocumentTab = (id: string) => {
+    const closingTab = useDocuments.getState().tabs.find((d) => d.id === id);
+    if (closingTab && !closingTab.local) {
+      useClosedTabsStore.getState().pushClosed(closingTab.scope, {
+        kind: "doc",
+        tab: {
+          id: closingTab.id,
+          scope: closingTab.scope,
+          kind: closingTab.kind,
+          path: closingTab.path,
+          line: closingTab.line,
+          folderId: closingTab.folderId,
+          url: closingTab.url,
+          threadId: closingTab.threadId,
+          turn: closingTab.turn,
+          portId: closingTab.portId,
+        },
+        closedAt: Date.now(),
+      });
+    }
     close(id);
     if (panel) {
       const remainingDocs = useDocuments
@@ -412,6 +437,26 @@ export function DocumentStage({
                     {t("新浏览器标签", "New browser tab")}
                   </span>
                 </Action>
+                {lastClosed && (
+                  <Action
+                    role="menuitem"
+                    className="tool-tab-menu-item"
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      useStore.getState().reopenLastClosedTab();
+                    }}
+                  >
+                    <SpecialTabBadge tone="amber">
+                      <RotateCcw size={13} />
+                    </SpecialTabBadge>
+                    <span className="tool-tab-menu-label">
+                      {t("重新打开已关闭标签", "Reopen closed tab")}
+                    </span>
+                    <kbd className="font-mono-num ml-auto text-[10px] text-[var(--text-muted)]">
+                      ⌘⇧T
+                    </kbd>
+                  </Action>
+                )}
               </div>
             )}
           </div>

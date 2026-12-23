@@ -5,6 +5,7 @@ import { hasGit,product } from "@/platform/workspaces";
 import {terminalTabs,forgetTerminal} from "./terminalTabs";
 import type {Desk} from "@prism-rover/protocol";
 import {busyProject,isVirtualThread,projectItems,projectList,markProject,type ProjectState} from "./projects";
+import { useClosedTabsStore } from "./closedTabsStore";
 import {scopeOf,useDocuments,nextTabId} from "./documents";
 import {LocalDrafts, remember} from "./persistent";
 import { promptTitle, threadDrafts } from "./threadDrafts";
@@ -180,6 +181,9 @@ interface WorkbenchState {
   mobileTab: MobileTab;
   mobileDrawerOpen: boolean;
 
+  // Thread activity & stall watchdog
+  stalledThreads: Record<string, { turn: number; silentSec: number }>;
+
   // Modals
   cmdKOpen: boolean;
   addNodeOpen: boolean;
@@ -217,8 +221,9 @@ interface WorkbenchState {
   setWorkspaceView: (view: WorkspaceView) => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspectorTab: (tab: InspectorTab) => void;
-  openToolTab: (tab: InspectorTab) => void;
+  openToolTab: (tab: InspectorTab, opts?: { background?: boolean }) => void;
   closeToolTab: (tab: InspectorTab) => void;
+  reopenLastClosedTab: () => boolean;
   setLayoutMode: (mode: LayoutMode) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   setDiffViewMode: (m: DiffViewMode) => void;
@@ -277,6 +282,7 @@ interface WorkbenchState {
   clearToast: () => void;
 
   // Domain RPC Actions (Prompt, Commands, File Index, Questions, Policies)
+  renameThread: (threadId: string, title: string) => Promise<boolean>;
   sendPrompt: (text: string, mode: "plan" | "execute", attachments?: ContextAttachment[], grillMe?:boolean) => Promise<boolean>;
   editRequest?: {threadId:string; event:ThreadEvent<"user_message">};
   grillDraft: {threadId:string} | null;
@@ -431,7 +437,15 @@ function attachTransportListeners(
           } else {
             curThread[messageId] = (curThread[messageId] ?? "") + delta;
           }
-          return { streamingDeltas: { ...s.streamingDeltas, [tid]: curThread } };
+          const nextStalled = s.stalledThreads[tid]
+            ? Object.fromEntries(
+                Object.entries(s.stalledThreads).filter(([k]) => k !== tid),
+              )
+            : s.stalledThreads;
+          return {
+            streamingDeltas: { ...s.streamingDeltas, [tid]: curThread },
+            stalledThreads: nextStalled,
+          };
         });
         return;
       }
@@ -454,7 +468,10 @@ function attachTransportListeners(
                   ...(pushed
                     ? {
                         ...pushed,
-                        title: s.desk?.sessions[t.id]?.title || pushed.title || t.title,
+                        title:
+                          pushed.title && pushed.title !== t.title
+                            ? pushed.title
+                            : s.desk?.sessions[t.id]?.title || pushed.title || t.title,
                       }
                     : {}),
                   status: event.payload.current,
@@ -486,12 +503,45 @@ function attachTransportListeners(
           }
         }
 
+        const clearStall =
+          s.stalledThreads[tid] &&
+          (event.kind !== "status_changed" || event.payload.current !== "working");
+        const nextStalled = clearStall
+          ? Object.fromEntries(
+              Object.entries(s.stalledThreads).filter(([k]) => k !== tid),
+            )
+          : s.stalledThreads;
+
+        const clearDeltas =
+          s.streamingDeltas[tid] &&
+          Object.keys(s.streamingDeltas[tid]).length > 0 &&
+          (event.kind === "assistant_message" ||
+            event.kind === "error" ||
+            (event.kind === "status_changed" && event.payload.current !== "working"));
+        const nextDeltas = clearDeltas
+          ? { ...s.streamingDeltas, [tid]: {} }
+          : s.streamingDeltas;
+
         return {
           threadEvents: { ...s.threadEvents, [tid]: nextEvents },
           threads: nextThreads,
           checkpoints: nextCheckpoints,
+          stalledThreads: nextStalled,
+          streamingDeltas: nextDeltas,
         };
       });
+    }),
+  );
+
+  unsubs.push(
+    transport.on("thread.stalled", ({ threadId, turn, silentSec }, meta) => {
+      if (meta.nodeId !== get().activeNodeId) return;
+      set((s) => ({
+        stalledThreads: {
+          ...s.stalledThreads,
+          [threadId]: { turn, silentSec },
+        },
+      }));
     }),
   );
 
@@ -657,7 +707,7 @@ function emptyHost(): Partial<WorkbenchState> {
   return {
     ...emptyCatalog,
     folderLinks:[],folderTargets:[],repos: [], archivedProjects:[], removedProjects:[], worktrees: [], threads: [], activeThreadId: null, activeWorktreeId: null,
-    threadEvents: {}, streamingDeltas: {}, checkpoints: {}, permissions: [], questions: [],
+    threadEvents: {}, streamingDeltas: {}, stalledThreads: {}, checkpoints: {}, permissions: [], questions: [],
     desk:undefined,hiddenThreads:[],grillDraft:null,editRequest:undefined, agentCommands: [], gitStatus: {}, gitDiff: {}, checkpointDiffView: null,
     ptySessions: [], activePtyId: null, portForwards: [], activePortId: null,
     apiProfiles: [], sshTargets: [], queuedComments: [], selectedDiffFile: null,
@@ -692,6 +742,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   activeThreadId: null,
   threadEvents: {},
   streamingDeltas: {},
+  stalledThreads: {},
   checkpoints: {},
   permissions: [],
   questions: [],
@@ -1267,14 +1318,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       get().setInspectorTab(tab);
     }
   },
-  openToolTab: (tab) => {
+  openToolTab: (tab, opts) => {
+    if (opts?.background) {
+      // Non-disruptive background reveal (t3code #56014): ensure tab exists
+      // without stealing focus from an active inspector/document tab.
+      set((s) => ({
+        openInspectorTabs: s.openInspectorTabs.includes(tab)
+          ? s.openInspectorTabs
+          : [...s.openInspectorTabs, tab],
+      }));
+      return;
+    }
     get().setInspectorTab(tab);
   },
   closeToolTab: (tab) => {
     const s = get();
+    const scope = scopeOf(s);
+    if (s.openInspectorTabs.includes(tab)) {
+      useClosedTabsStore.getState().pushClosed(scope, {
+        kind: "tool",
+        tabId: tab,
+        closedAt: Date.now(),
+      });
+    }
     const nextTabs = s.openInspectorTabs.filter((t) => t !== tab);
     const docs = useDocuments.getState();
-    const scope = scopeOf(s);
     const docsInScope = docs.tabs.filter((d) => d.scope === scope);
     const activeDocInScope = docsInScope.some((d) => d.id === docs.active);
 
@@ -1295,6 +1363,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
     set({ openInspectorTabs: nextTabs });
+  },
+  reopenLastClosedTab: () => {
+    const s = get();
+    const scope = scopeOf(s);
+    const entry = useClosedTabsStore.getState().popClosed(scope);
+    if (!entry) return false;
+    if (entry.kind === "tool") {
+      get().setInspectorTab(entry.tabId as InspectorTab);
+      return true;
+    }
+    const doc = entry.tab;
+    useDocuments.getState().open({
+      id: doc.id,
+      scope: doc.scope,
+      kind: doc.kind,
+      path: doc.path,
+      line: doc.line,
+      folderId: doc.folderId,
+      url: doc.url,
+      threadId: doc.threadId,
+      turn: doc.turn,
+      portId: doc.portId,
+    });
+    set({ mobileTab: "chat", inspectorOpen: desktopWorkspace() });
+    return true;
   },
   setLayoutMode: (layoutMode) =>
     set({ layoutMode, inspectorOpen: layoutMode !== "focus" }),
@@ -1466,6 +1559,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   clearToast: () => set({ toast: null }),
 
+  renameThread: async (threadId, rawTitle) => {
+    const title = rawTitle.trim();
+    if (!title) return false;
+    const { transport, desk } = get();
+    try {
+      const res = await transport.call("thread.rename", { threadId, title });
+      const updated = res.thread;
+      if (desk?.sessions[threadId]?.title) {
+        void import("./outbox").then(({ editDesk }) =>
+          editDesk({ action: "rename", threadId, text: updated.title }),
+        );
+      }
+      set((s) => ({
+        threads: s.threads.map((t) =>
+          t.id === threadId
+            ? { ...t, title: updated.title, updatedAt: updated.updatedAt }
+            : t,
+        ),
+        hiddenThreads: s.hiddenThreads.map((t) =>
+          t.id === threadId
+            ? { ...t, title: updated.title, updatedAt: updated.updatedAt }
+            : t,
+        ),
+      }));
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err), "error");
+      return false;
+    }
+  },
+
   sendPrompt: async (text, mode, attachments, grillMe) => {
     const { transport, activeThreadId } = get();
     if (!activeThreadId || !text.trim()) return false;
@@ -1559,8 +1683,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (typeof window !== "undefined" && window.innerWidth < 768) {
         get().setMobileTab("pty");
       } else {
-        const { useTerminalDrawer } = await import("./terminalDrawer");
-        useTerminalDrawer.getState().setOpen(true);
+        get().setInspectorTab("pty");
       }
       void get().loadThread(threadId);
       get().showToast(
@@ -1916,7 +2039,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (typeof window !== "undefined" && window.innerWidth < 768) {
         get().setMobileTab("pty");
       } else {
-        void import("./terminalDrawer").then((m) => m.useTerminalDrawer.getState().setOpen(true));
+        get().setInspectorTab("pty");
       }
     }
     set(s=>terminalTabs(

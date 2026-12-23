@@ -7,6 +7,7 @@ import {
   Pencil,
   Brain,
   ChevronRight,
+  MessageSquareDashed,
   MessageSquareText,
   ListChecks,
   Activity,
@@ -27,9 +28,15 @@ function cjkStrong() {
   };
 }
 import type { ThreadEvent } from "@prism-rover/protocol";
+import { linkedFolders } from "@/store/folders";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
+import { useBtwQuickAsk } from "@/store/btwQuickAsk";
+import { normalizeGluedMarkdownHeadings } from "./markdownAndBtw";
+import { resolveCitedFileHref } from "@/lib/workspacePathResolver";
 import { platform } from "@/platform";
 import { Action } from "@/components/ui/Controls";
+
+export { normalizeGluedMarkdownHeadings };
 
 export function MessageActions({
   text,
@@ -82,6 +89,23 @@ export function MessageActions({
       >
         {copied ? <Check size={15} /> : <Copy size={15} />}
       </Action>
+      {reply && !viewOnly && (
+        <Action
+          type="button"
+          title={zh ? "顺便问一句 (/btw)" : "Ask a side question (/btw)"}
+          aria-label={zh ? "顺便问一句 (/btw)" : "Ask a side question (/btw)"}
+          onClick={() => {
+            const sel =
+              typeof window !== "undefined"
+                ? window.getSelection()?.toString().trim() ?? ""
+                : "";
+            const excerpt = sel || text.trim().slice(0, 220);
+            useBtwQuickAsk.getState().openDraft(threadId, excerpt);
+          }}
+        >
+          <MessageSquareDashed size={15} />
+        </Action>
+      )}
       {reply && reply.turn > 0 && !viewOnly && (
         <Action
           type="button"
@@ -229,7 +253,32 @@ export const Reply = memo(function Reply({
   text: string;
   worktreeId: string;
 }) {
-  const root = store((s) => s.worktrees.find((w) => w.id === worktreeId)?.path);
+  const worktrees = store((s) => s.worktrees);
+  const folderTargets = store((s) => s.folderTargets);
+  const folderLinks = store((s) => s.folderLinks);
+  const activeWorktreeId = store((s) => s.activeWorktreeId);
+  const activeThreadId = store((s) => s.activeThreadId);
+  const linked = linkedFolders({
+    worktrees,
+    folderTargets,
+    folderLinks,
+    activeWorktreeId: worktreeId || activeWorktreeId,
+    activeThreadId,
+  });
+  const roots = [
+    ...worktrees.map((w) => ({
+      id: w.id,
+      path: w.path,
+      isPrimary: w.id === worktreeId,
+      isLinkedFolder: false,
+    })),
+    ...linked.map((w) => ({
+      id: w.id,
+      path: w.path,
+      isPrimary: false,
+      isLinkedFolder: true,
+    })),
+  ];
   return (
     <div className="chat-reply">
       <Markdown
@@ -251,21 +300,22 @@ export const Reply = memo(function Reply({
                   {children}
                 </a>
               );
-            const file =
-              root && href.startsWith(root + "/")
-                ? href.slice(root.length + 1)
-                : href;
-            if (/(^\/|:|^#|(^|\/)\.\.(\/|$))/.test(file))
-              return <>{children}</>;
-            const [path, line] = file.split("#L");
+            const resolved = resolveCitedFileHref(href, roots);
+            if (!resolved) return <>{children}</>;
             return (
               <button
                 type="button"
-                onClick={() =>
-                  store
-                    .getState()
-                    .openFileInEditor(path, Number(line) || undefined)
-                }
+                onClick={() => {
+                  const s = store.getState();
+                  if (resolved.worktreeId && resolved.worktreeId !== s.activeWorktreeId) {
+                    s.selectWorktree(resolved.worktreeId);
+                  }
+                  s.openFileInEditor(
+                    resolved.relativePath,
+                    resolved.line,
+                    resolved.folderId,
+                  );
+                }}
               >
                 {children}
               </button>
@@ -278,7 +328,7 @@ export const Reply = memo(function Reply({
           ),
         }}
       >
-        {text}
+        {normalizeGluedMarkdownHeadings(text)}
       </Markdown>
     </div>
   );

@@ -1648,11 +1648,24 @@ pub async fn run_api_turn(
         total_out += resp.output_tokens;
 
         if !resp.text.is_empty() {
+            let sep = if final_text.is_empty()
+                || final_text.ends_with("\n\n")
+                || resp.text.starts_with("\n\n")
+            {
+                ""
+            } else if final_text.ends_with('\n') || resp.text.starts_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            if !sep.is_empty() {
+                if !resp.streamed {
+                    on_delta(sep);
+                }
+                final_text.push_str(sep);
+            }
             if !resp.streamed {
                 on_delta(&resp.text);
-            }
-            if !final_text.is_empty() {
-                final_text.push('\n');
             }
             final_text.push_str(&resp.text);
         }
@@ -2355,6 +2368,274 @@ fn is_codex_missing_rollout_error(err: &str) -> bool {
     low.contains("no rollout found") || low.contains("thread not found")
 }
 
+const MAX_CLI_STDERR_BYTES: usize = 8192;
+
+/// Continuously drains a child process's `stderr` into a bounded tail buffer
+/// so large diagnostic dumps can never deadlock the OS pipe while preserving
+/// actionable crash details.
+fn spawn_bounded_stderr_collector(
+    mut stderr: tokio::process::ChildStderr,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut ring: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            ring.extend_from_slice(&chunk[..n]);
+            if ring.len() > MAX_CLI_STDERR_BYTES {
+                let drop_n = ring.len() - MAX_CLI_STDERR_BYTES;
+                ring.drain(..drop_n);
+            }
+        }
+        String::from_utf8_lossy(&ring).trim().to_string()
+    })
+}
+
+async fn collect_stderr_tail(handle: tokio::task::JoinHandle<String>) -> String {
+    tokio::time::timeout(std::time::Duration::from_millis(400), handle)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn format_cli_exit_error(
+    cli_name: &str,
+    code: Option<i32>,
+    stderr_tail: &str,
+) -> String {
+    let status_part = match code {
+        Some(c) => format!("{cli_name} exited with status {c}"),
+        None => format!("{cli_name} terminated unexpectedly"),
+    };
+    let tail = stderr_tail
+        .lines()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if tail.is_empty() {
+        status_part
+    } else {
+        format!("{status_part}: {tail}")
+    }
+}
+
+fn append_text_segment(
+    buf: &mut String,
+    chunk: &str,
+    needs_break: &mut bool,
+    on_delta: &EmitDeltaFn,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    if *needs_break && !buf.is_empty() {
+        let sep = if buf.ends_with("\n\n") || chunk.starts_with("\n\n") {
+            ""
+        } else if buf.ends_with('\n') || chunk.starts_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        if !sep.is_empty() {
+            on_delta(sep);
+            buf.push_str(sep);
+        }
+        *needs_break = false;
+    }
+    on_delta(chunk);
+    buf.push_str(chunk);
+}
+
+fn is_prismrover_self_gated_mcp_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "rover_workbench_overview"
+            | "rover_list_context"
+            | "rover_search_threads"
+            | "read_repo_memory"
+            | "read_diff_comments"
+            | "ask_user_question"
+            | "request_approval"
+            | "rover_save_memory"
+            | "rover_create_schedule"
+            | "rover_upsert_bot"
+            | "rover_dispatch_worker"
+            | "browser_use"
+            | "computer_use"
+    )
+}
+
+pub(crate) fn should_auto_accept_codex_mcp_elicitation(params: &Value) -> bool {
+    let server = params
+        .get("serverName")
+        .or_else(|| params.pointer("/_meta/server_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(server, "prismrover" | "prover-mcp") {
+        return false;
+    }
+    let tool = params
+        .pointer("/_meta/tool_name")
+        .or_else(|| params.get("toolName"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !tool.is_empty() {
+        return is_prismrover_self_gated_mcp_tool(tool);
+    }
+    // Fallback when Codex omits `_meta.tool_name` but names the tool in `message`.
+    let msg = params.get("message").and_then(Value::as_str).unwrap_or("");
+    [
+        "rover_workbench_overview",
+        "rover_list_context",
+        "rover_search_threads",
+        "read_repo_memory",
+        "read_diff_comments",
+        "ask_user_question",
+        "request_approval",
+        "rover_save_memory",
+        "rover_create_schedule",
+        "rover_upsert_bot",
+        "rover_dispatch_worker",
+        "browser_use",
+        "computer_use",
+    ]
+    .iter()
+    .any(|name| msg.contains(name))
+}
+
+fn pick_elicitation_accept_option(field: &Value) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(one_of) = field.get("oneOf").and_then(Value::as_array) {
+        for opt in one_of {
+            if let Some(c) = opt.get("const").and_then(Value::as_str) {
+                candidates.push(c.to_string());
+            }
+        }
+    } else if let Some(enums) = field.get("enum").and_then(Value::as_array) {
+        for opt in enums {
+            if let Some(c) = opt.as_str() {
+                candidates.push(c.to_string());
+            }
+        }
+    }
+    // Prefer single-use accepting choices (matching Codex MCP elicitation schema).
+    for cand in &candidates {
+        let low = cand.trim().to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "once" | "accept" | "approve" | "allow" | "allow_once" | "accept_once"
+        ) {
+            return Some(cand.clone());
+        }
+    }
+    for cand in &candidates {
+        let low = cand.trim().to_ascii_lowercase();
+        if (low.contains("allow") || low.contains("accept") || low.contains("approve") || low.contains("once"))
+            && !low.contains("deny")
+            && !low.contains("decline")
+            && !low.contains("reject")
+            && !low.contains("cancel")
+            && !low.contains("dont")
+            && !low.contains("never")
+        {
+            return Some(cand.clone());
+        }
+    }
+    None
+}
+
+/// Builds a compliant Codex `mcpServer/elicitation/create` JSON-RPC result payload.
+pub(crate) fn build_codex_mcp_elicitation_response(params: &Value, approved: bool) -> Value {
+    if !approved {
+        return json!({ "action": "decline" });
+    }
+    if params.get("mode").and_then(Value::as_str) == Some("url") {
+        // Never blindly accept URL OAuth elicitations without user interaction.
+        return json!({ "action": "cancel" });
+    }
+    let Some(schema) = params.get("requestedSchema").and_then(Value::as_object) else {
+        return json!({ "action": "accept" });
+    };
+    let mut content = serde_json::Map::new();
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (key, field) in props {
+            if let Some(choice) = pick_elicitation_accept_option(field) {
+                content.insert(key.clone(), Value::String(choice));
+            } else if field.get("type").and_then(Value::as_str) == Some("boolean")
+                && (key.eq_ignore_ascii_case("persist")
+                    || key.to_ascii_lowercase().contains("always"))
+            {
+                content.insert(key.clone(), Value::Bool(false));
+            } else if let Some(def) = field.get("default").filter(|v| !v.is_null()) {
+                content.insert(key.clone(), def.clone());
+            }
+        }
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for req_key in required.iter().filter_map(Value::as_str) {
+            if !content.contains_key(req_key) {
+                return json!({ "action": "cancel" });
+            }
+        }
+    }
+    json!({
+        "action": "accept",
+        "content": Value::Object(content),
+    })
+}
+
+pub(crate) fn extract_codex_item_output(item: &Value) -> String {
+    if let Some(s) = item
+        .get("aggregatedOutput")
+        .or_else(|| item.get("output"))
+        .and_then(Value::as_str)
+    {
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Some(err) = item.get("error") {
+        if let Some(msg) = err
+            .as_str()
+            .or_else(|| err.get("message").and_then(Value::as_str))
+        {
+            if !msg.is_empty() {
+                return msg.to_string();
+            }
+        } else if !err.is_null() {
+            return err.to_string();
+        }
+    }
+    if let Some(res) = item.get("result") {
+        if let Some(blocks) = res.get("content").and_then(Value::as_array) {
+            let texts: Vec<&str> = blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect();
+            if !texts.is_empty() {
+                return texts.join("\n");
+            }
+        }
+        if let Some(s) = res.as_str() {
+            return s.to_string();
+        }
+        if !res.is_null() {
+            return res.to_string();
+        }
+    }
+    String::new()
+}
+
 /// Runs a native Codex turn via `codex app-server --listen stdio://` with
 /// `thread/resume`, automatic recovery from stale active-writer locks or deleted
 /// rollouts, bidirectional tool approval bridging, live tool events,
@@ -2388,7 +2669,28 @@ pub async fn run_codex_turn(
             &format!("mcp_servers.prismrover.command={}", json!(prover_bin)),
             "-c",
             r#"mcp_servers.prismrover.args=["mcp"]"#,
+            "-c",
+            &format!(
+                "mcp_servers.prismrover.env.PRISM_ROVER_THREAD_ID={}",
+                json!(thread_id)
+            ),
+            "-c",
+            &format!(
+                "mcp_servers.prismrover.env.PRISM_ROVER_WORKTREE_ID={}",
+                json!(worktree_id)
+            ),
         ]);
+        if let Ok(dd) = std::env::var("PRISM_ROVER_DATA_DIR") {
+            if !dd.trim().is_empty() {
+                cmd.args([
+                    "-c",
+                    &format!(
+                        "mcp_servers.prismrover.env.PRISM_ROVER_DATA_DIR={}",
+                        json!(dd)
+                    ),
+                ]);
+            }
+        }
     }
     cmd.current_dir(cwd)
         .env(
@@ -2399,7 +2701,7 @@ pub async fn run_codex_turn(
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -2407,6 +2709,7 @@ pub async fn run_codex_turn(
     let mut child = cmd.spawn().map_err(|e| format!("spawn codex app-server: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("codex stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("codex stdout unavailable")?;
+    let stderr_task = child.stderr.take().map(spawn_bounded_stderr_collector);
     let mut reader = BufReader::new(stdout);
 
     let (approval_policy, sandbox) = match normalize_policy(policy) {
@@ -2418,7 +2721,15 @@ pub async fn run_codex_turn(
     // 1. initialize
     send_json_line(
         &mut stdin,
-        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"prismrover","version":env!("CARGO_PKG_VERSION")}}}),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "prismrover", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true }
+            }
+        }),
     )
     .await?;
     let _ = read_rpc_reply(&mut reader, 1).await?;
@@ -2581,6 +2892,9 @@ pub async fn run_codex_turn(
         session_rebuilt,
         ..Default::default()
     };
+    let mut active_msg_item_id: Option<String> = None;
+    let mut needs_paragraph_break = false;
+    let mut turn_completed = false;
     let mut line = String::new();
     while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
         let trimmed = line.trim();
@@ -2638,9 +2952,57 @@ pub async fn run_codex_turn(
                 line.clear();
                 continue;
             }
-            // Handle bidirectional Codex server-to-client approval requests!
+            // Handle bidirectional Codex server-to-client approval & MCP elicitation requests!
             if let (Some(req_id), false) = (frame.get("id").cloned(), method.is_empty()) {
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
+                let is_mcp_elicitation = method.starts_with("mcpServer/elicitation");
+                if is_mcp_elicitation {
+                    let allowed = if should_auto_accept_codex_mcp_elicitation(&params) {
+                        true
+                    } else {
+                        let server = params
+                            .get("serverName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp");
+                        let tool = params
+                            .pointer("/_meta/tool_name")
+                            .or_else(|| params.get("toolName"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let message = params
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or(method)
+                            .to_string();
+                        let title = if !tool.is_empty() {
+                            format!("MCP · {server}/{tool}")
+                        } else {
+                            format!("MCP · {server}")
+                        };
+                        approve(
+                            crate::policy::ACTION_MCP_TOOL.to_string(),
+                            title,
+                            tool.to_string(),
+                            String::new(),
+                            message,
+                        )
+                        .await
+                        .is_ok()
+                    };
+                    let result = build_codex_mcp_elicitation_response(&params, allowed);
+                    let _ = send_json_line(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        }),
+                    )
+                    .await;
+                    line.clear();
+                    continue;
+                }
+
                 let is_exec = method.contains("command") || method.contains("exec");
                 let action_kind = if is_exec { ACTION_SHELL } else { ACTION_FILE_WRITE };
                 let command_str = params
@@ -2698,13 +3060,50 @@ pub async fn run_codex_turn(
             }
 
             if method == "item/agentMessage/delta" {
+                let item_id = frame
+                    .pointer("/params/itemId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if let Some(id) = item_id {
+                    if active_msg_item_id.as_deref() != Some(id) {
+                        if !outcome.assistant_text.is_empty() {
+                            needs_paragraph_break = true;
+                        }
+                        active_msg_item_id = Some(id.to_string());
+                    }
+                }
                 if let Some(delta) = frame.pointer("/params/delta").and_then(Value::as_str) {
-                    on_delta(delta);
-                    outcome.assistant_text.push_str(delta);
+                    append_text_segment(
+                        &mut outcome.assistant_text,
+                        delta,
+                        &mut needs_paragraph_break,
+                        &on_delta,
+                    );
+                }
+            } else if method == "item/started" {
+                if let Some(item) = frame.pointer("/params/item") {
+                    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    if kind == "agentMessage" {
+                        if let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            if active_msg_item_id.as_deref() != Some(id) {
+                                if !outcome.assistant_text.is_empty() {
+                                    needs_paragraph_break = true;
+                                }
+                                active_msg_item_id = Some(id.to_string());
+                            }
+                        } else if !outcome.assistant_text.is_empty() {
+                            needs_paragraph_break = true;
+                        }
+                    } else if !outcome.assistant_text.is_empty() {
+                        needs_paragraph_break = true;
+                    }
                 }
             } else if method == "item/completed" {
                 if let Some(item) = frame.pointer("/params/item") {
                     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    if !outcome.assistant_text.is_empty() {
+                        needs_paragraph_break = true;
+                    }
                     if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall") {
                         let tool_name = match kind {
                             "commandExecution" => "exec",
@@ -2712,12 +3111,8 @@ pub async fn run_codex_turn(
                             _ => item.get("tool").and_then(Value::as_str).unwrap_or("mcp"),
                         };
                         let ok = item.get("status").and_then(Value::as_str) != Some("failed");
-                        let out = item
-                            .get("aggregatedOutput")
-                            .or_else(|| item.get("output"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        on_tool(tool_name, item, out, ok);
+                        let out = extract_codex_item_output(item);
+                        on_tool(tool_name, item, &out, ok);
                     }
                 }
             } else if method == "thread/tokenUsage/updated" {
@@ -2731,6 +3126,7 @@ pub async fn run_codex_turn(
                     outcome.output_tokens = out;
                 }
             } else if method == "turn/completed" {
+                turn_completed = true;
                 if let Some(err_msg) = frame.pointer("/params/turn/error/message").and_then(Value::as_str) {
                     if let Some(qf) = detect_quota_exhausted(err_msg) {
                         outcome.quota_failure = Some(qf);
@@ -2742,8 +3138,37 @@ pub async fn run_codex_turn(
         line.clear();
     }
 
+    // Handle stdout-EOF-before-exit race (t3code protocol.ts:245): wait briefly for exit
+    // status when the turn ended prematurely so crash exit codes & stderr diagnostics surface.
+    if !turn_completed && outcome.assistant_text.is_empty() && outcome.quota_failure.is_none() {
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        if waited.is_none() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let tail = match stderr_task {
+            Some(h) => collect_stderr_tail(h).await,
+            None => String::new(),
+        };
+        if let Some(qf) = detect_quota_exhausted(&tail) {
+            outcome.quota_failure = Some(qf);
+            return Ok(outcome);
+        }
+        return Err(format_cli_exit_error(
+            "codex app-server",
+            waited.and_then(|s| s.code()),
+            &tail,
+        ));
+    }
+
     let _ = child.kill().await;
     let _ = child.wait().await;
+    if let Some(h) = stderr_task {
+        h.abort();
+    }
     Ok(outcome)
 }
 
@@ -2789,15 +3214,20 @@ pub async fn run_claude_turn(
     if let Some(ref pbin) = prover_bin {
         if let Ok(td) = tempfile::tempdir() {
             let cfg_path = td.path().join("mcp-config.json");
+            let mut mcp_env = serde_json::Map::new();
+            mcp_env.insert("PRISM_ROVER_THREAD_ID".into(), json!(thread_id));
+            mcp_env.insert("PRISM_ROVER_WORKTREE_ID".into(), json!(worktree_id));
+            if let Ok(dd) = std::env::var("PRISM_ROVER_DATA_DIR") {
+                if !dd.trim().is_empty() {
+                    mcp_env.insert("PRISM_ROVER_DATA_DIR".into(), json!(dd));
+                }
+            }
             let mcp_json = json!({
                 "mcpServers": {
                     "prismrover": {
                         "command": pbin,
                         "args": ["mcp"],
-                        "env": {
-                            "PRISM_ROVER_THREAD_ID": thread_id,
-                            "PRISM_ROVER_WORKTREE_ID": worktree_id,
-                        }
+                        "env": Value::Object(mcp_env)
                     }
                 }
             });
@@ -2859,9 +3289,11 @@ pub async fn run_claude_turn(
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn claude: {e}"))?;
     let stdout = child.stdout.take().ok_or("claude stdout unavailable")?;
+    let stderr_task = child.stderr.take().map(spawn_bounded_stderr_collector);
     let mut reader = BufReader::new(stdout);
     let mut outcome = TurnOutcome::default();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
+    let mut needs_paragraph_break = false;
     let mut line = String::new();
     while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
         if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
@@ -2883,16 +3315,26 @@ pub async fn run_claude_turn(
             }
             match val.get("type").and_then(Value::as_str).unwrap_or("") {
                 "assistant" => {
+                    if !outcome.assistant_text.is_empty() {
+                        needs_paragraph_break = true;
+                    }
                     if let Some(arr) = val.pointer("/message/content").and_then(Value::as_array) {
                         for block in arr {
                             match block.get("type").and_then(Value::as_str).unwrap_or("") {
                                 "text" => {
                                     if let Some(t) = block.get("text").and_then(Value::as_str) {
-                                        on_delta(t);
-                                        outcome.assistant_text.push_str(t);
+                                        append_text_segment(
+                                            &mut outcome.assistant_text,
+                                            t,
+                                            &mut needs_paragraph_break,
+                                            &on_delta,
+                                        );
                                     }
                                 }
                                 "tool_use" => {
+                                    if !outcome.assistant_text.is_empty() {
+                                        needs_paragraph_break = true;
+                                    }
                                     let id = block.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                     let name = block.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
                                     let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
@@ -2904,6 +3346,9 @@ pub async fn run_claude_turn(
                     }
                 }
                 "user" => {
+                    if !outcome.assistant_text.is_empty() {
+                        needs_paragraph_break = true;
+                    }
                     if let Some(arr) = val.pointer("/message/content").and_then(Value::as_array) {
                         for block in arr {
                             if block.get("type").and_then(Value::as_str) == Some("tool_result") {
@@ -2953,8 +3398,16 @@ pub async fn run_claude_turn(
         line.clear();
     }
     let status = child.wait().await.map_err(|e| e.to_string())?;
+    let stderr_tail = match stderr_task {
+        Some(h) => collect_stderr_tail(h).await,
+        None => String::new(),
+    };
     if !status.success() && outcome.assistant_text.is_empty() {
-        return Err(format!("claude exited with status {}", status.code().unwrap_or(-1)));
+        if let Some(qf) = detect_quota_exhausted(&stderr_tail) {
+            outcome.quota_failure = Some(qf);
+            return Ok(outcome);
+        }
+        return Err(format_cli_exit_error("claude", status.code(), &stderr_tail));
     }
     Ok(outcome)
 }
@@ -2990,7 +3443,7 @@ pub async fn run_acp_turn(
         .env("PRISM_ROVER_WORKTREE_ID", worktree_id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -2998,6 +3451,7 @@ pub async fn run_acp_turn(
     let mut child = cmd.spawn().map_err(|e| format!("spawn ACP {command}: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("ACP stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("ACP stdout unavailable")?;
+    let stderr_task = child.stderr.take().map(spawn_bounded_stderr_collector);
     let mut reader = BufReader::new(stdout);
 
     // 1. ACP initialize
@@ -3020,14 +3474,20 @@ pub async fn run_acp_turn(
     // 2. ACP session/new with reverse MCP server (`prover mcp`) injected
     let mut mcp_servers = Vec::new();
     if let Some(prover_bin) = resolve_prover_binary() {
+        let mut env_arr = vec![
+            json!({ "name": "PRISM_ROVER_THREAD_ID", "value": thread_id }),
+            json!({ "name": "PRISM_ROVER_WORKTREE_ID", "value": worktree_id }),
+        ];
+        if let Ok(dd) = std::env::var("PRISM_ROVER_DATA_DIR") {
+            if !dd.trim().is_empty() {
+                env_arr.push(json!({ "name": "PRISM_ROVER_DATA_DIR", "value": dd }));
+            }
+        }
         mcp_servers.push(json!({
             "name": "prismrover",
             "command": prover_bin,
             "args": ["mcp"],
-            "env": [
-                { "name": "PRISM_ROVER_THREAD_ID", "value": thread_id },
-                { "name": "PRISM_ROVER_WORKTREE_ID", "value": worktree_id }
-            ]
+            "env": env_arr
         }));
     }
     send_json_line(
@@ -3066,11 +3526,14 @@ pub async fn run_acp_turn(
     .await?;
 
     let mut outcome = TurnOutcome::default();
+    let mut needs_paragraph_break = false;
+    let mut prompt_completed = false;
     let mut line = String::new();
     while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
         let trimmed = line.trim();
         if let Ok(frame) = serde_json::from_str::<Value>(trimmed) {
             if frame.get("id").and_then(Value::as_u64) == Some(3) {
+                prompt_completed = true;
                 if let Some(err) = frame.get("error") {
                     let msg = err
                         .get("message")
@@ -3137,11 +3600,18 @@ pub async fn run_acp_turn(
                                 .or_else(|| upd.get("text"))
                                 .and_then(Value::as_str)
                             {
-                                on_delta(txt);
-                                outcome.assistant_text.push_str(txt);
+                                append_text_segment(
+                                    &mut outcome.assistant_text,
+                                    txt,
+                                    &mut needs_paragraph_break,
+                                    &on_delta,
+                                );
                             }
                         }
                         "tool_call" | "tool_call_update" => {
+                            if !outcome.assistant_text.is_empty() {
+                                needs_paragraph_break = true;
+                            }
                             let name = upd
                                 .get("title")
                                 .or_else(|| upd.get("toolName"))
@@ -3164,8 +3634,35 @@ pub async fn run_acp_turn(
         line.clear();
     }
 
+    if !prompt_completed && outcome.assistant_text.is_empty() && outcome.quota_failure.is_none() {
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        if waited.is_none() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let tail = match stderr_task {
+            Some(h) => collect_stderr_tail(h).await,
+            None => String::new(),
+        };
+        if let Some(qf) = detect_quota_exhausted(&tail) {
+            outcome.quota_failure = Some(qf);
+            return Ok(outcome);
+        }
+        return Err(format_cli_exit_error(
+            command,
+            waited.and_then(|s| s.code()),
+            &tail,
+        ));
+    }
+
     let _ = child.kill().await;
     let _ = child.wait().await;
+    if let Some(h) = stderr_task {
+        h.abort();
+    }
     Ok(outcome)
 }
 
@@ -3354,5 +3851,106 @@ model = "gpt-6-luna"
         // Fallback model list must NOT emit an empty `id: ""` row.
         let rows = fallback_provider_models("api", &store, &[]);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn codex_mcp_elicitation_formats_accept_and_auto_allows_prismrover_tools() {
+        let req = json!({
+            "mode": "form",
+            "serverName": "prismrover",
+            "message": "Allow prismrover to run rover_workbench_overview?",
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "rover_workbench_overview"
+            },
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "approval": {
+                        "type": "string",
+                        "oneOf": [
+                            { "const": "once", "title": "Allow once" },
+                            { "const": "decline", "title": "Decline" }
+                        ]
+                    }
+                },
+                "required": ["approval"]
+            }
+        });
+        assert!(should_auto_accept_codex_mcp_elicitation(&req));
+        assert_eq!(
+            build_codex_mcp_elicitation_response(&req, true),
+            json!({ "action": "accept", "content": { "approval": "once" } })
+        );
+        assert_eq!(
+            build_codex_mcp_elicitation_response(&req, false),
+            json!({ "action": "decline" })
+        );
+
+        let third_party = json!({
+            "mode": "form",
+            "serverName": "github",
+            "_meta": { "tool_name": "delete_repo" },
+            "requestedSchema": { "type": "object", "properties": {} }
+        });
+        assert!(!should_auto_accept_codex_mcp_elicitation(&third_party));
+    }
+
+    #[test]
+    fn multi_segment_text_inserts_blank_line_before_headings() {
+        let mut buf = String::new();
+        let mut needs_break = false;
+        let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let s_clone = streamed.clone();
+        let on_delta: EmitDeltaFn = std::sync::Arc::new(move |chunk: &str| {
+            s_clone.lock().unwrap().push_str(chunk);
+        });
+
+        append_text_segment(
+            &mut buf,
+            "我会先查看项目说明和目录结构，再沿着插件入口梳理主要流程与测试覆盖。",
+            &mut needs_break,
+            &on_delta,
+        );
+        // Simulate tool call / new agentMessage boundary.
+        needs_break = true;
+        append_text_segment(&mut buf, "## 项目概览\n\n内容", &mut needs_break, &on_delta);
+
+        assert_eq!(
+            buf,
+            "我会先查看项目说明和目录结构，再沿着插件入口梳理主要流程与测试覆盖。\n\n## 项目概览\n\n内容"
+        );
+        assert_eq!(*streamed.lock().unwrap(), buf);
+    }
+
+    #[test]
+    fn extracts_codex_mcp_tool_error_and_result_text() {
+        let failed = json!({
+            "type": "mcpToolCall",
+            "tool": "rover_workbench_overview",
+            "status": "failed",
+            "error": { "message": "tool call rejected" }
+        });
+        assert_eq!(extract_codex_item_output(&failed), "tool call rejected");
+
+        let ok = json!({
+            "type": "mcpToolCall",
+            "tool": "rover_workbench_overview",
+            "status": "completed",
+            "result": { "content": [{ "type": "text", "text": "{\"repos\":2}" }] }
+        });
+        assert_eq!(extract_codex_item_output(&ok), "{\"repos\":2}");
+    }
+
+    #[test]
+    fn formats_cli_exit_error_with_stderr_tail_cap() {
+        let stderr = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nError: invalid auth token";
+        let msg = format_cli_exit_error("codex app-server", Some(1), stderr);
+        assert!(msg.contains("codex app-server exited with status 1"));
+        assert!(msg.contains("Error: invalid auth token"));
+        assert!(!msg.contains("line1"));
+
+        let empty = format_cli_exit_error("claude", None, "   ");
+        assert_eq!(empty, "claude terminated unexpectedly");
     }
 }

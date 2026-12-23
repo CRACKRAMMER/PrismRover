@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Splitter } from "@crackrammer/prism-design-react";
 import {
   AtSign,
-  ChevronDown,
   Columns2,
   Plus,
   Rows2,
@@ -19,6 +18,11 @@ import {
 } from "@/store/terminalDrawer";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
+/**
+ * Right-pane split Workspace Terminal (side-by-side with the Chat canvas, matching t3code/Orca).
+ * Supports multi-PTY tabs, horizontal/vertical sub-splits, Cmd/Ctrl+F search,
+ * `@` selection/output attachment to Composer, and queued command execution.
+ */
 export function ThreadTerminalDrawer({
   worktreeId,
 }: {
@@ -38,11 +42,6 @@ export function ThreadTerminalDrawer({
   const killPty = useWorkbenchStore((s) => s.killPty);
   const showToast = useWorkbenchStore((s) => s.showToast);
 
-  const open = useTerminalDrawer((s) => s.open);
-  const heightPx = useTerminalDrawer((s) => s.heightPx);
-  const setOpen = useTerminalDrawer((s) => s.setOpen);
-  const setHeightPx = useTerminalDrawer((s) => s.setHeightPx);
-  const resetHeight = useTerminalDrawer((s) => s.resetHeight);
   const pendingRun = useTerminalDrawer((s) => s.pendingRunCommand);
   const consumePendingRun = useTerminalDrawer((s) => s.consumePendingRunCommand);
   const queueComposerAttachment = useTerminalDrawer(
@@ -72,80 +71,85 @@ export function ThreadTerminalDrawer({
           null)
       : null;
 
-  // Execute queued command (e.g. "Rerun in terminal" or Doctor "codex login").
+  // Execute queued command (e.g. "Rerun in terminal" or Doctor fix commands).
   useEffect(() => {
-    if (!open || !pendingRun || viewOnly) return;
+    if (!pendingRun || viewOnly) return;
     let cancelled = false;
     const run = async () => {
       let target = activeSession;
       if (!target || target.status !== "running") {
-        target = await createPty({ worktreeId: activeWorktreeId });
+        try {
+          target = await createPty({ worktreeId: activeWorktreeId });
+        } catch {
+          consumePendingRun(pendingRun.id);
+          return;
+        }
       }
       if (cancelled || !target) return;
-      consumePendingRun(pendingRun.id);
-      const transport = useWorkbenchStore.getState().transport;
-      window.setTimeout(() => {
-        void transport
-          .call("pty.input", {
-            sessionId: target!.id,
+      try {
+        await useWorkbenchStore
+          .getState()
+          .transport.call("pty.input", {
+            sessionId: target.id,
             data: pendingRun.command + "\r",
-          })
-          .catch(() => {});
-      }, 260);
+          });
+      } catch {
+        /* ignore */
+      } finally {
+        consumePendingRun(pendingRun.id);
+      }
     };
     void run();
     return () => {
       cancelled = true;
     };
   }, [
-    open,
     pendingRun,
-    viewOnly,
     activeSession,
     activeWorktreeId,
     createPty,
     consumePendingRun,
+    viewOnly,
   ]);
 
-  // Refit terminal when drawer height or split changes.
+  // Cmd/Ctrl+F search shortcut scoped to the terminal pane.
   useEffect(() => {
-    if (!open) return;
-    const id = window.requestAnimationFrame(() => handleRef.current?.fit());
-    return () => window.cancelAnimationFrame(id);
-  }, [open, heightPx, splitDir, activeSession?.id]);
-
-  // Local Cmd/Ctrl+F search inside drawer.
-  useEffect(() => {
-    if (!open) return;
+    const el = containerRef.current;
+    if (!el) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
-        if (containerRef.current?.contains(document.activeElement)) {
-          e.preventDefault();
-          setSearchOpen(true);
-        }
+        e.preventDefault();
+        setSearchOpen(true);
+      } else if (e.key === "Escape" && searchOpen) {
+        setSearchOpen(false);
+        setSearchQuery("");
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
+    el.addEventListener("keydown", onKey);
+    return () => el.removeEventListener("keydown", onKey);
+  }, [searchOpen]);
 
-  if (!open) return null;
-
-  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const startY = e.clientY;
-    const startHeight = heightPx;
-    const onMove = (ev: PointerEvent) => {
-      const delta = startY - ev.clientY;
-      setHeightPx(startHeight + delta, window.innerHeight);
-    };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      handleRef.current?.fit();
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+  const handleAttachToPrompt = () => {
+    if (!handleRef.current || !activeSession) return;
+    const selected = handleRef.current.getSelection();
+    const excerpt = selected.trim() || handleRef.current.getRecentOutput(35);
+    const att = buildTerminalAttachment(
+      excerpt,
+      activeSession.title,
+      activeSession.id,
+    );
+    if (!att) {
+      showToast(
+        zh ? "当前终端暂无可引用的输出内容" : "No terminal output to attach yet",
+        "info",
+      );
+      return;
+    }
+    queueComposerAttachment(att);
+    showToast(
+      zh ? "已将终端片段附加到输入框" : "Attached terminal excerpt to prompt",
+      "success",
+    );
   };
 
   const handleSplit = async (dir: "horizontal" | "vertical") => {
@@ -153,66 +157,25 @@ export function ThreadTerminalDrawer({
       setSplitDir("none");
       return;
     }
-    const other = ptySessions.find((p) => p.id !== activeSession?.id);
-    if (other) {
-      setSecondaryPtyId(other.id);
-      setSplitDir(dir);
-      return;
+    if (!secondarySession && ptySessions.length < 2 && !viewOnly) {
+      try {
+        const created = await createPty({ worktreeId: activeWorktreeId });
+        setSecondaryPtyId(created.id);
+      } catch {
+        /* ignore */
+      }
     }
-    if (viewOnly) return;
-    const created = await createPty({ worktreeId: activeWorktreeId });
-    if (created) {
-      setSecondaryPtyId(created.id);
-      setSplitDir(dir);
-    }
-  };
-
-  const handleAttachToPrompt = () => {
-    if (!handleRef.current || !activeSession) return;
-    const selected = handleRef.current.getSelection();
-    const raw = selected || handleRef.current.getRecentOutput(35);
-    const att = buildTerminalAttachment(raw, activeSession.title, activeSession.id);
-    if (!att) {
-      showToast(
-        zh ? "当前终端暂无可引用的输出内容" : "No terminal output to attach",
-        "info",
-      );
-      return;
-    }
-    queueComposerAttachment(att);
-    showToast(
-      selected
-        ? zh
-          ? "已将选中终端片段引用至输入框"
-          : "Attached terminal selection to prompt"
-        : zh
-          ? "已将终端最近输出引用至输入框"
-          : "Attached recent terminal output to prompt",
-      "success",
-    );
+    setSplitDir(dir);
   };
 
   return (
     <section
       ref={containerRef}
-      style={{ height: `${heightPx}px` }}
-      aria-label={zh ? "工作区终端抽屉" : "Workspace terminal drawer"}
-      className="flex shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+      aria-label={zh ? "工作区终端" : "Workspace terminal"}
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)]"
     >
-      {/* Drag Resize Handle */}
-      <div
-        role="separator"
-        aria-orientation="horizontal"
-        aria-label={zh ? "拖拽调整终端高度" : "Resize terminal drawer"}
-        onPointerDown={startResize}
-        onDoubleClick={resetHeight}
-        className="group flex h-2 shrink-0 cursor-row-resize items-center justify-center bg-[var(--bg-sidebar)] hover:bg-[var(--accent-sky)]/15"
-      >
-        <span className="h-0.5 w-10 rounded-full bg-[var(--border-strong)] group-hover:bg-[var(--accent-sky)]" />
-      </div>
-
-      {/* Compact Drawer Header */}
-      <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2">
+      {/* Compact Header */}
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           <SquareTerminal className="ml-1 h-3.5 w-3.5 shrink-0 text-[var(--accent-emerald)]" />
           {ptySessions.map((sess) => {
@@ -319,14 +282,6 @@ export function ThreadTerminalDrawer({
               </Action>
             </>
           )}
-          <Action
-            type="button"
-            onClick={() => setOpen(false)}
-            title={zh ? "收起终端抽屉 (Ctrl+`)" : "Collapse terminal drawer"}
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <ChevronDown className="h-3.5 w-3.5" />
-          </Action>
         </div>
       </div>
 
@@ -363,7 +318,7 @@ export function ThreadTerminalDrawer({
         </div>
       )}
 
-      {/* Terminal Body */}
+      {/* Full-Height Terminal Body */}
       <div className="min-h-0 flex-1 overflow-hidden">
         {activeSession ? (
           secondarySession && splitDir !== "none" ? (

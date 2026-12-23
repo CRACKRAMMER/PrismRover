@@ -3,6 +3,7 @@
 //! Verification Gates, and `.prover/memory/` Repo Memory.
 
 pub mod checkpoint;
+pub mod checkout_guard;
 pub mod config;
 pub mod diff_parser;
 pub mod fs;
@@ -15,6 +16,9 @@ pub mod space_cleanup;
 pub mod verification;
 
 pub use checkpoint::RollbackPreview;
+pub use checkout_guard::{
+    describe_busy_checkout, find_busy_threads_in_checkout, CheckoutBusyThread,
+};
 pub use config::{
     config_dir, default_data_dir, load_daemon_config, load_project_config, prover_yaml_sha256,
     save_daemon_config, CoordConfig, DaemonConfig, PolicyConfig, TelemetryBudgetConfig,

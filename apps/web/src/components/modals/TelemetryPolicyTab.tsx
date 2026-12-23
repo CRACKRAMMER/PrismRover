@@ -3,12 +3,15 @@ import {
   Activity,
   CheckCircle2,
   DollarSign,
+  Monitor,
   Play,
+  RefreshCw,
   Save,
   ShieldCheck,
   Sparkles,
   XCircle,
 } from "lucide-react";
+import type { AutomationSnapshot } from "@prism-rover/protocol";
 import { Checkbox, Progress, Tag } from "@crackrammer/prism-design-react";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
@@ -38,6 +41,10 @@ export function TelemetryPolicyTab() {
   const [denyText, setDenyText] = useState("");
   const [protectedText, setProtectedText] = useState("");
   const [secretScan, setSecretScan] = useState(true);
+  const [computerUseEnabled, setComputerUseEnabled] = useState(false);
+  const [caps, setCaps] = useState<AutomationSnapshot | null>(null);
+  const [checkingCaps, setCheckingCaps] = useState(false);
+  const [capsError, setCapsError] = useState("");
   const [maxRetries, setMaxRetries] = useState("2");
   const [dailyBudget, setDailyBudget] = useState("0");
   const [compactionProfile, setCompactionProfile] = useState("");
@@ -55,6 +62,7 @@ export function TelemetryPolicyTab() {
     setDenyText((rules.denyCommands ?? []).join("\n"));
     setProtectedText((rules.protectedPaths ?? []).join("\n"));
     setSecretScan(rules.secretScanEnabled ?? true);
+    setComputerUseEnabled(rules.computerUseEnabled ?? false);
     setMaxRetries(String(rules.maxAutoFixRetries ?? 2));
     setDailyBudget(String(rules.dailyBudgetUsd ?? 0));
     setCompactionProfile(rules.compactionProfileId ?? "");
@@ -76,6 +84,7 @@ export function TelemetryPolicyTab() {
         denyCommands: toLines(denyText),
         protectedPaths: toLines(protectedText),
         secretScanEnabled: secretScan,
+        computerUseEnabled,
         maxAutoFixRetries: Math.max(0, Math.min(5, Number(maxRetries) || 0)),
         dailyBudgetUsd: budget,
         compactionProfileId: compactionProfile || undefined,
@@ -88,6 +97,21 @@ export function TelemetryPolicyTab() {
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const checkCapabilities = async () => {
+    setCheckingCaps(true);
+    setCapsError("");
+    try {
+      const res = await useWorkbenchStore
+        .getState()
+        .transport.call("automation.run", { op: "capabilities" }, { timeoutMs: 8000 });
+      setCaps(res);
+    } catch (e) {
+      setCapsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCheckingCaps(false);
     }
   };
 
@@ -261,6 +285,62 @@ export function TelemetryPolicyTab() {
               className="font-mono-num text-[11px]"
             />
           </label>
+        </div>
+
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+              <Monitor className="h-4 w-4 text-[var(--accent-violet)]" />
+              <span>
+                {zh ? "Computer Use（按需桌面操控）" : "Computer Use (On-Demand Desktop Control)"}
+              </span>
+            </div>
+            <label className="flex items-center gap-2 text-[12px]">
+              <Checkbox
+                wrapLabel={false}
+                checked={computerUseEnabled}
+                onChange={(e) => setComputerUseEnabled(e.target.checked)}
+              />
+              <span>{zh ? "允许 Agent 按需请求桌面操控" : "Allow agents to request desktop control"}</span>
+            </label>
+          </div>
+          <p className="text-[11.5px] text-[var(--text-secondary)]">
+            {zh
+              ? "默认关闭。开启后，仅在 Agent 主动发起桌面操控时于对话底部弹出审批卡片，批准后自动以右下角画中画浮窗实时展示并随时可暂停/终止。"
+              : "Disabled by default. When enabled, agents must request explicit approval in the bottom dock; approved sessions open a live Picture-in-Picture monitor with instant pause/stop."}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <Action
+              type="button"
+              disabled={checkingCaps}
+              onClick={() => void checkCapabilities()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <RefreshCw className={`h-3 w-3 ${checkingCaps ? "animate-spin" : ""}`} />
+              <span>{zh ? "检测桌面与浏览器引擎环境" : "Check Engine Readiness"}</span>
+            </Action>
+            {caps && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <Tag color={caps.browser ? "success" : "warning"}>
+                  {zh ? "内置浏览器" : "Browser"}: {caps.browser ? "OK" : "Missing"}
+                </Tag>
+                <Tag color={caps.desktop?.isolatedVirtualDisplay ? "success" : "default"}>
+                  {zh ? "隔离虚拟显示" : "Virtual Display"}:{" "}
+                  {caps.desktop?.isolatedVirtualDisplay
+                    ? caps.desktop.virtualDisplayBackend || "OK"
+                    : zh
+                      ? "不可用"
+                      : "Unavailable"}
+                </Tag>
+                <Tag color={caps.desktop?.backgroundA11y ? "success" : "default"}>
+                  A11y: {caps.desktop?.backgroundA11y ? "OK" : zh ? "不可用" : "Unavailable"}
+                </Tag>
+              </div>
+            )}
+            {capsError && (
+              <span className="text-[11px] text-[var(--accent-rose)]">{capsError}</span>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">

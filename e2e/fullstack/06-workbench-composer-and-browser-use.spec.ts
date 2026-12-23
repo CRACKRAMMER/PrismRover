@@ -138,29 +138,32 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       await expect(page.getByText("FILE_REF_ACK")).toBeVisible();
       expect(JSON.stringify(fakeLlm.requests.at(-1)?.body ?? {})).toContain("src/app.ts");
 
-      // 4. Browser Use v2 & Computer Use v2 dock opens cleanly and switches modes
-      await page.getByLabel("Browser Use", { exact: true }).first().click();
-      const autoPanel = page.locator(".auto-panel");
-      await expect(autoPanel).toBeVisible();
-      await autoPanel.getByText("Computer Use", { exact: true }).click();
-      await expect(autoPanel.getByText(/Isolated Virtual Display|Virtual Display|Window/i).first()).toBeVisible();
-      await autoPanel.getByText("Browser Use", { exact: true }).click();
-      await expect(autoPanel.getByLabel("URL")).toBeVisible();
-      const closeDockBtn = page
-        .getByRole("button", { name: /^Close Browser Use$/i })
-        .or(autoPanel.getByLabel("Close", { exact: true }))
-        .first();
-      await closeDockBtn.click();
-      await expect(autoPanel).toBeHidden();
+      // 4. Verify top-bar declutter & `/btw` floating quick-ask card (no sidebar wizard clutter)
+      await expect(page.getByRole("button", { name: "Side Chat", exact: true })).toHaveCount(0);
+      await expect(page.locator(".auto-panel")).toHaveCount(0);
 
-      // 5. Port forwarding registration & preview via Inspector
+      fakeLlm.enqueue({
+        kind: "sse_text",
+        chunks: ["BTW_EPHEMERAL_REPLY_OK"],
+      });
+      await box.fill("/btw what does app.ts export?");
+      await box.press("Enter");
+      const btwCard = page.getByLabel("/btw quick ask");
+      await expect(btwCard).toBeVisible();
+      await expect(btwCard.getByText("BTW_EPHEMERAL_REPLY_OK")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(btwCard).toBeHidden();
+
+      // 5. Unified right-pane Browser tab (local loopback preview + Agent Read/Control toggle)
       await daemon.rpcCall("port.forward", {
         worktreeId: mainWt.id,
         remotePort: devPort,
         label: "E2E Dev Preview",
       });
-      // Open Browser tab with forwarded port or check Ports list in Inspector
       await page.getByRole("button", { name: "Browser", exact: true }).first().click();
+      await expect(
+        page.getByRole("button", { name: /Agent Read|Agent Control/i }),
+      ).toBeVisible();
       const addr = page.getByLabel("Browser address");
       await addr.fill(`http://127.0.0.1:${devPort}`);
       await addr.press("Enter");
@@ -168,6 +171,39 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       await expect(devFrame.getByText("Forwarded Dev App")).toBeVisible();
       await devFrame.getByLabel("State Probe").fill("Alive");
       await expect(devFrame.getByLabel("State Probe")).toHaveValue("Alive");
+
+      // 5b. Slim 44px App Rail, double-click inline rename (thread.rename), closed-tab undo (Ctrl+Shift+T), and medium Sheet overlay
+      const appRail = page.getByRole("navigation", { name: "Application rail" });
+      await expect(appRail).toBeVisible();
+      await expect(appRail.getByRole("button", { name: "Rover", exact: true })).toBeVisible();
+      await expect(appRail.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+
+      const headerTitle = page.locator("header.thread-head h2");
+      await expect(headerTitle).toHaveText("Workbench Session");
+      await headerTitle.dblclick();
+      const renameInput = page.getByLabel("Rename thread");
+      await expect(renameInput).toBeVisible();
+      await renameInput.fill("Workbench Renamed");
+      await renameInput.press("Enter");
+      await expect(headerTitle).toHaveText("Workbench Renamed");
+      const { threads: renamedList } = await daemon.rpcCall<{
+        threads: Array<{ title: string }>;
+      }>("thread.list");
+      expect(renamedList.some((th) => th.title === "Workbench Renamed")).toBe(true);
+
+      // Close the open Browser tab, then reopen via Ctrl+Shift+T
+      await page.locator(".document-tabs [aria-current=true] button").last().click();
+      await expect(page.getByLabel("Browser address")).toBeHidden();
+      await page.keyboard.press("Control+Shift+T");
+      await expect(page.getByLabel("Browser address")).toBeVisible();
+
+      // Medium viewport (880px): right panel becomes a slide-out Sheet over full-width canvas & closes on Escape
+      await page.setViewportSize({ width: 880, height: 820 });
+      await expect(page.locator(".workspace-split[data-sheet]")).toBeVisible();
+      const canvasBox = await page.locator("main.chat-canvas").boundingBox();
+      expect((canvasBox?.width ?? 0) >= 780, "Medium Sheet must not squeeze main chat canvas").toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".workspace-split[data-sheet]")).toHaveCount(0);
 
       // 6. Responsive mobile viewport (390x820): zero horizontal overflow & bottom tabs visible
       await page.setViewportSize({ width: 390, height: 820 });

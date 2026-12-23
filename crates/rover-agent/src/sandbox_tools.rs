@@ -89,7 +89,7 @@ pub fn sandbox_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "browser_use",
-                "description": "Control the authorized isolated Browser Use v2 session (Dev or Standalone Web) with an independent virtual cursor. Supports inspect, click, fill, press_key, select, hover, scroll, navigate, back, forward, reload, set_viewport, wait_for, assert, console_logs, visual_snapshot, and design_pick.",
+                "description": "Inspect or drive PrismRover's live built-in right-pane browser with an independent virtual cursor. Read-only ops (inspect, visual_snapshot, console_logs, assert, list_tabs) work immediately whenever a browser tab is open; interactive ops (click, fill, press_key, select, hover, scroll, navigate, back, forward, reload, set_viewport, wait_for, design_pick) require user approval or the browser toolbar's Agent Control toggle.",
                 "parameters": {
                     "type": "object",
                     "required": ["op"],
@@ -116,7 +116,7 @@ pub fn sandbox_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "computer_use",
-                "description": "Control the authorized Computer Use v2 session (Isolated Virtual Display with zero host interference, or pinned Background A11y window). Supports inspect, visual_snapshot, move, click, fill, press_key, scroll, and assert.",
+                "description": "On-demand approval-gated desktop automation (Isolated Virtual Display or Background A11y window; requires Computer Use enabled in Settings). Supports inspect, visual_snapshot, move, click, fill, press_key, scroll, and assert.",
                 "parameters": {
                     "type": "object",
                     "required": ["op"],

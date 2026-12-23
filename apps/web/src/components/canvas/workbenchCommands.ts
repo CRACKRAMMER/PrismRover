@@ -7,6 +7,12 @@ interface WorkbenchCmd {
 
 export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
   {
+    id: "btw",
+    name: "btw",
+    descZh: "发起不污染主上下文的 /btw 浮层快问",
+    descEn: "Ask a quick /btw side question without polluting main context",
+  },
+  {
     id: "grill-me",
     name: "grill-me",
     descZh: "发起底部弹出式 Grill-Me 架构访谈",
@@ -33,8 +39,8 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
   {
     id: "terminal",
     name: "terminal",
-    descZh: "展开或收起主画布下方工作区终端抽屉",
-    descEn: "Toggle bottom workspace terminal drawer",
+    descZh: "展开或收起右侧分栏工作区终端",
+    descEn: "Toggle right-pane workspace terminal",
   },
   {
     id: "ports",

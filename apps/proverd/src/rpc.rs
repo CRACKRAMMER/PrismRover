@@ -58,6 +58,48 @@ pub struct DaemonHandles {
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
+fn assert_checkout_idle_for_worktree(
+    git: &GitManager,
+    store: &rover_store::Store,
+    agent: &AgentManager,
+    worktree_id: &str,
+    operation: &str,
+) -> Result<(), RpcError> {
+    let running = agent.running_thread_ids();
+    if running.is_empty() {
+        return Ok(());
+    }
+    let Ok(target_wt) = git.get_worktree(worktree_id) else {
+        return Ok(());
+    };
+    let all_wts = git.list_worktrees("").unwrap_or_default();
+    let wt_paths: std::collections::HashMap<String, String> = all_wts
+        .into_iter()
+        .map(|w| (w.id, w.path))
+        .collect();
+    let active_threads: Vec<rover_git::CheckoutBusyThread> = store
+        .list_threads("", "")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|th| running.contains(&th.id))
+        .filter_map(|th| {
+            let path = wt_paths.get(&th.worktree_id)?.clone();
+            Some(rover_git::CheckoutBusyThread {
+                id: th.id,
+                title: th.title,
+                worktree_path: path,
+            })
+        })
+        .collect();
+    let busy = rover_git::find_busy_threads_in_checkout(&target_wt.path, &active_threads);
+    if !busy.is_empty() {
+        return Err(RpcError::invalid_params(rover_git::describe_busy_checkout(
+            operation, &busy,
+        )));
+    }
+    Ok(())
+}
+
 pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     // ========================================================================
     // Engine Lifecycle & Upgrade Management (smoke-engine & upgrade-engine)
@@ -370,8 +412,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let git = h.git.clone();
-        server.register_method("worktree.remove", move |_, raw| {
+        let agent = h.agent.clone();
+        server.register_method("worktree.remove", move |ctx, raw| {
             let git = git.clone();
+            let agent = agent.clone();
             async move {
                 let id = raw
                     .get("worktreeId")
@@ -382,6 +426,13 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .get("deleteBranch")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                assert_checkout_idle_for_worktree(
+                    &git,
+                    &ctx.server.store,
+                    &agent,
+                    id,
+                    "remove worktree",
+                )?;
                 let removed = git
                     .remove_worktree(id, force, del_branch)
                     .await
@@ -505,8 +556,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let git = h.git.clone();
-        server.register_method("git.discard", move |_, raw| {
+        let agent = h.agent.clone();
+        server.register_method("git.discard", move |ctx, raw| {
             let git = git.clone();
+            let agent = agent.clone();
             async move {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
                 let patch = raw.get("patch").and_then(Value::as_str).unwrap_or("");
@@ -514,6 +567,13 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .get("paths")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
+                assert_checkout_idle_for_worktree(
+                    &git,
+                    &ctx.server.store,
+                    &agent,
+                    wid,
+                    "discard working-tree changes",
+                )?;
                 git.discard_changes(wid, &paths, patch)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -553,12 +613,21 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let git = h.git.clone();
-        server.register_method("git.discardHunk", move |_, raw| {
+        let agent = h.agent.clone();
+        server.register_method("git.discardHunk", move |ctx, raw| {
             let git = git.clone();
+            let agent = agent.clone();
             async move {
                 let wid = raw.get("worktreeId").and_then(Value::as_str).unwrap_or("");
                 let path = raw.get("path").and_then(Value::as_str).unwrap_or("");
                 let idx = raw.get("hunkIndex").and_then(Value::as_u64).unwrap_or(0) as usize;
+                assert_checkout_idle_for_worktree(
+                    &git,
+                    &ctx.server.store,
+                    &agent,
+                    wid,
+                    "discarding hunks in",
+                )?;
                 git.discard_hunk(wid, path, idx)
                     .await
                     .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -824,11 +893,26 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     {
         let git = h.git.clone();
         let agent = h.agent.clone();
-        server.register_method("checkpoint.rollback", move |_, raw| {
+        server.register_method("checkpoint.rollback", move |ctx, raw| {
             let git = git.clone();
             let agent = agent.clone();
             async move {
                 let cid = raw.get("checkpointId").and_then(Value::as_str).unwrap_or("");
+                if let Some(cp_meta) = ctx
+                    .server
+                    .store
+                    .list_checkpoints("")
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|c| c.id == cid))
+                {
+                    assert_checkout_idle_for_worktree(
+                        &git,
+                        &ctx.server.store,
+                        &agent,
+                        &cp_meta.worktree_id,
+                        "rollback checkpoint",
+                    )?;
+                }
                 let cp = git
                     .rollback_checkpoint(cid)
                     .await
@@ -1733,6 +1817,40 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
         });
     }
     {
+        let agent = h.agent.clone();
+        let desk = h.desk.clone();
+        server.register_method("thread.rename", move |_, raw| {
+            let agent = agent.clone();
+            let desk = desk.clone();
+            async move {
+                let tid = raw
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("threadId required"))?;
+                let title = raw
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("title required"))?;
+                let thread = agent
+                    .rename_thread(tid, title)
+                    .map_err(|e| match e {
+                        rover_agent::AgentError::InvalidParams(m) => RpcError::invalid_params(m),
+                        rover_agent::AgentError::NotFound(m) => RpcError::not_found(m),
+                        other => RpcError::internal(other.to_string()),
+                    })?;
+                if desk.snapshot().sessions.contains_key(tid) {
+                    let _ = desk.edit(DeskEditRequest {
+                        action: "rename".into(),
+                        thread_id: tid.into(),
+                        text: thread.title.clone(),
+                        ..Default::default()
+                    });
+                }
+                Ok(json!({ "thread": thread }))
+            }
+        });
+    }
+    {
         server.register_method("session.listExternal", move |_, raw| async move {
             let worktree_path = raw
                 .get("worktreePath")
@@ -2588,6 +2706,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                         "denyCommands": cfg.policy.deny_commands,
                         "protectedPaths": cfg.policy.protected_paths,
                         "secretScanEnabled": cfg.policy.secret_scan,
+                        "computerUseEnabled": cfg.policy.computer_use_enabled,
                         "maxAutoFixRetries": 2,
                         "dailyBudgetUsd": cfg.telemetry.daily_budget_usd.unwrap_or(0.0),
                         "compactionProfileId": cfg.telemetry.compaction_profile_id,
@@ -2599,7 +2718,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let agent = h.agent.clone();
-        server.register_method("policy.setRules", move |_, raw| {
+        server.register_method("policy.setRules", move |ctx, raw| {
             let agent = agent.clone();
             async move {
                 let rules = raw.get("rules").unwrap_or(&raw);
@@ -2616,6 +2735,9 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 if let Some(b) = rules.get("secretScanEnabled").and_then(Value::as_bool) {
                     cfg.policy.secret_scan = b;
                 }
+                if let Some(b) = rules.get("computerUseEnabled").and_then(Value::as_bool) {
+                    cfg.policy.computer_use_enabled = b;
+                }
                 if let Some(b) = rules.get("dailyBudgetUsd").and_then(Value::as_f64) {
                     cfg.telemetry.daily_budget_usd = if b > 0.0 { Some(b) } else { None };
                 }
@@ -2625,6 +2747,9 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 if let Some(s) = rules.get("judgeProfileId").and_then(Value::as_str) {
                     cfg.telemetry.judge_profile_id = s.to_string();
                 }
+                ctx.server
+                    .engine
+                    .set_computer_use_enabled(cfg.policy.computer_use_enabled);
                 agent.update_config(cfg.clone());
                 Ok(json!({
                     "rules": {
@@ -2632,6 +2757,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                         "denyCommands": cfg.policy.deny_commands,
                         "protectedPaths": cfg.policy.protected_paths,
                         "secretScanEnabled": cfg.policy.secret_scan,
+                        "computerUseEnabled": cfg.policy.computer_use_enabled,
                         "maxAutoFixRetries": rules.get("maxAutoFixRetries").and_then(Value::as_u64).unwrap_or(2),
                         "dailyBudgetUsd": cfg.telemetry.daily_budget_usd.unwrap_or(0.0),
                         "compactionProfileId": cfg.telemetry.compaction_profile_id,

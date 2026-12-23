@@ -461,7 +461,20 @@ async fn main() {
         }
     }));
 
-    // 1b. Wire Browser Use v2 & Computer Use v2 tools into the built-in API Agent loop.
+    // 1b. Wire Browser Use & on-demand Computer Use tools + unified approval dock.
+    server
+        .engine
+        .set_computer_use_enabled(cfg.policy.computer_use_enabled);
+    let agent_for_auto_approval = agent.clone();
+    server.engine.set_approval_hook(Arc::new(
+        move |thread_id: String, action_kind: String, title: String, command: String, desc: String| {
+            let ag = agent_for_auto_approval.clone();
+            Box::pin(async move {
+                ag.request_external_approval(&thread_id, &action_kind, &title, &command, "", &desc)
+                    .await
+            })
+        },
+    ));
     let engine_for_agent = server.engine.clone();
     agent.set_automation_tool_hook(Arc::new(move |thread_id: String, tool: String, args: serde_json::Value| {
         let eng = engine_for_agent.clone();

@@ -9,6 +9,7 @@ import { WorkspaceSplit } from "@/components/layout/WorkspaceSplit";
 import { Action } from "@/components/ui/Controls";
 import { useEffect, useState, useLayoutEffect, useRef } from "react";
 import { Menu, Settings, X } from "lucide-react";
+import { AppRail } from "@/components/layout/AppRail";
 import { SidebarContent } from "@/components/layout/Sidebar";
 import { MainCanvas } from "@/components/canvas/MainCanvas";
 import { RoverWorkspace } from "@/components/workspaces/RoverWorkspace";
@@ -35,7 +36,6 @@ import { PrismLogo } from "@/components/ui/PrismLogo";
 import { useResolvedTheme } from "@/theme/useTheme";
 import { platform } from "@/platform";
 import { listenForPush } from "@/transport/push";
-import { useTerminalDrawer } from "@/store/terminalDrawer";
 import {
   initialTransport,
   useT,
@@ -56,6 +56,22 @@ function useIsMobile() {
     return () => mq.removeEventListener("change", onChange);
   }, []);
   return mobile;
+}
+
+function useIsMediumSheet() {
+  const [sheet, setSheet] = useState(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia("(min-width: 768px) and (max-width: 1049px)").matches
+      : false,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px) and (max-width: 1049px)");
+    const onChange = (e: MediaQueryListEvent) => setSheet(e.matches);
+    setSheet(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return sheet;
 }
 
 function useDesktopTray() {
@@ -133,6 +149,7 @@ export function App() {
   useResolvedTheme(themePreference);
 
   const isMobile = useIsMobile();
+  const isMediumSheet = useIsMediumSheet();
   const hasPorts = useWorkbenchStore(s=>s.portForwards.some(p=>p.status!=="closed" && (!p.worktreeId || p.worktreeId===s.activeWorktreeId)));
   const git=useWorkbenchStore(activeGit);
   const [requestedTool, setMobileDiffSub] = useState<
@@ -187,12 +204,68 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
         e.preventDefault();
         openSettings("general");
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "`") {
+      } else if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key >= "1" &&
+        e.key <= "9"
+      ) {
+        const index = Number(e.key) - 1;
+        const s = useWorkbenchStore.getState();
+        const ordered: typeof s.threads = [];
+        for (const repo of s.repos) {
+          const wtIds = new Set(
+            s.worktrees.filter((w) => w.repoId === repo.id).map((w) => w.id),
+          );
+          for (const th of s.threads) {
+            if (
+              th.id !== "rover_main" &&
+              !th.sideChatParentId &&
+              wtIds.has(th.worktreeId)
+            ) {
+              ordered.push(th);
+            }
+          }
+        }
+        const target = ordered[index];
+        if (target) {
+          e.preventDefault();
+          if (s.workspaceView === "chat" && s.activeThreadId === target.id) {
+            window.dispatchEvent(new Event("rover-focus-composer"));
+          } else {
+            void s.selectThread(target.id);
+          }
+        }
+      } else if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "t"
+      ) {
+        if (useWorkbenchStore.getState().reopenLastClosedTab()) {
+          e.preventDefault();
+        }
+      } else if (
+        e.key === "Escape" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        window.innerWidth >= 768 &&
+        window.innerWidth < 1050 &&
+        useWorkbenchStore.getState().inspectorOpen
+      ) {
+        e.preventDefault();
+        useWorkbenchStore.getState().setInspectorOpen(false);
+      } else if (
+        (e.metaKey || e.ctrlKey) &&
+        (e.key === "`" || e.key.toLowerCase() === "j")
+      ) {
         e.preventDefault();
         if (window.innerWidth < 768) {
           useWorkbenchStore.getState().setMobileTab("pty");
         } else {
-          useTerminalDrawer.getState().toggle();
+          useWorkbenchStore.getState().toggleInspectorTab("pty");
         }
       }
     };
@@ -384,6 +457,7 @@ export function App() {
           className="desktop-layout flex min-h-0 flex-1 overflow-hidden"
           data-tools={inspectorOpen || undefined}
         >
+          <AppRail />
           <MobileDrawer />
           <WorkspaceSplit sidebar>
             <div className="rover-side h-full w-full">
@@ -392,7 +466,7 @@ export function App() {
             {showOnboarding ? (
               <OnboardingView />
             ) : (
-              <WorkspaceSplit>
+              <WorkspaceSplit sheet={isMediumSheet}>
                 {centerStage}
                 <InspectorPane key={host} />
               </WorkspaceSplit>

@@ -347,6 +347,7 @@ fn is_paired_control_method(method: &str) -> bool {
             | "thread.create"
             | "thread.fork"
             | "thread.promote"
+            | "thread.rename"
             | "thread.prompt"
             | "thread.cancel"
             | "thread.handoffToTerminal"
@@ -486,6 +487,7 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
         "thread.create",
         "thread.fork",
         "thread.promote",
+        "thread.rename",
         "thread.prompt",
         "thread.cancel",
         "thread.handoffToTerminal",

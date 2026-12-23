@@ -1482,19 +1482,31 @@ impl Browser {
             _ => {}
         }
 
-        // Wait briefly for SPA settle & render current snapshot.
+        // Wait up to 8s for initial load / SPA settle (exits immediately once ready).
+        // Never fail the session just because a slow third-party asset keeps readyState=loading.
         let mut out = json!(null);
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(75)).await;
+        for _ in 0..80 {
             if let Ok(v) = self.evaluate(&json!({"op": "inspect"})).await {
-                out = v;
-                if out["loading"] != true {
-                    break;
+                if v.is_object() {
+                    out = v;
+                    if out["loading"] != true {
+                        break;
+                    }
                 }
             }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        ensure!(out.is_object() && out["loading"] != true, "Preview still loading");
-        if let Some(u) = out["url"].as_str() {
+        if !out.is_object() {
+            out = json!({
+                "url": self.current_url,
+                "title": "",
+                "loading": true,
+                "sensitive": false,
+                "elements": [],
+                "text": "",
+            });
+        }
+        if let Some(u) = out["url"].as_str().filter(|s| !s.is_empty()) {
             self.current_url = u.to_string();
         }
         let shot = self

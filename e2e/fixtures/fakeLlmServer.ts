@@ -14,6 +14,7 @@ export type FakeLlmStep =
       kind: "sse_text";
       chunks: string[];
       chunkDelayMs?: number;
+      waitBeforeFinish?: Promise<void>;
       promptTokens?: number;
       completionTokens?: number;
     }
@@ -224,6 +225,9 @@ async function writeStep(res: ServerResponse, step: FakeLlmStep, streamRequested
     res.write(frame.subarray(start));
     if (step.chunkDelayMs && i + 1 < step.chunks.length) {
       await new Promise((r) => setTimeout(r, step.chunkDelayMs));
+    }
+    if (i === 0 && step.waitBeforeFinish) {
+      await step.waitBeforeFinish;
     }
   }
   res.write(

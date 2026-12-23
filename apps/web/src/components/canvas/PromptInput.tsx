@@ -17,6 +17,7 @@ import {
   Terminal,
   Plug,
   MessageCircleQuestion,
+  MessageSquareDashed,
   MessagesSquare,
   Layers,
   FileDiff,
@@ -47,7 +48,7 @@ import {
   token,
   type Message,
 } from "./PromptExtras";
-import { useTerminalDrawer } from "@/store/terminalDrawer";
+import { isSoftwareKeyboardOpen } from "@/lib/softwareKeyboard";
 import { platform } from "@/platform";
 import { Modal } from "../ui/Modal";
 type Props = {
@@ -57,6 +58,7 @@ type Props = {
   plan: boolean;
   toggle: () => void;
   submit: () => void;
+  onHistoryNav?: (dir: "up" | "down") => boolean;
   onStash?: () => void;
   disabled: boolean;
   provider: string;
@@ -112,6 +114,7 @@ export function PromptInput({
   plan,
   toggle,
   submit,
+  onHistoryNav,
   onStash,
   disabled,
   provider,
@@ -342,6 +345,15 @@ export function PromptInput({
       replace([token("Grill-Me", "workbench", raw, "", true)]);
       return;
     }
+    if (id === "btw") {
+      const pos = range.current ?? ed.state.selection;
+      range.current = undefined;
+      ed.chain()
+        .focus()
+        .insertContentAt({ from: pos.from, to: pos.to }, { type: "text", text: "/btw " })
+        .run();
+      return;
+    }
     if (range.current && range.current.from !== range.current.to)
       ed.commands.deleteRange(range.current);
     range.current = undefined;
@@ -378,7 +390,7 @@ export function PromptInput({
         break;
       case "terminal":
         if (window.innerWidth < 768) s.setMobileTab("pty");
-        else useTerminalDrawer.getState().toggle();
+        else s.toggleInspectorTab("pty");
         break;
     }
   }
@@ -409,6 +421,18 @@ export function PromptInput({
         }))
       : search?.menu === "agent"
         ? [
+            ...(threadId && "btw".includes(query)
+              ? [
+                  {
+                    label: keys.agent + "btw",
+                    hint: zh
+                      ? "发起不污染主上下文的浮层快问（Esc 即关）"
+                      : "Ask an ephemeral side question without polluting main context",
+                    Icon: MessageSquareDashed,
+                    run: () => action("btw"),
+                  },
+                ]
+              : []),
             ...(!visible.some((c) => c.name === "/grill-me") &&
             "grill-me".includes(query)
               ? [
@@ -631,9 +655,31 @@ export function PromptInput({
       }
     }
     if (
+      !search &&
+      onHistoryNav &&
+      (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      !ed.isActive("codeBlock")
+    ) {
+      const textContent = ed.getText().trim();
+      const { empty, $from } = ed.state.selection;
+      const isFirstBlock = $from.index(0) === 0;
+      const isLastBlock = $from.index(0) >= ed.state.doc.childCount - 1;
+      const atBoundary =
+        empty &&
+        (!textContent || (e.key === "ArrowUp" ? isFirstBlock : isLastBlock));
+      if (atBoundary && onHistoryNav(e.key === "ArrowUp" ? "up" : "down")) {
+        return true;
+      }
+    }
+    if (
       e.key === "Enter" &&
       !e.shiftKey &&
       !platform.isMobileOS &&
+      !isSoftwareKeyboardOpen() &&
       !ed.isActive("codeBlock") &&
       !ed.isActive("listItem")
     ) {
@@ -809,9 +855,19 @@ export function PromptInput({
             return false;
           },
         },
-        handlePaste: (_, e) => {
+        handlePaste: (view, e) => {
           if (e.clipboardData?.files.length) {
             refs.current(Array.from(e.clipboardData.files));
+            return true;
+          }
+          // Strip rich HTML formatting on paste so copied web/IDE snippets never
+          // get double-styled or drop lines inside lists (t3code #25180/#55105).
+          const plain = e.clipboardData?.getData("text/plain");
+          const html = e.clipboardData?.getData("text/html");
+          if (plain && html) {
+            e.preventDefault();
+            const normalized = plain.replace(/\r\n/g, "\n");
+            view.dispatch(view.state.tr.insertText(normalized));
             return true;
           }
           return false;
@@ -871,6 +927,13 @@ export function PromptInput({
       editor.current = null;
     };
   }, [zh, threadId, worktree]);
+  useEffect(() => {
+    const onRefocus = () => {
+      if (!disabled) editor.current?.commands.focus("end");
+    };
+    window.addEventListener("rover-focus-composer", onRefocus);
+    return () => window.removeEventListener("rover-focus-composer", onRefocus);
+  }, [disabled]);
   useLayoutEffect(() => {
     editor.current?.setEditable(!disabled, false);
   }, [disabled]);

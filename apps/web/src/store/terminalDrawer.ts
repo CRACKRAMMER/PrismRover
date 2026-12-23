@@ -1,18 +1,9 @@
 import { create } from "zustand";
 import type { ContextAttachment } from "@prism-rover/protocol";
-import { LocalDrafts } from "./persistent";
 
 export const TERMINAL_DRAWER_MIN_HEIGHT = 180;
 export const TERMINAL_DRAWER_DEFAULT_HEIGHT = 280;
 export const TERMINAL_DRAWER_MAX_HEIGHT = 720;
-
-const persisted = new LocalDrafts<{ open: boolean; heightPx: number }>(
-  "terminal-drawer",
-  (v) =>
-    typeof v.open === "boolean" &&
-    typeof v.heightPx === "number" &&
-    Number.isFinite(v.heightPx),
-);
 
 export function clampTerminalDrawerHeight(
   px: number,
@@ -63,6 +54,20 @@ export function buildTerminalAttachment(
   };
 }
 
+function syncRightTerminalTab(action: "open" | "close" | "toggle") {
+  if (typeof window === "undefined") return;
+  void import("./useWorkbenchStore").then(({ useWorkbenchStore }) => {
+    const s = useWorkbenchStore.getState();
+    if (window.innerWidth < 768) {
+      if (action !== "close") s.setMobileTab("pty");
+      return;
+    }
+    if (action === "open") s.setInspectorTab("pty");
+    else if (action === "toggle") s.toggleInspectorTab("pty");
+    else if (s.inspectorTab === "pty") s.closeToolTab("pty");
+  });
+}
+
 interface TerminalDrawerState {
   open: boolean;
   heightPx: number;
@@ -78,45 +83,30 @@ interface TerminalDrawerState {
   consumeComposerAttachment: (id: number) => void;
 }
 
-const initial = persisted.get("desktop") ?? {
-  open: false,
-  heightPx: TERMINAL_DRAWER_DEFAULT_HEIGHT,
-};
-
 let seq = 1;
 
 export const useTerminalDrawer = create<TerminalDrawerState>((set, get) => ({
-  open: initial.open,
-  heightPx: clampTerminalDrawerHeight(initial.heightPx),
+  open: false,
+  heightPx: TERMINAL_DRAWER_DEFAULT_HEIGHT,
   pendingRunCommand: null,
   pendingComposerAttachment: null,
   setOpen: (open) => {
-    const heightPx = get().heightPx;
-    persisted.set("desktop", { open, heightPx });
     set({ open });
+    syncRightTerminalTab(open ? "open" : "close");
   },
   toggle: () => {
-    const next = !get().open;
-    const heightPx = get().heightPx;
-    persisted.set("desktop", { open: next, heightPx });
-    set({ open: next });
+    set((s) => ({ open: !s.open }));
+    syncRightTerminalTab("toggle");
   },
   setHeightPx: (px, viewportHeight) => {
-    const heightPx = clampTerminalDrawerHeight(px, viewportHeight);
-    persisted.set("desktop", { open: get().open, heightPx });
-    set({ heightPx });
+    set({ heightPx: clampTerminalDrawerHeight(px, viewportHeight) });
   },
   resetHeight: () => {
-    persisted.set("desktop", {
-      open: get().open,
-      heightPx: TERMINAL_DRAWER_DEFAULT_HEIGHT,
-    });
     set({ heightPx: TERMINAL_DRAWER_DEFAULT_HEIGHT });
   },
   openAndRunCommand: (command) => {
     const trimmed = command.trim();
-    const heightPx = get().heightPx;
-    persisted.set("desktop", { open: true, heightPx });
+    syncRightTerminalTab("open");
     set({
       open: true,
       pendingRunCommand: trimmed ? { id: ++seq, command: trimmed } : null,

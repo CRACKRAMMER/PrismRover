@@ -24,6 +24,14 @@ function handlePrompt(frame) {
     .join("\n")
     .trim();
 
+  if (promptText.includes("[ACP_STDERR_CRASH]")) {
+    process.stderr.write(
+      "FAKE_STDERR_DIAG_MARKER: simulated fatal subprocess crash before JSON-RPC response\n",
+    );
+    setTimeout(() => process.exit(42), 20);
+    return;
+  }
+
   if (promptText.includes("[ACP_ERROR]")) {
     send({
       jsonrpc: "2.0",

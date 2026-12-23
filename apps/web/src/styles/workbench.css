@@ -1,28 +1,28 @@
 .rover-root {
-  --wb-radius: 11px;
-  --wb-soft: color-mix(in srgb, var(--accent-sky) 9%, var(--bg-surface));
-  --wb-shadow: 0 10px 38px -12px #26357222, 0 2px 5px #27387708;
+  --wb-radius: 8px;
+  --wb-soft: color-mix(in srgb, var(--text-primary) 6.5%, var(--bg-surface));
+  --wb-shadow: 0 8px 26px -10px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
   --wb-size: calc(13px + var(--rover-font-delta));
 }
 .rover-root[data-radius] {
   --wb-radius: var(--pd-radius);
 }
 .rover-root[data-design="rover"]:not([data-tinted]) {
-  --accent-sky: light-dark(#485bd7, #93acff);
-  --btn-primary-bg: light-dark(#4458cf, #a2b4ff);
-  --btn-primary-fg: light-dark(white, #141c39);
+  --accent-sky: light-dark(#0284c7, #38bdf8);
+  --btn-primary-bg: light-dark(#18181b, #f4f4f6);
+  --btn-primary-fg: light-dark(#ffffff, #0c0c0e);
 }
 .rover-root[data-design="rover"] {
-  --bg-sidebar: light-dark(#f5f7fb, #151922);
-  --bg-canvas: light-dark(#fcfdff, #10131b);
-  --bg-surface: light-dark(white, #1b202c);
-  --bg-hover: light-dark(#e9eef7, #282f42);
-  --bg-elevated: light-dark(#f1f4f9, #202735);
-  --text-primary: light-dark(#17213a, #edf2ff);
-  --text-secondary: light-dark(#4d5973, #b8c2db);
-  --text-muted: light-dark(#65728c, #99a6c2);
-  --border-subtle: light-dark(#e1e6f0, #2c3448);
-  --border-strong: light-dark(#cdd5e5, #3d4862);
+  --bg-sidebar: light-dark(#f8f8f9, #111114);
+  --bg-canvas: light-dark(#ffffff, #0c0c0e);
+  --bg-surface: light-dark(#ffffff, #161619);
+  --bg-hover: light-dark(#ebebee, #232329);
+  --bg-elevated: light-dark(#f2f2f4, #1c1c21);
+  --text-primary: light-dark(#111113, #f4f4f6);
+  --text-secondary: light-dark(#52525b, #a1a1aa);
+  --text-muted: light-dark(#71717a, #71717a);
+  --border-subtle: light-dark(#e4e4e7, rgba(255, 255, 255, 0.08));
+  --border-strong: light-dark(#d4d4d8, rgba(255, 255, 255, 0.14));
 }
 .rover-root :is(button, select):enabled {
   cursor: pointer;
@@ -53,21 +53,22 @@ button.agent-choice:focus-visible {
   justify-content: center;
   gap: 8px;
   min-width: 0;
-  min-height: 38px;
-  padding: 0 13px;
+  min-height: 32px;
+  padding: 0 11px;
   font-size: var(--wb-size);
   font-weight: 500;
   border-radius: var(--wb-radius);
   white-space: nowrap;
   transition:
-    background-color 0.16s,
-    box-shadow 0.16s;
+    background-color 0.14s,
+    border-color 0.14s,
+    box-shadow 0.14s;
 }
 .rover-root .wb-primary,
 .rover-root .wb-send {
   background: var(--btn-primary-bg);
   color: var(--btn-primary-fg);
-  box-shadow: 0 2px 5px #16275b14;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 .rover-root .wb-secondary,
 .model-field,
@@ -129,10 +130,10 @@ button.agent-choice:focus-visible {
   min-width: 0;
 }
 .wb-brand {
-  padding: 16px 12px 13px 17px;
-  font-size: calc(17px + var(--rover-font-delta));
-  letter-spacing: -0.55px;
-  font-weight: 670;
+  padding: 10px 10px 8px 13px;
+  font-size: calc(14px + var(--rover-font-delta));
+  letter-spacing: -0.02em;
+  font-weight: 620;
 }
 .wb-brand > div,
 .side-projects button:first-of-type,
@@ -145,23 +146,23 @@ button.agent-choice:focus-visible {
 }
 .rover-root .rover-side :is(.wb-brand, footer) button,
 .mobile-header button {
-  height: 34px;
-  width: 34px;
+  height: 28px;
+  width: 28px;
 }
 .rover-root .wb-brand button svg,
 .mobile-header button svg,
 .thread-head button svg {
-  width: 17px;
-  height: 17px;
+  width: 15px;
+  height: 15px;
 }
 .wb-host,
 .side-primary {
-  padding: 0 14px 10px;
+  padding: 0 10px 8px;
 }
 .rover-root .wb-host > div > button {
   width: 100%;
-  padding: 0 12px;
-  height: 39px;
+  padding: 0 9px;
+  height: 32px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--wb-radius);
@@ -170,33 +171,35 @@ button.agent-choice:focus-visible {
   width: 100%;
 }
 .side-projects {
-  padding: 14px 15px 8px 19px;
+  padding: 10px 10px 5px 13px;
   color: var(--text-muted);
   font-weight: 550;
-  font-size: var(--wb-size);
-  gap: 3px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  gap: 2px;
 }
 .rover-root .side-projects button {
   padding: 0;
-  width: 30px;
-  min-height: 30px;
+  width: 26px;
+  min-height: 26px;
 }
 .rover-root .side-thread[aria-current="true"],
 .side-tree[data-current="true"] {
-  background: var(--wb-soft);
-  color: var(--accent-sky);
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 .rover-root .workspace-heading,
 .rover-root .thread-head,
 .rover-root .mobile-header {
-  height: 59px;
+  height: 46px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--border-subtle);
-  padding: 0 20px;
+  padding: 0 14px;
 }
 .rover-root .thread-head button {
-  min-height: 34px;
-  font-size: var(--wb-size);
+  min-height: 28px;
+  font-size: 12.5px;
 }
 .workspace-start {
   display: flex;
@@ -938,7 +941,7 @@ button.agent-choice:focus-visible {
 }
 
 .rover-root .side-tree {
-  padding: 2px 4px 2px 9px;
+  padding: 1px 3px 1px 8px;
   gap: 1px;
   color: var(--text-primary);
 }
@@ -946,9 +949,9 @@ button.agent-choice:focus-visible {
   background: var(--bg-hover);
 }
 .rover-root .side-repo {
-  min-height: 36px;
-  gap: 10px;
-  font-size: calc(var(--wb-size) + 1px);
+  min-height: 30px;
+  gap: 8px;
+  font-size: var(--wb-size);
   font-weight: 500;
   text-align: left;
 }
@@ -958,9 +961,9 @@ button.agent-choice:focus-visible {
 .rover-root :is(.side-more, .side-new) {
   display: grid;
   place-items: center;
-  border-radius: 8px;
-  width: 32px;
-  height: 32px;
+  border-radius: 6px;
+  width: 26px;
+  height: 26px;
   flex: none;
   color: var(--text-muted);
 }
@@ -970,9 +973,9 @@ button.agent-choice:focus-visible {
   background: color-mix(in srgb, var(--text-primary) 8%, transparent);
 }
 .rover-root .side-thread {
-  min-height: 37px;
-  padding-left: 20px;
-  font-size: var(--wb-size);
+  min-height: 30px;
+  padding-left: 16px;
+  font-size: 12.5px;
 }
 .rover-root .compose-model {
   flex-wrap: nowrap;
@@ -1759,7 +1762,7 @@ button.agent-choice:focus-visible {
 .rover-root .session-row .side-thread{min-width:0;flex:1}
 .session-row .session-more{display:grid;place-items:center;width:26px;height:26px;border-radius:7px;color:var(--text-muted)}
 .session-row .session-more:hover{background:var(--bg-hover)}
-@media(hover:hover){.session-row:not(:hover,:focus-within) .session-more:not([aria-expanded=true]){opacity:0}}
+@media(any-hover:hover){.session-row:not(:hover,:focus-within) .session-more:not([aria-expanded=true]){opacity:0}}
 @container (max-width:420px){.rich-message{padding:10px 11px 1px}.rich-message[data-empty]::before{inset:10px 11px auto}.rover-root .compose-model .agent-choice{font-size:11px}.rover-root .wb-send,.rover-root .stop-turn{width:28px;height:28px}}
 .desk-pane,.extension-settings,.project-reference{display:grid;gap:12px;grid-template-columns:minmax(0,1fr);font-size:13px;color:var(--text-primary)}
 .desk-pane :is(section,details){display:grid;gap:8px;min-width:0}
@@ -1995,4 +1998,102 @@ button.agent-choice:focus-visible {
 @media (max-height:610px) {
   .roots-form,.roots-form fieldset,.root-fields {gap:8px}
   .roots-form pre {max-height:62px}
+}
+
+/* Slim 44px Orca-style Desktop App Rail */
+.app-rail {
+  width: 44px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+  user-select: none;
+}
+.app-rail-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  transition: background-color 0.12s, color 0.12s;
+}
+.app-rail-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.app-rail-btn[aria-current="page"],
+.app-rail-btn[aria-pressed="true"] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.app-rail-btn[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--prism-grad-v);
+}
+
+/* Medium-width slide-out right Sheet overlay (768px - 1049px) */
+.inspector-sheet-backdrop {
+  position: fixed;
+  left: 44px;
+  right: 0;
+  top: 46px;
+  bottom: 0;
+  z-index: 30;
+  background: color-mix(in srgb, var(--backdrop-color) 55%, transparent);
+}
+.inspector-sheet-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 35;
+  width: min(540px, calc(100vw - 64px));
+  max-width: 100vw;
+  display: flex;
+  border-left: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.22);
+}
+
+/* Floating selection action bar for assistant replies */
+.assistant-selection-bar {
+  position: fixed;
+  z-index: 125;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+.assistant-selection-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.assistant-selection-bar button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }

@@ -2,9 +2,9 @@ import { WorkspaceStart } from "./WorkspaceStart";
 import { ThreadControlBar } from "./ThreadControlBar";
 import { EventTimeline } from "./EventTimeline";
 import { BottomInteractionDock } from "./BottomInteractionDock";
+import { BtwQuickAskCard } from "./BtwQuickAskCard";
 import { Composer } from "./Composer";
-import { ThreadTerminalDrawer } from "@/components/pty/ThreadTerminalDrawer";
-import { platform } from "@/platform";
+import { PaneErrorBoundary } from "@/components/ui/PaneErrorBoundary";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 export function MainCanvas() {
@@ -23,11 +23,6 @@ export function MainCanvas() {
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <WorkspaceStart key={worktree?.id} tree={worktree} />
         </div>
-        {!platform.isMobileOS && (
-          <div className="hidden md:block">
-            <ThreadTerminalDrawer worktreeId={worktree?.id} />
-          </div>
-        )}
       </div>
     );
   }
@@ -35,16 +30,14 @@ export function MainCanvas() {
   return (
     <main className="chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       <ThreadControlBar thread={thread} worktree={worktree} />
-      <EventTimeline key={thread.id} thread={thread} />
+      <PaneErrorBoundary name="Chat Timeline" resetKey={thread.id}>
+        <EventTimeline key={thread.id} thread={thread} />
+      </PaneErrorBoundary>
       <div className="conversation-dock">
         <BottomInteractionDock key={thread.id} thread={thread} />
+        <BtwQuickAskCard key={thread.id + ":btw"} thread={thread} />
         <Composer key={thread.id + ":composer"} thread={thread} />
       </div>
-      {!platform.isMobileOS && (
-        <div className="hidden md:block">
-          <ThreadTerminalDrawer worktreeId={worktree?.id} />
-        </div>
-      )}
     </main>
   );
 }

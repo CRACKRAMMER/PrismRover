@@ -50,6 +50,8 @@ pub struct PolicyConfig {
     pub protected_paths: Vec<String>,
     #[serde(default = "default_true")]
     pub secret_scan: bool,
+    #[serde(default)]
+    pub computer_use_enabled: bool,
 }
 
 impl Default for PolicyConfig {
@@ -59,6 +61,7 @@ impl Default for PolicyConfig {
             deny_commands: Vec::new(),
             protected_paths: Vec::new(),
             secret_scan: true,
+            computer_use_enabled: false,
         }
     }
 }

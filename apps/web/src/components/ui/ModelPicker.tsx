@@ -94,7 +94,10 @@ function useCatalog(provider: string, threadId?: string, instanceId?: string) {
   }>();
   useEffect(() => {
     let active = true;
-    setData(undefined);
+    // Stale-while-revalidate: keep current catalog visible on `providersRevision`
+    // ticks for the same provider/instance to avoid spinner flicker; only reset
+    // when switching to a different provider or instance.
+    setData((prev) => (prev?.tag === cacheTag ? prev : undefined));
     if (provider)
       void transport
         .call("agent.listModels", {

@@ -545,6 +545,32 @@ impl AgentManager {
             .unwrap_or(false)
     }
 
+    /// Returns all thread IDs with an actively running turn (including archived threads).
+    pub fn running_thread_ids(&self) -> HashSet<String> {
+        self.running_tasks
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Renames a thread inline and broadcasts `thread.updated`.
+    pub fn rename_thread(&self, thread_id: &str, raw_title: &str) -> AgentResult<Thread> {
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty() {
+            return Err(AgentError::InvalidParams("thread title cannot be empty".into()));
+        }
+        let mut th = self.get_thread(thread_id)?;
+        let clean: String = trimmed.chars().take(140).collect();
+        if th.title == clean {
+            return Ok(th);
+        }
+        th.title = clean;
+        th.updated_at = Utc::now().to_rfc3339();
+        self.store.upsert_thread(th.clone())?;
+        self.publish_thread_updated(&th);
+        Ok(th)
+    }
+
     /// Cancels all running turns & releases pending approval/question waiters (used on forced quit).
     pub fn cancel_all(&self) {
         let _admission = self.admission.lock().expect("turn admission poisoned");
@@ -1203,18 +1229,50 @@ impl AgentManager {
             }
         }
 
+        let last_activity_sec = Arc::new(std::sync::atomic::AtomicU64::new(
+            Utc::now().timestamp().max(0) as u64,
+        ));
+        let touch_activity = |atom: &Arc<std::sync::atomic::AtomicU64>| {
+            atom.store(
+                Utc::now().timestamp().max(0) as u64,
+                Ordering::Relaxed,
+            );
+        };
+
         let bus_delta = self.bus.clone();
         let tid_delta = th.id.clone();
+        let stream_msg_id = format!("stream_{}_{}", th.id, turn);
+        let msg_id_delta = stream_msg_id.clone();
+        let act_delta = last_activity_sec.clone();
         let on_delta: EmitDeltaFn = Arc::new(move |chunk: &str| {
+            if chunk.is_empty() {
+                return;
+            }
+            act_delta.store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
             bus_delta.publish_ephemeral(
-                "thread.delta",
-                &json!({ "threadId": tid_delta, "turn": turn, "delta": chunk }),
+                rover_protocol::EVENT_THREAD_EVENT,
+                &json!({
+                    "event": {
+                        "id": format!("delta_{}", rand_hex(6)),
+                        "threadId": tid_delta,
+                        "turn": turn,
+                        "kind": "assistant_delta",
+                        "timestamp": Utc::now().to_rfc3339(),
+                        "payload": {
+                            "messageId": msg_id_delta,
+                            "delta": chunk,
+                            "done": false,
+                        }
+                    }
+                }),
             );
         });
 
         let this_tool = self.clone();
         let tid_tool = th.id.clone();
+        let act_tool = last_activity_sec.clone();
         let on_tool: EmitToolFn = Arc::new(move |name: &str, args: &Value, output: &str, ok: bool| {
+            act_tool.store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
             let call_id = format!("call_{}", rand_hex(6));
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
@@ -1256,16 +1314,66 @@ impl AgentManager {
         let tid_perm = th.id.clone();
         let wid_perm = th.worktree_id.clone();
         let node_id = self.cfg.lock().expect("cfg lock").node_id.clone();
+        let act_perm = last_activity_sec.clone();
         let approve: ApprovalGateFn = Arc::new(move |action_kind, title, command, file_path, desc| {
             let mgr = this_perm.clone();
             let tid = tid_perm.clone();
             let wid = wid_perm.clone();
             let nid = node_id.clone();
+            let act = act_perm.clone();
             Box::pin(async move {
-                mgr.request_permission(&tid, &wid, &nid, &action_kind, &title, &command, &file_path, &desc)
-                    .await
+                act.store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
+                let res = mgr
+                    .request_permission(&tid, &wid, &nid, &action_kind, &title, &command, &file_path, &desc)
+                    .await;
+                act.store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
+                res
             })
         });
+
+        // Background 90s silent-stall watchdog (inspired by Orca hang-watchdog).
+        // Emits ephemeral `thread.stalled` only while working (never when awaiting user approval).
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        touch_activity(&last_activity_sec);
+        let stall_handle = {
+            let act_watch = last_activity_sec.clone();
+            let bus_watch = self.bus.clone();
+            let store_watch = self.store.clone();
+            let tid_watch = th.id.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let now_sec = Utc::now().timestamp().max(0) as u64;
+                    let last = act_watch.load(Ordering::Relaxed);
+                    let silent = now_sec.saturating_sub(last);
+                    if silent >= 90 {
+                        let is_working = store_watch
+                            .get_thread(&tid_watch)
+                            .map(|t| t.status == "working")
+                            .unwrap_or(false);
+                        if is_working {
+                            bus_watch.publish_ephemeral(
+                                rover_protocol::EVENT_THREAD_STALLED,
+                                &json!({
+                                    "threadId": tid_watch,
+                                    "turn": turn,
+                                    "silentSec": silent,
+                                }),
+                            );
+                        }
+                    }
+                }
+            })
+            .abort_handle()
+        };
+        let _stall_guard = AbortOnDrop(stall_handle);
 
         let effective = crate::policy::effective_rules(
             &self.cfg.lock().expect("cfg lock").policy,
@@ -1410,6 +1518,25 @@ impl AgentManager {
                 }
             }
         };
+
+        // Signal end of ephemeral live delta stream before persisting final event/error.
+        self.bus.publish_ephemeral(
+            rover_protocol::EVENT_THREAD_EVENT,
+            &json!({
+                "event": {
+                    "id": format!("delta_done_{}", rand_hex(5)),
+                    "threadId": th.id,
+                    "turn": turn,
+                    "kind": "assistant_delta",
+                    "timestamp": Utc::now().to_rfc3339(),
+                    "payload": {
+                        "messageId": stream_msg_id,
+                        "delta": "",
+                        "done": true,
+                    }
+                }
+            }),
+        );
 
         let outcome = match outcome_res {
             Ok(o) => o,

@@ -3,6 +3,7 @@ import { useFolders } from "../modals/Folders";
 import { hasGit, allowed, activeGit, features } from "@/platform/workspaces";
 import { folderName } from "@/store/folders";
 import { Choice } from "../ui/Controls";
+import { PaneErrorBoundary } from "../ui/PaneErrorBoundary";
 import {
   BookMarked,
   FolderTree,
@@ -10,12 +11,14 @@ import {
   GitFork,
   LayoutDashboard,
   MessageSquareDashed,
+  Monitor,
   Network,
   Plug,
-  ScanLine,
+  SquareTerminal,
   Trophy,
 } from "lucide-react";
 import { AutomationDockView } from "../Automation";
+import { ThreadTerminalDrawer } from "../pty/ThreadTerminalDrawer";
 import {
   DocumentStage,
   type ToolTabDescriptor,
@@ -68,6 +71,15 @@ export function InspectorPane() {
           (!p.worktreeId || p.worktreeId === s.activeWorktreeId),
       ).length,
   );
+  const runningPtys = useWorkbenchStore(
+    (s) =>
+      s.ptySessions.filter(
+        (p) =>
+          p.status === "running" &&
+          !p.internalMirror &&
+          (!p.worktreeId || p.worktreeId === s.activeWorktreeId),
+      ).length,
+  );
   const activeThread = useWorkbenchStore((s) =>
     s.threads.find((th) => th.id === s.activeThreadId),
   );
@@ -106,12 +118,23 @@ export function InspectorPane() {
             icon: <FolderTree size={13} />,
             tone: "sky" as const,
           },
-          ...(features.automation
+          ...(features.terminal
+            ? [
+                {
+                  id: "pty" as InspectorTab,
+                  label: t("inspector.pty"),
+                  icon: <SquareTerminal size={13} />,
+                  tone: "emerald" as const,
+                  badge: runningPtys || undefined,
+                },
+              ]
+            : []),
+          ...(openInspectorTabs.includes("automation")
             ? [
                 {
                   id: "automation" as InspectorTab,
-                  label: zh ? "Browser Use" : "Browser Use",
-                  icon: <ScanLine size={13} />,
+                  label: zh ? "Computer Use" : "Computer Use",
+                  icon: <Monitor size={13} />,
                   tone: "violet" as const,
                 },
               ]
@@ -137,19 +160,34 @@ export function InspectorPane() {
             tone: "amber" as const,
             badge: changes || undefined,
           },
-          {
-            id: "sidechat" as InspectorTab,
-            label: zh ? "侧栏快问" : "Side Chat",
-            icon: <MessageSquareDashed size={13} />,
-            tone: "sky" as const,
-            badge: sideChatCount || undefined,
-          },
-          ...(features.automation
+          ...(features.terminal
+            ? [
+                {
+                  id: "pty" as InspectorTab,
+                  label: t("inspector.pty"),
+                  icon: <SquareTerminal size={13} />,
+                  tone: "emerald" as const,
+                  badge: runningPtys || undefined,
+                },
+              ]
+            : []),
+          ...(openInspectorTabs.includes("sidechat")
+            ? [
+                {
+                  id: "sidechat" as InspectorTab,
+                  label: zh ? "/btw 侧聊" : "/btw Side Chat",
+                  icon: <MessageSquareDashed size={13} />,
+                  tone: "sky" as const,
+                  badge: sideChatCount || undefined,
+                },
+              ]
+            : []),
+          ...(openInspectorTabs.includes("automation")
             ? [
                 {
                   id: "automation" as InspectorTab,
-                  label: "Browser Use",
-                  icon: <ScanLine size={13} />,
+                  label: "Computer Use",
+                  icon: <Monitor size={13} />,
                   tone: "violet" as const,
                 },
               ]
@@ -253,18 +291,23 @@ export function InspectorPane() {
               </Choice>
             )}
           <div className="min-h-0 flex-1 overflow-hidden">
-            {activeTool === "diff" && (
-              <DiffReviewer key={scope + target?.id} folderId={extra} />
-            )}
-            {activeTool === "files" && <FileBrowserEditor key={scope} />}
-            {activeTool === "automation" && <AutomationDockView />}
-            {activeTool === "ports" && <PortPreviewPanel />}
-            {activeTool === "home" && <RoleHomePanel />}
-            {activeTool === "dag" && <SessionDagPanel />}
-            {activeTool === "memory" && <RepoMemoryPanel />}
-            {activeTool === "racing" && <RacingMatrixView />}
-            {activeTool === "sidechat" && <SideChatPanel />}
-            {activeTool === "connectors" && <ConnectorsPanel />}
+            <PaneErrorBoundary name={activeTool} resetKey={`${scope}:${activeTool}:${target?.id ?? ""}`}>
+              {activeTool === "diff" && (
+                <DiffReviewer key={scope + target?.id} folderId={extra} />
+              )}
+              {activeTool === "files" && <FileBrowserEditor key={scope} />}
+              {activeTool === "pty" && (
+                <ThreadTerminalDrawer key={scope} worktreeId={main?.id} />
+              )}
+              {activeTool === "automation" && <AutomationDockView />}
+              {activeTool === "ports" && <PortPreviewPanel />}
+              {activeTool === "home" && <RoleHomePanel />}
+              {activeTool === "dag" && <SessionDagPanel />}
+              {activeTool === "memory" && <RepoMemoryPanel />}
+              {activeTool === "racing" && <RacingMatrixView />}
+              {activeTool === "sidechat" && <SideChatPanel />}
+              {activeTool === "connectors" && <ConnectorsPanel />}
+            </PaneErrorBoundary>
           </div>
         </div>
       )}
