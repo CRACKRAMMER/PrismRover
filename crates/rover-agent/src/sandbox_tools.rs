@@ -391,8 +391,11 @@ pub async fn execute_sandbox_tool(
                 .ok_or_else(|| "query is required".to_string())?;
             let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
             let full = resolve_confined(worktree_root, rel, false)?;
-            let re = regex::Regex::new(query)
-                .unwrap_or_else(|_| regex::Regex::new(&regex::escape(query)).unwrap());
+            let re = match regex::Regex::new(query) {
+                Ok(re) => re,
+                Err(_) => regex::Regex::new(&regex::escape(query))
+                    .map_err(|e| format!("invalid search pattern: {e}"))?,
+            };
             let mut hits = Vec::new();
             let mut stack = vec![full];
             while let Some(dir) = stack.pop() {

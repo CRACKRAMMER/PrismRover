@@ -23,6 +23,8 @@ pub mod session_adopt;
 pub mod speech;
 pub mod telemetry;
 pub mod vault_indexer;
+#[cfg(test)]
+mod hardening_tests;
 
 pub use catalog_cache::{
     compute_input_stamp, invalidate_stamped_cache, load_disk_status_cache, save_disk_status_cache,

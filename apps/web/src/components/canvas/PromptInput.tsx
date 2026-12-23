@@ -38,6 +38,11 @@ import { useKeys, keyCombo } from "../modals/Shortcuts";
 import { promptDraft, useCommands } from "@/store/extensions";
 import { ComposerActions, type Tool } from "./ComposerActions";
 import { WORKBENCH_COMMANDS } from "./workbenchCommands";
+import {
+  detectInlineCommandTrigger,
+  shouldSubmitOnEnter,
+  shouldTriggerHistoryNav,
+} from "./promptInput.logic";
 import { SelectionToolbar } from "./SelectionToolbar";
 import { ProjectReference } from "./ProjectReference";
 import {
@@ -655,33 +660,37 @@ export function PromptInput({
       }
     }
     if (
-      !search &&
       onHistoryNav &&
       (e.key === "ArrowUp" || e.key === "ArrowDown") &&
-      !e.altKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.shiftKey &&
-      !ed.isActive("codeBlock")
+      shouldTriggerHistoryNav({
+        key: e.key,
+        hasSearchMenu: Boolean(search),
+        altKey: e.altKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        inCodeBlock: ed.isActive("codeBlock"),
+        selectionEmpty: ed.state.selection.empty,
+        textContent: ed.getText(),
+        blockIndex: ed.state.selection.$from.index(0),
+        blockCount: ed.state.doc.childCount,
+      }) &&
+      onHistoryNav(e.key === "ArrowUp" ? "up" : "down")
     ) {
-      const textContent = ed.getText().trim();
-      const { empty, $from } = ed.state.selection;
-      const isFirstBlock = $from.index(0) === 0;
-      const isLastBlock = $from.index(0) >= ed.state.doc.childCount - 1;
-      const atBoundary =
-        empty &&
-        (!textContent || (e.key === "ArrowUp" ? isFirstBlock : isLastBlock));
-      if (atBoundary && onHistoryNav(e.key === "ArrowUp" ? "up" : "down")) {
-        return true;
-      }
+      return true;
     }
     if (
-      e.key === "Enter" &&
-      !e.shiftKey &&
-      !platform.isMobileOS &&
-      !isSoftwareKeyboardOpen() &&
-      !ed.isActive("codeBlock") &&
-      !ed.isActive("listItem")
+      shouldSubmitOnEnter({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        isComposing: false,
+        keyCode: e.keyCode,
+        msSinceCompositionEnd: performance.now() - lastCompositionEndRef.current,
+        isMobileOS: platform.isMobileOS,
+        softwareKeyboardOpen: isSoftwareKeyboardOpen(),
+        inCodeBlock: ed.isActive("codeBlock"),
+        inListItem: ed.isActive("listItem"),
+      })
     ) {
       submit();
       return true;
@@ -693,48 +702,22 @@ export function PromptInput({
     update.current(v);
     const { $from, empty } = ed.state.selection;
     const str = $from.parent.textBetween(0, $from.parentOffset, "\n", " ");
-    const word = str.match(/\S+$/)?.[0] ?? "";
-    const slash = word.lastIndexOf(keys.agent);
-    // Allow commands after prose, including CJK without a separating space.
-    // Do not steal URLs, directory completions or a second slash.
-    const inline =
-      slash > 0 &&
-      !word.startsWith(keys.at) &&
-      !word.startsWith(keys.project) &&
-      !word.slice(0, slash).includes(keys.agent) &&
-      !/[.:\\]$/.test(word.slice(0, slash));
-    const projectAt = word.lastIndexOf(keys.project);
-    const inlineProject =
-      projectAt > 0 &&
-      /[\p{Script=Han}，。；：、（]$/u.test(word.slice(0, projectAt)) &&
-      !word.startsWith(keys.at) &&
-      !word.includes(keys.agent);
-    const part = inline
-      ? word.slice(slash)
-      : inlineProject
-        ? word.slice(projectAt)
-        : word;
-    const menu = (["at", "workbench", "project", "agent"] as const).find(
-      (k) => part && part[0] === keys[k],
-    );
-    const q = part.slice(1);
-    if (
-      !empty ||
-      ed.isActive("codeBlock") ||
-      ed.isActive("code") ||
-      !menu ||
-      (menu === "agent" && (q.includes(keys.agent) || q.includes("\\"))) ||
-      (menu === "project" &&
-        (/^\d/.test(q) ||
-          q.includes(keys.project) ||
-          !chats.some((c) => c.keywords.includes(q.toLowerCase()))))
-    ) {
+    const hit = detectInlineCommandTrigger({
+      textBeforeCaret: str,
+      selectionEmpty: empty,
+      inCodeBlock: ed.isActive("codeBlock"),
+      inInlineCode: ed.isActive("code"),
+      keys,
+      hasMatchingProjectChat: (qLower) =>
+        chats.some((c) => c.keywords.includes(qLower)),
+    });
+    if (!hit) {
       range.current = undefined;
       show(undefined);
       return;
     }
-    range.current = { from: $from.pos - part.length, to: $from.pos };
-    show({ menu, query: q, ...range.current });
+    range.current = { from: $from.pos - hit.tokenLength, to: $from.pos };
+    show({ menu: hit.menu, query: hit.query, ...range.current });
   };
   refs.current = (inputs, pos) => {
     if (!inputs.length || disabled) return;

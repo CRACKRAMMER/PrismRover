@@ -8,6 +8,8 @@ mod ecosystem_rpc;
 mod provider_watcher;
 mod rover_hub;
 mod rpc;
+#[cfg(test)]
+mod rpc_tests;
 mod upgrade;
 
 use chrono::Utc;
@@ -271,11 +273,17 @@ async fn main() {
         PtyCallbacks {
             on_create: Some(Arc::new(move |sess| {
                 let _ = store_for_pty_create.save_pty_session(&sess);
-                pty_created.publish_ephemeral("pty.changed", &serde_json::json!({"session":sess}));
+                pty_created.publish_ephemeral(
+                    rover_protocol::EVENT_PTY_CHANGED,
+                    &serde_json::json!({"session":sess}),
+                );
             })),
             on_exit: Some(Arc::new(move |sess, _| {
                 let _ = store_for_pty_exit.save_pty_session(&sess);
-                pty_exited.publish_ephemeral("pty.changed", &serde_json::json!({"session":sess}));
+                pty_exited.publish_ephemeral(
+                    rover_protocol::EVENT_PTY_CHANGED,
+                    &serde_json::json!({"session":sess}),
+                );
             })),
         },
     ));
@@ -288,10 +296,21 @@ async fn main() {
         product.clone(),
         Some(Arc::new(BusPublisher(bus.clone()))),
     ));
-    let profiles = Arc::new(
-        ProfileStore::open_with_vault(Some(&data_dir), Some(vault.clone()))
-            .unwrap_or_else(|_| ProfileStore::open(None).unwrap()),
-    );
+    let profiles = match ProfileStore::open_with_vault(Some(&data_dir), Some(vault.clone()))
+        .or_else(|err| {
+            eprintln!("proverd: vault-backed profile store failed ({err}); falling back to local profile store");
+            ProfileStore::open(Some(&data_dir))
+        })
+        .or_else(|err| {
+            eprintln!("proverd: local profile store failed ({err}); falling back to default profile store");
+            ProfileStore::open(None)
+        }) {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            eprintln!("proverd: open profile store: {e}");
+            std::process::exit(1);
+        }
+    };
     let agent = AgentManager::new(
         store.clone(),
         profiles,

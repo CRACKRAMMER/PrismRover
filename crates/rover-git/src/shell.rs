@@ -41,9 +41,18 @@ pub async fn run(
     #[cfg(windows)]
     wrapped.wrap(process_wrap::tokio::JobObject);
     let mut child = OwnedShell(Some(wrapped.spawn()?));
-    let proc = child.0.as_mut().unwrap();
-    let stdout = proc.stdout().take().unwrap();
-    let stderr = proc.stderr().take().unwrap();
+    let proc = child
+        .0
+        .as_mut()
+        .ok_or_else(|| std::io::Error::other("spawned child process unavailable"))?;
+    let stdout = proc
+        .stdout()
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stdout pipe unavailable"))?;
+    let stderr = proc
+        .stderr()
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stderr pipe unavailable"))?;
     let result = tokio::time::timeout(timeout, async {
         tokio::try_join!(
             drain_pipe(stdout, capture),

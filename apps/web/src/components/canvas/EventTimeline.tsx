@@ -44,7 +44,15 @@ import type {
 import { ProviderBadge, ToolSourceBadge } from "@/components/ui/Badges";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
 
-import { PlanCard, PlanLink, conversationPlans, stripQuestionBlock } from "../inspector/PlanPanel";
+import { PlanCard, PlanLink, conversationPlans } from "../inspector/PlanPanel";
+import {
+  AT_BOTTOM_THRESHOLD,
+  computeTurnDurations,
+  displayReply,
+  evaluateTimelineScroll,
+  formatWorkedDuration,
+  mergeAuditDecisions,
+} from "./eventTimeline.logic";
 
 type Expansion = { open: boolean; toggle: () => void };
 
@@ -399,20 +407,6 @@ function ChangeCount({additions,deletions}:{additions:number;deletions:number}) 
  return <span className="turn-count font-mono-num"><span className="text-[var(--accent-emerald)]">+{additions}</span><span className="text-[var(--accent-rose)]">−{deletions}</span></span>
 }
 
-// Read old events without rewriting the database. A cooked PTY can print the
-// bracketed-paste delimiters literally, including the injected handoff.
-function displayReply(raw:string){
-  let text=raw.trim();
-  if(/^(?:\^\[|\x1b)\[200~/.test(text)){
-    const end=/(?:\^\[|\x1b)\[201~/.exec(text);
-    if(!end)return "";
-    text=text.slice(end.index+end[0].length).trim();
-  }
-  if(/^\[Handoff Context\]\s*Handoff from /.test(text)||/^\[Mode: Plan only [^\n]+\]\s*Enter interactive Grill-Me/.test(text))return "";
-  if(/(?:\^\[|\x1b)\[200~/.test(text)&&/Handoff instructions:|\[Turn \d+ · Assistant\]|Interview me about this topic/.test(text))return null;
-  return stripQuestionBlock(text);
-}
-
 const EMPTY_EVENTS: ThreadEvent[] = [];
 const EMPTY_DELTAS: Record<string, string> = {};
 
@@ -440,8 +434,6 @@ function StreamingMessages({ threadId, worktreeId, follow }: { threadId: string;
 
 import {WorkspaceTools} from "./WorkspaceStart";
 import {PrismBeam} from "@/components/ui/PrismLogo";
-
-const AT_BOTTOM_THRESHOLD = 24;
 
 export function EventTimeline({ thread }: { thread: Thread }) {
   const t = useT();
@@ -532,18 +524,10 @@ export function EventTimeline({ thread }: { thread: Thread }) {
   }
 
   // One audit entry per decision, including after a history reload.
-  const decisions = useMemo(() => {
-    const approvals = new Map(permissions.map((p) => [p.id, p]));
-    const answers = new Map(questions.map((q) => [q.id, q]));
-    const requested = new Set<string>();
-    for (const e of events) {
-      if (e.kind === "permission_requested") requested.add("p:" + e.payload.permission.id);
-      if (e.kind === "question_requested") requested.add("q:" + e.payload.question.id);
-      if (e.kind === "permission_resolved") approvals.set(e.payload.permission.id, e.payload.permission);
-      if (e.kind === "question_resolved") answers.set(e.payload.question.id, e.payload.question);
-    }
-    return { approvals, answers, requested };
-  }, [events, permissions, questions]);
+  const decisions = useMemo(
+    () => mergeAuditDecisions(events, permissions, questions),
+    [events, permissions, questions],
+  );
 
   const toolResults = useMemo(() => {
     const map = new Map<string, ThreadEvent<"tool_result">>();
@@ -562,27 +546,9 @@ export function EventTimeline({ thread }: { thread: Thread }) {
     return map;
   }, [events]);
 
-  const turnDurations = useMemo(() => {
-    const map = new Map<number, number>();
-    for (const e of events) {
-      if (e.kind === "assistant_message" && e.payload.durationMs) {
-        map.set(e.turn, e.payload.durationMs);
-      } else if (e.kind === "tool_result" && e.payload.durationMs) {
-        map.set(e.turn, (map.get(e.turn) ?? 0) + e.payload.durationMs);
-      } else if (e.kind === "reasoning" && e.payload.durationMs) {
-        map.set(e.turn, (map.get(e.turn) ?? 0) + e.payload.durationMs);
-      }
-    }
-    return map;
-  }, [events]);
+  const turnDurations = useMemo(() => computeTurnDurations(events), [events]);
 
-  const formatWorked = (ms: number) => {
-    if (!ms || ms < 1000) return ms > 0 ? `${ms}ms` : "";
-    const secs = Math.round(ms / 1000);
-    const m = Math.floor(secs / 60);
-    const s = secs % 60;
-    return m > 0 ? `${m}m ${s}s` : `${s}s`;
-  };
+  const formatWorked = formatWorkedDuration;
 
   const activity=useMemo(()=>{
     const groups=new Map<number,ThreadEvent<"tool_call"|"reasoning">[]>();
@@ -676,19 +642,18 @@ export function EventTimeline({ thread }: { thread: Thread }) {
       <div
         ref={viewport}
         onScroll={({ currentTarget: view }) => {
-          const dist = view.scrollHeight - view.clientHeight - view.scrollTop;
-          const atBottom = dist <= AT_BOTTOM_THRESHOLD;
-          // Never ignore an authentic upward user scroll even during the same rAF as follow().
-          if (
-            programmaticScrollRef.current &&
-            (atBottom || view.scrollTop >= lastProgrammaticTopRef.current - 2)
-          ) {
-            return;
-          }
-          programmaticScrollRef.current = false;
-          following.current = atBottom;
-          setIsAtBottom(atBottom);
-          if (atBottom) setHasUnreadBelow(false);
+          const outcome = evaluateTimelineScroll({
+            scrollHeight: view.scrollHeight,
+            clientHeight: view.clientHeight,
+            scrollTop: view.scrollTop,
+            programmaticScroll: programmaticScrollRef.current,
+            lastProgrammaticTop: lastProgrammaticTopRef.current,
+          });
+          if (outcome.ignored) return;
+          programmaticScrollRef.current = outcome.nextProgrammaticScroll;
+          following.current = outcome.nextFollowing;
+          setIsAtBottom(outcome.atBottom);
+          if (outcome.clearUnread) setHasUnreadBelow(false);
         }}
         className="thread-events bg-[var(--bg-canvas)] flex-1 overflow-y-auto px-4 py-5 sm:px-6"
       >

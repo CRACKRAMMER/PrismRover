@@ -21,8 +21,8 @@ use rover_protocol::{
     NodeCapabilities, NodeInfo, NodeTelemetry, PtyExitNotification, PtyOutputNotification,
     Request, Response, RpcError, SyncHelloParams, SyncHelloResult, SyncReplayParams,
     SyncReplayResult, ERR_CODE_INVALID_REQUEST, ERR_CODE_METHOD_NOT_FOUND,
-    ERR_CODE_PERMISSION_DENIED, EVENT_AUTOMATION_FRAME, EVENT_PTY_EXIT, EVENT_PTY_OUTPUT,
-    JSONRPC_VERSION, PROTOCOL_VERSION,
+    ERR_CODE_PERMISSION_DENIED, EVENT_AUTOMATION_FRAME, EVENT_DEVICE_ACCESS_CHANGED,
+    EVENT_PTY_EXIT, EVENT_PTY_OUTPUT, JSONRPC_VERSION, PROTOCOL_VERSION,
 };
 use rover_pty::{CreateOptions, PtyManager};
 use rover_store::Store;
@@ -362,7 +362,7 @@ impl RpcServer {
             if !matches!(role.as_str(), "view" | "control") {
                 c.close();
             } else {
-                let _ = c.notify("device.accessChanged", &json!({"access": role}));
+                let _ = c.notify(EVENT_DEVICE_ACCESS_CHANGED, &json!({"access": role}));
             }
         }
         if let Some(hook) = self

@@ -14,6 +14,7 @@
     "daemon:lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
     "daemon:build": "cargo build --release --locked --workspace --bins",
     "design:check": "node scripts/check-design.mjs",
+    "invariants:check": "node scripts/check-invariants.mjs && node --test scripts/check-invariants.test.mjs",
     "test:e2e": "playwright test -c e2e/playwright.config.ts",
     "test:e2e:ui": "playwright test -c e2e/playwright.config.ts --project=ui",
     "test:e2e:fullstack": "playwright test -c e2e/playwright.config.ts --project=fullstack",

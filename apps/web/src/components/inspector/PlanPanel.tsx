@@ -3,23 +3,7 @@ import { Action } from "../ui/Controls";
 import { CheckCircle2, ListChecks } from "lucide-react";
 import type { ThreadEvent } from "@prism-rover/protocol";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
-
-const PROVER_QUESTION_FENCE = /```prover-question[\s\S]*?```/g;
-
-export function stripQuestionBlock(text: string): string {
-  return text
-    .replace(PROVER_QUESTION_FENCE, (block) => {
-      try {
-        const value = JSON.parse(
-          block.slice(block.indexOf("\n") + 1, -3).trim(),
-        );
-        return value.prompt || value.questions?.length ? "" : block;
-      } catch {
-        return block;
-      }
-    })
-    .trim();
-}
+export { stripQuestionBlock } from "../canvas/eventTimeline.logic";
 
 export function PlanCard({ ev }: { ev: ThreadEvent<"plan"> }) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");

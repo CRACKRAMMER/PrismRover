@@ -2304,6 +2304,108 @@ export interface RpcMethodMap {
     params: { audioBase64: string; mimeType?: string; profileId?: string };
     result: { rawText: string; cleanedText: string; backend: string };
   };
+
+  // Internal/alias RPCs synced with daemon registry
+  "core.register": {
+    params: { build?: number };
+    result: boolean;
+  };
+  "core.reply": {
+    params: { id: string; ok?: boolean; result?: unknown; error?: string };
+    result: boolean;
+  };
+  "core.event": {
+    params: { event: string; payload?: unknown };
+    result: { ok: boolean };
+  };
+  "automation.agentTool": {
+    params: { threadId: string; tool: string; args?: Record<string, unknown> };
+    result: { output: unknown };
+  };
+  "rover.metaTool": {
+    params: { threadId: string; tool: string; args?: Record<string, unknown> };
+    result: { output?: unknown; result?: unknown; ok?: boolean };
+  };
+  "git.branches": {
+    params: { repoId: string };
+    result: { branches: string[] };
+  };
+  "git.stageHunk": {
+    params: { worktreeId: string; path: string; hunkIndex: number };
+    result: { ok: boolean };
+  };
+  "git.unstageHunk": {
+    params: { worktreeId: string; path: string; hunkIndex: number };
+    result: { ok: boolean };
+  };
+  "git.discardHunk": {
+    params: { worktreeId: string; path: string; hunkIndex: number };
+    result: { ok: boolean };
+  };
+  "checkpoint.create": {
+    params: { threadId: string; worktreeId: string; summary?: string; turn?: number };
+    result: { checkpoint: Checkpoint };
+  };
+  "ssh.openPty": {
+    params: { targetId: string; worktreeId?: string; cols?: number; rows?: number };
+    result: { session: PtySession };
+  };
+  "ssh.remoteService": {
+    params: { targetId: string; action: "status" | "start" | "stop" | "upgrade" | "clean" };
+    result: { status: string };
+  };
+  "port.remove": {
+    params: { forwardId?: string; id?: string };
+    result: { removed: boolean };
+  };
+  "pair.list": {
+    params: Record<string, never> | undefined;
+    result: { devices: Array<{ id: string; name: string; digest?: string; fingerprint?: string; access: string }> };
+  };
+  "pair.update": {
+    params: { id: string; name?: string; digest?: string; fingerprint?: string; access?: "view" | "control" };
+    result: { ok: boolean };
+  };
+  "permission.request": {
+    params: { threadId: string; toolName?: string; input?: Record<string, unknown>; reason?: string };
+    result: { allowed: boolean; reason?: string; decision?: PermissionDecision };
+  };
+  "question.ask": {
+    params: { threadId: string; title?: string; questions: QuestionItem[] };
+    result: { answers: Record<string, string[]> };
+  };
+  "thread.import": {
+    params: { worktreeId: string; repoId?: string; title?: string; provider?: AgentProvider; messages?: unknown[] };
+    result: { thread: Thread };
+  };
+  "dag.get": {
+    params: { threadId: string };
+    result: DagTree;
+  };
+  "racing.list": {
+    params: { worktreeId?: string; id?: string } | undefined;
+    result: { sessions: RacingSession[]; session?: RacingSession };
+  };
+  "verification.list": {
+    params: { threadId?: string } | undefined;
+    result: { reports: VerificationReport[] };
+  };
+  "task.list": {
+    params: { repoId?: string; status?: string } | undefined;
+    result: { tasks: OrchestratorTask[] };
+  };
+  "task.upsert": {
+    params: { task?: OrchestratorTask } & Partial<OrchestratorTask>;
+    result: { task: OrchestratorTask };
+  };
+  "telemetry.usage": {
+    params: { threadId?: string; repoId?: string; sinceHours?: number } | undefined;
+    result: UsageSummary;
+  };
+  "telemetry.updateBudget": {
+    params: { dailyBudgetUsd?: number | null; pauseOnBudgetExceeded?: boolean; compactionThresholdRatio?: number };
+    result: { ok: boolean; dailyBudgetUsd?: number | null; pauseOnBudgetExceeded?: boolean };
+  };
 }
 
 export type RpcMethodName = keyof RpcMethodMap;
@@ -2556,9 +2658,40 @@ export const RpcMethods = {
   SpeechGetConfig: "speech.getConfig",
   SpeechSetConfig: "speech.setConfig",
   SpeechTranscribe: "speech.transcribe",
+  CoreRegister: "core.register",
+  CoreReply: "core.reply",
+  CoreEvent: "core.event",
+  AutomationAgentTool: "automation.agentTool",
+  RoverMetaTool: "rover.metaTool",
+  GitBranches: "git.branches",
+  GitStageHunk: "git.stageHunk",
+  GitUnstageHunk: "git.unstageHunk",
+  GitDiscardHunk: "git.discardHunk",
+  CheckpointCreate: "checkpoint.create",
+  SshOpenPty: "ssh.openPty",
+  SshRemoteService: "ssh.remoteService",
+  PortRemove: "port.remove",
+  PairList: "pair.list",
+  PairUpdate: "pair.update",
+  PermissionRequest: "permission.request",
+  QuestionAsk: "question.ask",
+  ThreadImport: "thread.import",
+  DagGet: "dag.get",
+  RacingList: "racing.list",
+  VerificationList: "verification.list",
+  TaskList: "task.list",
+  TaskUpsert: "task.upsert",
+  TelemetryUsage: "telemetry.usage",
+  TelemetryUpdateBudget: "telemetry.updateBudget",
 } as const satisfies Record<string, RpcMethodName>;
 
 export const PushEvents = {
+  FoldersChanged: "folders.changed",
+  DeskChanged: "desk.changed",
+  AgentCommandsChanged: "agent.commandsChanged",
+  AgentProvidersChanged: "agent.providersChanged",
+  DeviceAccessChanged: "device.accessChanged",
+  PtyControlChanged: "pty.controlChanged",
   PtyOutput: "pty.output",
   PtyChanged: "pty.changed",
   PtyExit: "pty.exit",

@@ -259,11 +259,10 @@ where
         };
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        if id.is_none() {
+        let Some(id_val) = id else {
             // Notifications (e.g., notifications/initialized) require no response.
             continue;
-        }
-        let id_val = id.unwrap();
+        };
         let response = match method {
             "initialize" => json!({
                 "jsonrpc": "2.0",

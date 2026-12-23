@@ -332,12 +332,18 @@ impl DeviceVault {
                             .to_string()
                     })?;
                 if decoded.len() == 32 {
-                    let seed: [u8; 32] = decoded.try_into().unwrap();
+                    let seed: [u8; 32] = decoded.try_into().map_err(|_| {
+                        "Invalid device identity. Restore the original device key from backup."
+                            .to_string()
+                    })?;
                     return Ok(SigningKey::from_bytes(&seed));
                 }
                 if decoded.len() == 64 {
                     // Go crypto/ed25519.PrivateKey layout is [32-byte seed || 32-byte pubkey].
-                    let seed: [u8; 32] = decoded[..32].try_into().unwrap();
+                    let seed: [u8; 32] = decoded[..32].try_into().map_err(|_| {
+                        "Invalid device identity. Restore the original device key from backup."
+                            .to_string()
+                    })?;
                     let key = SigningKey::from_bytes(&seed);
                     if key.verifying_key().to_bytes() == decoded[32..64] {
                         return Ok(key);

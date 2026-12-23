@@ -58,7 +58,7 @@ pub struct DaemonHandles {
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
-fn assert_checkout_idle_for_worktree(
+pub(crate) fn assert_checkout_idle_for_worktree(
     git: &GitManager,
     store: &rover_store::Store,
     agent: &AgentManager,
@@ -898,21 +898,16 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let agent = agent.clone();
             async move {
                 let cid = raw.get("checkpointId").and_then(Value::as_str).unwrap_or("");
-                if let Some(cp_meta) = ctx
-                    .server
-                    .store
-                    .list_checkpoints("")
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|c| c.id == cid))
-                {
-                    assert_checkout_idle_for_worktree(
-                        &git,
-                        &ctx.server.store,
-                        &agent,
-                        &cp_meta.worktree_id,
-                        "rollback checkpoint",
-                    )?;
-                }
+                let cp_meta = git
+                    .get_checkpoint(cid)
+                    .map_err(|e| RpcError::not_found(e.to_string()))?;
+                assert_checkout_idle_for_worktree(
+                    &git,
+                    &ctx.server.store,
+                    &agent,
+                    &cp_meta.worktree_id,
+                    "rolling back checkpoint in",
+                )?;
                 let cp = git
                     .rollback_checkpoint(cid)
                     .await
@@ -1840,7 +1835,7 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     })?;
                 if desk.snapshot().sessions.contains_key(tid) {
                     let _ = desk.edit(DeskEditRequest {
-                        action: "rename".into(),
+                        action: "session.title".into(),
                         thread_id: tid.into(),
                         text: thread.title.clone(),
                         ..Default::default()

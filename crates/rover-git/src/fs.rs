@@ -282,9 +282,11 @@ impl GitManager {
             return Err(GitError::Fs("file exceeds 10 MiB limit".into()));
         }
         let sha256 = hex::encode(Sha256::digest(&bytes));
-        let is_text = !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok();
-        let (encoding, content) = if is_text {
-            ("utf-8".to_string(), String::from_utf8(bytes.clone()).unwrap())
+        let (encoding, content) = if !bytes.contains(&0) {
+            match String::from_utf8(bytes.clone()) {
+                Ok(text) => ("utf-8".to_string(), text),
+                Err(_) => ("base64".to_string(), STANDARD.encode(&bytes)),
+            }
         } else {
             ("base64".to_string(), STANDARD.encode(&bytes))
         };
@@ -358,7 +360,10 @@ impl GitManager {
             std::fs::create_dir_all(parent).map_err(|e| GitError::Fs(e.to_string()))?;
         }
         let io_error = |e: std::io::Error| GitError::Fs(e.to_string());
-        let mut temp = tempfile::NamedTempFile::new_in(full.parent().unwrap()).map_err(io_error)?;
+        let parent = full
+            .parent()
+            .ok_or_else(|| GitError::Fs("cannot resolve parent directory for target file".into()))?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
         temp.write_all(&bytes).map_err(io_error)?;
         temp.as_file().sync_all().map_err(io_error)?;
         // Stage outside the critical section. Serialize compare + publish across

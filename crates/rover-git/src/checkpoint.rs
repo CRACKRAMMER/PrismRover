@@ -20,7 +20,7 @@ const BACKUP_REF_PREFIX: &str = "refs/prover/backups/";
 const CHECKPOINT_META_PREFIX: &str = "checkpoint:";
 
 static REF_SAFE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$").expect("static ref regex"));
 
 const CHECKPOINT_IDENTITY: &[(&str, &str)] = &[
     ("GIT_AUTHOR_NAME", "PrismRover"),

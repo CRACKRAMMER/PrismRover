@@ -29,7 +29,8 @@ use std::sync::{Arc, LazyLock, RwLock};
 const RATE_LIMIT_CONFIG_FILE: &str = "rate_limit_guard.json";
 
 static RETRY_SECS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:retry[-_\s]*after|try\s+again\s+in|wait|resets?\s+in)\s*[:=]?\s*(\d+)\s*(s|sec|secs|seconds|m|min|mins|minutes|h|hr|hrs|hours)\b").unwrap()
+    Regex::new(r"(?i)(?:retry[-_\s]*after|try\s+again\s+in|wait|resets?\s+in)\s*[:=]?\s*(\d+)\s*(s|sec|secs|seconds|m|min|mins|minutes|h|hr|hrs|hours)\b")
+        .expect("static retry-secs regex")
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

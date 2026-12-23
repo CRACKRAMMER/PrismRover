@@ -1447,7 +1447,9 @@ impl AgentManager {
                 .await
             }
             _ if custom_provider.is_some() => {
-                let cp = custom_provider.unwrap();
+                let Some(cp) = custom_provider else {
+                    unreachable!("guarded by custom_provider.is_some()");
+                };
                 let mut args = cp.args.clone();
                 if !cp.model_flag.is_empty() && !th.model.is_empty() {
                     args.push(cp.model_flag.clone());

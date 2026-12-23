@@ -96,10 +96,9 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
         if (old_left > 0 || new_left > 0) && !combined {
-            if let Some(h) = hunk.as_mut() {
+            if let (Some(h), Some(c)) = (hunk.as_mut(), cur.as_mut()) {
                 raw_buf.push_str(line);
                 raw_buf.push('\n');
-                let c = cur.as_mut().unwrap();
                 if let Some(rest) = line.strip_prefix('+') {
                     h.lines.push(GitDiffLine {
                         kind: DIFF_LINE_ADD.to_string(),
@@ -223,43 +222,52 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
                 hunk = Some(h);
             }
         } else if line.starts_with("new file mode") {
-            let c = cur.as_mut().unwrap();
-            c.status = DIFF_STATUS_ADDED.to_string();
-            c.old_path.clear();
+            if let Some(c) = cur.as_mut() {
+                c.status = DIFF_STATUS_ADDED.to_string();
+                c.old_path.clear();
+            }
         } else if line.starts_with("deleted file mode") {
-            let c = cur.as_mut().unwrap();
-            c.status = DIFF_STATUS_DELETED.to_string();
-            c.old_path.clear();
+            if let Some(c) = cur.as_mut() {
+                c.status = DIFF_STATUS_DELETED.to_string();
+                c.old_path.clear();
+            }
         } else if let Some(rest) = line.strip_prefix("rename from ") {
-            let c = cur.as_mut().unwrap();
-            c.status = DIFF_STATUS_RENAMED.to_string();
-            c.old_path = unquote_git_path(rest);
+            if let Some(c) = cur.as_mut() {
+                c.status = DIFF_STATUS_RENAMED.to_string();
+                c.old_path = unquote_git_path(rest);
+            }
         } else if let Some(rest) = line.strip_prefix("rename to ") {
-            let c = cur.as_mut().unwrap();
-            c.status = DIFF_STATUS_RENAMED.to_string();
-            c.path = unquote_git_path(rest);
+            if let Some(c) = cur.as_mut() {
+                c.status = DIFF_STATUS_RENAMED.to_string();
+                c.path = unquote_git_path(rest);
+            }
         } else if let Some(rest) = line.strip_prefix("copy from ") {
-            let c = cur.as_mut().unwrap();
-            c.status = DIFF_STATUS_ADDED.to_string();
-            c.old_path = unquote_git_path(rest);
+            if let Some(c) = cur.as_mut() {
+                c.status = DIFF_STATUS_ADDED.to_string();
+                c.old_path = unquote_git_path(rest);
+            }
         } else if let Some(rest) = line.strip_prefix("copy to ") {
-            cur.as_mut().unwrap().path = unquote_git_path(rest);
+            if let Some(c) = cur.as_mut() {
+                c.path = unquote_git_path(rest);
+            }
         } else if let Some(rest) = line.strip_prefix("--- ") {
             let p = strip_diff_prefix(rest);
             if !p.is_empty() {
                 header_old = p.clone();
-                let c = cur.as_mut().unwrap();
-                if c.status == DIFF_STATUS_MODIFIED && c.old_path.is_empty() && c.path.is_empty() {
-                    c.path = p;
+                if let Some(c) = cur.as_mut() {
+                    if c.status == DIFF_STATUS_MODIFIED && c.old_path.is_empty() && c.path.is_empty() {
+                        c.path = p;
+                    }
                 }
             }
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             let p = strip_diff_prefix(rest);
             if !p.is_empty() {
                 header_new = p.clone();
-                let c = cur.as_mut().unwrap();
-                if c.status != DIFF_STATUS_RENAMED {
-                    c.path = p;
+                if let Some(c) = cur.as_mut() {
+                    if c.status != DIFF_STATUS_RENAMED {
+                        c.path = p;
+                    }
                 }
             }
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {

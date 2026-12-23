@@ -339,6 +339,13 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                             .collect()
                     })
                     .unwrap_or_default();
+                crate::rpc::assert_checkout_idle_for_worktree(
+                    &h.git,
+                    &ctx.server.store,
+                    &h.agent,
+                    wt_id,
+                    "cleaning up",
+                )?;
                 let wt = ctx
                     .server
                     .store

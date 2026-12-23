@@ -11,6 +11,8 @@ mod fts;
 mod migrations;
 mod queries;
 mod v2;
+#[cfg(test)]
+mod hardening_tests;
 
 pub use ecosystem::{
     DurableWorkflowDef, DurableWorkflowRunRecord, DurableWorkflowStepRecord, EnvCooldownRecord,

@@ -1,7 +1,7 @@
 //! Connection identity, paired-device `view`/`control` access control, and
 //! single-owner PTY control arbitration (`pty.takeControl` / `pty.controlChanged`).
 
-use rover_protocol::{Notification, JSONRPC_VERSION};
+use rover_protocol::{Notification, EVENT_PTY_CONTROL_CHANGED, JSONRPC_VERSION};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -194,7 +194,7 @@ impl PtyControlRegistry {
                 }
                 let prev_clone = prev.clone();
                 let _ = prev_clone.notify(
-                    "pty.controlChanged",
+                    EVENT_PTY_CONTROL_CHANGED,
                     &json!({"sessionId": session_id, "controlling": false}),
                 );
             }
@@ -236,7 +236,7 @@ impl PtyControlRegistry {
         for sid in owned {
             guard.remove(&sid);
             let _ = conn.notify(
-                "pty.controlChanged",
+                EVENT_PTY_CONTROL_CHANGED,
                 &json!({"sessionId": sid, "controlling": false}),
             );
         }
@@ -278,9 +278,12 @@ fn is_paired_read_method(method: &str) -> bool {
             | "device.access"
             | "context.status"
             | "usage.summary"
+            | "telemetry.usage"
             | "needsYou.list"
             | "orchestrator.listTasks"
+            | "task.list"
             | "memory.list"
+            | "dag.get"
             | "dag.tree"
             | "racing.list"
             | "racing.get"
@@ -354,6 +357,7 @@ fn is_paired_control_method(method: &str) -> bool {
             | "thread.setPolicy"
             | "thread.restart"
             | "thread.handoff"
+            | "thread.import"
             | "provider.upsertInstance"
             | "provider.deleteInstance"
             | "session.adoptExternal"
@@ -368,6 +372,7 @@ fn is_paired_control_method(method: &str) -> bool {
             | "memory.upsert"
             | "memory.delete"
             | "orchestrator.upsertTask"
+            | "task.upsert"
             | "connectors.createPr"
             | "automation.upsertTrigger"
             | "automation.deleteTrigger"
@@ -401,6 +406,115 @@ fn is_paired_control_method(method: &str) -> bool {
             | "speech.transcribe"
             | "speech.setConfig"
     )
+}
+
+/// RPC methods explicitly restricted to `ClientRole::LocalOwner` (host secrets,
+/// device/pairing management, SSH/Coord administration, daemon lifecycle, and
+/// local-only MCP/engine callbacks). Paired devices are always denied.
+pub fn is_local_owner_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        "agent.deleteProvider"
+            | "agent.saveProvider"
+            | "agent.setCliOverride"
+            | "appearance.configure"
+            | "automation.agentTool"
+            | "coord.auth.citadel"
+            | "coord.device.list"
+            | "coord.device.register"
+            | "coord.device.revoke"
+            | "coord.notify.blind"
+            | "coord.token.create"
+            | "core.event"
+            | "core.register"
+            | "core.reply"
+            | "device.invite"
+            | "device.list"
+            | "device.setAccess"
+            | "engine.coordinate"
+            | "engine.quit"
+            | "engine.setRemote"
+            | "engine.status"
+            | "extension.access"
+            | "extension.call"
+            | "pair.list"
+            | "pair.update"
+            | "permission.request"
+            | "policy.getRules"
+            | "policy.setRules"
+            | "provider.deleteProfile"
+            | "provider.probeProfileModels"
+            | "provider.testProfile"
+            | "provider.upsertProfile"
+            | "question.ask"
+            | "repo.add"
+            | "repo.remove"
+            | "review.exportAuditBundle"
+            | "rover.metaTool"
+            | "ssh.bootstrap"
+            | "ssh.connect"
+            | "ssh.deleteTarget"
+            | "ssh.listTargets"
+            | "ssh.manageRemote"
+            | "ssh.openPty"
+            | "ssh.remoteService"
+            | "ssh.upsertTarget"
+            | "telemetry.updateBudget"
+            | "usage.setBudget"
+    )
+}
+
+/// Returns all local-owner-only RPC methods (for exhaustive anti-drift checks).
+pub fn local_owner_only_methods() -> &'static [&'static str] {
+    &[
+        "agent.deleteProvider",
+        "agent.saveProvider",
+        "agent.setCliOverride",
+        "appearance.configure",
+        "automation.agentTool",
+        "coord.auth.citadel",
+        "coord.device.list",
+        "coord.device.register",
+        "coord.device.revoke",
+        "coord.notify.blind",
+        "coord.token.create",
+        "core.event",
+        "core.register",
+        "core.reply",
+        "device.invite",
+        "device.list",
+        "device.setAccess",
+        "engine.coordinate",
+        "engine.quit",
+        "engine.setRemote",
+        "engine.status",
+        "extension.access",
+        "extension.call",
+        "pair.list",
+        "pair.update",
+        "permission.request",
+        "policy.getRules",
+        "policy.setRules",
+        "provider.deleteProfile",
+        "provider.probeProfileModels",
+        "provider.testProfile",
+        "provider.upsertProfile",
+        "question.ask",
+        "repo.add",
+        "repo.remove",
+        "review.exportAuditBundle",
+        "rover.metaTool",
+        "ssh.bootstrap",
+        "ssh.connect",
+        "ssh.deleteTarget",
+        "ssh.listTargets",
+        "ssh.manageRemote",
+        "ssh.openPty",
+        "ssh.remoteService",
+        "ssh.upsertTarget",
+        "telemetry.updateBudget",
+        "usage.setBudget",
+    ]
 }
 
 /// Returns all paired-device allowlisted RPC method names (for anti-drift verification tests).
@@ -438,9 +552,12 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
         "device.access",
         "context.status",
         "usage.summary",
+        "telemetry.usage",
         "needsYou.list",
         "orchestrator.listTasks",
+        "task.list",
         "memory.list",
+        "dag.get",
         "dag.tree",
         "racing.list",
         "racing.get",
@@ -494,6 +611,7 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
         "thread.setPolicy",
         "thread.restart",
         "thread.handoff",
+        "thread.import",
         "provider.upsertInstance",
         "provider.deleteInstance",
         "session.adoptExternal",
@@ -508,6 +626,7 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
         "memory.upsert",
         "memory.delete",
         "orchestrator.upsertTask",
+        "task.upsert",
         "connectors.createPr",
         "automation.upsertTrigger",
         "automation.deleteTrigger",
@@ -557,31 +676,66 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
     ]
 }
 
-#[test]
-fn paired_roles_fail_closed_and_recheck_every_request() {
-    let current = Arc::new(Mutex::new(String::from("pending")));
-    let lookup = current.clone();
-    let (client, _rx) = ClientConn::new(
-        "test".into(),
-        false,
-        ClientRole::Paired {
-            device_id: "test".into(),
-            role: Arc::new(move || lookup.lock().unwrap().clone()),
-        },
-    );
-    for role in ["pending", "control", "view", "revoked", "unknown"] {
-        *current.lock().unwrap() = role.to_owned();
-        assert!(!client.method_allowed("method.never.registered"));
-        for method in ["pty.input", "permission.resolve", "fs.writeFile"] {
-            assert_eq!(
-                client.method_allowed(method),
-                role == "control",
-                "{method} {role}"
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn paired_roles_fail_closed_and_recheck_every_request() {
+        let current = Arc::new(Mutex::new(String::from("pending")));
+        let lookup = current.clone();
+        let (client, _rx) = ClientConn::new(
+            "test".into(),
+            false,
+            ClientRole::Paired {
+                device_id: "test".into(),
+                role: Arc::new(move || lookup.lock().unwrap().clone()),
+            },
+        );
+        for role in ["pending", "control", "view", "revoked", "unknown"] {
+            *current.lock().unwrap() = role.to_owned();
+            assert!(!client.method_allowed("method.never.registered"));
+            for method in ["pty.input", "permission.resolve", "fs.writeFile"] {
+                assert_eq!(
+                    client.method_allowed(method),
+                    role == "control",
+                    "{method} {role}"
+                );
+            }
+            for method in ["question.list", "dag.get", "telemetry.usage", "task.list"] {
+                assert_eq!(
+                    client.method_allowed(method),
+                    matches!(role, "control" | "view"),
+                    "{method} {role}"
+                );
+            }
+            for method in local_owner_only_methods() {
+                assert!(
+                    !client.method_allowed(method),
+                    "local-only method {method} must never be allowed for paired role {role}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn access_classification_buckets_are_mutually_exclusive_and_consistent() {
+        let mut seen = HashSet::new();
+        for &m in paired_allowlisted_methods() {
+            assert!(seen.insert(m), "duplicate in paired_allowlisted_methods: {m}");
+            let is_r = is_paired_read_method(m);
+            let is_c = is_paired_control_method(m);
+            let is_l = is_local_owner_only_method(m);
+            assert!(
+                (is_r ^ is_c) && !is_l,
+                "paired method {m} must belong exclusively to read or control (r={is_r}, c={is_c}, l={is_l})"
             );
         }
-        assert_eq!(
-            client.method_allowed("question.list"),
-            matches!(role, "control" | "view")
-        );
+        for &m in local_owner_only_methods() {
+            assert!(seen.insert(m), "overlap or duplicate in local_owner_only_methods: {m}");
+            assert!(is_local_owner_only_method(m), "missing from is_local_owner_only_method: {m}");
+            assert!(!is_paired_read_method(m) && !is_paired_control_method(m));
+        }
     }
 }

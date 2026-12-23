@@ -174,8 +174,8 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 
     for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        for (i, word) in chunk.chunks_exact(4).take(16).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

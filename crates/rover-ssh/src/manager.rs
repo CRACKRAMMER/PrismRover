@@ -632,10 +632,12 @@ impl SshManager {
                                 }
                             }
                             Some(ChannelMsg::ExitStatus { exit_status }) => {
-                                *exit_clone.lock().unwrap() = (exit_status as i32, String::new());
+                                *exit_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    (exit_status as i32, String::new());
                             }
                             Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                                *exit_clone.lock().unwrap() = (-1, format!("{signal_name:?}"));
+                                *exit_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    (-1, format!("{signal_name:?}"));
                             }
                             Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                             _ => {}
@@ -797,7 +799,7 @@ impl CustomPty for RemoteSshPty {
     fn take_reader(&self) -> PtyResult<Box<dyn Read + Send>> {
         self.reader
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| PtyError::Io("remote ssh pty reader already taken".into()))
     }
@@ -819,7 +821,10 @@ impl CustomPty for RemoteSshPty {
     }
 
     fn wait_exit(&self) -> (i32, String) {
-        self.exit_state.lock().unwrap().clone()
+        self.exit_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 

@@ -205,11 +205,13 @@ impl WorkerPool {
 
         let work_dir = self.data_dir.join("services").join(&key);
         let call_fut = async {
-            if guard.running.is_none() {
-                let child = self.spawn_verified(svc, scope, &work_dir).await?;
-                guard.running = Some(child);
-            }
-            let child = guard.running.as_mut().unwrap();
+            let child = match guard.running.as_mut() {
+                Some(c) => c,
+                None => {
+                    let spawned = self.spawn_verified(svc, scope, &work_dir).await?;
+                    guard.running.insert(spawned)
+                }
+            };
             if svc.protocol == "mcp" {
                 child
                     .request(

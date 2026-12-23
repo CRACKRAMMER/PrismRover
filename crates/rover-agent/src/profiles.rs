@@ -19,7 +19,7 @@ pub const API_PROTOCOL_GEMINI: &str = "gemini";
 const API_PROFILES_FILE: &str = "api_profiles.json";
 
 static ENV_VAR_REF_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$").unwrap());
+    LazyLock::new(|| Regex::new(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$").expect("static env regex"));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

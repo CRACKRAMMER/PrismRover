@@ -20,9 +20,9 @@ use thiserror::Error;
 const EMBEDDED_PRODUCT_JSON: &str = include_str!("../product.json");
 
 static TOOL_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$").expect("static tool id regex"));
 pub(crate) static BINARY_NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]+(\.exe)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]+(\.exe)?$").expect("static binary name regex"));
 
 #[derive(Debug, Error)]
 pub enum PlatformError {

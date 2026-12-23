@@ -4,7 +4,7 @@
 use axum::body::Body;
 use axum::extract::{ConnectInfo, OriginalUri, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use chrono::Utc;
@@ -26,7 +26,7 @@ pub type BearerAuthVerifier = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 static DEV_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"https?://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(/[^\s\x1b]*)?")
-        .unwrap()
+        .expect("static dev url regex")
 });
 
 struct ActiveForward {
@@ -260,10 +260,7 @@ impl PortForwardManager {
         body: Body,
     ) -> Response {
         let Some(target) = self.resolve_target(id) else {
-            return Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::from("port forward not found"))
-                .unwrap();
+            return (StatusCode::NOT_FOUND, "port forward not found").into_response();
         };
 
         let (pt_param, cleaned_query) = strip_preview_ticket_param(raw_query);
@@ -292,10 +289,8 @@ impl PortForwardManager {
                 }
             }
             if !authorized {
-                return Response::builder()
-                    .status(StatusCode::UNAUTHORIZED)
-                    .body(Body::from("preview authentication required"))
-                    .unwrap();
+                return (StatusCode::UNAUTHORIZED, "preview authentication required")
+                    .into_response();
             }
         } else if let Some(ref pt) = pt_param {
             if self.verify_preview_ticket(id, pt) {
@@ -312,10 +307,7 @@ impl PortForwardManager {
         let body_bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
             Ok(b) => b,
             Err(_) => {
-                return Response::builder()
-                    .status(StatusCode::PAYLOAD_TOO_LARGE)
-                    .body(Body::from("body too large"))
-                    .unwrap();
+                return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
             }
         };
         let mut req = self.client.request(method, &url).body(body_bytes);
@@ -350,12 +342,12 @@ impl PortForwardManager {
                         builder = builder.header(axum::http::header::SET_COOKIE, hv);
                     }
                 }
-                builder.body(Body::from(bytes)).unwrap()
+                builder
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "invalid upstream response").into_response())
             }
-            Err(e) => Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(format!("upstream unavailable: {e}")))
-                .unwrap(),
+            Err(e) => (StatusCode::BAD_GATEWAY, format!("upstream unavailable: {e}"))
+                .into_response(),
         }
     }
 }

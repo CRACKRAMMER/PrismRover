@@ -65,12 +65,13 @@ static QUOTA_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?i)\bout\s+of\s+(quota|credits)\b",
     ]
     .iter()
-    .map(|p| Regex::new(p).unwrap())
+    .map(|p| Regex::new(p).expect("static quota regex"))
     .collect()
 });
 
 static RETRY_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:retry[- ]after[:\s]+|try again in\s+|resets?\s+in\s+|wait\s+)([0-9]+(?:\s*(?:ms|s|sec(?:onds?)?|m|min(?:utes?)?|h|hours?))?)").unwrap()
+    Regex::new(r"(?i)(?:retry[- ]after[:\s]+|try again in\s+|resets?\s+in\s+|wait\s+)([0-9]+(?:\s*(?:ms|s|sec(?:onds?)?|m|min(?:utes?)?|h|hours?))?)")
+        .expect("static retry-after regex")
 });
 
 pub fn detect_quota_exhausted(text: &str) -> Option<QuotaFailure> {

@@ -98,38 +98,43 @@ impl EventBus {
     }
 }
 
-#[test]
-fn concurrent_durable_events_are_in_cursor_order_and_replayable() {
-    let store = Arc::new(Store::open(":memory:").unwrap());
-    let bus = Arc::new(EventBus::new(store.clone()));
-    let mut rx = bus.subscribe();
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            let bus = bus.clone();
-            scope.spawn(move || {
-                for i in 0..150 {
-                    bus.publish_durable("test", "event", &i).unwrap();
-                }
-            });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_durable_events_are_in_cursor_order_and_replayable() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        let bus = Arc::new(EventBus::new(store.clone()));
+        let mut rx = bus.subscribe();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let bus = bus.clone();
+                scope.spawn(move || {
+                    for i in 0..150 {
+                        bus.publish_durable("test", "event", &i).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let mut last = 0;
+        while let Ok(frame) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&frame).unwrap();
+            let cursor = v["eventId"].as_i64().unwrap();
+            assert!(last == 0 || cursor == last + 1);
+            last = cursor;
         }
-    });
-    assert!(matches!(
-        rx.try_recv(),
-        Err(broadcast::error::TryRecvError::Lagged(_))
-    ));
-    let mut last = 0;
-    while let Ok(frame) = rx.try_recv() {
-        let v: Value = serde_json::from_str(&frame).unwrap();
-        let cursor = v["eventId"].as_i64().unwrap();
-        assert!(last == 0 || cursor == last + 1);
-        last = cursor;
+        assert_eq!(last, 600);
+        let (page, more) = store.list_events_after(0, 500).unwrap();
+        assert!(more);
+        let (tail, more) = store
+            .list_events_after(page.last().unwrap().event_id, 500)
+            .unwrap();
+        assert!(!more);
+        assert_eq!(tail.len(), 100);
     }
-    assert_eq!(last, 600);
-    let (page, more) = store.list_events_after(0, 500).unwrap();
-    assert!(more);
-    let (tail, more) = store
-        .list_events_after(page.last().unwrap().event_id, 500)
-        .unwrap();
-    assert!(!more);
-    assert_eq!(tail.len(), 100);
 }

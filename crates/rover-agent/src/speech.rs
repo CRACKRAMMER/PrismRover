@@ -20,12 +20,15 @@ const SPEECH_CONFIG_FILE: &str = "speech_config.json";
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap
 
 static EN_FILLERS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:um+|uh+|er+|ah+|you know|sort of|kind of)\b[,\s]*").unwrap()
+    Regex::new(r"(?i)\b(?:um+|uh+|er+|ah+|you know|sort of|kind of)\b[,\s]*")
+        .expect("static en filler regex")
 });
 static ZH_FILLERS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:嗯+|啊+|呃+|那个|就是说|然后呢|怎么说呢)[，,、\s]*").unwrap()
+    Regex::new(r"(?:嗯+|啊+|呃+|那个|就是说|然后呢|怎么说呢)[，,、\s]*")
+        .expect("static zh filler regex")
 });
-static MULTI_SPACE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+static MULTI_SPACE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t]{2,}").expect("static multi-space regex"));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

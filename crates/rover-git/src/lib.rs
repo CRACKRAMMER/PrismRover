@@ -14,6 +14,8 @@ pub mod review_tour;
 pub mod shell;
 pub mod space_cleanup;
 pub mod verification;
+#[cfg(test)]
+mod hardening_tests;
 
 pub use checkpoint::RollbackPreview;
 pub use checkout_guard::{

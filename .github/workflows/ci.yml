@@ -38,10 +38,11 @@ jobs:
       - name: Install workspace npm dependencies
         run: npm ci
 
-      - name: Protocol & design checks
+      - name: Protocol, design & architectural invariants checks
         run: |
           npm run protocol:check
           npm run design:check
+          npm run invariants:check
 
       - name: Web typecheck & unit tests
         run: |
