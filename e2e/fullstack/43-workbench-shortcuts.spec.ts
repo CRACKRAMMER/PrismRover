@@ -64,12 +64,42 @@ test("43 · exact modifiers and context protect editing and IME while navigating
 import { prepareFakeBinary } from "../fixtures/webServer";
 import type { Desk, ThreadEvent } from "../../packages/protocol/schema";
 
-for (const mode of ["alternate", "head"] as const) {
+for (const mode of ["alternate", "head", "delayed receipt"] as const) {
   test(
     "43 · " +
       mode +
       " steers the selected turn exactly once without consuming another draft",
     async ({ page }) => {
+      // Publish the real committed rows while delaying their RPC replies.
+      // Editing a visible queue item must not silently consume Enter while the
+      // send which created it is still waiting for its receipt.
+      const held: (() => void)[] = [];
+      const updates: { id: string; expectedRevision: number }[] = [];
+      if (mode === "delayed receipt") {
+        await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (client) => {
+          const server = client.connectToServer();
+          const wait = new Set<unknown>();
+          client.onMessage((raw) => {
+            const req = JSON.parse(raw.toString());
+            if (req.method === "desk.edit") {
+              if (req.params.action === "queue") wait.add(req.id);
+              if (req.params.action === "update_queue") {
+                updates.push(req.params);
+                wait.add(req.id);
+              }
+            }
+            server.send(raw);
+          });
+          server.onMessage((raw) => {
+            const reply = JSON.parse(raw.toString());
+            if (reply.result && wait.delete(reply.id)) {
+              held.push(() => client.send(raw));
+              return;
+            }
+            client.send(raw);
+          });
+        });
+      }
       await withChat(page, async ({ host, create }) => {
         const path = await prepareFakeBinary(host.home, "fakeCodexServer.mjs");
         await host.rpcCall("agent.setCliOverride", {
@@ -95,20 +125,43 @@ for (const mode of ["alternate", "head"] as const) {
         await expect(
           page.getByText("Ready for a correction", { exact: true }),
         ).toBeVisible();
-        if (mode === "head") {
+        if (mode !== "alternate") {
           await box.fill("Initial note");
           await box.press("Enter");
           await expect(page.locator(".queue-row")).toHaveText(/Initial note/);
+          if (mode === "delayed receipt")
+            await expect.poll(() => held.length).toBe(1);
           const before = await state();
           await box.fill("A separate draft");
           await box.press("Alt+ArrowUp");
           await expect(box).toHaveText("Initial note", { timeout: 1700 });
           await box.fill("STEERING_TEST follow");
+          if (mode === "delayed receipt")
+            await expect(
+              page.getByRole("button", { name: "Save queued message" }),
+            ).toBeEnabled();
           await box.press("Enter");
           await expect(page.locator(".queue-row")).toHaveText(
             /STEERING_TEST follow/,
           );
+          if (mode === "delayed receipt") {
+            await expect.poll(() => held.length).toBe(2);
+            await expect(page.locator(".wb-send")).toBeDisabled();
+            await page.keyboard.press("Enter");
+            held[1]();
+          }
           await expect(box).toHaveText("A separate draft");
+          if (mode === "delayed receipt") {
+            // The update has finished but a new send is still protected.
+            await expect(page.locator(".wb-send")).toBeDisabled();
+            expect(updates).toHaveLength(1);
+            expect(updates[0]).toMatchObject({
+              id: before.queue[0].id,
+              expectedRevision: before.queue[0].revision,
+            });
+            held[0]();
+            await expect(page.locator(".wb-send")).toBeEnabled();
+          }
           const stale = await host.rpcCall<{ delivery: string }>("desk.edit", {
             action: "queue.steer",
             threadId,
@@ -140,7 +193,7 @@ for (const mode of ["alternate", "head"] as const) {
           [1, "STEERING_TEST live"],
           [1, "STEERING_TEST follow"],
         ]);
-        await expect(box).toHaveText(mode === "head" ? "A separate draft" : "");
+        await expect(box).toHaveText(mode === "alternate" ? "" : "A separate draft");
       });
     },
   );

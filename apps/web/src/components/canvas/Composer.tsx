@@ -148,7 +148,12 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
   const [mode, setMode] = useState<"plan" | "execute">(
     () => threadDrafts.get(key)?.mode ?? "execute",
   );
-  const [sending, setSending] = useState(false);
+  const [dispatching, setDispatching] = useState(false);
+  // An existing row can be pushed before its creator's RPC returns. Its
+  // revision-checked edit is independent, but still only one save at a time.
+  const [savingQueue, setSavingQueue] = useState(false);
+  const savingQueueRef = useRef(false);
+  const sending = dispatching || savingQueue;
   // The keyed composer survives navigation and full reloads through its local
   // draft. Freeze the original item version before any external edit.
   const [editing,setEditing]=useState(() => threadDrafts.get(key)?.editing);
@@ -166,6 +171,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
   const hasFanOut = fanOut !== undefined;
   const fanOutTargets = fanOut ?? [];
   const [staged, setStaged] = useState<string>();
+  const editorLocked = viewOnly || savingQueue || (dispatching && !staged);
   const drafts = usePromptStash(key);
   const stashEntries = drafts.filter(entry => entry.id !== staged);
   const otherDrafts = useOtherPrompts(key);
@@ -356,7 +362,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     if(message.text.trim()||message.attachments.length)updateStash({kind:"add"});
   };
   const startEditQueueItem = (q: NonNullable<typeof queue>["queue"][number]) => {
-    if (q.sending || viewOnly || (sending && !staged)) return;
+    if (q.sending || editorLocked) return;
     if (previous || editingQueueId || hasFanOut || differentTarget || composing || borrowed) {
       showError(zh ? "请先完成当前编辑" : "Finish the current edit first", "info");
       return;
@@ -388,7 +394,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
   }
   useSubmissionRecovery(thread.worktreeId,thread.id,sending,
     [message.submission,...stashEntries.map(entry=>entry.submission)],(id)=>{
-      if(inFlight.current)return;
+      if (inFlight.current || savingQueueRef.current) return;
       if(message.submission?.id===id) {
         sentExcerpts(message.attachments);
         if(previous) restoreDraft();
@@ -503,9 +509,11 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     ? modelPrediction || localPrediction
     : "";
   const chartNeedsRole = needsChartRole(attachments,roleFor(thread.roleId)?.id);
+  const canSaveDuringDispatch = !!(staged && editing?.revision && !relay && !hasFanOut);
+  const submitBusy = savingQueue || (dispatching && !canSaveDuringDispatch);
   const canSend =
     !viewOnly && !chartNeedsRole && !differentTarget && !borrowed &&
-    !sending &&
+    !submitBusy &&
     !(hasFanOut && (pending || fanOutTargets.length < 2)) &&
     !!text.trim() &&
     (!relay || (relay.valid && !!relay.text && !relayProblem)) &&
@@ -519,6 +527,11 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     mode==="execute" && !queue?.queue.length && !editingQueueId && !/^[!/]/.test(text.trim());
   const steer = delivery==="steer" && maySteer;
   const pendingLabel = steer ? (zh ? "引导" : "Steer") : (zh ? "排队" : "Queue");
+  const submitLabel = submitBusy
+    ? (zh ? "正在发送" : "Sending")
+    : editingQueueId
+      ? (zh ? "保存排队消息" : "Save queued message")
+      : pending ? pendingLabel : t("composer.send");
   const openUsage = (selected?: string) => {
     const action = usageCommand(message, keys.workbench, selected);
     if (!action) return false;
@@ -531,7 +544,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
   };
   const submit = async (interrupt = false, intent?: "send.alternate"|"send.next"|"send.new") => {
     const willSteer = intent==="send.alternate" ? maySteer && !steer : steer;
-    if (!canSend || inFlight.current) return;
+    if (!canSend || savingQueueRef.current || (inFlight.current && !canSaveDuringDispatch)) return;
     const s = useWorkbenchStore.getState();
     if (s.activeNodeId !== host || s.activeThreadId !== thread.id) return;
     const current=s.threads.find(t=>t.id===thread.id);
@@ -576,7 +589,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     if (isFanOutReady && worktreeObj) {
       const generation = inputGeneration.current;
       inFlight.current = true;
-      setSending(true);
+      setDispatching(true);
       try {
         const started = await useV2Store.getState().startRacing({
           repoId: worktreeObj.repoId,
@@ -605,12 +618,17 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
         showError(err instanceof Error ? err.message : String(err), "error");
       } finally {
         inFlight.current = false;
-        setSending(false);
+        setDispatching(false);
       }
       return;
     }
-    inFlight.current = true;
-    setSending(true);
+    if (editing) {
+      savingQueueRef.current = true;
+      setSavingQueue(true);
+    } else {
+      inFlight.current = true;
+      setDispatching(true);
+    }
     const beforeError = s.toast?.id;
     const releaseDraft=threadDrafts.retain(key);
     const generation = inputGeneration.current;
@@ -696,8 +714,13 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
         }
       }
       releaseDraft();
-      inFlight.current = false;
-      setSending(false);
+      if (editing) {
+        savingQueueRef.current = false;
+        setSavingQueue(false);
+      } else {
+        inFlight.current = false;
+        setDispatching(false);
+      }
     }
     // Do not move focus if a second draft was started while waiting for the receipt.
     const after = useWorkbenchStore.getState();
@@ -941,7 +964,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
                       </Action>
                     )}
                     <Action
-                      disabled={q.sending || viewOnly || sending}
+                      disabled={q.sending || editorLocked}
                       title={zh ? "原地编辑" : "Edit in place"}
                       onClick={() => startEditQueueItem(q)}
                     >
@@ -1001,7 +1024,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
                   ? "重新编辑 · 将作为新消息发送"
                   : "Editing · sends a new message"}
             </span>
-            <Action type="button" onClick={restoreDraft} disabled={sending}>
+            <Action type="button" onClick={restoreDraft} disabled={submitBusy}>
               {zh ? "取消编辑" : "Cancel edit"}
             </Action>
           </div>
@@ -1070,7 +1093,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
         <div ref={promptRoot} className="prompt-box">
           {chartNeedsRole && !viewOnly && <ChartRoleNotice/>}
           <PromptMode
-            disabled={viewOnly || (sending && !staged)}
+            disabled={editorLocked}
             plan={mode === "plan"}
             onChange={(v) => { edit(m=>m.submission||borrowed?{...m,submission:undefined}:m); setMode(v ? "plan" : "execute"); }}
           />
@@ -1097,8 +1120,8 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
               open: () => setStashOpen(true),
             }}
             onHistoryNav={handleHistoryNav}
-            disabled={viewOnly || (sending && !staged)}
-            sending={sending && !viewOnly}
+            disabled={editorLocked}
+            sending={submitBusy && !viewOnly}
             worktree={thread.worktreeId}
             provider={thread.provider}
             threadId={thread.id}
@@ -1276,7 +1299,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
                   className={hasFanOut ? "wb-send w-auto px-2.5 text-[11.5px] font-medium" : "wb-send"}
                   type="button"
                   disabled={!canSend}
-                  aria-busy={sending}
+                  aria-busy={submitBusy}
                   title={
                     hasFanOut && fanOutTargets.length < 2
                       ? zh ? "请至少选择两个模型或退出并行模式" : "Choose at least two models or exit parallel mode"
@@ -1284,30 +1307,18 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
                       ? zh
                         ? `并行发送至 ${fanOutTargets.length} 个模型竞速`
                         : `Fan-out to ${fanOutTargets.length} models`
-                      : sending
-                        ? zh
-                          ? "正在发送"
-                          : "Sending"
-                        : pending
-                          ? pendingLabel
-                          : t("composer.send")
+                      : submitLabel
                   }
                   aria-label={
                     relay?.valid ? (zh?"转给 ":"Forward to ")+relay.name : hasFanOut
                       ? zh
                         ? `并行发送 (${fanOutTargets.length})`
                         : `Fan-out (${fanOutTargets.length})`
-                      : sending
-                        ? zh
-                          ? "正在发送"
-                          : "Sending"
-                        : pending
-                          ? pendingLabel
-                          : t("composer.send")
+                      : submitLabel
                   }
                   onClick={() => void submit()}
                 >
-                  {sending ? (
+                  {submitBusy ? (
                     <LoaderCircle className="motion-safe:animate-spin" size={17} />
                   ) : hasFanOut ? (
                     <span>
