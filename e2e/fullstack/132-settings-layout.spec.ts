@@ -100,6 +100,27 @@ for (const locale of ["en", "zh"] as const) {
               });
               if (bad.length) failures.push(category + " " + width + " " + bad.join(", "));
             }
+            if (category === "models") {
+              // A closed <details> can retain the old child bounding box.
+              // Check actual hit targets instead of inferring reachability from that box.
+              const disclosure = center.getByTestId("utility-model-section").locator("details.settings-advanced");
+              const summary = disclosure.locator("summary");
+              const override = disclosure.locator('[role="switch"]').last();
+              await page.setViewportSize({ width: 320, height: 455 });
+              await expect(disclosure).toHaveJSProperty("open", false);
+              expect(await override.evaluate((el) => el.checkVisibility())).toBe(false);
+              if (touch) await summary.tap();
+              else await summary.click();
+              await expect(disclosure).toHaveJSProperty("open", true);
+              for (const [width, height] of [[320, 455], [844, 306]]) {
+                await page.setViewportSize({ width, height });
+                // Probe the switch without changing the user's choice or calling a model.
+                if (touch) await override.tap({ trial: true });
+                else await override.click({ trial: true });
+              }
+              await summary.press("Space");
+              await expect(disclosure).toHaveJSProperty("open", false);
+            }
             await page.setViewportSize({ width: 390, height: 844 });
             await page.locator(".settings-phone button").first().click();
             await expect(index).toBeVisible();

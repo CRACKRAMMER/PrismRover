@@ -17,12 +17,19 @@ export ANDROID_SERIAL="$serial"
 # Boot completion can precede the first launcher draw. A HOME key also
 # returns before its transition and can steal focus from the next activity.
 wait_for_android_launcher() {
-    local result
-    result=$(adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME)
-    if ! grep -Eq '^Status: ok[[:space:]]*$' <<< "$result"; then
-        echo "Android launcher did not finish starting" >&2
-        return 1
-    fi
+    local result attempt
+    # On a cold emulator the first HOME can time out even after boot_completed.
+    # Retry this idempotent transition only, never an install or a test action.
+    for attempt in 1 2 3; do
+        if result=$(adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME) &&
+           grep -Eq '^Status: ok[[:space:]]*$' <<< "$result"; then
+            return 0
+        fi
+        echo "Android launcher not ready (attempt $attempt/3)" >&2
+        if (( attempt < 3 )); then sleep 0.5; fi
+    done
+    echo "Android launcher did not finish starting" >&2
+    return 1
 }
 adb shell wm size 864x1920
 adb shell wm density 336

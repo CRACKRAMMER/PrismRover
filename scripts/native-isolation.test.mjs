@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -75,7 +75,13 @@ case "$*" in
   '-s emulator-5554 shell getprop ro.kernel.qemu') echo 1;;
   'shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME')
     if [ -e "$HOME/installed" ]; then
+      echo HOME >> "$HOME/attempts"
       if [ "$STALL" = 1 ]; then echo 'Status: timeout'; exit 0; fi
+      if [ "$STALL" = once ] && [ ! -f "$HOME/retried" ]; then
+        : > "$HOME/retried"
+        echo 'Status: timeout'
+        exit 0
+      fi
       : > "$HOME/ready"
     fi
     echo 'Status: ok';;
@@ -99,13 +105,21 @@ exit 42
     const result = probe("0");
     assert.ifError(result.error);
     assert.equal(result.status, 42, result.stderr);
-    rmSync(join(dir, "probed"));
-    rmSync(join(dir, "ready"));
+    const reset = () => {
+      for (const file of ["probed", "ready", "attempts", "installed"]) rmSync(join(dir, file));
+    };
+    reset();
+    const cold = probe("once");
+    assert.ifError(cold.error);
+    assert.equal(cold.status, 42, cold.stderr);
+    assert.equal(readFileSync(join(dir, "attempts"), "utf8"), "HOME\nHOME\n");
+    reset();
     const stalled = probe("1");
     assert.ifError(stalled.error);
     assert.notEqual(stalled.status, 0);
     assert.equal(existsSync(join(dir, "probed")), false);
     assert.match(stalled.stderr, /launcher/i);
+    assert.equal(readFileSync(join(dir, "attempts"), "utf8"), "HOME\nHOME\nHOME\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
