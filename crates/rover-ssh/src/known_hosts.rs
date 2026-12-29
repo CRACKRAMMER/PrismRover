@@ -238,8 +238,8 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 
     for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in chunk.chunks_exact(4).take(16).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (slot, &word) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -280,6 +280,28 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openssh_hashed_host_matches_only_the_expected_port_and_key() {
+        // OpenSSH format fixture for [build.example.invalid]:2222, generated
+        // independently with Python hmac.digest and the bytes 0..20 as salt.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_hosts");
+        std::fs::write(
+            &file,
+            "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|krMJqPCysDcSUa85eP9Kch2F5bI= ssh-ed25519 original\n",
+        )
+        .unwrap();
+        let lookup = |port, key| {
+            check_known_host(&file, "build.example.invalid", port, "ssh-ed25519", key).unwrap()
+        };
+        assert_eq!(lookup(2222, "original"), KnownHostStatus::Matched);
+        assert_eq!(lookup(22, "original"), KnownHostStatus::Unknown);
+        assert!(matches!(
+            lookup(2222, "other"),
+            KnownHostStatus::Mismatch { line: 1, .. }
+        ));
+    }
 
     #[test]
     fn revocations_override_matches_and_unknown_algorithms_do_not_reset_trust() {

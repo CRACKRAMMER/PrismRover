@@ -442,13 +442,10 @@ impl GitManager {
                     type_change_paths.insert(path.clone());
                     paths_to_restore.push(path);
                 }
-                'D' => {
-                    // Only remove files tracked in HEAD that did not exist in the target
-                    // checkpoint; preserve unrelated untracked and newly staged files!
-                    if head_tracked.contains(&path) {
-                        affected_paths.insert(path.clone());
-                        paths_to_remove.push(path);
-                    }
+                // Preserve untracked and newly staged files during rollback.
+                'D' if head_tracked.contains(&path) => {
+                    affected_paths.insert(path.clone());
+                    paths_to_remove.push(path);
                 }
                 _ => {}
             }

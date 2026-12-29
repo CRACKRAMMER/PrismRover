@@ -409,19 +409,17 @@ impl OrchestratorDesk {
                         }
                     }
                 }
-                "linear_issue" => {
-                    if std::env::var("LINEAR_API_KEY").is_ok() {
-                        if let Ok(issues) =
-                            crate::connectors::fetch_external_issues("linear", &root, 10).await
-                        {
-                            for issue in issues {
-                                let fp = format!("linear:{}:{}", trig.id, issue.key);
-                                let summary = format!(
-                                    "New Linear issue {}: {} ({})",
-                                    issue.key, issue.title, issue.url
-                                );
-                                findings.push((fp, summary));
-                            }
+                "linear_issue" if std::env::var("LINEAR_API_KEY").is_ok() => {
+                    if let Ok(issues) =
+                        crate::connectors::fetch_external_issues("linear", &root, 10).await
+                    {
+                        for issue in issues {
+                            let fp = format!("linear:{}:{}", trig.id, issue.key);
+                            let summary = format!(
+                                "New Linear issue {}: {} ({})",
+                                issue.key, issue.title, issue.url
+                            );
+                            findings.push((fp, summary));
                         }
                     }
                 }

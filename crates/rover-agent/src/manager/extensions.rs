@@ -10,7 +10,10 @@ use rover_platform::{
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 use tokio::sync::watch;
 
@@ -59,8 +62,8 @@ struct Run {
     tools: Vec<Tool>,
     selections: Selections,
     stop: watch::Sender<bool>,
-    remaining: Arc<std::sync::atomic::AtomicUsize>,
-    query_rows: Arc<std::sync::atomic::AtomicUsize>,
+    remaining: Arc<AtomicUsize>,
+    query_rows: Arc<AtomicUsize>,
 }
 
 pub(super) struct Session<'a> {
@@ -309,15 +312,21 @@ impl Run {
     fn reserve_rows(&self, rows: usize) -> Result<()> {
         // All MCP and provider callbacks for this turn share the same counter.
         // A denied or uncertain call is not refunded into a different request.
-        self.query_rows
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |left| left.checked_sub(rows),
-            )
-            .map(|_| ())
-            .map_err(|_| Error::Unauthorized("query row budget reached".into()))
+        reserve_budget(&self.query_rows, rows, "query row budget reached")
     }
+}
+
+// AtomicUsize::try_update is newer than the workspace MSRV. A rejected
+// reservation must leave the balance untouched even when callbacks race.
+fn reserve_budget(remaining: &AtomicUsize, cost: usize, message: &str) -> Result<()> {
+    let mut left = remaining.load(Ordering::Acquire);
+    while let Some(next) = left.checked_sub(cost) {
+        match remaining.compare_exchange_weak(left, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(actual) => left = actual,
+        }
+    }
+    Err(Error::Unauthorized(message.into()))
 }
 
 fn page_size(args: &Map<String, Value>) -> Result<usize> {
@@ -855,13 +864,7 @@ impl AgentManager {
             validate_call(tool, &args)?;
             run.reserve_rows(page_size(&args)?)?;
         }
-        run.remaining
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |v| v.checked_sub(1),
-            )
-            .map_err(|_| Error::Unauthorized("tool call budget reached".into()))?;
+        reserve_budget(&run.remaining, 1, "tool call budget reached")?;
         if *stop.borrow() {
             return Err(forbidden());
         }
@@ -1169,6 +1172,35 @@ impl AgentManager {
 mod tests {
     use super::*;
     use rover_protocol::InlineReference;
+    #[test]
+    fn concurrent_callbacks_cannot_overdraw_or_lose_the_last_unit() {
+        let budget = AtomicUsize::new(10);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        reserve_budget(&budget, 3, "exhausted").is_ok()
+                    })
+                })
+                .collect();
+            let accepted = workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|ok| *ok)
+                .count();
+            assert_eq!(accepted, 3);
+        });
+        assert_eq!(budget.load(Ordering::Acquire), 1);
+        assert!(reserve_budget(&budget, 1, "exhausted").is_ok());
+        assert!(matches!(
+            reserve_budget(&budget, 1, "exhausted"),
+            Err(Error::Unauthorized(_))
+        ));
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn two_boards_require_an_explicit_frozen_target() {
         let product = Product::from_json(
