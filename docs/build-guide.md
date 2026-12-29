@@ -78,7 +78,7 @@ Use a trusted ref containing the reviewed changes and a version matching the nat
 gh workflow run release.yml --ref main -f version=0.2.0 -f windows_macos_only=true -f build_android=false
 ```
 
-The Windows job installs into a unique runner directory, checks executable architecture, reports the presence of embedded signature metadata and verifies the sidecars. The macOS jobs verify and mount the DMG read-only, then check application version, architecture and signature status. All three run the bundled CLI and host in a private environment. Treat desktop interaction, publisher trust and notarization as separate acceptance items. See the [native test guide](../e2e/README.md#native-checks).
+The Windows job installs into a unique runner directory, checks executable architecture, reports the presence of embedded signature metadata and verifies the sidecars. The macOS jobs verify and mount the DMG read-only, then check the application version, executable name and CPU architecture. The [macOS smoke test](../scripts/smoke-macos-app.sh) checks the signature and sealed resources on the [whole app bundle](https://developer.apple.com/library/archive/technotes/tn2206/_index.html) and checks each bundled tool separately. An unsigned Intel build is reported explicitly. A failed signature check stops the test before launch. All three run the bundled CLI and host in a private environment. Treat desktop interaction, publisher trust and notarization as separate acceptance items. See the [native test guide](../e2e/README.md#native-checks).
 
 ### Android APK
 

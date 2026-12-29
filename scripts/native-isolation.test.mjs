@@ -193,3 +193,76 @@ test("AppImage checks the packaged code and data before running the launcher", {
     assert.equal(result.status,0,result.stderr.toString());
   }finally{rmSync(root,{force:true,recursive:true});}
 });
+
+test("macOS verifies the app resource seal and each sidecar before launch", {
+  skip: process.platform === "win32",
+}, () => {
+  const root = mkdtempSync(join(tmpdir(), "PrismRover mounted image "));
+  try {
+    const app = join(root, "PrismRover.app");
+    const bin = join(app, "Contents", "MacOS");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(app, "Contents", "Info.plist"), "fixture");
+    const members = ["prism-rover-native", "prover", "proverd", "rover-engine"];
+    for (const file of members) writeFileSync(join(bin, file), "", { mode: 0o700 });
+
+    // Never use a real signing identity or disk image in the offline gate.
+    const stub = (name, script) => writeFileSync(join(root, name),
+      "#!/bin/sh\nset -eu\n" + script + "\n", { mode: 0o700 });
+    stub("plutil", `case "$2" in
+  CFBundleExecutable) echo prism-rover-native;;
+  CFBundleShortVersionString) echo 0.2.0;;
+  *) exit 30;;
+esac`);
+    stub("lipo", 'test "$2" = -verify_arch && test "$3" = "$ARCH"');
+    stub("codesign", `case "$1" in
+  -dv)
+    if test "$FAULT" = unsigned; then echo "code object is not signed at all" >&2; exit 1; fi
+    echo "Signature=adhoc" >&2;;
+  --verify)
+    test "$2" = --strict
+    if test "$3" = --deep; then
+      test "$4" = "$APP"
+      name=app
+    else
+      name="\${3##*/}"
+      test "$3" = "$APP/Contents/MacOS/$name"
+      # Reproduce codesign treating the detached main executable as having no resources.
+      test "$name" != prism-rover-native
+    fi
+    test "$FAULT" != "$name"
+    echo "verified $name";;
+  *) exit 31;;
+esac`);
+    stub("node", `test "$1" = scripts/smoke-engine.mjs
+test "$2" = "$APP/Contents/MacOS"
+echo launched`);
+    const probe = (fault, arch = "arm64") => {
+      const result = spawnSync("bash", ["scripts/smoke-macos-app.sh", app, arch, "0.2.0"], {
+        env: { PATH: root + ":/usr/bin:/bin", HOME: root, APP: app, ARCH: arch, FAULT: fault },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.ifError(result.error);
+      return result;
+    };
+    const ok = probe("");
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual(ok.stdout.split("\n").filter(line => /^(verified |launched)/.test(line)),
+      ["verified app", "verified prover", "verified proverd", "verified rover-engine", "launched"]);
+    for (const fault of ["app", "prover", "proverd", "rover-engine", "unsigned"]) {
+      const refused = probe(fault);
+      assert.notEqual(refused.status, 0, fault);
+      assert.doesNotMatch(refused.stdout, /launched/);
+    }
+    const intel = probe("unsigned", "x86_64");
+    assert.equal(intel.status, 0, intel.stderr);
+    assert.match(intel.stdout, /signature=unsigned/);
+    mkdirSync(join(app, "Contents", "_CodeSignature"));
+    const damaged = probe("unsigned", "x86_64");
+    assert.notEqual(damaged.status, 0);
+    assert.doesNotMatch(damaged.stdout, /launched/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

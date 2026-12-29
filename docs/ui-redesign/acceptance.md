@@ -54,6 +54,7 @@
 | 编辑文件后误报检出目录被替换 | 在 Windows 兼容环境里，增删子项后三次读到不同的目录创建时间，物理目录没有更换。Windows 上的[检出校验](../../crates/rover-git/src/manager/checkout_binding.rs)改用[卷号和完整文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)。**此前使用时间戳绑定的 Windows 待执行操作可能需要重新确认**。无法核对物理目录时继续禁止自动写入。 |
 | 目录监听线程在 Windows 退出 | 将文件通知库从 7.0.0 升至 8.2.2，增加[连续短文件名和中文文件名回归](../../crates/rover-git/src/fs.rs)，验证后续文件通知仍能到达。监听测试先收到源目录的探针事件，再写入顶层和嵌套的 `target`，逐批检查上报的相对路径，直到收到 `src/main.rs` 的真实改动。 |
 | 初始化命令退出后子进程仍在写入 | 在改动前用[主机审批端到端测试](../../e2e/fullstack/60-automation-authority.spec.ts)复现，修复后连续三轮通过。命令完成、取消或超时均由[进程所有者](../../crates/rover-platform/src/process.rs)终止同组助手。测试同时验证配对控制端无法替主机授权。 |
+| macOS 检查主程序时提示缺少签名资源 | [原生包校验](../../scripts/smoke-macos-app.sh)按 [Apple 的完整应用包验证方法](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)检查 `PrismRover.app` 及其资源，另行校验三个辅助程序。[离线回归](../../scripts/native-isolation.test.mjs)覆盖应用签名、辅助程序、缺失签名和损坏的资源封装。 |
 | 清理预览遇到非标准文件名 | [文件名回归](../../crates/rover-git/src/space_cleanup/scan_tests.rs)覆盖反斜线、换行和非法 UTF-8。在不允许创建非法文件名的卷上，仍通过临时 Git 索引注入原始字节，验证预览和执行都拒绝清理，保留原文件。 |
 | 隔离桌面首帧没有窗口 | [虚拟显示测试](../../scripts/verify-automation-v2.mjs)让 GTK 应用在首帧之后才显示。在同一隔离显示器上重新取景，按标题确认目标窗口，只点击一次，并核对 GTK 的点击回执。 |
 | macOS 临时目录别名和 Windows 文本换行 | 隔离测试目录先取物理路径。逐字节核对 LF 的用例只在临时 Git 仓库里指定换行规则。临时目录指向软链接、Git 默认自动转换换行的环境通过 529 项测试。 |
@@ -64,7 +65,7 @@
 
 | 检查 | 结果与边界 |
 |---|---|
-| 协议与架构 | 276 个 RPC 分为 77 个配对可读、99 个控制、100 个主机专属，43 种事件。6 条检出保护路径。12 个 PrismDesign 1.1.0 归档校验通过。SDK、打包脚本和隔离设施的 24 项单测及平台检查均通过。 |
+| 协议与架构 | 276 个 RPC 分为 77 个配对可读、99 个控制、100 个主机专属，43 种事件。6 条检出保护路径。12 个 PrismDesign 1.1.0 归档校验通过。SDK、打包脚本和隔离设施的 25 项单测及平台检查均通过。 |
 | Rust | 工作区 529 项，Tauri 28 项。另由 [WebRTC 专用脚本](../../scripts/smoke-rtc.py) 在隔离主机执行 `rtc::native_interop`。Rust 1.93.1 和 1.101.0 各完成一次。工作区和原生端在 1.93.1、1.100.1、1.101.0 均通过严格 Clippy。 |
 | Web | TypeScript、生产构建、121 个测试文件共 547 项 Vitest。设置布局共 408 次检查，12 页 × 17 档宽度 × 两种场景。英文浅色鼠标与中文深色触屏分别覆盖 320–1920 像素。另从 Git 提交导出干净源码，复用离线依赖独立重建。独立构建的 Web 产物与当前工作区逐字节一致。两份源码都通过了 547 项 Vitest 和 447 项端到端测试，逐项核对了测试标识。 |
 | 补充走查 | 在 11 种低高度窗口检查设置页滚动末端，逐一核对 12 页、两种语言、折叠与展开状态，共 528 组。折叠时检查展开入口，展开后检查最后一个可见控件。模型高级设置另加[横竖屏命中回归](../../e2e/fullstack/132-settings-layout.spec.ts)。20 像素大字下，鼠标与触摸各检查 10 种矮窗口的聊天和模型菜单。另用 axe 检查 21 个界面状态，未检出违规。补充走查在本地验收环境运行，不计入下方的仓库 E2E 数量。 |
@@ -154,6 +155,14 @@ PRISM_TEST_PYTHON=/usr/bin/python3 PRISM_SOAK=1 npm run test:stability
 | `PrismRover-0.2.0-android-universal.apk` | 127,122,225 | `e84613118b2dbd9d5973bb69614e697cca4a8c394c2c5e03b83887d161ca0d9c` |
 
 两个文件直接保存在本地 `releases/`。在该目录运行 `sha256sum -c SHA256SUMS.txt` 复核。保留原有其他平台文件，安装包和签名材料没有加入 Git。
+
+### 交付包联测
+
+从上述 AppImage 直接解出 `proverd`、`prover` 和 `rover-engine`，逐一比对代码段、只读数据和重定位后只读数据。用包内主机再跑一轮 447 项端到端测试，与源码构建的测试名称逐一匹配，0 失败、0 跳过。包内主机和引擎另行通过浏览器操作、隔离桌面点击和运行中升级检查。
+
+在全新 Android 16 模拟器上安装上述签名 APK，直接连接从 AppImage 解出的主机。29 项检查全部通过，包含正确和错误的证书指纹、同名会话草稿、中文输入、指令、文件审查、审批、终端、通知拒绝与实时撤权。Keystore 故障注入另用一次性签名的应用副本和同签名的[独立测试探针](../../scripts/smoke-android-vault.sh)，不对交付 APK 注入故障。
+
+[提交 317b721 的 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52632351412)另在 GitHub 的隔离运行器完成 Linux WebKitGTK、Android 15 模拟器、全栈测试、BI 和资源释放检查。平台验证包与本地交付包分别构建。
 
 ### 验收边界
 

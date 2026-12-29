@@ -151,29 +151,10 @@ jobs:
           hdiutil verify "${image[0]}"
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" "${image[0]}"
           trap 'hdiutil detach "$volume"' EXIT
-          bin="$volume/PrismRover.app/Contents/MacOS"
           arch=$(uname -m)
           expected=${{ matrix.os == 'macos-15-intel' && 'x86_64' || 'arm64' }}
           test "$arch" = "$expected"
-          test "$(plutil -extract CFBundleShortVersionString raw -o - "$bin/../Info.plist")" = "$VERSION"
-          for file in prism-rover-native prover proverd rover-engine; do
-            test -f "$bin/$file"
-            test -x "$bin/$file"
-            test ! -L "$bin/$file"
-            lipo "$bin/$file" -verify_arch "$arch"
-            if meta=$(LC_ALL=C codesign -dv --verbose=2 "$bin/$file" 2>&1); then
-              codesign --verify --strict "$bin/$file"
-              signature=embedded
-              if grep -q 'Signature=adhoc' <<<"$meta"; then signature=ad-hoc; fi
-            elif grep -q 'not signed at all' <<<"$meta"; then
-              signature=unsigned
-            else
-              echo "Cannot determine signature for $file" >&2
-              exit 1
-            fi
-            echo "$file architecture=$arch signature=$signature"
-          done
-          node scripts/smoke-engine.mjs "$bin"
+          bash scripts/smoke-macos-app.sh "$volume/PrismRover.app" "$arch" "$VERSION"
           echo "DMG install=readonly-mount exit=0 nativeWindow=unverified"
       - run: node scripts/package-digests.mjs apps/native/src-tauri/target/release/bundle ${{ env.FORMATS }}
       - uses: actions/upload-artifact@v4
