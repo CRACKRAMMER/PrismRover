@@ -182,7 +182,8 @@ test("30 · keyboard-friendly list and canvas edit one draft with non-writing pr
     const panel = page.getByTestId("workflow-studio");
     const press = (name: string) =>
       panel.getByRole("button", { name, exact: true }).click();
-    await press("New workflow");
+    await page.getByTestId("orchestration-new").click();
+    await page.getByTestId("create-workflows").click();
     await press("Try weekly report");
     const preview = panel.locator(".graph-results");
     const nodes = panel.locator(".graph-map button");
@@ -226,6 +227,10 @@ test("30 · keyboard-friendly list and canvas edit one draft with non-writing pr
       .poll(() => panel.evaluate((el) => el.scrollWidth - el.clientWidth))
       .toBeLessThan(3);
     await press("List");
+    const source=panel.getByRole("button",{name:/^Summarize sales Local summary/});
+    await expect(source).toHaveAttribute("aria-expanded","false");
+    expect((await source.boundingBox())?.width).toBeGreaterThan(110);
+    await source.click();
     await amount.fill("90");
     await press("Preview path");
     await expect(preview).toContainText("↓ 10%");

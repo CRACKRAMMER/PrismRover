@@ -136,6 +136,9 @@ function HostDirectory({
   const [token, setToken] = useState("");
   const [invite, setInvite] = useState<Invite>();
   const [pending, wait] = useState(false);
+  type Device = Directory["devices"][number];
+  type Access = "view" | "control" | "revoke";
+  const [choice, ask] = useState<{device:Device; access:Access}>();
   const lock = useRef(false);
   const generation = useRef(0);
   const [revision, reload] = useState(0);
@@ -156,6 +159,9 @@ function HostDirectory({
           return;
         }
         list(result);
+        ask(before => before && result.devices.some(d =>
+          d.id===before.device.id && d.name===before.device.name && d.access===before.device.access
+        ) ? before : undefined);
         setInvite((v) =>
           v &&
           result.devices.some(
@@ -205,6 +211,12 @@ function HostDirectory({
       reload((v) => v + 1);
     }
   };
+  const apply = (d:Device, access:Access) => void act(async()=>{
+    ask(undefined);
+    await initialTransport.call("device.setAccess",
+      { id:d.id, access, expectedAccess:d.access }, {nodeId});
+    list(await initialTransport.call("device.list",undefined,{nodeId}));
+  });
   const localOnly = address === "127.0.0.1";
   const blocked = busy || pending;
   const dynamic = directory?.managed === true;
@@ -400,20 +412,7 @@ function HostDirectory({
                   key={k}
                   disabled={blocked}
                   className={k === "revoke" ? "pair-stop" : ""}
-                  onClick={() =>
-                    void act(async () => {
-                      await initialTransport.call(
-                        "device.setAccess",
-                        { id: d.id, access: k },
-                        { nodeId },
-                      );
-                      list(
-                        await initialTransport.call("device.list", undefined, {
-                          nodeId,
-                        }),
-                      );
-                    })
-                  }
+                  onClick={() => k==="view" ? apply(d,k) : ask({device:d,access:k})}
                 >
                   {k === "view"
                     ? t("设为只读", "Allow view")
@@ -423,6 +422,18 @@ function HostDirectory({
                 </Action>
               ))}
           </div>
+          {choice?.device.id===d.id && choice.device.name===d.name && choice.device.access===d.access &&
+            <div className="pair-confirm settings-disclosure" role="group" aria-label={t("确认设备权限","Confirm access")}>
+              <strong>{d.name} · {d.id.slice(-6)}</strong>
+              <p>{choice.access==="control"
+                ? t("允许此设备发送消息、运行命令并处理审批。权限立即生效。","This device will be able to send prompts, run commands and resolve approvals immediately.")
+                : t("立即断开该设备并撤销访问。下次需重新配对，正在运行的任务会保留。","Disconnect and revoke access now. Running tasks continue. This device must pair again.")}</p>
+              <Action className="wb-secondary" disabled={blocked} onClick={()=>ask(undefined)}>{t("取消","Cancel")}</Action>
+              <Action className={choice.access==="control"?"wb-primary":"wb-secondary pair-stop"}
+                disabled={blocked} data-testid="confirm-device-access" onClick={()=>apply(d,choice.access)}>
+                {choice.access==="control"?t("确认控制权限","Confirm control"):t("确认撤销","Confirm revocation")}
+              </Action>
+            </div>}
         </div>
       ))}
       {error && <p role="alert">{error}</p>}

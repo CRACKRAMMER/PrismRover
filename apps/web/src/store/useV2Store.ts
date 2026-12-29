@@ -1,3 +1,4 @@
+import { settingsPage } from "./navigation.logic";
 import { create } from "zustand";
 import {connectedHost, selectedQuotaScope, rememberQuota, pruneQuotas, type QuotaHistory} from "./hostStatus.logic";
 import type {
@@ -76,7 +77,7 @@ interface V2State extends MobileQueue {
   compactThread: (threadId: string, reason?: string) => Promise<ContextCompactionRecord | null>;
   refreshUsageSummary: (repoId?: string) => Promise<void>;
   refreshPolicyRules: () => Promise<void>;
-  savePolicyRules: (rules: PolicyRules) => Promise<void>;
+  savePolicyRules: (rules: PolicyRules) => Promise<boolean>;
   runVerification: (worktreeId: string, threadId: string | undefined, ticket: string) => Promise<VerificationReport | null>;
   refreshRacingSessions: () => Promise<void>;
   startRacing: (opts: import("@prism-rover/protocol").RpcParams<"racing.start">) => Promise<RacingSession | null>;
@@ -219,12 +220,12 @@ export const useV2Store = create<V2State>((set, get) => ({
       usageRevision: s.usageRevision + 1,
       lastUsageEntry: entry,
     }));
-    // Lazily refresh active summary when Usage workspace is open or summary was already loaded.
-    if (get().usageSummary !== null || wb().workspaceView === "usage") {
+    // Analytics has its own subscription. Only the policy page consumes this summary.
+    if (wb().settingsOpen && settingsPage(wb().settingsTab) === "policy") {
       if (usageRefreshTimer !== null) clearTimeout(usageRefreshTimer);
       usageRefreshTimer = setTimeout(() => {
         usageRefreshTimer = null;
-        void get().refreshUsageSummary();
+        if (wb().settingsOpen && settingsPage(wb().settingsTab) === "policy") void get().refreshUsageSummary();
       }, 400);
     }
   },
@@ -347,22 +348,21 @@ export const useV2Store = create<V2State>((set, get) => ({
   },
 
   savePolicyRules: async (rules) => {
-    const {transport,activeNodeId}=wb();
-    const current=()=>transport===wb().transport && activeNodeId===wb().activeNodeId;
+    const {transport, activeNodeId} = wb();
+    const current = () => transport === wb().transport && activeNodeId === connectedHost(wb()) &&
+      wb().access === "control" && wb().canManageAgents;
+    if (!activeNodeId || !current() || !rules.revision || get().policyRules?.revision !== rules.revision) return false;
     try {
       const res = await transport.call("policy.setRules", { rules });
-      if(!current()) return;
+      if (!current()) return false;
       ++policySeq;
       set({ policyRules: res.rules });
-      void get().refreshUsageSummary(
-        wb().worktrees?.find((item)=>item.id===wb().activeWorktreeId)?.repoId,
-      );
-      wb().showToast(
-        wb().locale === "zh" ? "已保存安全策略和预算" : "Policy and budget saved",
-        "success",
-      );
-    } catch (err) {
-      if(current()) wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      void get().refreshUsageSummary();
+      wb().showToast(wb().locale === "zh" ? "已保存权限与预算" : "Permissions and budget saved", "success");
+      return true;
+    } catch {
+      if (current()) await get().refreshPolicyRules();
+      return false;
     }
   },
 
@@ -698,7 +698,7 @@ export const useV2Store = create<V2State>((set, get) => ({
         bots: [res.bot, ...s.bots.filter((b) => b.id !== res.bot.id)],
       }));
       wb().showToast(
-        wb().locale === "zh" ? `Bot「${res.bot.name}」已保存` : `Bot "${res.bot.name}" saved`,
+        wb().locale === "zh" ? `角色「${res.bot.name}」已保存` : `Role "${res.bot.name}" saved`,
         "success",
       );
       return res.bot;

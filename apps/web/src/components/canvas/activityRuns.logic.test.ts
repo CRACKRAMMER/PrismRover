@@ -132,6 +132,8 @@ describe("Chronological activity", () => {
     const last = runs.get("final")!;
     expect(runIsOpen(last, false, new Set())).toBe(false);
     expect(runIsOpen(last, true, new Set())).toBe(true);
+    expect(runIsOpen(last, false, new Set(),false)).toBe(true);
+    expect(runIsOpen(last, false, new Set(["fold:"+last.id]),false)).toBe(false);
     expect(runIsOpen(last, false, new Set(["run:final"]))).toBe(true);
   });
   it("keeps a late result scoped to the originating turn, thread and source", () => {

@@ -122,7 +122,7 @@ test("105 · returning primary never steals an explicitly opened remote session"
     await editor.fill("Working in Beta");
     await release();
     await page.locator(".side-host-pill").click();
-    await expect(page.locator(".wb-brand button[aria-pressed]")).toHaveCount(2);
+    await expect(page.getByTestId("host-choice")).toHaveCount(2);
     await page.keyboard.press("Escape");
     await expect(remote).toBeVisible();
     await expect(editor).toHaveText("Working in Beta");

@@ -136,6 +136,10 @@ fn resolve_optional_price(input: Option<Option<f64>>, prev: Option<f64>) -> Opti
 pub struct UpsertProfileInput {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub expected_updated_at: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
     pub name: String,
     pub protocol: String,
     #[serde(default)]
@@ -367,26 +371,36 @@ impl ProfileStore {
             return Err("profile name is required".into());
         }
 
-        let now = Utc::now().to_rfc3339();
         let mut guard = self.profiles.write().expect("profiles lock poisoned");
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let id = if input.id.trim().is_empty() {
             format!("prof_{}", rand_hex(6))
         } else {
             input.id.trim().to_string()
         };
         let prev = guard.get(&id).cloned();
+        if input.expected_updated_at.is_some()
+            && prev.as_ref().map(|p| &p.updated_at) != input.expected_updated_at.as_ref()
+        {
+            return Err("API profile changed or was removed. Reload before saving.".into());
+        }
+        if input.clear_api_key && (input.expected_updated_at.is_none()
+            || input.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()))
+        {
+            return Err("Clearing a credential requires its version and no replacement key.".into());
+        }
         let base_url = if input.base_url.trim().is_empty() {
             default_base_url(proto).to_string()
         } else {
             input.base_url.trim().trim_end_matches('/').to_string()
         };
         let api_key = bound_api_key(
-            prev.as_ref(),
+            if input.clear_api_key { None } else { prev.as_ref() },
             proto,
             &base_url,
             input.api_key.as_deref().unwrap_or_default(),
         )?;
-        if api_key.is_empty() && prev.as_ref().is_some_and(|p| p.key_in_vault) {
+        if !input.clear_api_key && api_key.is_empty() && prev.as_ref().is_some_and(|p| p.key_in_vault) {
             return Err("This profile needs its key again. Enter it before saving.".into());
         }
         let mut stored = StoredApiProfile {
@@ -463,10 +477,17 @@ impl ProfileStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, String> {
+        self.delete_version(id, None)
+    }
+
+    pub fn delete_version(&self, id: &str, expected: Option<&str>) -> Result<bool, String> {
         if self.locked {
             return Err(credentials::LOCKED.into());
         }
         let mut guard = self.profiles.write().expect("profiles lock poisoned");
+        if expected.is_some() && guard.get(id).map(|p| p.updated_at.as_str()) != expected {
+            return Err("API profile changed or was removed. Reload before deleting.".into());
+        }
         let Some(removed) = guard.remove(id) else {
             return Ok(false);
         };
@@ -601,6 +622,50 @@ mod tests {
         assert!(vault.secret_get(&slot).unwrap().is_some());
         assert!(reopened.delete(&created.id).unwrap());
         assert_eq!(vault.secret_get(&slot).unwrap(), None);
+    }
+
+    #[test]
+    fn key_clear_requires_current_revision_and_cannot_recreate_a_removed_profile() {
+        let dir = tempdir().unwrap();
+        let vault = Arc::new(DeviceVault::open_host(dir.path().to_path_buf(), "test-host").unwrap());
+        vault.set_external_kek([4; 32], rover_crypto::VaultSecurityBackend::SecretService);
+        let store = ProfileStore::open_with_vault(Some(dir.path()), Some(vault.clone())).unwrap();
+        let original = UpsertProfileInput {
+            name: "Local".into(),
+            protocol: API_PROTOCOL_OPENAI_COMPAT.into(),
+            base_url: "http://127.0.0.1/v1".into(),
+            api_key: Some("fixture".into()),
+            ..Default::default()
+        };
+        let first = store.upsert(original.clone()).unwrap();
+        let mut edit = UpsertProfileInput {
+            id: first.id.clone(),
+            api_key: None,
+            clear_api_key: true,
+            ..original
+        };
+        assert!(store.upsert(edit.clone()).is_err());
+        edit.expected_updated_at = Some(first.updated_at.clone());
+        edit.api_key = Some("replacement".into());
+        assert!(store.upsert(edit.clone()).is_err());
+        edit.api_key = None;
+        edit.clear_api_key = false;
+        let next = store.upsert(edit.clone()).unwrap();
+        assert!(next.has_api_key);
+        edit.clear_api_key = true;
+        assert!(store.upsert(edit.clone()).is_err());
+        assert!(store.delete_version(&first.id, Some(&first.updated_at)).is_err());
+        assert!(store.get_raw(&first.id).unwrap().key_in_vault);
+        edit.expected_updated_at = Some(next.updated_at);
+        let cleared = store.upsert(edit.clone()).unwrap();
+        assert!(!cleared.has_api_key);
+        drop(store);
+        let reopened = ProfileStore::open_with_vault(Some(dir.path()), Some(vault)).unwrap();
+        assert!(reopened.get_raw(&first.id).unwrap().resolved_api_key().is_empty());
+        assert!(reopened.delete_version(&first.id, Some(&cleared.updated_at)).unwrap());
+        edit.expected_updated_at = Some(cleared.updated_at);
+        assert!(reopened.upsert(edit).is_err());
+        assert!(reopened.list().is_empty());
     }
 
     #[test]

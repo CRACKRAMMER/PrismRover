@@ -27,6 +27,16 @@ impl DeskSchedule {
         Ok((src,wt,binding))
     }
 
+    /// A preview contains no prompt, path, account configuration or authority.
+    pub fn review_target(agent: &AgentManager, thread_id: String, mode: String) -> Result<String, String> {
+        if !matches!(mode.as_str(), "session" | "reuse" | "tree") {
+            return Err("invalid schedule mode".into());
+        }
+        let preview = Self { thread_id, mode, ..Self::default() };
+        let (_, _, binding) = preview.source(agent)?;
+        Ok(binding)
+    }
+
     pub(super) fn bind(&mut self,agent:&AgentManager)->Result<(),String>{
         let (src,wt,pin)=self.source(agent)?;
         if (!self.repo_id.is_empty() && self.repo_id!=wt.repo_id)

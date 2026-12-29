@@ -1,9 +1,10 @@
+import { DesignHeader, DraftSave, type DesignControls } from "./DesignDraft";
 import { useState } from "react";
 import { WorkflowFields } from "./WorkflowFields";
 import { WorkflowGraph } from "./WorkflowGraph";
-import { isSource, weekly } from "./graph.logic";
+import { emptyRead, isSource, weekly } from "./graph.logic";
 import "./graph.css";
-import { BarChart3, GitMerge, Split, Table2, ShieldCheck, FileDown, ArrowDown, ArrowUp, Bot, Check, GitBranch, GitCommitHorizontal, ListChecks, Plus, Terminal, Trash2 } from "lucide-react";
+import { BarChart3, GitMerge, Split, Table2, ShieldCheck, FileDown, ArrowDown, ArrowUp, Bot, ChevronDown, Check, GitBranch, GitCommitHorizontal, ListChecks, Plus, Terminal, Trash2 } from "lucide-react";
 import { Action, Choice, Field } from "@/components/ui/Controls";
 import { ModelPicker } from "@/components/ui/ModelPicker";
 import { useWorkbenchStore as useStore } from "@/store/useWorkbenchStore";
@@ -14,8 +15,8 @@ export const stepIcons={
   shell_verify:Terminal,local_artifact:Table2,condition:Split,join:GitMerge,plugin_tool:BarChart3,
 };
 
-export function WorkflowDesigner({ draft:d, update, submit, cancel,busy }:{
-  draft:Draft; update:(d:Draft)=>void; submit:()=>void;cancel:()=>void;busy:boolean;
+export function WorkflowDesigner({ draft:d, update, submit, ui, local, busy, offline, stale, error }:{
+  draft:Draft; update:(d:Draft)=>void; submit:()=>void;ui:DesignControls; local:boolean;busy:boolean;offline:boolean;stale:boolean;error:string;
 }) {
   const zh=useStore(s=>s.locale==="zh");
   const projects=useStore(s=>s.repos);
@@ -24,13 +25,15 @@ export function WorkflowDesigner({ draft:d, update, submit, cancel,busy }:{
   const profiles=useStore(s=>s.apiProfiles);
   const project=projects.find(p=>p.id===d.repoId);
   const [canvas,setCanvas]=useState(false);
-  const [selected,select]=useState("");
-  const active=d.steps.find(s=>s.id===selected)?.id??d.steps[0]?.id??"";
+  const [palette,setPalette]=useState(false);
+  const [selected,select]=useState<string|undefined>();
+  const active=!canvas&&selected===""?"":d.steps.find(s=>s.id===selected)?.id??d.steps[0]?.id??"";
   const old=d.steps.some(s=>!s.flow);
   const issue=draftIssue(d,zh);
   const change=(patch:Partial<Draft>)=>update({...d,...patch});
   const set=(index:number,patch:Partial<Step>)=>change({steps:d.steps.map((s,i)=>i===index?{...s,...patch}:s)});
   const add=(kind:Step["kind"])=>{
+    setPalette(false);
     let steps=d.steps.slice();
     if (kind==="git_commit" && steps.at(-1)?.kind!=="human_signal") {
       const gate=newStep(steps,"human_signal",zh);
@@ -54,6 +57,7 @@ export function WorkflowDesigner({ draft:d, update, submit, cancel,busy }:{
   function gated(type:"analyze"|"biExport"){
     const source=d.steps.findLast(s=>type==="biExport"?s.flow?.action?.type==="biRead":isSource(s));
     if(!source)return;
+    setPalette(false);
     const prior=d.steps.at(-1);
     const review=newStep(d.steps,"human_signal",zh);
     const needs=Array.from(new Set([source.id,...prior?[prior.id]:[]]));
@@ -67,22 +71,31 @@ export function WorkflowDesigner({ draft:d, update, submit, cancel,busy }:{
     change({steps:[...d.steps,review,{...next,...fields}]});
     select(next.id);
   }
-  return <section className="flow-editor" aria-label={zh?"工作流编辑器":"Workflow builder"}>
-    <div className="flow-heading"><h3>{d.id?(zh?"编辑工作流":"Edit workflow"):(zh?"新建工作流":"New workflow")}</h3>
-      <label className="flow-check"><input type="checkbox" checked={d.enabled} disabled={busy} onChange={e=>change({enabled:e.target.checked})}/>{zh?"启用":"Enabled"}</label>
-    </div>
+  const title=d.id?(zh?"编辑工作流":"Edit workflow"):(zh?"新建工作流":"New workflow");
+  return <section className="flow-editor design-page" aria-label={zh?"工作流编辑器":"Workflow builder"}>
+    <DesignHeader title={title} ui={ui} busy={busy} hint={zh?"定义执行顺序、分支和审批。保存后由你选择何时运行。":"Define steps, branches and reviews. Choose when to run after saving."}/>
+    {error&&<p className="flow-error" role="alert">{error}</p>}
+    {(stale||error&&d.id)&&<div className="flow-line" role="status">
+      {stale&&<small>{zh?"主机已修改或移除这个版本。可保留草稿，或另存为新工作流。":"The host changed or removed this version. Keep a draft or save a new copy."}</small>}
+      <Action variant="outlined" disabled={busy} onClick={()=>change({id:undefined,version:undefined,enabled:false})}>{zh?"另存为新工作流":"Make a copy"}</Action>
+    </div>}
     <fieldset disabled={busy}>
       <div className="flow-fields">
         <label>{zh?"名称":"Name"}<Field aria-label={zh?"工作流名称":"Workflow name"} placeholder={zh?"例如，发布前检查":"e.g. Pre-release checks"} value={d.name} onChange={e=>change({name:e.target.value})} maxLength={100} /></label>
         <label>{zh?"项目":"Project"}
           <Choice aria-label={zh?"工作流项目":"Workflow project"} disabled={!!d.id||busy} value={d.repoId} onChange={e=>{
             const project=projects.find(p=>p.id===e.target.value);
-            if(project)change({repoId:project.id,baseBranch:project.defaultBranch??""});
+            if(project&&project.id!==d.repoId)change({repoId:project.id,baseBranch:project.defaultBranch??"",
+              steps:d.steps.map(step=>step.flow?.action?.type==="biRead"?{...step,flow:{...step.flow,action:emptyRead(zh)}}:step)});
           }}>
             <option value="" disabled>{zh?"请选择项目":"Select project"}</option>
             {projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
           </Choice>
         </label>
+      </div>
+      <div className="flow-line design-section">
+        <h3 className="flow-spacer">{zh?"执行顺序":"Execution order"}</h3>
+        <label className="flow-check"><input type="checkbox" checked={d.enabled} disabled={busy} onChange={e=>change({enabled:e.target.checked})}/>{zh?"启用":"Enabled"}</label>
       </div>
       {d.steps.length===0&&<div className="flow-line graph-start">
         <Action variant="outlined" size="small" onClick={()=>{
@@ -109,16 +122,32 @@ export function WorkflowDesigner({ draft:d, update, submit, cancel,busy }:{
               disabled={!other || other.kind==="worktree_create" || s.kind==="worktree_create" || busy}
               onClick={()=>change({steps:moveStep(d.steps,i,delta)})}>{delta>0?<ArrowDown size={15}/>:<ArrowUp size={15}/>}</Action>;
           };
-          return <div key={s.id} className="flow-node" data-kind={s.kind}>
-            <span className="flow-index" aria-hidden="true">{i+1}</span>
+          const expanded=active===s.id;
+          const hint={
+            shell_verify:zh?"只读验证":"Read check",
+            git_commit:zh?"确认后写入版本库":"Commits after approval",
+            plugin_tool:s.flow?.action?.type==="biExport"?(zh?"BI Harness · 确认导出":"BI Harness · Confirm export"):(zh?"BI Harness · 需项目授权":"BI Harness · Project access"),
+            agent_prompt:(s.provider||"Agent")+" · "+(zh?"发送给助手":"Send to assistant"),
+            worktree_create:zh?"从提交创建独立副本":"New checkout from a commit",
+            human_signal:zh?"等待人工确认":"Wait for review",
+            local_artifact:zh?"本地处理":"Local computation",
+            condition:zh?"按条件选择路径":"Choose a path",
+            join:zh?"等待上游步骤":"Join dependencies",
+          }[s.kind];
+          return <div key={s.id} className="flow-node" data-kind={s.kind} data-open={expanded}>
+            <span className="flow-index" aria-hidden="true"><Icon size={16}/></span>
             <div className="flow-body">
               <div className="flow-line">
-                <Icon size={16}/><strong>{title}</strong>
-                <span className="flow-spacer"/>
+                <button type="button" className="design-node" aria-expanded={expanded} disabled={canvas}
+                  onClick={()=>select(expanded?"":s.id)}>
+                  <strong>{s.title||title}{!canvas&&<ChevronDown size={13}/>}</strong>
+                  <small>{s.title&&s.title!==title?title+" · ":""}{hint}</small>
+                </button>
                 {d.steps.length>1 && s.kind!=="worktree_create"&& <>{dir(-1)}{dir(1)}</>}
                 <Action size="small" variant="text" title={zh?"移除步骤":"Remove step"} aria-label={(zh?"移除步骤":"Remove step")+" · "+s.title}
                   onClick={()=>change({steps:d.steps.filter(x=>x.id!==s.id)})}><Trash2 size={15}/></Action>
               </div>
+              {expanded&&<>
               <Field aria-label={(zh?"步骤名称 ":"Step title ")+(i+1)} className="flow-title" value={s.title} onChange={e=>set(i,{title:e.target.value})} maxLength={128}/>
               {s.flow&&<WorkflowFields s={s} earlier={d.steps.slice(0,i)} zh={zh} repoId={d.repoId} update={flow=>set(i,{flow})}/>}
               {s.kind==="worktree_create"&&<>
@@ -159,12 +188,14 @@ export function WorkflowDesigner({ draft:d, update, submit, cancel,busy }:{
                 <Field aria-label={zh?"提交说明":"Commit message"} placeholder={zh?"使用步骤名称":"Use the step title"} value={s.commitMessage??""} onChange={e=>set(i,{commitMessage:e.target.value})}/>
                 <small>{zh?"仅提交人工确认的暂存内容。暂存区变化会阻止提交。":"Only reviewed staged files are committed. A changed index blocks the commit."}</small>
               </>}
+              </>}
             </div>
           </div>;
         })}
       </div>
       <div className="flow-palette">
-        <span><Plus size={14}/>{zh?"添加步骤":"Add step"}</span>
+        <Action aria-expanded={palette} size="small" variant="outlined" onClick={()=>setPalette(!palette)}><Plus size={14}/>{zh?"添加步骤":"Add step"}</Action>
+        {palette&&<>
         {(Object.keys(stepNames) as Step["kind"][]).map(k=>{
           const Icon=stepIcons[k];
           if(old&&["local_artifact","condition","join","plugin_tool"].includes(k))return null;
@@ -174,13 +205,14 @@ export function WorkflowDesigner({ draft:d, update, submit, cancel,busy }:{
         })}
         {!old&&d.steps.some(isSource)&&<Action size="small" variant="outlined" onClick={()=>gated("analyze")}><ShieldCheck size={14}/>{zh?"受限分析":"Limited analysis"}</Action>}
         {!old&&d.steps.some(s=>s.flow?.action?.type==="biRead")&&<Action size="small" variant="outlined" onClick={()=>gated("biExport")}><FileDown size={14}/>{zh?"导出看板":"Export board"}</Action>}
+        </>}
       </div>
     </fieldset>
     <div className="flow-actions">
-      <small role="status">{issue ?? (d.steps[0]?.kind==="worktree_create" ? (zh?"每次在新工作树运行":"Runs in a new worktree") : (zh?"运行前选择工作树":"Choose the checkout before running"))}</small>
+      <small role="status">{offline?(zh?"离线 · 仅可保存草稿":"Offline · draft only"):issue ?? (d.steps[0]?.kind==="worktree_create" ? (zh?"每次在新工作树运行":"Runs in a new worktree") : (zh?"运行前选择工作树":"Choose the checkout before running"))}</small>
       <span className="flow-spacer"/>
-      <Action variant="text" onClick={cancel} disabled={busy}>{zh?"取消":"Cancel"}</Action>
-      <Action variant="solid" disabled={!!issue||!project||busy} onClick={submit}><Check size={15}/>{zh?"保存工作流":"Save workflow"}</Action>
+      <DraftSave ui={ui} busy={busy} local={local}/>
+      <Action variant="solid" disabled={!!issue||!project||busy||stale||offline} onClick={submit}><Check size={15}/>{zh?"保存工作流":"Save workflow"}</Action>
     </div>
   </section>
 }

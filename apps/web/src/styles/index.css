@@ -72,7 +72,7 @@
   --accent-emerald-light: #059669;
   --accent-emerald-dark: #10b981;
 
-  --accent-amber-light: #d97706;
+  --accent-amber-light: #a34c03;
   --accent-amber-dark: #f59e0b;
 
   --accent-rose-light: #e11d48;
@@ -755,20 +755,9 @@ dialog.cmdk-dialog[open] {
 .workspace-split[data-collapsed] {grid-template-columns:minmax(0,1fr)!important}
 .workspace-split[data-side=tools][data-collapsed]:not([data-sheet]) > :not([data-slot="first"]),
 .workspace-split[data-side=projects][data-collapsed] > :not([data-slot="second"]) {display:none}
-.workspace-split[data-side=tools][data-sheet] > [data-slot="handle"] {display:none}
-.workspace-split[data-side=tools][data-sheet] > [data-slot="second"] {
-  display:flex!important;
-  position:fixed;
-  top:0;
-  right:0;
-  bottom:0;
-  z-index:35;
-  width:min(540px,calc(100vw - 64px));
-  max-width:100vw;
-  border-left:1px solid var(--border-strong);
-  background:var(--bg-surface);
-  box-shadow:-12px 0 36px rgba(0,0,0,0.22);
-}
+/* A small work area is a single view. Leave the original chat mounted
+   for selection, scroll and draft recovery, but out of the tab order. */
+.workspace-split[data-side=tools][data-sheet] > :not([data-slot=second]) {display:none}
 .rover-root .workspace-split > [data-slot=handle] {
   width:7px; cursor:col-resize; touch-action:none; position:relative;
   background:linear-gradient(to right, transparent 3px,var(--border-subtle) 3px 4px, transparent 4px);

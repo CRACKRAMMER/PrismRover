@@ -986,6 +986,22 @@ async fn p0_security_hardening_paired_host_boundaries_pty_confinement_and_workfl
         final_status, "failed",
         "non-allowlisted workflow shell_verify must fail closed under POLICY_AUTO"
     );
+    let mut reader = d.server.open_virtual_session(
+        false,
+        ClientRole::Paired {
+            device_id: "dev_view_activity".into(),
+            role: Arc::new(|| "view".into()),
+        },
+    );
+    let activity = rpc_call(&mut reader, 627, "workflow.activity", json!({})).await;
+    let summary = &activity["result"]["runs"][0];
+    assert_eq!(summary["id"], run_id);
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(activity["result"]["definitions"][0]["id"], wf_id);
+    for field in ["steps", "contextJson", "signalPrompt", "lastError", "command", "output"] {
+        assert!(summary.get(field).is_none());
+        assert!(activity["result"]["definitions"][0].get(field).is_none());
+    }
 }
 
 #[tokio::test]
@@ -1356,6 +1372,18 @@ async fn p3_cross_framework_swarm_board_tasks_dry_run_and_confirmed_merge() {
     let wt_id = d.handles.git.list_worktrees(&repo.id).unwrap()[0].id.clone();
 
     let mut owner = d.server.open_virtual_session(true, ClientRole::LocalOwner);
+
+    for invalid in [
+        json!({"maxTokens":1}), json!({"maxTurns":501}),
+        json!({"includePaths":["README.md"]}), json!({"startCoordinator":true}),
+        json!({"members":[{"name":"first","provider":"codex","brief":"must not run"},{"name":"all","provider":"api"}]}),
+    ] {
+        let mut params=json!({"title":"invalid","baseWorktreeId":wt_id});
+        params.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+        assert!(rpc_call(&mut owner, 900,"swarm.create",params).await.get("error").is_some());
+        assert!(d.handles.swarm.list_swarms("").unwrap().is_empty());
+    }
+    assert_eq!(d.handles.git.list_worktrees(&repo.id).unwrap().len(),1);
 
     // 1. Create heterogeneous Swarm: Claude Code coordinator + Codex isolated worktree coder
     let created = rpc_call(
@@ -3513,10 +3541,22 @@ async fn t03_automation_target_binding_roundtrip_tree_isolation_and_missed_sched
         enabled: true,
         ..Default::default()
     };
+    let reviewed = rover_orchestrator::DeskSchedule::review_target(
+        &d.handles.agent, th_a_id.clone(), "tree".into(),
+    ).unwrap();
+    let stale = d.handles.desk.edit_as("local", rover_orchestrator::DeskEditRequest {
+        action: "job.save".into(),
+        job: Some(job_tree.clone()),
+        receiver_hash: "previous-deployment".into(),
+        ..Default::default()
+    }, Some(&d.handles.agent));
+    assert!(stale.unwrap_err().contains("target changed"));
+    assert!(d.handles.desk.snapshot().jobs.is_empty());
     d.handles
         .desk
         .edit_as("local",rover_orchestrator::DeskEditRequest {
             action: "job.save".into(),
+            receiver_hash: reviewed,
             job: Some(job_tree),
             ..Default::default()
         },Some(&d.handles.agent))
@@ -4054,8 +4094,14 @@ async fn ssh_pairing_is_pending_idempotent_and_never_a_remote_admin() {
     assert!(first["deviceId"].as_str().unwrap().starts_with("ssh_"));
     assert_eq!(first["port"],43597);
     assert_eq!(rpc_call(&mut owner,14,"device.requestSsh",body.clone()).await["result"],first);
-    for access in ["view","control","revoke"]{
-        let update=rpc_call(&mut owner,15,"device.setAccess",json!({"id":first["deviceId"],"access":access})).await;
+    for (before, access) in [("pending","view"),("view","control"),("control","revoke")] {
+        for expected in [Value::Null, json!("unknown"), json!(access)] {
+            let stale = rpc_call(&mut owner,15,"device.setAccess",json!({
+                "id":first["deviceId"],"access":access,"expectedAccess":expected
+            })).await;
+            assert!(stale.get("error").is_some());
+        }
+        let update=rpc_call(&mut owner,15,"device.setAccess",json!({"id":first["deviceId"],"access":access,"expectedAccess":before})).await;
         assert_eq!(update["result"]["updated"],true);
         let seen=rpc_call(&mut owner,16,"device.requestSsh",body.clone()).await;
         if access=="revoke"{
@@ -4151,6 +4197,33 @@ async fn previews_are_local_until_the_owner_explicitly_shares_a_service() {
     assert_eq!(closed["result"]["removed"],true);
     assert!(d.handles.ports.resolve_paired(shared_id).is_none());
     assert!(d.handles.ports.resolve_target(id).is_some());
+}
+
+#[tokio::test]
+async fn assistant_edit_conflicts_preserve_the_newer_configuration() {
+    let d = TestDaemon::new();
+    let mut owner = d.server.open_virtual_session(true, ClientRole::LocalOwner);
+    let mut first = json!({"id":"acp_demo","protocol":"acp","label":"First","command":"fixture-cli",
+                           "expectedConfig":null});
+    let created = rpc_call(&mut owner,1,"agent.saveProvider",first.clone()).await;
+    assert_eq!(created["result"]["saved"],true);
+    assert!(rpc_call(&mut owner,2,"agent.saveProvider",first.clone()).await["error"].is_object());
+    let old = first.clone();
+    first["label"] = json!("Renamed");
+    first["expectedConfig"] = old.clone();
+    assert_eq!(rpc_call(&mut owner,3,"agent.saveProvider",first.clone()).await["result"]["saved"],true);
+    assert!(rpc_call(&mut owner,4,"agent.saveProvider",first.clone()).await["error"].is_object());
+    assert!(rpc_call(&mut owner,5,"agent.deleteProvider",json!({"id":"acp_demo","expectedConfig":old})).await["error"].is_object());
+    let removed=rpc_call(&mut owner,6,"agent.deleteProvider",json!({"id":"acp_demo","expectedConfig":first})).await;
+    assert_eq!(removed["result"]["deleted"],true);
+    let invalid = json!({"providerId":"codex","expectedPath":"old-path","path":""});
+    assert!(rpc_call(&mut owner,7,"agent.setCliOverride",invalid).await["error"].is_object());
+    let inst = rpc_call(&mut owner,8,"provider.upsertInstance",json!({"driver":"codex","name":"named"})).await;
+    let item = &inst["result"]["instance"];
+    let mut params = json!({"instanceId":item["id"],"expectedUpdatedAt":"outdated"});
+    assert!(rpc_call(&mut owner,9,"provider.deleteInstance",params.clone()).await["error"].is_object());
+    params["expectedUpdatedAt"] = item["updatedAt"].clone();
+    assert_eq!(rpc_call(&mut owner,10,"provider.deleteInstance",params).await["result"]["deleted"],true);
 }
 
 #[tokio::test]
@@ -4328,6 +4401,7 @@ async fn t03_local_events_advance_before_dispatch_and_utc_catchup_is_durable(){
     let stale=store.list_automation_triggers("").unwrap().into_iter().find(|t|t.id=="file").unwrap();
     assert!(!stale.enabled);
     assert_eq!(stale.target_status,"requiresBinding");
+    assert_eq!(stale.last_status, "requires_binding");
     assert_ne!(find("file").revision,stale.revision);
     assert!(time.timestamp()<=due+60);
 }

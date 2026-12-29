@@ -113,8 +113,10 @@ test("19 · design, reorder, review, deliver and inspect on a narrow screen with
     await page.getByTestId("automations-subtabs").getByText("Workflows",{exact:true}).click();
     const panel=page.getByTestId("workflow-studio");
     const click=(name:string)=>panel.getByRole("button",{name,exact:true}).click();
-    await click("New workflow");
+    await page.getByTestId("orchestration-new").click();
+    await page.getByTestId("create-workflows").click();
     await panel.getByLabel("Workflow name",{exact:true}).fill("Review before release");
+    await click("Add step");
     await click("Add Commit staged files");
     await expect(panel.locator(".flow-node")).toHaveCount(2);
     await click("Move down · Review");

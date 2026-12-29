@@ -332,6 +332,7 @@ fn is_paired_read_method(method: &str) -> bool {
             | "diagnostics.breadcrumbs"
             | "workflow.list"
             | "workflow.pending"
+            | "workflow.activity"
             | "workflow.runs"
             | "speech.getConfig"
             | "skill.list"
@@ -808,6 +809,7 @@ pub fn paired_allowlisted_methods() -> &'static [&'static str] {
         "diagnostics.breadcrumbs",
         "workflow.list",
         "workflow.pending",
+        "workflow.activity",
         "workflow.runs",
         "speech.getConfig",
         "skill.list",

@@ -997,6 +997,18 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
     }
     {
         let h = h.clone();
+        server.register_method("workflow.activity", move |_, _| {
+            let h = h.clone();
+            async move {
+                tokio::task::spawn_blocking(move || h.agent.store.workflow_activity())
+                    .await
+                    .map_err(|_| RpcError::internal("workflow activity unavailable"))?
+                    .map_err(|_| RpcError::internal("workflow activity unavailable"))
+            }
+        });
+    }
+    {
+        let h = h.clone();
         server.register_method("workflow.runs", move |_, raw| {
             let h = h.clone();
             async move {
@@ -1255,14 +1267,23 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
         server.register_method("speech.setConfig", move |_, raw| {
             let h = h.clone();
             async move {
-                let cfg: SpeechDictationConfig = serde_json::from_value(raw)
-                    .map_err(|e| RpcError::invalid_params(format!("invalid speech config: {e}")))?;
-                let saved = h
-                    .agent
-                    .speech
-                    .set_config(cfg)
-                    .map_err(RpcError::internal)?;
-                serde_json::to_value(saved).map_err(|e| RpcError::internal(e.to_string()))
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Edit {
+                    config_revision: Option<String>,
+                    expected_profile_updated_at: Option<String>,
+                    #[serde(flatten)]
+                    config: SpeechDictationConfig,
+                }
+                let edit: Edit = serde_json::from_value(raw)
+                    .map_err(|_| RpcError::invalid_params("invalid dictation settings"))?;
+                let speech = &h.agent.speech;
+                let saved = speech.update_config(
+                    edit.config,
+                    edit.config_revision.as_deref(),
+                    edit.expected_profile_updated_at.as_deref(),
+                ).map_err(RpcError::invalid_params)?;
+                Ok(speech.saved_config(&saved))
             }
         });
     }

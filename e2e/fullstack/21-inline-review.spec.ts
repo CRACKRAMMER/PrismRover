@@ -17,7 +17,7 @@ test("21 · two independent reviews keep comments, drafts and stale selections i
    const queue=page.getByRole("button",{name:"Queue for Batch",exact:true});
    const send=pending.getByRole("button",{name:"Send batch"});
    const open=async()=>{
-     if(!await line("review-alpha").isVisible())await page.getByRole("button",{name:/^Diff/}).first().click();
+     if(!await line("review-alpha").isVisible())await page.getByTestId("nav-review").click();
      await expect(line("review-alpha")).toBeVisible();
    };
    await open();

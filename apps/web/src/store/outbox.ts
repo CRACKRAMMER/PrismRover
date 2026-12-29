@@ -16,7 +16,7 @@ export const useOutbox = create(() => ({
   delivery: preferences.get("default")?.delivery ?? "queue",
 }));
 export function chooseDelivery(delivery: Delivery) {
-  preferences.set("default", { delivery });
+  if (!preferences.tryPersist("default", {delivery})) return;
   useOutbox.setState({ delivery });
 }
 const queueCommands=new CommandIntentTracker();

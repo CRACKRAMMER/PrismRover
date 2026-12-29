@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { DesignHeader, DraftSave, useDesignDraft } from "./DesignDraft";
+import { connectedHost } from "@/store/hostStatus.logic";
+import { acceptsTrigger, triggerDraftName, type TriggerDraft } from "./triggers.logic";
 import type {
   AutomationTrigger as Trigger,
   Worktree,
@@ -34,51 +37,67 @@ const presets = [
 ] as const;
 const treeLabel = (t: Worktree) => t.branch || t.name || t.path;
 
-export function TriggerEditor({
-  scope,
-  initial,
-  close,
-  zh,
-}: {
-  scope: TriggerScope;
-  initial?: Trigger;
-  close: () => void;
-  zh: boolean;
+export function useTriggerDesign(scope:TriggerScope,owner:boolean){
+  const context=scope.botId||scope.treeId?JSON.stringify([scope.botId,scope.treeId]):undefined;
+  const draft=useDesignDraft("trigger",owner,acceptsTrigger,triggerDraftName,context);
+  const open=(initial?:Trigger)=>{
+    if (!owner||draft.value)return;
+    const state=store.getState();
+    const {providerInstances,threads}=state;
+    const bot=initial?v2.getState().bots.find(b=>isBotRule(initial,b.id)):undefined;
+    const treeId=scope.treeId || initial?.worktreeId || (!initial ? state.activeWorktreeId : "") || "";
+    const tree=state.worktrees.find(w=>w.id===treeId);
+    const repoId=(scope.treeId?tree?.repoId:initial?.repoId) || tree?.repoId || "";
+    const threadId=initial?.threadId||(!initial?state.activeThreadId:"")||"";
+    const current=choicesFor({repoId,worktreeId:treeId},threads).find(t=>t.id===threadId);
+    const profiles=state.apiProfiles.filter(p=>profileAvailable(p.id,providerInstances));
+    const providers=state.agents.filter(a=>a.id!=="agy"&&a.id!=="api"&&agentAvailable(a,treeId)).map(a=>a.id);
+    if(profiles.length)providers.push("api");
+    const previous=initial&&!bot&&initial.provider?initial:current&&providers.includes(current.provider)?current:undefined;
+    const provider=providers[0]??"";
+    const runtime:Receiver=previous?{
+      provider:previous.provider,profileId:previous.profileId,instanceId:previous.instanceId,
+      model:previous.model,reasoningEffort:previous.reasoningEffort,
+    }:provider==="api"?{provider,profileId:profiles[0]?.id,model:profiles[0]?.model}:{provider};
+    const kind=initial?.kind??"cron";
+    draft.open({
+      initial:initial?{id:initial.id,revision:initial.revision,createdAt:initial.createdAt,maxBudgetUsd:initial.maxBudgetUsd}:undefined,
+      mode:scope.botId||bot||initial?.ownerId?.startsWith("bot:")?"bot":initial?.mode??"session",
+      treeId,repoId,threadId,botId:scope.botId||bot?.id||"",runtime,kind,
+      spec:initial?.spec??defaultSpec(kind),missed:initial?.missedPolicy??"skip",
+      name:initial?.name??"",prompt:initial?.prompt??"",
+    });
+  };
+  return {...draft,create:open};
+}
+
+export function TriggerEditor({scope,draft,value,zh}:{
+  scope:TriggerScope; draft:ReturnType<typeof useTriggerDesign>; value:TriggerDraft; zh:boolean;
 }) {
-  const host = store((s) => s.transport);
-  const repos = store((s) => s.repos);
-  const trees = store((s) => s.worktrees).filter(
-    (t) => t.status === "ready" && (!t.targetId || t.targetId === "local"),
-  );
-  const scopeTree = trees.find((t) => t.id === scope.treeId);
-  const active = store((s) => s.activeWorktreeId);
-  const activeId = store((s) => s.activeThreadId);
-  const sessions = store((s) => s.threads);
-  const bots = v2((s) => s.bots);
-  const save = v2((s) => s.upsertAutomationTrigger);
-  const original = initial
-    ? bots.find((b) => isBotRule(initial, b.id))
-    : undefined;
-  const [mode, runIn] = useState<Execution>(
-    scope.botId || original || initial?.ownerId?.startsWith("bot:")
-      ? "bot"
-      : initial?.mode || "session",
-  );
-  const [botId, chooseBot] = useState(scope.botId || original?.id || "");
-  const bot = bots.find((b) => b.id === botId);
-  const [treeId, chooseTree] = useState(
-    scope.treeId || initial?.worktreeId || (!initial ? active : "") || "",
-  );
-  const tree = trees.find((t) => t.id === treeId);
-  const [repoId, chooseRepo] = useState(
-    scopeTree?.repoId || initial?.repoId || tree?.repoId || "",
-  );
-  const repo = mode === "bot" ? bot?.repoId : repoId;
-  const eligible = choicesFor({ repoId, worktreeId: treeId }, sessions);
-  const [threadId, chooseThread] = useState(
-    initial?.threadId || (!initial ? activeId : "") || "",
-  );
-  const current = eligible.find((s) => s.id === threadId);
+  const host = store(s=>s.transport);
+  const online=!!store(connectedHost);
+  const repos=store(s=>s.repos);
+  const trees=store(s=>s.worktrees).filter(t=>t.status==="ready"&&(!t.targetId||t.targetId==="local"));
+  const sessions=store(s=>s.threads);
+  const bots=v2(s=>s.bots);
+  const save=v2(s=>s.upsertAutomationTrigger);
+  const {mode,treeId,repoId,threadId,botId,runtime,kind,spec,missed,name,prompt,initial}=value;
+  const existing=v2(s=>s.automationTriggers.find(t=>t.id===initial?.id));
+  const stale=!!initial&&(!existing||!initial.revision||existing.revision!==initial.revision);
+  const bot=bots.find(b=>b.id===botId);
+  const tree=trees.find(t=>t.id===treeId&&t.repoId===repoId);
+  const repo=mode==="bot"?bot?.repoId:repoId;
+  const eligible=choicesFor({repoId,worktreeId:treeId},sessions);
+  const current=eligible.find(t=>t.id===threadId);
+  const {patch}=draft;
+  const select=(runtime:Receiver)=>patch({runtime});
+  const condition=(spec:string)=>patch({spec});
+  const rename=(name:string)=>patch({name});
+  const write=(prompt:string)=>patch({prompt});
+  const miss=(missed:TriggerDraft["missed"])=>patch({missed});
+  const runIn=(mode:Execution)=>patch({mode});
+  const chooseBot=(botId:string)=>patch({botId});
+  const chooseThread=(threadId:string)=>patch({threadId});
   const agents = store((s) => s.agents).filter(
     (a) => a.id !== "agy" && a.id !== "api" && agentAvailable(a, treeId),
   );
@@ -92,29 +111,6 @@ export function TriggerEditor({
       ? [{ id: "api", label: zh ? "API 端点" : "API profile" }]
       : []),
   ];
-  const [runtime, select] = useState<Receiver>(() => {
-    if (initial && !original && initial.provider)
-      return {
-        provider: initial.provider,
-        profileId: initial.profileId,
-        instanceId: initial.instanceId,
-        model: initial.model,
-        reasoningEffort: initial.reasoningEffort,
-      };
-    if (current && providers.some((a) => a.id === current.provider)) {
-      return {
-        provider: current.provider,
-        profileId: current.profileId,
-        instanceId: current.instanceId,
-        model: current.model,
-        reasoningEffort: current.reasoningEffort,
-      };
-    }
-    const provider = providers[0]?.id || "";
-    return provider === "api"
-      ? { provider, profileId: profiles[0]?.id, model: profiles[0]?.model }
-      : { provider };
-  });
   const instanceChoices = instances.filter(
     (i) => i.enabled && i.driver === runtime.provider && namedInstance(i.id),
   );
@@ -128,19 +124,20 @@ export function TriggerEditor({
           i.driver === runtime.provider,
       )) &&
     (!runtime.profileId || profiles.some((p) => p.id === runtime.profileId));
-  const [kind, source] = useState<SourceKind>(initial?.kind || "cron");
-  const [spec, condition] = useState(initial?.spec ?? defaultSpec(kind));
-  const [missed, miss] = useState(initial?.missedPolicy || "skip");
-  const [name, rename] = useState(initial?.name || "");
-  const [prompt, write] = useState(initial?.prompt || "");
   const [busy, wait] = useState(false);
-  const hadBudget = initial?.maxBudgetUsd != null;
+  const hadBudget = initial?.maxBudgetUsd != null || existing?.maxBudgetUsd!=null;
   const [removeBudget, acknowledgeBudget] = useState(false);
   const [failed, fail] = useState("");
+  // An acknowledgement is for this exact rule, never another draft or an
+  // undo/redo jump that changes the recipient or the triggering event.
+  useEffect(()=>{acknowledgeBudget(false);fail("")},[value]);
   const target = targetFields(mode, runtime, tree, current, bot);
   const fresh = mode === "session" || mode === "tree";
   const needsRepo = kind !== "cron" && kind !== "webhook";
   const valid =
+    online && !stale &&
+    (!scope.botId || (mode==="bot" && botId===scope.botId)) &&
+    (!scope.treeId || (mode!=="bot" && treeId===scope.treeId)) &&
     (!hadBudget || removeBudget) &&
     !!target &&
     !!name.trim() &&
@@ -177,7 +174,7 @@ export function TriggerEditor({
         hadBudget && removeBudget,
       );
       if (host !== store.getState().transport) return;
-      if (ok) close();
+      if (ok) draft.finish();
     } finally {
       wait(false);
     }
@@ -192,16 +189,12 @@ export function TriggerEditor({
         void saveRule();
       }}
     >
+      <DesignHeader ui={draft.ui} busy={busy}
+        title={initial?(zh?"编辑触发器":"Review trigger"):(zh?"新建触发器":"New trigger")}
+        hint={zh?"保存草稿不会授权运行。核对执行位置、助手和错过触发时的处理方式，再启用。":"Drafts do not authorize runs. Check the destination, assistant and missed runs before enabling."}/>
       <fieldset disabled={busy}>
-        <legend>
-          {initial
-            ? zh
-              ? "核对并更新触发器"
-              : "Review trigger"
-            : zh
-              ? "新建触发器"
-              : "New trigger"}
-        </legend>
+        {stale&&<small role="alert">{zh?"主机规则已更改或被移除。请保留草稿并重新核对。":"The host rule changed or was removed. Keep your draft and review the current rule."}</small>}
+        {!online&&<small role="status">{zh?"主机离线，仅可保留草稿。":"Offline. You can keep a draft."}</small>}
         <div className="trigger-pair">
           <label>
             <span>{zh ? "名称" : "Name"}</span>
@@ -221,8 +214,7 @@ export function TriggerEditor({
               value={kind}
               onChange={(e) => {
                 const next = e.target.value as SourceKind;
-                source(next);
-                condition(defaultSpec(next));
+                patch({kind:next,spec:defaultSpec(next)});
               }}
             >
               {Object.entries(sourceLabels).map(([k, labels]) => (
@@ -372,11 +364,7 @@ export function TriggerEditor({
                   disabled={!!scope.treeId}
                   onChange={(e) => {
                     const id = e.target.value;
-                    chooseRepo(id);
-                    chooseTree(
-                      trees.find((t) => t.repoId === id && t.isMain)?.id || "",
-                    );
-                    chooseThread("");
+                    patch({repoId:id,treeId:trees.find(t=>t.repoId===id&&t.isMain)?.id||"",threadId:""});
                   }}
                 >
                   {!repos.some((r) => r.id === repoId) && (
@@ -403,8 +391,7 @@ export function TriggerEditor({
                 value={treeId}
                 disabled={!!scope.treeId}
                 onChange={(e) => {
-                  chooseTree(e.target.value);
-                  chooseThread("");
+                  patch({treeId:e.target.value,threadId:""});
                 }}
               >
                 {!tree && (
@@ -580,10 +567,10 @@ export function TriggerEditor({
             <p role="status">
               {zh
                 ? "旧触发器设置了 " +
-                  initial.maxBudgetUsd +
+                  (existing?.maxBudgetUsd??initial?.maxBudgetUsd) +
                   " 美元上限。此助手无法保证按金额停止，当前已暂停。"
                 : "This rule is paused. Its previous " +
-                  initial.maxBudgetUsd +
+                  (existing?.maxBudgetUsd??initial?.maxBudgetUsd) +
                   " USD limit cannot be enforced by the assistant."}
             </p>
             <label>
@@ -610,9 +597,7 @@ export function TriggerEditor({
           </small>
         )}
         <div className="trigger-actions">
-          <Action type="button" onClick={close}>
-            {zh ? "取消" : "Cancel"}
-          </Action>
+          <DraftSave ui={draft.ui} local={draft.local} busy={busy}/>
           <Action type="submit" variant="filled" disabled={busy || !valid}>
             <Check size={14} />
             {zh ? "保存并启用" : "Save and enable"}

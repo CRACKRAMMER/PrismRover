@@ -203,6 +203,7 @@ pub(crate) fn accept_claim(
     if let Some(subject) = receipt.subject.strip_prefix("interrupt:")
         .or_else(|| receipt.subject.strip_prefix("parallel:"))
         .or_else(|| receipt.subject.strip_prefix("delegation:"))
+        .or_else(|| receipt.subject.strip_prefix("swarm:"))
     {
         if device_revision(tx, subject)? != receipt.auth_epoch {
             return Err(invalid());
@@ -416,6 +417,11 @@ mod tests {
     }
     #[test]
     fn delayed_parallel_launch_rechecks_the_initiator_in_the_prompt_transaction() {
+        check_delayed_launch("parallel:device:tablet");
+        check_delayed_launch("swarm:device:tablet");
+    }
+
+    fn check_delayed_launch(subject: &str) {
         let db = Store::open_in_memory().unwrap();
         db.save_device(&PairedDevice {
             id: "tablet".into(), name: "Tablet".into(), access: "control".into(),
@@ -423,7 +429,6 @@ mod tests {
         }).unwrap();
         let mut th = Thread { id: "parallel".into(), status:"idle".into(), ..Default::default() };
         db.upsert_thread(th.clone()).unwrap();
-        let subject = "parallel:device:tablet";
         let epoch = || db.queue_access_revision("device:tablet").unwrap();
         let launch = |th: &mut Thread, auth_epoch| db.accept_prompt(th, &ThreadEventNotification {
             event: ThreadEvent {

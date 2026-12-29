@@ -71,13 +71,19 @@ export function Choice({
   });
   const key = String(value ?? options[0]?.value ?? "");
   const selected = options.find((o) => o.value === key);
+  // Select.List exposes a button rather than a native select. Include the
+  // visible value so speech control and screen readers can identify it.
+  const field = label || title;
+  const accessible = selected?.label && field && !field.includes(selected.label)
+    ? field + " · " + selected.label
+    : field || selected?.label || "Select";
   return (
     <span className={"rover-choice " + (className ?? "")} title={title || selected?.label}
       data-testid={testId} aria-invalid={invalid}>
       {name && selected && <input type="hidden" name={name} value={key} disabled={disabled} />}
       <Select.List
         id={id}
-        label={label || title || selected?.label || "Select"}
+        label={accessible}
         renderValue={([item]) => <span className="min-w-0 truncate">{item?.label}</span>}
         options={options}
         value={[key]}

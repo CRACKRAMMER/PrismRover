@@ -43,7 +43,7 @@ for (const entry of [
         });
         switch (entry) {
           case "sidebar":
-            await side.locator(".side-new-top").click();
+            await side.getByTestId("nav-new").click();
             break;
           case "project":
             await side.locator(".side-new").first().click();
@@ -61,7 +61,7 @@ for (const entry of [
           { timeout: 4000 },
         );
         await expect(editor).toHaveCount(0);
-        const other = side.locator(".side-new-top");
+        const other = side.getByTestId("nav-new");
         if (entry === "moved") await other.focus();
         if (entry === "left") {
           await side

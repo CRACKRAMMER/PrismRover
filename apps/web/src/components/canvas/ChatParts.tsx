@@ -108,23 +108,6 @@ export const MessageActions = memo(function MessageActions({
       >
         {copied ? <Check size={13} /> : <Copy size={13} />}
       </Action>
-      {reply && !viewOnly && (
-        <Action
-          type="button"
-          title={zh ? "顺便问一句 (/btw)" : "Ask a side question (/btw)"}
-          aria-label={zh ? "顺便问一句 (/btw)" : "Ask a side question (/btw)"}
-          onClick={() => {
-            const sel =
-              typeof window !== "undefined"
-                ? window.getSelection()?.toString().trim() ?? ""
-                : "";
-            const excerpt = sel || text.trim().slice(0, 220);
-            useBtwQuickAsk.getState().openDraft(threadId, excerpt);
-          }}
-        >
-          <MessageSquareDashed size={13} />
-        </Action>
-      )}
       {reply && reply.turn > 0 && !viewOnly && (
         <Action
           type="button"
@@ -146,6 +129,23 @@ export const MessageActions = memo(function MessageActions({
           }}
         >
           <GitFork size={13} />
+        </Action>
+      )}
+      {reply && !viewOnly && (
+        <Action
+          type="button"
+          title={zh ? "顺便问一句 (/btw)" : "Ask a side question (/btw)"}
+          aria-label={zh ? "顺便问一句 (/btw)" : "Ask a side question (/btw)"}
+          onClick={() => {
+            const sel =
+              typeof window !== "undefined"
+                ? window.getSelection()?.toString().trim() ?? ""
+                : "";
+            const excerpt = sel || text.trim().slice(0, 220);
+            useBtwQuickAsk.getState().openDraft(threadId, excerpt);
+          }}
+        >
+          <MessageSquareDashed size={13} />
         </Action>
       )}
       {forkOpen && reply && (

@@ -1,6 +1,7 @@
 import type {
   InstallSkillInput,
   ManagedSkill,
+  ManagedMcpServer,
   UpsertManagedMcpServerInput,
 } from "@prism-rover/protocol";
 
@@ -21,6 +22,23 @@ export interface SkillInstallDraft {
   repoId?: string;
 }
 
+export type McpField = {key: string; value: string};
+export function mcpFields(values: Record<string, string> = {}): McpField[] {
+  return Object.entries(values).map(([key,value]) => ({key,value}));
+}
+function mcpValues(fields: McpField[] | undefined, lines?: string) {
+  return fields ? Object.fromEntries(fields.map(row=>[row.key.trim(), row.value])) :
+    parseKeyValueLines(lines ?? "");
+}
+export function filterMcp(servers: readonly ManagedMcpServer[], search:string, scope:SkillScopeFilter, protocol:string) {
+  const words = search.trim().toLowerCase().split(/\s+/);
+  return servers.filter(s=>{
+    if (scope!=="all" && scope!==s.scope || protocol && protocol!==s.transport) return false;
+    const text=[s.name,s.description,s.id,s.transport].join(" ").toLowerCase();
+    return words.every(word=>text.includes(word));
+  });
+}
+
 export interface McpServerDraft {
   id: string;
   name: string;
@@ -29,6 +47,9 @@ export interface McpServerDraft {
   command?: string;
   argsLine?: string;
   url?: string;
+  fields?: McpField[];
+  secrets?: McpField[];
+  // Legacy text drafts are read only when no structured rows were supplied.
   envText?: string;
   secretEnvText?: string;
   headersText?: string;
@@ -77,7 +98,7 @@ function hasPathTraversal(subpath: string): boolean {
  * `#` comment lines, and lines missing a non-empty key before `=`.
  */
 export function parseKeyValueLines(raw: string): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   if (!raw) return result;
 
   for (const rawLine of raw.split(/\r?\n/)) {
@@ -405,6 +426,26 @@ export function validateMcpServerDraft(
     };
   }
 
+  const names = new Set<string>();
+  const http = draft.transport === "http";
+  for (const [index, fields] of [draft.fields, draft.secrets].entries()) {
+    for (const {key,value} of fields ?? []) {
+      const keyName = key.trim();
+      const unique = keyName.toLowerCase();
+      const validName = http ? /^[a-z0-9!#$%&'*+.^_|~-]+$/i : /^[a-z_][a-z0-9_]*$/i;
+      if (!validName.test(keyName) || names.has(unique)) return {ok:false,
+        error:zh?"名称不能为空、重复或使用非法字符。":"Use valid, unique names for all entries."};
+      if (/[\r\n\0]/.test(value) || (index === 1 && !value)) return {ok:false,
+        error:zh?"每个密钥都需要填写单行值。":"Provide a single-line value for every secret."};
+      if (index === 0 && value && /(?:^|[-_])(authorization|cookie|api[-_]?key|token|secret|password|private[-_]?key)$/i.test(keyName)
+         && !(http && /^(?:(?:Basic|Bearer) )?\$\{[A-Za-z_][A-Za-z0-9_]*\}$/i.test(value))) return {ok:false,
+        error:zh?"请把凭据放在下方的只写密钥中。":"Move credentials to the write-only secrets section."};
+      if (index === 1 && http && !/^(?:authorization$|api-key$|x-)/i.test(keyName)
+        && !draft.fields?.some(row=>row.value.includes("$"+"{"+keyName+"}"))) return {ok:false,
+        error:zh?"请在普通请求头中引用该密钥，或使用 Authorization、Api-Key、X- 开头的请求头。":"Reference this secret in a header or use Authorization, Api-Key or an X- header."};
+      names.add(unique);
+    }
+  }
   if (draft.transport === "stdio") {
     const cmd = draft.command?.trim() ?? "";
     if (!cmd || /[\r\n\0]/.test(cmd)) {
@@ -430,6 +471,9 @@ export function validateMcpServerDraft(
   }
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password || parsed.hash || parsed.search || rawUrl.includes("?") || rawUrl.includes("#")) {
+      return {ok:false,error:zh?"地址不能包含凭据、查询参数或片段，请使用只写密钥。":"Keep credentials, queries and fragments out of the URL. Use write-only secrets."};
+    }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return {
         ok: false,
@@ -508,7 +552,7 @@ export function buildUpsertMcpServerInput(
 ): UpsertManagedMcpServerInput {
   const scope = draft.scope;
   const repoId = scope === "repo" ? draft.repoId?.trim() || undefined : undefined;
-  const secretEnv = parseKeyValueLines(draft.secretEnvText ?? "");
+  const secretEnv = mcpValues(draft.secrets, draft.secretEnvText);
   const removeSecretKeys =
     opts?.removeSecretKeys && opts.removeSecretKeys.length > 0
       ? [...opts.removeSecretKeys]
@@ -527,7 +571,7 @@ export function buildUpsertMcpServerInput(
   };
 
   if (draft.transport === "stdio") {
-    const env = parseKeyValueLines(draft.envText ?? "");
+    const env = mcpValues(draft.fields, draft.envText);
     return {
       ...base,
       command: draft.command?.trim(),
@@ -536,7 +580,7 @@ export function buildUpsertMcpServerInput(
     };
   }
 
-  const headers = parseKeyValueLines(draft.headersText ?? "");
+  const headers = mcpValues(draft.fields, draft.headersText);
   return {
     ...base,
     url: draft.url?.trim(),

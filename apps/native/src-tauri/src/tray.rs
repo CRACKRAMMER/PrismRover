@@ -23,23 +23,27 @@ pub mod desktop {
     }
 
     pub fn close_main_window(win: tauri::WebviewWindow<Wry>) {
-        let has_icon = win.app_handle().tray_by_id(TRAY_ID).is_some();
-        tauri::async_runtime::spawn(async move {
-            #[cfg(target_os = "linux")]
-            let has_icon = has_icon
-                && matches!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        tray_host_registered()
-                    )
-                    .await,
-                    Ok(Ok(true))
-                );
-            if !has_icon || win.hide().is_err() {
-                // The webview checks for unsaved files, schedules and host work.
-                let _ = win.emit("prover://request-quit", ());
-            }
-        });
+        // The webview considers the close preference, unsaved edits and host
+        // state. A tray Quit or OS exit is a separate, explicit intent.
+        let _ = win.emit("prover://request-quit", "window");
+    }
+
+    pub async fn hide_if_restorable(win: tauri::WebviewWindow<Wry>) -> bool {
+        if win.label() != "main" || win.app_handle().tray_by_id(TRAY_ID).is_none() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if !matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tray_host_registered()
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            return false;
+        }
+        win.hide().is_ok()
     }
 
     // Keep the original menu mounted. Linux tray backends cannot replace a

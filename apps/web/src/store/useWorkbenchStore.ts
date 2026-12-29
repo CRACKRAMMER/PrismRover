@@ -1,3 +1,5 @@
+import { coordinatorAddress } from "./hostPreferences.logic";
+import { leaveSettings } from "./settingsTransitions";
 import { syncNotice } from "@/transport/syncRecovery.logic";
 import {commandScope} from "./commandCatalog.logic";
 import { commitSnapshot, reviewIdentity, sameSnapshot, type WorkspaceDiff } from "@/components/inspector/gitReview.logic";
@@ -46,8 +48,6 @@ import type {
   ApiProfileProtocol,
   Checkpoint,
   ContextAttachment,
-  CoordDevice,
-  CoordPairingToken,
   DoctorReport,
   GitDiffResult,
   GitStatusResult,
@@ -88,9 +88,8 @@ import {
 } from "@/transport";
 
 export type LayoutMode = "split" | "focus" | "inspector";
-export type WorkspaceView = "chat" | "automations" | "swarm" | "usage";
-export type WorkspaceViewInput = WorkspaceView | "rover" | "bots";
-export type AutomationsTab = "bots" | "triggers" | "workflows";
+import { navigationTarget, type AutomationsTab, type WorkspaceView, type WorkspaceViewInput } from "./navigation.logic";
+export type { AutomationsTab, WorkspaceView, WorkspaceViewInput } from "./navigation.logic";
 const desktopWorkspace = () => typeof window !== "undefined" && !!window.matchMedia?.("(min-width: 768px)").matches;
 export type InspectorTab =
   | "diff"
@@ -218,12 +217,11 @@ export interface WorkbenchState {
   upsertProviderInstance: (
     instance: Omit<ProviderInstance, "id"> & { id?: string },
   ) => Promise<{ instance: ProviderInstance; catalogOnly: boolean }>;
-  deleteProviderInstance: (id: string) => Promise<void>;
+  deleteProviderInstance: (id: string, expectedUpdatedAt?: string) => Promise<void>;
   probeDoctor: (refresh?: boolean) => Promise<DoctorReport>;
   apiProfiles: ApiProfile[];
   profileStoreLocked: boolean;
   coordUrl: string;
-  coordDevices: CoordDevice[];
   sshTargets: SshTargetConfig[];
   diffIgnoreWhitespace: boolean;
   setDiffIgnoreWhitespace: (ignore:boolean)=>void;
@@ -268,6 +266,7 @@ export interface WorkbenchState {
   settingsOpen: boolean;
   archiveReturn?: string;
   settingsTab: SettingsTab;
+  settingsIndex: boolean;
   diagnosticsOpen: boolean;
 
   toast: ToastMessage | null;
@@ -340,7 +339,7 @@ export interface WorkbenchState {
     contextWindow?: number;
     cliPassthrough?: boolean;
   }) => Promise<void>;
-  deleteApiProfile: (id: string) => Promise<void>;
+  deleteApiProfile: (id: string, expectedUpdatedAt?:string) => Promise<void>;
   testApiProfile: (id: string) => Promise<{ ok: boolean; rttMs: number; statusCode: number; modelListed?:boolean; message: string }>;
   probeApiProfileModels: (params: {
     id?: string;
@@ -348,10 +347,7 @@ export interface WorkbenchState {
     baseUrl?: string;
     apiKey?: string;
   }) => Promise<{ ok: boolean; models: string[]; message: string; rttMs: number; endpoint?: string }>;
-  setCoordUrl: (url: string) => void;
-  refreshCoordDevices: () => Promise<void>;
-  createPairingToken: (role: "host" | "client") => Promise<CoordPairingToken>;
-  revokeCoordDevice: (deviceId: string) => Promise<void>;
+  setCoordUrl: (url: string) => boolean;
   refreshSshTargets: () => Promise<void>;
   manageRemoteSsh: (targetId: string, action: "status" | "upgrade" | "stop" | "clean") => Promise<string>;
   runNetworkDiagnostics: (stunAddr?: string) => Promise<NetworkDiagnosis>;
@@ -967,15 +963,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   portForwards: [],
   activePortId: null,
   apiProfiles: [], profileStoreLocked: false,
-  coordUrl: readPreference("prismrover.coordUrl") ?? "",
-  coordDevices: [],
+  coordUrl: coordinatorAddress(readPreference("prismrover.coordUrl") ?? "") ?? "",
   sshTargets: [],
   diffIgnoreWhitespace: false,
   diffScope: "base",
   lastDiagnosis: null,
 
   workspaceView: "chat",
-  automationsTab: "bots",
+  automationsTab: "runs",
   roverOpen: false,
   roverTab: "chat",
   sidebarCollapsed: false,
@@ -997,6 +992,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   handoffOpen: false,
   settingsOpen: false,
   settingsTab: "general",
+  settingsIndex: false,
   diagnosticsOpen: false,
   toast: null,
 
@@ -1212,9 +1208,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     return res;
   },
 
-  deleteProviderInstance: async (id) => {
+  deleteProviderInstance: async (id, expectedUpdatedAt) => {
     const origin = profileTransport(get());
-    await origin.call("provider.deleteInstance", { instanceId: id });
+    await origin.call("provider.deleteInstance", { instanceId: id, expectedUpdatedAt });
     if (origin !== get().transport) return;
     set((s) => ({
       providerInstances: s.providerInstances.filter((i) => i.id !== id),
@@ -1381,7 +1377,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       void get().refreshApiProfiles();
       if (activeNodeId === local || !platform.isMobileOS && !local) {
         void get().refreshSshTargets();
-        void get().refreshCoordDevices();
       }
       void import("./useV2Store").then(({ useV2Store }) => {
         const v2 = useV2Store.getState();
@@ -1706,6 +1701,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setAutomationsTab: (automationsTab) => set({ automationsTab }),
   setWorkspaceView: (view, roverTab="chat") => {
     const s = get();
+    if (view === "usage") {
+      s.openSettings("usage");
+      return;
+    }
+    const target = navigationTarget(view, s.automationsTab);
     if (view === "rover") {
       const rover = s.threads.find(t => t.id === "rover_main");
       set({
@@ -1721,8 +1721,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     // a deleted origin with a different session from the same checkout.
     const prior = s.threads.find(t => t.id === s.projectBeforeRover && t.id !== "rover_main");
     set({
-      workspaceView: view === "bots" ? "automations" : view,
-      ...(view === "bots" ? {automationsTab:"bots" as const} : {}),
+      ...target,
+      mobileTab:"chat",
       ...(s.roverOpen ? {activeThreadId:prior?.id ?? null} : {}),
       roverOpen:false, projectBeforeRover:undefined,
       mobileDrawerOpen:false, onboardingDismissed:true,
@@ -1932,9 +1932,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
   setMobileDrawerOpen: (mobileDrawerOpen) => set({ mobileDrawerOpen }),
-  setModal: (name, open) => set({ [name]: open, ...(name==="newWorktreeOpen" ? { branchIntent: undefined } : {}), ...(name==="settingsOpen" && !open ? { archiveReturn: undefined } : {}) } as Partial<WorkbenchState>),
-  openSettings: (tab = "general") => set({ settingsOpen: true, settingsTab: tab, archiveReturn: undefined }),
-  setSettingsTab: (settingsTab) => set({ settingsTab, archiveReturn: undefined }),
+  setModal: (name, open) => {
+    if (name === "settingsOpen") {
+      if (open) get().openSettings();
+      else leaveSettings(() => set({settingsOpen: false, settingsIndex: false, archiveReturn: undefined}));
+      return;
+    }
+    set({ [name]: open, ...(name==="newWorktreeOpen" ? { branchIntent: undefined } : {}) } as Partial<WorkbenchState>);
+  },
+  openSettings: (tab) => leaveSettings(() => {
+    if (tab === "schedules") {
+      set({settingsOpen: false, automationsTab: "triggers"});
+      get().setWorkspaceView("automations");
+      return;
+    }
+    set({
+      settingsOpen: true, settingsTab: tab ?? "general",
+      settingsIndex: !tab && window.matchMedia("(max-width: 710px)").matches,
+      mobileDrawerOpen: false, archiveReturn: undefined,
+    });
+  }),
+  setSettingsTab: (settingsTab) => get().openSettings(settingsTab),
   setDiffScope: (diffScope) => {
     checkpointViewSeq++;
     set({ diffScope, checkpointDiffView: null });
@@ -1970,9 +1988,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     void get().refreshAgents();
     get().showToast(`Profile "${res.profile.name}" saved`, "success");
   },
-  deleteApiProfile: async (id) => {
+  deleteApiProfile: async (id, expectedUpdatedAt) => {
     const origin = profileTransport(get());
-    await origin.call("provider.deleteProfile", { id });
+    await origin.call("provider.deleteProfile", { id, expectedUpdatedAt });
     if (origin !== get().transport) return;
     set((s) => ({ apiProfiles: s.apiProfiles.filter((p) => p.id !== id) }));
     void get().refreshAgents();
@@ -1985,28 +2003,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     return profileTransport(get()).call("provider.probeProfileModels", params);
   },
 
-  setCoordUrl: (coordUrl) => {
-    writePreference("prismrover.coordUrl", coordUrl);
-    set({ coordUrl });
-  },
-  refreshCoordDevices: async () => {
-    try {
-      const res = await get().transport.call("coord.device.list", {});
-      set({ coordDevices: res.devices ?? [] });
-    } catch {
-      /* optional in direct-only mode */
+  setCoordUrl: (url) => {
+    const coordUrl=coordinatorAddress(url);
+    if (coordUrl===null) return false;
+    try {window.localStorage.setItem("prismrover.coordUrl",coordUrl)}
+    catch {
+      get().showToast(get().locale==="zh"?"保存连接地址失败":"Could not save this address","error");
+      return false;
     }
-  },
-  createPairingToken: async (role) => {
-    const res = await get().transport.call("coord.token.create", { role, ttlSeconds: 300 });
-    return res.pairingToken;
-  },
-  revokeCoordDevice: async (deviceId) => {
-    await get().transport.call("coord.device.revoke", { deviceId });
-    set((s) => ({
-      coordDevices: s.coordDevices.map((d) => (d.deviceId === deviceId ? { ...d, revoked: true } : d)),
-    }));
-    get().showToast(`Device ${deviceId} revoked`, "success");
+    set({coordUrl});
+    return true;
   },
 
   refreshSshTargets: async () => {
@@ -2023,7 +2029,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const {transport}=get();
     const res = await transport.call("ssh.manageRemote", { targetId, action }, {timeoutMs:120000});
     if(get().transport!==transport) throw new Error("Host changed");
-    get().showToast(`SSH ${action}: ${res.output || (res.ok ? "ok" : "failed")}`, res.ok ? "success" : "error");
+    const zh=get().locale==="zh";
+    get().showToast(res.ok ? (zh?"SSH 操作完成":"SSH action complete") : (zh?"SSH 操作失败":"SSH action failed"),res.ok?"success":"error");
     await get().refreshSshTargets();
     return res.output;
   },
@@ -2234,7 +2241,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const current = () => get().transport === transport && get().activeNodeId === activeNodeId;
 
     try {
-      const res = await transport.call("thread.handoffToTerminal", { threadId }, agentStartOptions);
+      const thread = get().threads.find(t => t.id === threadId);
+      if (!thread || get().activeThreadId !== threadId || get().access !== "control") return;
+      const res = await transport.call("thread.handoffToTerminal", {
+        threadId, expectedProvider: thread.provider, expectedTurn: thread.turnCount,
+      }, agentStartOptions);
       if (!current() || get().activeThreadId !== threadId) return;
       res.session=terminalStatus(transport,activeNodeId,res.session);
       if(res.session.status==="exited" && res.session.exitCode===0)return;
@@ -2260,7 +2271,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       );
     } catch (err) {
       if (!current()) return;
-      get().showToast(err instanceof Error ? err.message : String(err), "error");
+      const message = err instanceof Error ? err.message : String(err);
+      get().showToast(get().locale === "zh" && message.includes("native session unavailable")
+        ? "此会话没有可接续的原生记录。请继续聊天，或从总览新建终端。"
+        : message, "error");
     }
   },
 

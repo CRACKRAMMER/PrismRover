@@ -1,0 +1,320 @@
+.orchestration {
+  --auto-rule: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  --auto-wash: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --auto-pad: clamp(16px, 3.5vw, 52px);
+  container: orchestration / inline-size;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.55;
+}
+.auto-breadcrumb {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 10px;
+  padding: 0 22px;
+  min-height: 56px;
+}
+.orchestration .auto-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 8px;
+  min-height: 30px;
+  padding: 4px 7px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.auto-breadcrumb .auto-back {
+  margin-right: auto;
+}
+.orchestration .auto-back:hover {
+  background: var(--auto-wash);
+  color: var(--text-primary);
+}
+.auto-column {
+  margin: 0 auto;
+  width: 100%;
+  max-width: calc(740px + var(--auto-pad) * 2);
+  padding-inline: var(--auto-pad);
+}
+.auto-heading {
+  flex: none;
+  margin-bottom: 1px;
+}
+.auto-heading > div,
+.activity-intro {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 0;
+}
+.auto-heading h1 {
+  font-size: 25px;
+  font-weight: 650;
+  line-height: 1.32;
+  letter-spacing: -0.03em;
+}
+.orchestration button.auto-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  font-size: 13px;
+  padding: 6px 13px;
+  background: var(--text-primary);
+  color: var(--bg-canvas);
+  border-radius: 10px;
+}
+.auto-new:hover {
+  opacity: 0.88;
+}
+.orchestration .auto-menu {
+  width: 285px;
+  padding: 6px;
+}
+.auto-menu p {
+  color: var(--text-muted);
+  padding: 5px 9px;
+  font-size: 12px;
+}
+.orchestration .auto-menu .model-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 56px;
+  padding: 7px 10px;
+  text-align: left;
+}
+.orchestration .auto-menu .model-row small {
+  white-space: normal;
+  max-width: none;
+  display: block;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.auto-heading nav {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  white-space: nowrap;
+  overflow: auto;
+  scrollbar-width: thin;
+  background: linear-gradient(var(--auto-rule), var(--auto-rule)) bottom / 100% 1px no-repeat;
+}
+.auto-heading nav button {
+  padding: 8px 3px 9px;
+  line-height: 1.6;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  flex: none;
+  outline-offset: -3px;
+}
+.auto-heading nav button:hover {
+  color: var(--text-primary);
+}
+.auto-heading nav button[aria-selected="true"] {
+  color: var(--text-primary);
+  font-weight: 600;
+  border-color: currentColor;
+}
+.auto-content,
+.orchestration-scroll {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.orchestration-scroll {
+  display: block;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 20px;
+}
+.orchestration-scroll > .auto-column {
+  padding-bottom: 64px;
+}
+.orchestration-scroll .workflow-studio {
+  margin-top: 16px;
+}
+.orchestration-scroll [data-template]:focus,
+.orchestration-scroll [data-job]:focus,
+.orchestration-scroll [data-trigger]:focus {
+  outline: 2px solid var(--accent-sky);
+  outline-offset: 2px;
+}
+.activity-intro {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  padding: 13px 0 10px;
+  gap: 6px;
+}
+.activity-intro p {
+  min-width: 0;
+  margin-right: auto;
+  overflow-wrap: anywhere;
+}
+.activity-intro svg {
+  flex: none;
+}
+.activity-list h2,
+.auto-schedules h2 {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 25px 0 8px;
+}
+.activity-list .activity-search {
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.activity-list button.activity-row {
+  display: flex;
+  gap: 13px;
+  align-items: center;
+  text-align: left;
+  min-height: 79px;
+  padding: 12px 9px;
+  width: 100%;
+  border-bottom: 1px solid var(--auto-rule);
+  outline-offset: -2px;
+}
+.activity-list button.activity-row:last-child {
+  border-color: transparent;
+}
+.activity-list button.activity-row:enabled:hover {
+  background: var(--auto-wash);
+  border-radius: 11px;
+}
+.activity-row > .activity-icon {
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+  background: var(--auto-wash);
+  width: 39px;
+  height: 39px;
+  border-radius: 12px;
+  flex: none;
+}
+.activity-title {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+.activity-title strong {
+  font-size: 15px;
+  font-weight: 570;
+}
+.activity-title small,
+.activity-status {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.activity-status {
+  max-width: 30%;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  text-align: end;
+}
+.activity-row > svg {
+  flex: none;
+}
+.activity-row[data-status="waiting"] .activity-status {
+  color: var(--accent-amber);
+}
+.activity-row[data-status="failed"] .activity-status {
+  color: var(--accent-rose);
+}
+.activity-row[data-status="active"] .activity-status {
+  color: var(--accent-sky);
+}
+.activity-list > p[role="status"] {
+  font-size: 13px;
+  color: var(--text-muted);
+  padding: 8px 0;
+}
+.activity-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 45px 12px;
+  color: var(--text-muted);
+}
+.activity-empty strong {
+  font-size: 16px;
+  font-weight: 570;
+  color: var(--text-primary);
+}
+@container orchestration (max-width:650px) {
+  .auto-column {
+    --auto-pad: 16px;
+  }
+  .auto-breadcrumb {
+    min-height: 44px;
+    padding: 0 10px;
+  }
+  .auto-heading h1 {
+    font-size: 22px;
+  }
+  .auto-heading > div {
+    padding: 7px 0 11px;
+  }
+  .auto-heading nav {
+    gap: clamp(8px, 3cqw, 15px);
+    font-size: 13px;
+  }
+  .auto-heading nav button {
+    padding-inline: 1px;
+    min-height: 42px;
+  }
+  .activity-list button.activity-row {
+    gap: 9px;
+    padding-inline: 1px;
+  }
+  .activity-row .activity-icon {
+    height: 32px;
+    width: 32px;
+    border-radius: 8px;
+  }
+  .activity-row .activity-title small {
+    font-size: 12px;
+  }
+}
+@container orchestration (max-width:380px) {
+  .activity-row > .activity-icon {
+    display: none;
+  }
+  .auto-heading nav {
+    gap: 7px;
+  }
+}
+@media (max-height: 530px) {
+  .auto-heading > div {
+    padding-block: 3px;
+  }
+  .auto-breadcrumb {
+    min-height: 34px;
+  }
+  .auto-heading h1 {
+    font-size: 19px;
+  }
+  .auto-heading nav button {
+    padding-block: 4px;
+  }
+}

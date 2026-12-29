@@ -1,0 +1,224 @@
+import { expect, test, type Page } from "@playwright/test";
+import { withChat } from "../fixtures/chat";
+import type { RpcResult } from "../../packages/protocol/schema";
+
+async function start(page: Page, id: string) {
+  await page.getByTestId("orchestration-new").click();
+  await page.getByTestId("create-" + id).click();
+}
+
+test("130 · role and trigger edits survive a detour without activating a rule or launching a session", async ({
+  page,
+}) => {
+  await withChat(page, async ({ host, api }) => {
+    await page.getByTestId("nav-automations").click();
+    for (const [kind, formId, name] of [
+      ["bots", "bot-definition", "Auditor"],
+      ["triggers", "trigger-editor", "Weekly checks"],
+    ]) {
+      await start(page, kind);
+      const form = page.getByTestId(formId);
+      const title =
+        kind === "bots"
+          ? form.getByPlaceholder("e.g., Security Auditor")
+          : form.getByLabel("Trigger name");
+      await title.fill(name);
+      await form.getByRole("button", { name: "Undo" }).click();
+      await expect(title).toHaveValue("");
+      await form.getByRole("button", { name: "Redo" }).click();
+      await expect(title).toHaveValue(name);
+      await form.getByRole("button", { name: "Back to list" }).click();
+      const drafts = page.getByTestId("design-drafts");
+      await expect(drafts).toContainText("This window");
+      await drafts.getByRole("button", { name: new RegExp(name) }).click();
+      await form.getByRole("button", { name: "Save draft" }).click();
+      await page.getByRole("button", { name: "Back to chat" }).click();
+      await page.getByTestId("nav-automations").click();
+      await expect(drafts).toContainText("This device");
+      await drafts.getByRole("button", { name: new RegExp(name) }).click();
+      await expect(title).toHaveValue(name);
+      await form.getByRole("button", { name: "Back to list" }).click();
+      await drafts.getByRole("button", { name: "Remove draft" }).click();
+      await drafts.getByRole("button", { name: "Remove draft" }).click();
+      await expect(drafts).toHaveCount(0);
+    }
+    expect((await host.rpcCall<RpcResult<"bot.list">>("bot.list")).bots).toHaveLength(0);
+    expect(
+      (await host.rpcCall<RpcResult<"automation.listTriggers">>("automation.listTriggers"))
+        .triggers,
+    ).toHaveLength(0);
+    expect((await host.rpcCall<RpcResult<"thread.list">>("thread.list")).threads).toHaveLength(1);
+    expect(api.requests).toHaveLength(0);
+  });
+});
+
+test("130 · a chat schedule cannot silently retarget; enabling requires the original revision", async ({
+  page,
+}) => {
+  await withChat(
+    page,
+    async ({ host, api, threadId }) => {
+      const jobs = async () =>
+        (await host.rpcCall<RpcResult<"thread.list">>("thread.list")).desk!.jobs;
+      await page.getByTestId("nav-automations").click();
+      await start(page, "schedule");
+      const form = page.getByTestId("schedule-editor");
+      const button = (name: string) => form.getByRole("button", { name, exact: true });
+      const save = button("Save and enable");
+      await expect(form).toContainText("Interaction tests");
+      await expect(form).toContainText("New session");
+      await expect(form).toContainText("Skip and record");
+      await expect(form).toContainText(
+        await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
+      );
+      await expect(page.getByTestId("trigger-panel")).toHaveCount(0);
+      await form.getByPlaceholder("Task name").fill("Send status");
+      await form.getByPlaceholder("Instructions").fill("Prepare status report.");
+      await button("Save draft").click();
+      expect(await jobs()).toEqual([]);
+      const drafts = page.getByTestId("chat-schedules").getByTestId("design-drafts");
+      await host.rpcCall("thread.setPolicy", { threadId, policy: "request_review" });
+      await page.getByRole("button", { name: "Refresh triggers" }).click();
+      await drafts.getByRole("button", { name: /Send status/ }).click();
+      await expect(form).toContainText("Request approval");
+      await expect(save).toBeDisabled();
+      await button("Confirm destination").click();
+      await save.click();
+      const row = page.locator(".schedule-row");
+      await expect(row).toContainText("Send status");
+      const [j] = await jobs();
+      expect(j).toMatchObject({
+        mode: "session",
+        threadId,
+        every: "once",
+        enabled: true,
+        targetStatus: "bound",
+        catchUp: false,
+      });
+      await row.getByRole("button", { name: "Run now" }).click();
+      await row.getByRole("button", { name: "Cancel" }).click();
+      await row.getByRole("button", { name: "Edit" }).click();
+      await form.getByPlaceholder("Task name").fill("Edited offline");
+      await host.rpcCall("desk.edit", {
+        action: "job.pause",
+        id: j.id,
+        expectedRevision: j.revision,
+      });
+      await expect(save).toBeDisabled();
+      await expect(form.getByRole("alert")).toContainText("schedule changed");
+      await button("Save draft").click();
+      expect((await jobs())[0]).toMatchObject({ name: "Send status", enabled: false });
+      await expect(drafts).toContainText("Edited offline");
+      await row.getByRole("button", { name: "Remove" }).click();
+      await row.getByRole("button", { name: "Confirm removal" }).click();
+      await expect(row).toHaveCount(0);
+      await drafts.getByRole("button", { name: /Edited offline/ }).click();
+      await expect(save).toBeDisabled();
+      expect(await jobs()).toEqual([]);
+      expect(api.requests).toHaveLength(0);
+    },
+    { policy: "auto" },
+  );
+});
+
+test("130 · ineligible sources do not quietly fall back to another project or session", async ({
+  page,
+}) => {
+  await withChat(page, async ({ api, create }) => {
+    await create("Do not select me", { policy: "auto" });
+    await page.getByTestId("nav-automations").click();
+    await start(page, "schedule");
+    const form = page.getByTestId("schedule-editor");
+    await expect(form).toContainText("Choose an available session");
+    await form.getByPlaceholder("Task name").fill("Empty");
+    await form.getByPlaceholder("Instructions").fill("Keep in drafts");
+    await expect(form.getByRole("button", { name: "Save and enable" })).toBeDisabled();
+    await form.getByRole("button", { name: "Save draft" }).click();
+    await expect(page.getByTestId("design-drafts")).toContainText("Empty");
+    expect(api.requests).toHaveLength(0);
+  });
+});
+
+test("130 · a rotated profile invalidates a saved schedule even if its ID and model stay the same", async ({
+  page,
+}) => {
+  let failReview = false;
+  let writes = 0;
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (client) => {
+    const server = client.connectToServer();
+    client.onMessage((raw) => {
+      const req = JSON.parse(raw.toString());
+      if (req.method === "desk.edit") {
+        if (req.params?.action === "job.save") writes++;
+        if (req.params?.action === "job.review" && failReview) {
+          client.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: { code: -32603, message: "review unavailable" },
+            }),
+          );
+          return;
+        }
+      }
+      server.send(raw);
+    });
+  });
+  await withChat(
+    page,
+    async ({ host, api, profileId }) => {
+      await page.getByTestId("nav-automations").click();
+      await start(page, "schedule");
+      const form = page.getByTestId("schedule-editor");
+      const button = (name: string) => form.getByRole("button", { name, exact: true });
+      const enable = button("Save and enable");
+      await form.getByPlaceholder("Task name").fill("Guard this");
+      await form.getByPlaceholder("Instructions").fill("Summarize.");
+      await expect(enable).toBeEnabled();
+      await expect(form.locator(".trigger-destination")).toContainText("Primary");
+      await button("Save draft").click();
+      await host.rpcCall("provider.upsertProfile", {
+        id: profileId,
+        name: "Different deployment",
+        model: "fixture",
+        protocol: "openai_compat",
+        baseUrl: api.baseUrl + "/different",
+        apiKey: "dummy",
+      });
+      failReview = true;
+      await page
+        .getByTestId("design-drafts")
+        .getByRole("button", { name: /Guard this/ })
+        .click();
+      await expect(form.getByRole("alert")).toContainText("cannot verify");
+      await expect(enable).toBeDisabled();
+      await expect(button("Confirm destination")).toHaveCount(0);
+      failReview = false;
+      await button("Retry").click();
+      await expect(form.getByRole("alert")).toContainText("destination changed");
+      await expect(form.locator(".trigger-destination")).toContainText("Different deployment");
+      await expect(enable).toBeDisabled();
+      await button("Confirm destination").click();
+      await expect(enable).toBeEnabled();
+      // Re-key the live editor between review and submission, without changing sessions.
+      await host.rpcCall("provider.upsertProfile", {
+        id: profileId,
+        name: "New deployment",
+        model: "fixture",
+        protocol: "openai_compat",
+        baseUrl: api.baseUrl,
+        apiKey: "dummy",
+      });
+      await expect(button("Confirm destination")).toBeVisible();
+      await expect(enable).toBeDisabled();
+      await expect(form.getByPlaceholder("Instructions")).toHaveValue("Summarize.");
+      expect(writes).toBe(0);
+      expect(api.requests).toHaveLength(0);
+      await button("Confirm destination").click();
+      await enable.click();
+      await expect(page.locator(".schedule-row")).toContainText("Guard this");
+      expect(writes).toBe(1);
+    },
+    { policy: "auto" },
+  );
+});

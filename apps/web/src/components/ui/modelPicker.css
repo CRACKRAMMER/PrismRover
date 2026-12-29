@@ -119,3 +119,35 @@
     min-height: 46px;
   }
 }
+
+/* The parent column already has this action on a wide screen. Retain an
+   escape from empty results on touch devices where that column is hidden. */
+.rover-root .runtime-picker:not([data-stacked]) .runtime-detail .picker-configure {display:none}
+.rover-root .runtime-picker[data-stacked] .picker-configure {min-height:44px}
+
+/* Use the same root for touch, pointer and keyboard. Pointer submenus keep
+   their leading edge when expanding, touch advances a single column. */
+.rover-root .runtime-picker { border-radius:16px; box-shadow:0 10px 32px #10162c19, 0 2px 5px #10162c0b; }
+.rover-root .runtime-picker .picker-configure {
+  display:flex;align-items:center;gap:7px;width:100%;min-height:36px;
+  padding:6px 9px;border-radius:8px;color:var(--text-secondary);font-size:13px;
+}
+.rover-root .runtime-picker .picker-configure:hover {background:var(--bg-hover);color:var(--text-primary)}
+.rover-root .runtime-picker .model-row[aria-pressed=true] {color:var(--text-primary);font-weight:550}
+.rover-root .runtime-picker .model-row[aria-pressed=true] .lucide-check {color:var(--accent-sky)}
+.rover-root .runtime-picker .model-name,.rover-root .runtime-picker .model-row {font-size:max(13px,var(--wb-size))}
+.rover-root .runtime-picker .runtime-detail .catalog-filter {border-radius:9px;background:var(--bg-elevated);border-color:transparent}
+.rover-root .runtime-picker .runtime-detail .catalog-filter:focus-within {border-color:var(--accent-sky)}
+.rover-root .runtime-picker[data-stacked] {display:block; height:auto; width:370px; overflow:auto; direction:ltr}
+.rover-root .runtime-picker[data-stacked][data-nested] .runtime-agents,
+.rover-root .runtime-picker[data-stacked][data-page=effort] .runtime-detail {display:none}
+.rover-root .runtime-picker[data-stacked] :is(.runtime-detail,.runtime-effort) header button {display:grid}
+.rover-root .runtime-picker[data-stacked] fieldset {padding:0;border:none;overflow:visible;max-height:none}
+.rover-root .runtime-picker[data-stacked] .runtime-detail .catalog-items {max-height:none;flex:none;overflow:visible}
+.rover-root .runtime-picker[data-stacked] .runtime-detail .catalog {min-height:0;display:block}
+.rover-root .runtime-picker[data-stacked] .runtime-detail header,
+.rover-root .runtime-picker[data-stacked] .runtime-effort header {position:sticky;top:-7px;z-index:2;background:var(--bg-surface)}
+.rover-root .runtime-picker[data-stacked] .catalog-group>div:first-child {position:static}
+.rover-root .runtime-picker[data-stacked] .model-row {scroll-margin-top:60px}
+.rover-root .runtime-picker[data-touch] button {min-height:44px;min-width:44px}
+.rover-root .runtime-picker[data-touch] .model-name {font-size:14px}

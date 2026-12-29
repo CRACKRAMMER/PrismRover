@@ -1,3 +1,5 @@
+import { useInterface } from "@/store/interfacePreferences";
+import { isUsageCommand } from "./workbenchCommands";
 import { isInterviewCommand, needsChartRole } from "./promptInput.logic";
 import {ChartRoleNotice,RolePicker,roleFor} from "../ui/RolePicker";
 import { product,brandName } from "@/platform/workspaces";
@@ -96,7 +98,7 @@ export function ExpandSidebar() {
       title={t("top.toggleSidebar")}
       onClick={() => {
         const s = useWorkbenchStore.getState();
-        if (s.inspectorOpen && window.innerWidth < 1050)
+        if (document.querySelector(".workspace-split[data-temporary]"))
           s.setMobileDrawerOpen(true);
         else s.setSidebarCollapsed(false);
       }}
@@ -130,6 +132,7 @@ export function ResumePanel() {
   );
 }
 
+import { getAssistantDefault } from "@/store/defaultAssistant";
 import { preferred, preferenceKey } from "@/store/persistent";
 
 export function WorkspaceStart({ tree }: {tree?:Worktree}) {
@@ -162,7 +165,7 @@ function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
       drafts.get(key) ?? {
         text: "",
         plan: false,
-        ...preferred.get(preferenceKey(host, tree?.repoId)),
+        ...(getAssistantDefault(host) ?? preferred.get(preferenceKey(host, tree?.repoId))),
       },
   );
   const update = (patch: Partial<Draft>) => {
@@ -180,7 +183,10 @@ function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
     (legacy || agent?.id === draft.agent) && agent?.supportsModel
       ? (draft.selection ?? {})
       : {};
-  const [policy, setPolicy] = useState<PermissionPolicy>("auto");
+  const defaultPolicy = useInterface(s => s.defaultPolicy);
+  const [override, setOverride] = useState<{key:string; mode:PermissionPolicy}>();
+  const policy = override?.key === key ? override.mode : defaultPolicy;
+  const setPolicy = (mode:PermissionPolicy) => setOverride({key, mode});
   const [sending, setSending] = useState(false);
   const store = useWorkbenchStore.getState;
   const starter = useRef<HTMLDivElement>(null);
@@ -208,6 +214,11 @@ function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
  const grillMe=draft.grillMe || isInterviewCommand(draft.text, keys);
     if (!tree || !draft.text.trim() || !agent || viewOnly || sending || inFlight.current ||
         store().activeNodeId!==host || store().activeWorktreeId!==tree.id) return;
+    if (isUsageCommand(draft.text, keys.workbench)) {
+      if (!draft.attachments?.length && !draft.submission && !draft.plan && !draft.grillMe) update({text:""});
+      store().openSettings("usage");
+      return;
+    }
     const receiver=JSON.stringify([agent.id, selection, role?.id, policy]);
     const retry=!!submissionId(draft.submission);
     if(retry && draft.submission?.receiver!==receiver){
@@ -250,7 +261,7 @@ function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
     void submit(true);return true;
   });
   return (
-    <main className="workspace-start">
+    <section className="workspace-start">
       <header className="workspace-heading">
         <ExpandSidebar />
         <div title={tree?.path} className="truncate">
@@ -423,6 +434,6 @@ function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
           )}
         </section>
       </div>
-    </main>
+    </section>
   );
 }

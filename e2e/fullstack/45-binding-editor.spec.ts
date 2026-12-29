@@ -6,20 +6,21 @@ test("45 · edit shortcuts visually, reject clashes, persist, disable, and resto
  await withChat(page,async()=>{
    const open=async()=>{
      await page.keyboard.press("Control+,");
-     const shortcuts=page.locator("dialog[open] #settings-shortcuts");
+     await page.getByTestId("settings-group-shortcuts").click();
+     const shortcuts=page.locator(".settings-center #settings-shortcuts");
      await expect(shortcuts).toBeVisible({timeout:2500});
-     if((await shortcuts.getAttribute("open"))===null)await shortcuts.locator("summary").click();
      return shortcuts;
    };
    const shortcuts=await open();
    const search=shortcuts.getByRole("searchbox",{name:"Search shortcuts"});
    await search.fill("sidebar");
    const row=shortcuts.locator("[data-binding=K001]");
-   const assign=row.getByRole("button",{name:"Set shortcut Toggle sidebar",exact:true});
+   const assign=row.getByRole("button",{name:/^Set shortcut Toggle sidebar /});
    await expect(assign).toHaveText("Ctrl+B");
    for (const key of ["Control+k","Control+c","Control+u"]){
       await assign.click();
       await page.keyboard.press(key);
+      await expect(page.getByTestId("usage-workspace")).toHaveCount(0);
       await expect(assign).toHaveText("Ctrl+B");
       await expect(shortcuts.getByRole("alert")).toBeVisible();
    }

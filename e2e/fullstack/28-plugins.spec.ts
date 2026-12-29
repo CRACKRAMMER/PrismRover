@@ -168,7 +168,7 @@ test("28 · a signed isolated form opens in a tab, inserts a draft and seeds a d
     const bundle = await sample();
     const signed = pack(bundle, generateKeyPairSync("ed25519").privateKey);
     await page.keyboard.press("Control+,");
-    await page.getByRole("button", { name: "Plugins", exact: true }).click();
+    await page.getByTestId("settings-group-plugins").click();
     const panel = page.getByTestId("plugin-settings");
     const choose = async (payload: string) =>
       panel.locator("input[type=file]").setInputFiles({
@@ -315,7 +315,7 @@ test("28 · a disabled command stays out of search, project scope revokes live t
       .getByText("Interaction tests", { exact: true })
       .click();
     await page.keyboard.press("Control+,");
-    await page.getByRole("button", { name: "Plugins", exact: true }).click();
+    await page.getByTestId("settings-group-plugins").click();
     await page.getByRole("button", { name: "Disable everywhere" }).click();
     await expect(page.getByTestId("plugin-settings")).toContainText("Disabled");
     await page.keyboard.press("Escape");
@@ -362,7 +362,7 @@ test("28 · upgrading and rolling back keep both versions' unsent forms without 
     const panel = page.getByRole("region", { name: "Weekly summary" });
     const open = async () => {
       await page.keyboard.press("Control+,");
-      await page.getByRole("button", { name: "Plugins", exact: true }).click();
+      await page.getByTestId("settings-group-plugins").click();
       await expect(settings).toBeVisible();
     };
     const install = async (data: string, version: string) => {
@@ -371,6 +371,12 @@ test("28 · upgrading and rolling back keep both versions' unsent forms without 
         mimeType: "application/json",
         buffer: Buffer.from(data),
       });
+      const review = settings.getByRole("article", { name: "Review package" });
+      await expect(review).toBeVisible();
+      await expect(settings.getByRole("button", { name: "Install package" })).toBeDisabled();
+      await page.getByTestId("settings-group-host").click();
+      await page.getByRole("button", { name: "Keep editing" }).click();
+      await expect(review).toBeVisible();
       await settings.getByRole("button", { name: "Install disabled" }).click();
       await expect(settings.locator(".plug-card").first()).toContainText(
         version,
@@ -503,7 +509,7 @@ for (const locks of [true, false]) {
         const show = async (tab: Page) => {
           await tab.keyboard.press("Control+,");
           await tab
-            .getByRole("button", { name: "Plugins", exact: true })
+            .getByTestId("settings-group-plugins")
             .click();
         };
         const open = async (tab: Page) => {

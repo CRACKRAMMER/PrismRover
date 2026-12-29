@@ -4,7 +4,15 @@ use rover_protocol::AutomationTrigger;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn public_trigger(t: AutomationTrigger) -> Value {
+fn public_trigger(mut t: AutomationTrigger) -> Value {
+    // Older hosts attached raw provider errors, sometimes including paths.
+    // Never echo that data to the renderer or a paired device.
+    t.last_status = match t.last_status.split(':').next().unwrap_or_default() {
+        code @ ("" | "accepted" | "queued" | "dispatched" | "dispatch_error" | "skipped_missed"
+        | "requires_binding" | "completed" | "failed" | "started" | "cancelled" | "busy") => code,
+        _ => "unknown",
+    }
+    .into();
     let mut wire = json!(t);
     wire["kind"] = wire["triggerKind"].clone();
     wire["spec"] = wire["scheduleOrPattern"].clone();
@@ -312,5 +320,29 @@ pub(super) fn register(server: &Arc<RpcServer>, h: &DaemonHandles) {
             );
             Ok(json!({ "deleted": deleted }))
         });
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_history_hides_legacy_diagnostics_without_changing_delivery_status() {
+        for (stored, shown) in [
+            ("requires_binding: provider /private/location", "requires_binding"),
+            ("dispatch_error: endpoint details", "dispatch_error"),
+            ("old provider failure /private", "unknown"),
+            ("dispatched", "dispatched"),
+            ("", ""),
+        ] {
+            let wire = public_trigger(AutomationTrigger {
+                last_status: stored.into(),
+                ..Default::default()
+            });
+            assert_eq!(wire["lastStatus"], shown);
+            assert!(!wire.to_string().contains("private"));
+        }
     }
 }

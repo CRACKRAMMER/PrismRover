@@ -549,7 +549,7 @@ export interface QuestionRequest {
   answeredAt?: string;
 }
 
-export type Schedule={id:string;threadId:string;revision?:number;profileId?:string;model?:string;provider?:string;instanceId?:string;reasoningEffort?:string;repoId?:string;worktreeId?:string;targetStatus?:"bound"|"requiresBinding";missedPolicy?:"skip"|"catchup_latest";name:string;text:string;mode:"session"|"reuse"|"tree";every:"once"|"daily"|"weekly";next:number;enabled:boolean;running?:boolean;catchUp:boolean;history?:Array<{at:number;result:string;threadId?:string;manual?:boolean;nominalAt?:number;runId?:string}>};
+export type Schedule={id:string;threadId:string;revision?:number;binding?:string;profileId?:string;model?:string;provider?:string;instanceId?:string;reasoningEffort?:string;repoId?:string;worktreeId?:string;targetStatus?:"bound"|"requiresBinding";missedPolicy?:"skip"|"catchup_latest";name:string;text:string;mode:"session"|"reuse"|"tree";every:"once"|"daily"|"weekly";next:number;enabled:boolean;running?:boolean;catchUp:boolean;history?:Array<{at:number;result:string;threadId?:string;manual?:boolean;nominalAt?:number;runId?:string}>};
 export type SessionInfo={title?:string;version?:number; state?:"archived"|"archiving"|"removing"|"trash";removed?:number;queue:Array<{id:string;text:string;sending:boolean;revision?:number;state?:"queued"|"sending"|"blocked"|"uncertain";blockReason?:string;prompt?:RpcMethodMap["thread.prompt"]["params"]}>;paused:boolean};
 export type Desk={version:number;cleanupSkipped?:Record<string,string>;sessions:Record<string,SessionInfo>;jobs:Schedule[];retention:number;power:string;awake:boolean;powerFailed:boolean};
 export type QueueReview={version:number;revision:number;checkoutBranch?:string;provider:string;model:string;profileId:string;policy:string;receiverHash:string};
@@ -557,7 +557,7 @@ export type DelegationRoute = {
   origin: string; child: string; turn: number; worktreeId: string; roleId: string;
   provider: string; model: string; profileId: string; instanceId: string; policy: string; reasoningEffort?: string;
 };
-export type DeskEdit={action:string;relay?:DelegationRoute;expectedVersion?:number;expectedRevision?:number;expectedTurn?:number;receiverHash?:string;threadId?:string;confirm?:boolean;id?:string;ids?:string[];text?:string;job?:Schedule;days?:number;prompt?:RpcMethodMap["thread.prompt"]["params"];commandId?:string;manual?:boolean};
+export type DeskEdit={action:string;relay?:DelegationRoute;expectedVersion?:number;expectedRevision?:number;expectedTurn?:number;receiverHash?:string;scheduleMode?:Schedule["mode"];threadId?:string;confirm?:boolean;id?:string;ids?:string[];text?:string;job?:Schedule;days?:number;prompt?:RpcMethodMap["thread.prompt"]["params"];commandId?:string;manual?:boolean};
 export interface ContextAttachment {
   onDemand?: boolean;
   refId?:string;mime?:string;
@@ -800,6 +800,7 @@ export interface UsageTotals {
   estimatedCostUsd: number;
   cacheSavingsUsd: number;
   requestCount: number;
+  unpricedRequestCount?: number;
 }
 
 export interface UsageDimensionRow {
@@ -815,6 +816,7 @@ export interface UsageDimensionRow {
   cacheHitRate: number;
   estimatedCostUsd: number;
   requestCount: number;
+  unpricedRequestCount?: number;
 }
 
 export interface UsageSeriesPoint {
@@ -826,6 +828,7 @@ export interface UsageSeriesPoint {
   totalTokens: number;
   estimatedCostUsd: number;
   requestCount: number;
+  unpricedRequestCount?: number;
 }
 
 export interface UsageAnalyticsResponse {
@@ -1770,7 +1773,7 @@ export interface RpcMethodMap {
       remote?: boolean;
     };
   };
-  "device.setAccess": { params: { id: string; access: "control" | "view" | "revoke" }; result: { updated: boolean } };
+  "device.setAccess": { params: { id: string; access: "control" | "view" | "revoke"; expectedAccess?: "pending" | "view" | "control" }; result: { updated: boolean } };
   "engine.status": {
     params: undefined;
     result: {
@@ -1909,14 +1912,14 @@ export interface RpcMethodMap {
   };
   "coord.device.list": {
     params: Record<string, never> | undefined;
-    result: { devices: CoordDevice[] };
+    result: { devices: CoordDevice[]; coordinator?: string };
   };
   "coord.device.revoke": {
-    params: { deviceId: string };
+    params: { deviceId: string; expectedCoordinator?: string };
     result: { revoked: boolean };
   };
   "coord.token.create": {
-    params: { role?: "host" | "client"; ttlSeconds?: number } | undefined;
+    params: { role?: "host" | "client"; ttlSeconds?: number; expectedCoordinator?: string } | undefined;
     result: { pairingToken: CoordPairingToken };
   };
   "coord.signal.offer": {
@@ -2238,6 +2241,8 @@ export interface RpcMethodMap {
   "provider.upsertProfile": {
     params: {
       id?: string;
+      expectedUpdatedAt?: string;
+      clearApiKey?: boolean;
       name: string;
       protocol: ApiProfileProtocol;
       baseUrl: string;
@@ -2254,7 +2259,7 @@ export interface RpcMethodMap {
     result: { profile: ApiProfile };
   };
   "provider.deleteProfile": {
-    params: { id: string };
+    params: { id: string; expectedUpdatedAt?: string };
     result: { deleted: boolean };
   };
   "provider.testProfile": {
@@ -2301,7 +2306,7 @@ export interface RpcMethodMap {
     result: { instance: ProviderInstance; catalogOnly: boolean };
   };
   "provider.deleteInstance": {
-    params: { instanceId?: string; id?: string };
+    params: { instanceId?: string; id?: string; expectedUpdatedAt?: string };
     result: { deleted: boolean };
   };
 
@@ -2360,7 +2365,7 @@ export interface RpcMethodMap {
     result: {revision:string};
   };
   "reference.preview":{params:{worktreeId:string;threadId:string;before?:number;event?:string;scope?:string;sourceEvents?:string[]};result:{scope?:string;messages?:{id:string;eventId:number;kind:string;turn:number;text:string}[];content?:string;revision?:string}};
-  "desk.edit": {params:DeskEdit;result:{ok:boolean;desk?:Desk;review?:QueueReview;revokedPending?:number;idempotentReplay?:boolean;delivery?:"interrupted"|"interrupted_and_sent"|"queued"|"steered"|"review"|"pending";turn?:number}};
+  "desk.edit": {params:DeskEdit;result:{ok:boolean;desk?:Desk;review?:QueueReview;receiverHash?:string;revokedPending?:number;idempotentReplay?:boolean;delivery?:"interrupted"|"interrupted_and_sent"|"queued"|"steered"|"review"|"pending";turn?:number}};
   "chart.share": { params: ChartAction; result: ChartShares };
   "chart.snapshots": { params: ChartScope & {snapshotId?: string}; result: ChartView };
   "continuity.status": { params: { threadId: string }; result: ContinuationStatus };
@@ -2466,7 +2471,10 @@ export interface RpcMethodMap {
     result: { cancelled: boolean };
   };
   "thread.handoffToTerminal": {
-    params: { threadId: string };
+    params: { threadId: string } & (
+      | { expectedProvider: AgentProvider; expectedTurn: number }
+      | { expectedProvider?: never; expectedTurn?: never }
+    );
     result: {
       session: PtySession;
       command: string;
@@ -2539,10 +2547,10 @@ export interface RpcMethodMap {
     };
     result: { thread: Thread; importedMessages: number; resumed:boolean };
   };
-  "agent.saveProvider": { params: CustomProvider; result: { saved: boolean } };
-  "agent.deleteProvider": { params: { id: string }; result: { deleted: boolean } };
+  "agent.saveProvider": { params: CustomProvider & { expectedConfig?: CustomProvider | null }; result: { saved: boolean } };
+  "agent.deleteProvider": { params: { id: string; expectedConfig?: CustomProvider }; result: { deleted: boolean } };
   "agent.setCliOverride": {
-    params: { providerId: string; path: string };
+    params: { providerId: string; path: string; expectedPath?: string };
     result: { saved: boolean; overrides: Record<string, string> };
   };
   "agent.listCommands": {
@@ -3024,6 +3032,10 @@ export interface RpcMethodMap {
     params: undefined;
     result: { requests: WorkflowRequest[]; total: number };
   };
+  "workflow.activity": {
+    params: undefined;
+    result: { runs: WorkflowActivity[]; definitions: Pick<DurableWorkflowView, "id" | "name" | "repoId">[] };
+  };
   "workflow.runs": {
     params: { workflowId?: string; runId?: string; limit?: number } | undefined;
     result: { runs: DurableWorkflowRunView[] };
@@ -3079,7 +3091,7 @@ export interface RpcMethodMap {
     result: SpeechDictationConfig;
   };
   "speech.setConfig": {
-    params: SpeechDictationConfig;
+    params: SpeechDictationConfig & { expectedProfileUpdatedAt?: string };
     result: SpeechDictationConfig;
   };
   "speech.transcribe": {
@@ -3661,6 +3673,7 @@ export const RpcMethods = {
   WorkflowDelete: "workflow.delete",
   WorkflowStart: "workflow.start",
   WorkflowPending: "workflow.pending",
+  WorkflowActivity: "workflow.activity",
   WorkflowRuns: "workflow.runs",
   WorkflowSignal: "workflow.signal",
   WorkflowCancel: "workflow.cancel",
@@ -3848,6 +3861,11 @@ export interface SwarmSnapshot {
 }
 
 export interface CreateSwarmParams {
+  /** Bind the reviewed workspace. Only explicitly selected changes are copied. */
+  snapshotStamp?: string;
+  includePaths?: string[];
+  /** Off for legacy clients that use the board to dispatch the first job. */
+  startCoordinator?: boolean;
   repoId?: string;
   baseWorktreeId: string;
   title: string;
@@ -3860,6 +3878,8 @@ export interface CreateSwarmParams {
     provider: string;
     model?: string;
     profileId?: string;
+    /** Exact update stamp approved in the launch preview. */
+    profileRevision?: string;
     instanceId?: string;
     policy?: string;
   };
@@ -3869,6 +3889,8 @@ export interface CreateSwarmParams {
     provider: string;
     model?: string;
     profileId?: string;
+    /** Exact update stamp approved in the launch preview. */
+    profileRevision?: string;
     instanceId?: string;
     workspaceMode?: "inherit" | "worktree";
     policy?: string;
@@ -4494,6 +4516,10 @@ export interface WorkflowRequest {
   revision: number;
 }
 
+/** Summary only. Re-read a specific run before rendering any decision. */
+export type WorkflowActivity = Pick<DurableWorkflowRunRecord,
+  "id"|"workflowId"|"workflowName"|"repoId"|"status"|"currentStep"|"updatedAt"|
+  "definitionVersion"|"runRevision"|"activeRequestId">;
 export interface DurableWorkflowRunView {
   run: DurableWorkflowRunRecord;
   steps: DurableWorkflowStepRecord[];
@@ -4508,6 +4534,8 @@ export interface FormattedMcpAppContext {
 }
 
 export interface SpeechDictationConfig {
+  /** Only local editors receive this optimistic concurrency token. */
+  configRevision?: string;
   destinationRevision?: string;
   mode: "hybrid" | "web_speech" | "whisper_api";
   whisperProfileId: string;

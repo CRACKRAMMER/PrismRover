@@ -1,3 +1,4 @@
+import { useInterface } from "@/store/interfacePreferences";
 import {commandsFor} from "@/store/commandCatalog.logic";
 import { VerificationFailure } from "@/components/ui/VerificationResults";
 import {roleFor} from "../ui/RolePicker";
@@ -77,6 +78,8 @@ import {
   streamingText,
 } from "./ChatParts";
 import { chatPosition, saveChatPosition, returnToPosition } from "./chatPosition";
+import { activityTitle, attachedReview, checkpointFor, precedingSources, replySource } from "./replyPresentation.logic";
+import "./conversation.css";
 import { activityRuns, runIsOpen } from "./activityRuns.logic";
 import { AssistantSelectionBar } from "./AssistantSelectionBar";
 import { DelegationCard } from "./DelegationCard";
@@ -435,7 +438,9 @@ function TurnChanges({ checkpoint }: { checkpoint: Checkpoint }) {
       {expanded&&<div className="turn-details">
         {busy&&<div role="status">{zh?"正在读取更改…":"Loading changes…"}</div>}
         {diff?.files?.slice(0,24).map(file=><Action type="button" key={file.path} title={file.path} className="turn-file" onClick={()=>void viewCheckpointDiff(checkpoint,file.path)}>
-          <FileCode2 size={15}/><span>{file.path}</span>{!file.countsUnknown&&<ChangeCount {...file}/>}
+          <FileCode2 size={15}/><span>{file.path}</span>
+          {file.status === "binary" ? <small>{zh ? "二进制" : "Binary"}</small>
+            : file.countsUnknown ? <small>{zh ? "行数待获取" : "Counts pending"}</small> : <ChangeCount {...file}/>}
         </Action>)}
         {diff&&diff.files.length>24&&<Action type="button" className="turn-file" onClick={()=>void viewCheckpointDiff(checkpoint)}>
           {zh?"查看全部 "+diff.files.length+" 个文件":"Review all "+diff.files.length+" files"}
@@ -499,7 +504,7 @@ interface TurnGroupRowProps {
   activeMatchEventId: string;
   activity: ReturnType<typeof activityRuns>;
   turnPlan?: ConversationPlan;
-  turnCheckpoint?: Checkpoint;
+  precedingSource?: string;
   turnTiming?: TurnTiming;
   turnDuration: number;
   decisions: AuditDecisions;
@@ -521,9 +526,6 @@ interface TurnGroupRowProps {
   ) => void;
 }
 
-const normalizeTurn = (turn: number | undefined): number =>
-  typeof turn === "number" && Number.isFinite(turn) ? turn : 0;
-
 function areTurnGroupRowPropsEqual(
   prev: TurnGroupRowProps,
   next: TurnGroupRowProps,
@@ -536,7 +538,7 @@ function areTurnGroupRowPropsEqual(
     prev.isLiveTurn !== next.isLiveTurn ||
     prev.activeMatchEventId !== next.activeMatchEventId ||
     prev.turnDuration !== next.turnDuration ||
-    prev.turnCheckpoint !== next.turnCheckpoint ||
+    prev.precedingSource !== next.precedingSource ||
     prev.onToggleExpanded !== next.onToggleExpanded ||
     prev.openFileInEditor !== next.openFileInEditor ||
     prev.toggleInspectorTab !== next.toggleInspectorTab ||
@@ -634,7 +636,7 @@ const TurnGroupRow = memo(function TurnGroupRow({
   activeMatchEventId,
   activity,
   turnPlan,
-  turnCheckpoint,
+  precedingSource,
   turnTiming,
   turnDuration,
   decisions,
@@ -646,6 +648,9 @@ const TurnGroupRow = memo(function TurnGroupRow({
   setModal,
 }: TurnGroupRowProps) {
   const zh = locale === "zh";
+  const autoFold=useInterface(s=>s.autoFold);
+  const { matches: reviews, attached } = useMemo(() => attachedReview(group.events), [group.events]);
+  let source = precedingSource;
   const conversationTurn = group.events.some(
     (event) => event.kind === "user_message" || event.kind === "assistant_message",
   );
@@ -695,7 +700,7 @@ const TurnGroupRow = memo(function TurnGroupRow({
                     <span className="truncate">{ev.payload.triggerProvenance}</span>
                   </div>
                 )}
-                <div className="max-w-[84%] rounded-2xl bg-[var(--message-surface)] px-3 py-1.5 text-[13px] text-[var(--text-primary)]">
+                <div className="prompt-bubble max-w-[84%] text-[var(--text-primary)]">
                   {ev.payload.attachments && ev.payload.attachments.some((a) => !a.refId) && (
                     <div className="mb-1.5 flex flex-wrap gap-1.5">
                       {ev.payload.attachments.filter((a) => !a.refId).map((att, idx) => (
@@ -716,7 +721,7 @@ const TurnGroupRow = memo(function TurnGroupRow({
                   )}
                   <MessageText threadId={threadId} interview={ev.payload.grillMe} text={ev.payload.text} attachments={ev.payload.attachments} />
                 </div>
-                <div className="flex items-center justify-end gap-2">
+                <div className="sent-footer flex items-center justify-end gap-2">
                   {ev.timestamp && formatClockTime(ev.timestamp) && (
                     <time
                       dateTime={ev.timestamp}
@@ -748,7 +753,7 @@ const TurnGroupRow = memo(function TurnGroupRow({
             }
             const run = activity.runs.get(ev.id);
             if (!run) return null;
-            const groupOpen = runIsOpen(run, isLiveTurn, expanded);
+            const groupOpen = runIsOpen(run, isLiveTurn, expanded,autoFold);
             const compact = run.steps.length > 1;
             const workedStr = run.firstInTurn && !isLiveTurn ? formatWorkedDuration(turnDuration) : "";
             return (
@@ -765,35 +770,8 @@ const TurnGroupRow = memo(function TurnGroupRow({
                     onClick={() => onToggleExpanded(run.id, !groupOpen)}
                   >
                     <ListChecks size={15} />
-                    <span>
-                      {workedStr
-                        ? zh
-                          ? `已运行 ${workedStr}`
-                          : `Worked for ${workedStr}`
-                        : zh
-                          ? "执行过程"
-                          : "Activity"}
-                    </span>
-                    {run.tools > 0 && (
-                      <span className="font-mono-num">
-                        · {zh ? run.tools + " 次工具" : run.tools + (run.tools === 1 ? " tool" : " tools")}
-                      </span>
-                    )}
-                    {run.firstInTurn && turnCheckpoint && turnCheckpoint.filesChanged > 0 && (
-                      <span className="font-mono-num">
-                        ·{" "}
-                        {zh
-                          ? `${turnCheckpoint.filesChanged} 个文件`
-                          : `${turnCheckpoint.filesChanged} files`}{" "}
-                        ·{" "}
-                        <span className="text-[var(--accent-emerald)]">
-                          +{turnCheckpoint.additions}
-                        </span>{" "}
-                        <span className="text-[var(--accent-rose)]">
-                          −{turnCheckpoint.deletions}
-                        </span>
-                      </span>
-                    )}
+                    <span>{activityTitle(run,zh)}</span>
+                    {workedStr && <span className="process-duration">{workedStr}</span>}
                     {run.failed && (
                       <AlertCircle size={14} className="text-[var(--accent-rose)]" />
                     )}
@@ -899,6 +877,10 @@ const TurnGroupRow = memo(function TurnGroupRow({
                 </details>
               );
             }
+            const review = reviews.get(ev.id);
+            const nextSource = replySource(ev);
+            const changed = source !== undefined && source !== nextSource;
+            source = nextSource;
             const doneIso =
               ev.payload.completedAt || ev.timestamp || turnTiming?.completedAt;
             const startIso = turnTiming?.startedAt || ev.payload.startedAt;
@@ -923,36 +905,12 @@ const TurnGroupRow = memo(function TurnGroupRow({
               <div
                 key={ev.id}
                 data-event-id={ev.id}
-                className={`space-y-1.5 px-1 ${matchRing(ev.id)}`}
+                className={`reply-message space-y-1.5 px-1 ${matchRing(ev.id)}`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <ProviderBadge provider={ev.payload.provider || provider} />
-                    {ev.payload.model && (
-                      <span className="font-mono-num">{ev.payload.model}</span>
-                    )}
-                    {doneClock && (
-                      <time
-                        dateTime={doneIso}
-                        data-testid="turn-complete-time"
-                        title={timingTooltip}
-                        className="font-mono-num text-[10.5px] text-[var(--text-muted)]"
-                      >
-                        {zh ? "完成" : "Done"} {doneClock}
-                        {elapsedLabel
-                          ? ` · ${zh ? "耗时 " : ""}${elapsedLabel}`
-                          : ""}
-                      </time>
-                    )}
-                  </div>
-                  {Boolean(ev.payload.inputTokens || ev.payload.outputTokens) && (
-                    <span className="font-mono-num text-[10.5px]">
-                      {ev.payload.inputTokens ?? 0} in /{" "}
-                      {ev.payload.outputTokens ?? 0} out
-                      {costUsd !== undefined && " · ≈ $" + costUsd.toFixed(4)}
-                    </span>
-                  )}
-                </div>
+                {(changed || !ev.payload.provider || ev.payload.provider !== provider) &&
+                  <div className="reply-origin"><ProviderBadge provider={ev.payload.provider || provider} />
+                    {ev.payload.model && <span>{ev.payload.model}</span>}
+                  </div>}
                 {cleanText && <Reply text={cleanText} worktreeId={worktreeId} />}
                 {ev.payload.invalidQuestion && (
                   <p className="wb-note" role="status">
@@ -964,18 +922,35 @@ const TurnGroupRow = memo(function TurnGroupRow({
                 {ev.payload.isPlan &&
                   turnPlan?.bodyId === ev.id &&
                   !turnPlan.steps && <PlanLink plan={turnPlan} />}
-                {cleanText && <MessageActions text={cleanText} threadId={threadId} reply={ev} />}
+                {review && <div data-event-id={review.id} className="reply-review">
+                  <TurnChanges key={review.checkpoint.id} checkpoint={review.checkpoint} />
+                </div>}
+                {cleanText && <div className="reply-footer">
+                  <MessageActions text={cleanText} threadId={threadId} reply={ev} />
+                  <details className="reply-info">
+                    <summary title={timingTooltip} aria-label={zh ? "查看回复详情" : "Show reply details"}>
+                      {doneClock ? <time dateTime={doneIso} data-testid="turn-complete-time">{doneClock}</time>
+                        : (zh ? "详情" : "Details")}
+                      <ChevronDown size={12} />
+                    </summary>
+                    <div>
+                      <span>{[ev.payload.provider || provider, ev.payload.model].filter(Boolean).join(" / ")}</span>
+                      {elapsedLabel && <span>{zh ? "耗时 " : "Duration "}{elapsedLabel}</span>}
+                      {(ev.payload.inputTokens != null || ev.payload.outputTokens != null) &&
+                        <span>{zh ? "输入 " : "In "}{ev.payload.inputTokens ?? "—"} · {zh ? "输出 " : "Out "}{ev.payload.outputTokens ?? "—"}</span>}
+                      {costUsd != null && Number.isFinite(costUsd) && <span>≈ ${costUsd.toFixed(4)}</span>}
+                    </div>
+                  </details>
+                </div>}
               </div>
             );
           }
 
           case "checkpoint": {
-            const cp =
-              ev.payload?.checkpoint ??
-              (ev.payload as unknown as Checkpoint | undefined);
-            return cp && cp.filesChanged > 0 ? (
-              <TurnChanges key={ev.id} checkpoint={cp} />
-            ) : null;
+            const cp = checkpointFor(ev);
+            return cp && !attached.has(ev.id)
+              ? <div key={ev.id} data-event-id={ev.id}><TurnChanges checkpoint={cp} /></div>
+              : null;
           }
 
           case "handoff":
@@ -1544,13 +1519,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
   );
 
   const plans=useMemo(()=>conversationPlans(events),[events]);
-  const turnCheckpoints = useMemo(() => {
-    const map = new Map<number, Checkpoint>();
-    for (const e of events) {
-      if (e.kind === "checkpoint") map.set(normalizeTurn(e.turn), e.payload.checkpoint);
-    }
-    return map;
-  }, [events]);
+  const previousSources = useMemo(() => precedingSources(turnGroups), [turnGroups]);
 
   const turnTimings = useMemo(() => computeTurnTimings(events), [events]);
 
@@ -2112,7 +2081,7 @@ export function EventTimeline({ thread }: { thread: Thread }) {
               activeMatchEventId={matchForTurn}
               activity={activity}
               turnPlan={plans.get(group.turn)}
-              turnCheckpoint={turnCheckpoints.get(group.turn)}
+              precedingSource={previousSources[seg.index]}
               turnTiming={turnTimings.get(group.turn)}
               turnDuration={turnTimings.get(group.turn)?.durationMs ?? 0}
               decisions={decisions}

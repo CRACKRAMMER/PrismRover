@@ -165,7 +165,7 @@ export function ContextMeter({
             role="group"
             aria-label={label}
           >
-            <header>{brief}</header>
+            <header role="presentation">{brief}</header>
             <p>
               {format(used)} / {format(limit)} tokens
             </p>

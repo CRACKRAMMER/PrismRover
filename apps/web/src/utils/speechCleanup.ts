@@ -42,11 +42,18 @@ export function cleanSpeechTranscript(
     text = text.replace(ZH_FILLERS_RE, "");
   }
   const glossary = options?.customWords ?? DEFAULT_SPEECH_GLOSSARY;
+  // The host uses a single pass with longest phrases first. In particular,
+  // never feed a glossary entry back into a subsequent replacement.
+  const words = new Map<string, string>();
   for (const [wrong, right] of Object.entries(glossary)) {
-    const w = wrong.trim();
+    const w = wrong.trim().toLowerCase();
     const r = right.trim();
-    if (!w || !r) continue;
-    text = text.replace(new RegExp(escapeRegex(w), "gi"), r);
+    if (w && r && [...w].length <= 64 && [...r].length <= 64 && !words.has(w)) words.set(w, r);
+    if (words.size === 200) break;
+  }
+  if (words.size) {
+    const pattern = [...words.keys()].sort((a, b) => b.length - a.length).map(escapeRegex).join("|");
+    text = text.replace(new RegExp(pattern, "giu"), hit => words.get(hit.toLowerCase()) ?? hit);
   }
   return text.replace(MULTI_SPACE_RE, " ").trim();
 }

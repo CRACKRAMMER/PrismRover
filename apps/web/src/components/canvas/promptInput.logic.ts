@@ -48,7 +48,16 @@ export function shouldTriggerHistoryNav(s: HistoryNavBoundaryState): boolean {
   return s.key === "ArrowUp" ? isFirstBlock : isLastBlock;
 }
 
+/** An explicit modified send wins over alternative delivery shortcuts only in the editor. */
+export function modifierSend(event: Pick<KeyboardEvent,"key"|"altKey"|"shiftKey"|"metaKey"|"ctrlKey">,
+  mac:boolean, preference:"enter"|"modEnter"){
+  return preference==="modEnter" && event.key==="Enter" && !event.shiftKey && !event.altKey &&
+    (mac?event.metaKey&&!event.ctrlKey:event.ctrlKey&&!event.metaKey);
+}
+
 export interface EnterSubmitState {
+  sendKey?: "enter" | "modEnter";
+  modified?: boolean;
   key: string;
   shiftKey: boolean;
   isComposing: boolean;
@@ -65,7 +74,8 @@ export function shouldSubmitOnEnter(s: EnterSubmitState): boolean {
   if (s.isComposing || s.keyCode === 229) return false;
   // Guard against macOS/Linux CJK IME emitting Enter right after compositionend.
   if (s.msSinceCompositionEnd < 40) return false;
-  if (s.isMobileOS || s.softwareKeyboardOpen) return false;
+  if(s.sendKey==="modEnter")return !!s.modified;
+  if (s.modified || s.isMobileOS || s.softwareKeyboardOpen) return false;
   if (s.inCodeBlock || s.inListItem) return false;
   return true;
 }

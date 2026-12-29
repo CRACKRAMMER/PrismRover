@@ -1,3 +1,4 @@
+import { useSettingsEditor } from "./useSettingsEditor";
 import { ShortcutEditor } from "./ShortcutEditor";
 import { useKeybindings, isMac } from "@/shortcuts/bindings";
 import { uploadConflicts, validChord, windowUploadConflict } from "@/shortcuts/keymap.logic";
@@ -43,15 +44,19 @@ export function Shortcuts() {
   const togglesWindow = windowUploadConflict(bindings, keys.upload);
   const valid = validPrefixes(keys) && !togglesWindow && !conflict && validChord(keys.upload.replace(/^Ctrl\+/, "Mod+"));
   function save() {
-    prefs.set("keys-v3", keys);
+    if (!valid) return false;
+    if (!prefs.tryPersist("keys-v3",keys)) return false;
     useKeys.setState(keys);
     store.getState().setWorkbenchPrefix(keys.workbench);
     store
       .getState()
       .showToast(zh ? "快捷键已更新" : "Shortcuts saved", "success");
   }
+  useSettingsEditor((Object.keys(defaults) as Array<keyof typeof defaults>).some(k=>keys[k]!==saved[k]),
+    {label:zh ? "快捷键与前缀" : "Shortcuts & prefixes",save:valid ? save : undefined});
   return (
     <div className="desk-pane shortcut-settings">
+      <h2>{zh ? "输入前缀" : "Input prefixes"}</h2>
       {(Object.keys(defaults) as Array<keyof typeof defaults>).map((k, i) => (
         <label key={k}>
           {

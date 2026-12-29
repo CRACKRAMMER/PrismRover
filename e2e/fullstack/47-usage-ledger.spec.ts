@@ -38,6 +38,7 @@ test("47 · the complete ledger is searchable and exportable across pages, quota
    await box.fill("/cost");
    await box.press("Enter");
    const ledger=page.getByTestId("usage-ledger-table");
+   await ledger.getByRole("button",{name:"Request details"}).click();
    const metric=page.getByRole("group",{name:"Chart metric"});
    await expect(ledger).toContainText("Common");
    await page.keyboard.press("Control+Shift+4");
@@ -56,11 +57,13 @@ test("47 · the complete ledger is searchable and exportable across pages, quota
    await expect(metric.getByText("Cost",{exact:true})).toHaveAttribute("aria-pressed","true");
    await search.fill("seed");
    await expect(ledger).toContainText("Common");
+   await ledger.getByRole("button",{name:"Export",exact:true}).click();
    const download=page.waitForEvent("download");
    await page.getByRole("button",{name:"CSV",exact:true}).click();
    const csv=await readFile(await (await download).path(),"utf8");
    expect(csv.trim().split("\n")).toHaveLength(533);
    expect(csv).toContain("Rare%_model");
+   expect(csv).not.toContain("Interaction tests");
    expect(csv).not.toContain("Too old");
    const refresh=page.getByRole("button",{name:"Refresh usage analytics"});
    const isolated=new DatabaseSync(join(host.dataDir,"proverd.db"));
@@ -90,4 +93,49 @@ test("47 · the complete ledger is searchable and exportable across pages, quota
      expect(isolated.prepare("SELECT 1 FROM env_cooldowns WHERE target_key=?").get(targetKey)).toBeUndefined();
    }finally{isolated.close();}
  });
+});
+
+test("47 · period drill-down, partial prices and draft-safe navigation share one settings page",async({page})=>{
+  await withChat(page,async({host,threadId})=>{
+    const db=new DatabaseSync(join(host.dataDir,"proverd.db"));
+    try {
+      db.exec("PRAGMA busy_timeout=5000");
+      const insert=db.prepare("INSERT INTO usage_ledger(id,thread_id,provider,model,created_at,input_tokens,estimated_cost_usd) VALUES(?,?,'sample',?,?,10,?)");
+      const day=(n:number)=>new Date(Date.now()-n*86_400_000).toISOString().slice(0,10)+"T12:00:00Z";
+      insert.run("unknown","gone","subscribed",day(1),0);
+      insert.run("charged",threadId,"paid",day(0),0.75);
+      insert.run("older",threadId,"not-in-period",day(32),3);
+    } finally {db.close();}
+    const box=page.locator(".prompt-box [role=textbox]");
+    await box.fill("Keep this draft");
+    await page.locator(".side-footer-settings").click();
+    const settings=page.locator(".settings-center");
+    const search=settings.getByPlaceholder("Search settings");
+    await search.fill("cost");await search.press("Enter");
+    const usage=page.getByTestId("usage-workspace");
+    await expect(usage.getByTestId("usage-kpi-cost")).toContainText("$0.75");
+    await expect(usage.getByTestId("usage-kpi-cost")).toContainText("Partial");
+    await expect(usage.getByTestId("usage-kpi-requests").locator("b")).toHaveText("2");
+    await usage.getByRole("button",{name:"30d",exact:true}).click();
+    await usage.locator(".usage-chart button").first().click();
+    const ledger=usage.getByTestId("usage-ledger-table");
+    await expect(ledger).toContainText("subscribed");
+    await expect(ledger).not.toContainText("paid");
+    await expect(ledger).toContainText("Unpriced");
+    await usage.getByRole("button",{name:"Budget settings"}).click();
+    await page.getByTestId("open-total-usage-btn").click();
+    await expect(usage.getByRole("button",{name:"30d",exact:true})).toHaveAttribute("aria-pressed","true");
+    await expect(ledger).toContainText("subscribed");
+    await expect(ledger).not.toContainText("paid");
+    await ledger.locator("summary").first().click();
+    await ledger.getByRole("button",{name:"Open session"}).click();
+    await expect(page.getByText(/archived, removed or unavailable/)).toBeVisible();
+    await expect(settings).toBeVisible();
+    await ledger.getByRole("button",{name:"Clear filters"}).click();
+    await expect(ledger).toContainText("paid");
+    await ledger.locator("summary").filter({hasText:"paid"}).click();
+    await ledger.getByRole("button",{name:"Interaction tests"}).click();
+    await expect(settings).toHaveCount(0);
+    await expect(box).toHaveText("Keep this draft");
+  });
 });

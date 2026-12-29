@@ -182,6 +182,8 @@ pub struct DeskEditRequest {
     pub expected_turn: Option<i32>,
     #[serde(default)]
     pub receiver_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schedule_mode: String,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -312,9 +314,14 @@ impl OrchestratorDesk {
         agent.bus.publish_ephemeral(rover_protocol::EVENT_AUTOMATION_CHANGED,&serde_json::json!({"scope":"trigger"}));
     }
 
-    fn mark_trigger_requires_binding(&self, agent:&rover_agent::AgentManager, trig: &mut rover_protocol::AutomationTrigger, reason: &str) {
+    fn mark_trigger_requires_binding(
+        &self,
+        agent: &rover_agent::AgentManager,
+        trig: &mut rover_protocol::AutomationTrigger,
+    ) {
         trig.target_status = "requiresBinding".to_string();
-        trig.last_status = format!("requires_binding: {reason}");
+        // Binding errors may contain provider diagnostics. Only persist the action.
+        trig.last_status = "requires_binding".into();
         trig.enabled = false;
         if self.store.record_trigger_delivery(trig).is_ok_and(|changed|changed) { Self::notify_triggers(agent); }
     }
@@ -355,7 +362,7 @@ impl OrchestratorDesk {
                 continue;
             }
             let Some(root) = self.resolve_trigger_root(&trig) else {
-                self.mark_trigger_requires_binding(agent,&mut trig, "target root unavailable");
+                self.mark_trigger_requires_binding(agent, &mut trig);
                 continue;
             };
             let pr_opt = {
@@ -444,8 +451,8 @@ impl OrchestratorDesk {
                         let _ = self.store.record_trigger_delivery(&trig);
                         Self::notify_triggers(agent);
                     }
-                    Err(reason) => {
-                        self.mark_trigger_requires_binding(agent,&mut trig, &reason);
+                    Err(_) => {
+                        self.mark_trigger_requires_binding(agent, &mut trig);
                         break;
                     }
                 }
@@ -885,6 +892,11 @@ impl OrchestratorDesk {
                 }
                 if let Some(manager)=agent {
                     job.bind(manager)?;
+                    // Compare against the exact binding persisted below, including the
+                    // provider revision. Older local clients do not send a preview.
+                    if !req.receiver_hash.is_empty() && job.binding != req.receiver_hash {
+                        return Err("schedule target changed. Review the destination again".into());
+                    }
                 }
                 if !matches!(job.missed_policy.as_str(),""|"skip"|"catchup_latest") {
                     return Err("invalid missed-run policy".into());
@@ -1233,7 +1245,8 @@ impl OrchestratorDesk {
                 "cron" if trig.next_due<=now_ts=>{
                     let missed=if trig.missed_policy=="catchup_latest"{Missed::Latest}else{Missed::Skip};
                     let Ok(due)=crate::trigger_binding::clock(&trig).due(trig.next_due,now_ts,missed) else{
-                        self.mark_trigger_requires_binding(agent,&mut trig,"check the UTC schedule");continue;
+                        self.mark_trigger_requires_binding(agent, &mut trig);
+                        continue;
                     };
                     let Some(next)=due.next else{continue};
                     if !self.store.advance_trigger(&trig,next.utc,"").unwrap_or(false){continue;}
@@ -1249,7 +1262,10 @@ impl OrchestratorDesk {
                 "git_hook"|"file_watch"=>{
                     let marker=match crate::trigger_binding::observe(agent,&trig).await{
                         Ok(cursor)=>cursor,
-                        Err(reason)=>{self.mark_trigger_requires_binding(agent,&mut trig,&reason);continue;}
+                        Err(_) => {
+                            self.mark_trigger_requires_binding(agent, &mut trig);
+                            continue;
+                        }
                     };
                     if marker==trig.source_cursor || !self.store.advance_trigger(&trig,0,&marker).unwrap_or(false){continue;}
                     // An A → B → A change should produce two distinct events.
@@ -1270,7 +1286,7 @@ impl OrchestratorDesk {
                     let _=self.store.record_trigger_delivery(&trig);
                     Self::notify_triggers(agent);
                 }
-                Err(reason)=>self.mark_trigger_requires_binding(agent,&mut trig,&reason),
+                Err(_) => self.mark_trigger_requires_binding(agent, &mut trig),
             }
         }
         fired

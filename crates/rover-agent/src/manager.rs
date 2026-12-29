@@ -151,7 +151,7 @@ pub struct PromptOptions {
     pub attachments: Vec<ContextAttachment>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderConfig {
     pub id: String,
@@ -1541,9 +1541,24 @@ impl AgentManager {
     pub fn handoff_to_terminal(
         &self,
         thread_id: &str,
+        expected: Option<(&str, i32)>,
     ) -> AgentResult<(rover_protocol::PtySession, String)> {
         let _admission = self.admission.lock().expect("turn admission poisoned");
         let th = self.idle_for_runtime_change(thread_id)?;
+        if th.status == "blocked"
+            || expected.is_some_and(|(provider, turn)| provider != th.provider || turn != th.turn_count)
+        {
+            return Err(AgentError::InvalidParams(
+                "conversation changed, review the current turn before opening a terminal".into(),
+            ));
+        }
+        if (th.provider == "codex" && th.codex_thread_id.is_empty())
+            || (th.provider == "claude_code" && th.claude_session_id.is_empty())
+        {
+            return Err(AgentError::InvalidParams(
+                "native session unavailable, continue in chat or open a new terminal".into(),
+            ));
+        }
         if crate::is_delegated_child(&th,&th.parent_thread_id) || !th.side_chat_parent_id.is_empty() {
             return Err(AgentError::InvalidParams("only independent chats can open a terminal".into()));
         }
@@ -1552,7 +1567,6 @@ impl AgentManager {
         let cli = |bin:&str| resolve_provider_binary(&th.provider,bin,&effective_overrides).path
             .ok_or_else(||AgentError::NotFound("configured assistant executable unavailable".into()));
         let resume = |id:&str, option:&str| -> AgentResult<Vec<String>> {
-            if id.is_empty(){return Ok(Vec::new());}
             if id.len()>160 || id.starts_with('-') ||
                 !id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')) {
                 return Err(AgentError::InvalidParams("invalid assistant session identifier".into()));
@@ -1608,8 +1622,25 @@ impl AgentManager {
         self.prompt_once(opts, None)
     }
 
-    pub fn prompt_swarm(self:&Arc<Self>, opts:PromptOptions, member_turn:i64, through:i64)->AgentResult<Thread>{
-        self.prompt_bound(opts,None,Some("local"),None,0,Some(queued::Gate::Swarm{member_turn,through})).map(|r|r.thread)
+    pub fn prompt_swarm(
+        self: &Arc<Self>,
+        opts: PromptOptions,
+        member_turn: i64,
+        through: i64,
+        pin: Option<&Value>,
+    ) -> AgentResult<Thread> {
+        let gate = Some(queued::Gate::Swarm { member_turn, through, pin });
+        let result = if let Some(approved) = pin {
+            let actor = approved["subject"].as_str().ok_or_else(||
+                AgentError::InvalidParams("missing launch subject".into()))?;
+            let revision = approved["accessRevision"].as_u64().ok_or_else(||
+                AgentError::InvalidParams("missing launch authority".into()))?;
+            let request = format!("swarm_{}", rand_hex(12));
+            self.prompt_bound(opts, Some(&request), Some(&format!("swarm:{actor}")), None, revision, gate)
+        } else {
+            self.prompt_bound(opts, None, Some("local"), None, 0, gate)
+        };
+        result.map(|r| r.thread)
     }
 
     pub fn prompt_once(
@@ -1657,8 +1688,13 @@ impl AgentManager {
         let _admission = self.admission.lock().expect("turn admission poisoned");
         let mut th = self.get_thread(&opts.thread_id)?;
         let swarm_cursor=match &gate {
-            Some(queued::Gate::Swarm{member_turn,through})=>Some(json!({"turn":member_turn,"through":through})),
+            Some(queued::Gate::Swarm{member_turn,through,..})=>Some(json!({"turn":member_turn,"through":through})),
             _=>None,
+        };
+        let admission_pin = match &gate {
+            Some(queued::Gate::Queued(pin) | queued::Gate::Interrupt { pin, .. }
+                | queued::Gate::Swarm { pin: Some(pin), .. }) => Some((*pin).clone()),
+            _ => None,
         };
         self.validate_gate(&th,gate)?;
         let subject = receipt_subject
@@ -1714,6 +1750,7 @@ impl AgentManager {
             .or_else(|| subject.strip_prefix("interrupt:"))
             .or_else(|| subject.strip_prefix("parallel:"))
             .or_else(|| subject.strip_prefix("delegation:"))
+            .or_else(|| subject.strip_prefix("swarm:"))
             .unwrap_or(subject);
         let verified_attachments = self.resolve_attachments_as(&th, &opts.attachments, Some(actor))?;
         let mut payload = json!({
@@ -1790,9 +1827,10 @@ impl AgentManager {
 
         let turn = th.turn_count.checked_add(1)
             .ok_or_else(|| AgentError::InvalidParams("turn counter exhausted".into()))?;
-        let chain = VerificationChain::capture(
+        let mut chain = VerificationChain::capture(
             self, &th, turn, &workspace, project, &cfg_snap, actor,
         );
+        chain.admission_pin = admission_pin;
         let notification = ThreadEventNotification {
             event: ThreadEvent {
                 id: format!("tev_{}", rand_hex(8)), event_id: 0, thread_id: th.id.clone(), turn,
@@ -2285,6 +2323,22 @@ impl AgentManager {
                 return TurnStep::Done(false);
             }
         };
+        let custom_provider = self
+            .list_custom_providers()
+            .into_iter()
+            .find(|p| p.id == th.provider);
+        // Resolve the actual destination once. If a queued, delegated, or
+        // reviewed turn waited on the executor while the account changed,
+        // stop before starting plugins or sending to the replacement.
+        let dispatch_profile = (th.provider == "api")
+            .then(|| self.profiles.get_raw(&th.profile_id))
+            .flatten();
+        if let Some(pin) = &chain.admission_pin {
+            if let Err(err) = self.check_queued_receiver(&th, pin) {
+                self.fail_thread(&mut th, turn, &err.to_string());
+                return TurnStep::Done(false);
+            }
+        }
         instance_env.remove("PRISM_ROVER_TURN");
         let extensions=self.start_extensions(&th,&attachments);
         let mut extension_tools=None;
@@ -2314,10 +2368,6 @@ impl AgentManager {
             instance_env.insert("PRISM_ROVER_SWARM_ID".into(), sw_id);
             instance_env.insert("PRISM_ROVER_SWARM_MEMBER".into(), sw_member);
         }
-        let custom_provider = self
-            .list_custom_providers()
-            .into_iter()
-            .find(|p| p.id == th.provider);
         let hub_skills = self
             .skill_hub
             .list_skills(&th.repo_id, wt.git_enabled().then_some(wt_path));
@@ -2490,7 +2540,7 @@ impl AgentManager {
                 }
             }
             "api" => {
-                match self.profiles.get_raw(&th.profile_id) {
+                match dispatch_profile {
                     Some(mut prof) => {
                         observed_profile_revision = Some(prof.updated_at.clone());
                         if !th.model.trim().is_empty() {
@@ -3345,13 +3395,18 @@ impl AgentManager {
             .map(|p| p.context_window as i64)
             .unwrap_or(200_000);
         let compactions_count = self.store.compaction_count(thread_id)?;
+        let native_session_bound = match th.provider.as_str() {
+            "codex" => !th.codex_thread_id.is_empty(),
+            "claude_code" => !th.claude_session_id.is_empty(),
+            _ => false,
+        };
         Ok(ContextStatus {
             thread_id: th.id,
             provider: th.provider,
             estimated_tokens: est,
             context_window: window,
             usage_ratio: (est as f64 / window.max(1) as f64).min(1.0),
-            native_session_bound: !th.codex_thread_id.is_empty() || !th.claude_session_id.is_empty(),
+            native_session_bound,
             compactions_count,
             cached_input_tokens: th.cached_input_tokens,
         })
@@ -4200,18 +4255,28 @@ impl AgentManager {
         self.custom_registry().map(|(_, providers)| providers).unwrap_or_default()
     }
 
-    pub fn save_custom_provider(&self, mut cfg: CustomProviderConfig) -> AgentResult<()> {
+    pub fn save_custom_provider(
+        &self, mut cfg: CustomProviderConfig, expected: Option<&Option<CustomProviderConfig>>,
+    ) -> AgentResult<()> {
         cfg.id = cfg.id.trim().to_string();
         cfg.command = cfg.command.trim().to_string();
         cfg.validate().map_err(AgentError::InvalidParams)?;
         let (before, mut list) = self.custom_registry()?;
+        if expected.is_some_and(|old| old.as_ref() != list.iter().find(|p| p.id == cfg.id)) {
+            return Err(AgentError::InvalidParams("agent changed, reopen settings".into()));
+        }
         list.retain(|p| p.id != cfg.id);
         list.push(cfg);
         self.write_registry(CUSTOM_PROVIDERS_META_KEY, before.as_deref(), &list)
     }
 
-    pub fn delete_custom_provider(&self, id: &str) -> AgentResult<bool> {
+    pub fn delete_custom_provider(
+        &self, id: &str, expected: Option<&CustomProviderConfig>,
+    ) -> AgentResult<bool> {
         let (before, mut list) = self.custom_registry()?;
+        if expected.is_some_and(|old| Some(old) != list.iter().find(|p| p.id == id)) {
+            return Err(AgentError::InvalidParams("agent changed, reopen settings".into()));
+        }
         let count = list.len();
         list.retain(|p| p.id != id);
         let removed = list.len() != count;
@@ -4233,6 +4298,7 @@ impl AgentManager {
         &self,
         provider_id: &str,
         raw_path: &str,
+        expected: Option<&str>,
     ) -> AgentResult<HashMap<String, String>> {
         let pid = provider_id.trim();
         if !BUILTIN_CLI_OVERRIDE_IDS.contains(&pid) {
@@ -4241,6 +4307,9 @@ impl AgentManager {
             )));
         }
         let (before, mut map) = self.override_registry()?;
+        if expected.is_some_and(|path| map.get(pid).map_or("", String::as_str) != path) {
+            return Err(AgentError::InvalidParams("assistant path changed, reopen settings".into()));
+        }
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             map.remove(pid);
@@ -4297,11 +4366,11 @@ impl AgentManager {
         Ok((saved, catalog_only))
     }
 
-    pub fn delete_provider_instance(&self, id: &str) -> AgentResult<bool> {
+    pub fn delete_provider_instance(&self, id: &str, expected: Option<&str>) -> AgentResult<bool> {
         if id.starts_with(crate::instances::API_INSTANCE_PREFIX) || id.starts_with(crate::instances::DEFAULT_CLI_INSTANCE_PREFIX) {
             return Err(AgentError::InvalidParams("remove the backing profile or CLI path instead".into()));
         }
-        let deleted = self.store.delete_provider_instance(id)?;
+        let deleted = self.store.delete_provider_instance_at(id, expected)?;
         if deleted {
             invalidate_model_cache();
             self.forget_provider_limits(&format!("cli:{id}"));
@@ -5438,8 +5507,22 @@ for line in sys.stdin:
         assert_eq!(recovered.view_mode, "chat");
         assert!(recovered.pty_session_id.is_empty());
 
+        // No fresh CLI process on missing native context or stale confirmation.
+        for provider in ["codex", "claude_code"] {
+            let mut detached = recovered.clone();
+            detached.provider = provider.into();
+            detached.codex_thread_id = if provider == "codex" { String::new() } else { "previous-codex".into() };
+            detached.claude_session_id = if provider == "claude_code" { String::new() } else { "previous-claude".into() };
+            store.upsert_thread(detached).unwrap();
+            assert!(!mgr.context_status(&th.id).unwrap().native_session_bound);
+            assert!(mgr.handoff_to_terminal(&th.id, None).unwrap_err().to_string().contains("native session unavailable"));
+        }
+        store.upsert_thread(recovered.clone()).unwrap();
+        assert!(mgr.handoff_to_terminal(&th.id, Some(("codex", recovered.turn_count))).is_err());
+        assert!(mgr.handoff_to_terminal(&th.id, Some(("api", recovered.turn_count + 1))).is_err());
+        assert_eq!(pty.active_count(), 0);
         // 2. One-way handoff_to_terminal opens an independent PTY without binding it to Thread.pty_session_id.
-        let (pty_meta, cmd_str) = mgr.handoff_to_terminal(&th.id).unwrap();
+        let (pty_meta, cmd_str) = mgr.handoff_to_terminal(&th.id, None).unwrap();
         assert!(!pty_meta.id.is_empty());
         assert_eq!(cmd_str, "shell");
         assert_eq!(pty.active_count(), 1);
@@ -5475,7 +5558,7 @@ for line in sys.stdin:
         assert_eq!(mgr.active_turn_count(), 1);
         assert!(mgr.set_policy(&th.id,"turbo").is_err());
         assert!(mgr.restart_thread(&th.id,true).is_err());
-        assert!(mgr.handoff_to_terminal(&th.id).is_err());
+        assert!(mgr.handoff_to_terminal(&th.id, None).is_err());
         assert!(mgr.is_thread_running(&th.id));
         assert_eq!(mgr.list_pending_questions().len(),1);
         assert_eq!(pty.active_count(),0);

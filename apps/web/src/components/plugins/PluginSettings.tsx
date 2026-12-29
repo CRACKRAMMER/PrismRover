@@ -21,6 +21,7 @@ import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
 import { Action, Choice } from "@/components/ui/Controls";
 import { openPlugin, refreshCatalog, useLocalPlugins } from "./catalog";
 import { PluginDrafts } from "./PluginDrafts";
+import { useSettingsEditor } from "../modals/useSettingsEditor";
 import "./plugins.css";
 
 function short(value: string) {
@@ -94,10 +95,19 @@ function ScopedSettings() {
     id: string;
     kind: "rollback" | "remove";
   }>();
+  useSettingsEditor(allowed && (!!preview || !!pending || busy), {
+    label: t("插件权限核对", "Plugin review"),
+    busy,
+    discard() {
+      show(undefined);
+      confirm(undefined);
+      fail("");
+    },
+  });
   if (!allowed)
     return (
       <div className="plug-center">
-        <h3>{t("本机插件", "Local plugins")}</h3>
+        <h2>{t("本机插件", "Local plugins")}</h2>
         <p>
           {t(
             "请在主机桌面端安装和管理插件。",
@@ -319,7 +329,7 @@ function ScopedSettings() {
     <section className="plug-center" data-testid="plugin-settings">
       <header>
         <div>
-          <h3>{t("本机插件", "Local plugins")}</h3>
+          <h2>{t("本机插件", "Local plugins")}</h2>
           <p>
             {t(
               "插件按项目启用，也可仅使用一次。",
@@ -340,7 +350,7 @@ function ScopedSettings() {
         </Action>
         <Action
           variant="solid"
-          disabled={busy}
+          disabled={busy || !!preview || !!pending}
           onClick={() => input.current?.click()}
         >
           <PackagePlus size={16} />

@@ -190,7 +190,9 @@ impl Store {
             effective_filter.since = default_since;
         }
 
-        let conn = self.lock_read_conn();
+        // All charts share the same snapshot even while new turns append.
+        let read = self.lock_read_conn();
+        let conn = read.unchecked_transaction()?;
         let totals = query_usage_totals(&conn, &effective_filter)?;
         let today = query_usage_totals(&conn, &today_scope_filter(&effective_filter))?;
 
@@ -213,7 +215,8 @@ impl Store {
                COALESCE(SUM(output_tokens), 0),
                COALESCE(SUM(reasoning_tokens), 0),
                COALESCE(SUM({eff_cost}), 0.0),
-               COUNT(1)
+               COUNT(1),
+               COUNT(*) FILTER (WHERE reported_cost_usd IS NULL AND estimated_cost_usd <= 0)
              FROM usage_ledger{where_sql}
              GROUP BY bkt
              ORDER BY bkt ASC"
@@ -233,6 +236,7 @@ impl Store {
                 total_tokens: input_tokens.saturating_add(output_tokens),
                 estimated_cost_usd: sanitize_non_neg(r.get::<_, f64>(5)?),
                 request_count: r.get(6)?,
+                unpriced_request_count: r.get(7)?,
             })
         })?;
         let mut series = Vec::new();
@@ -251,7 +255,8 @@ impl Store {
                COALESCE(SUM(output_tokens), 0),
                COALESCE(SUM(reasoning_tokens), 0),
                COALESCE(SUM({eff_cost}), 0.0),
-               COUNT(1)
+               COUNT(1),
+               COUNT(*) FILTER (WHERE reported_cost_usd IS NULL AND estimated_cost_usd <= 0)
              FROM usage_ledger{where_sql}
              GROUP BY provider
              ORDER BY COALESCE(SUM({eff_cost}), 0.0) DESC,
@@ -271,7 +276,8 @@ impl Store {
                COALESCE(SUM(output_tokens), 0),
                COALESCE(SUM(reasoning_tokens), 0),
                COALESCE(SUM({eff_cost}), 0.0),
-               COUNT(1)
+               COUNT(1),
+               COUNT(*) FILTER (WHERE reported_cost_usd IS NULL AND estimated_cost_usd <= 0)
              FROM usage_ledger{where_sql}
              GROUP BY model
              ORDER BY COALESCE(SUM({eff_cost}), 0.0) DESC,
@@ -284,14 +290,15 @@ impl Store {
             "SELECT
                u.repo_id,
                COALESCE(NULLIF(MAX(r.name), ''), NULLIF(u.repo_id, ''), 'Unassigned'),
-               COALESCE(MAX(r.path), ''),
+               '',
                COALESCE(SUM(u.input_tokens), 0),
                COALESCE(SUM(u.cached_input_tokens), 0),
                COALESCE(SUM(u.cache_creation_tokens), 0),
                COALESCE(SUM(u.output_tokens), 0),
                COALESCE(SUM(u.reasoning_tokens), 0),
                COALESCE(SUM({u_eff_cost}), 0.0),
-               COUNT(1)
+               COUNT(1),
+               COUNT(*) FILTER (WHERE u.reported_cost_usd IS NULL AND u.estimated_cost_usd <= 0)
              FROM usage_ledger u
              LEFT JOIN repositories r ON r.id = u.repo_id
              {u_where_sql}
@@ -313,7 +320,8 @@ impl Store {
                COALESCE(SUM(output_tokens), 0),
                COALESCE(SUM(reasoning_tokens), 0),
                COALESCE(SUM({eff_cost}), 0.0),
-               COUNT(1)
+               COUNT(1),
+               COUNT(*) FILTER (WHERE reported_cost_usd IS NULL AND estimated_cost_usd <= 0)
              FROM usage_ledger{where_sql}
              GROUP BY src
              ORDER BY COALESCE(SUM({eff_cost}), 0.0) DESC,
@@ -333,7 +341,8 @@ impl Store {
                COALESCE(SUM(u.output_tokens), 0),
                COALESCE(SUM(u.reasoning_tokens), 0),
                COALESCE(SUM({u_eff_cost}), 0.0),
-               COUNT(1)
+               COUNT(1),
+               COUNT(*) FILTER (WHERE u.reported_cost_usd IS NULL AND u.estimated_cost_usd <= 0)
              FROM usage_ledger u
              LEFT JOIN threads t ON t.id = u.thread_id
              LEFT JOIN repositories r ON r.id = COALESCE(NULLIF(u.repo_id, ''), t.repo_id)
@@ -1172,8 +1181,18 @@ impl Store {
     }
 
     pub fn delete_provider_instance(&self, id: &str) -> StoreResult<bool> {
+        self.delete_provider_instance_at(id, None)
+    }
+
+    pub fn delete_provider_instance_at(&self, id: &str, expected: Option<&str>) -> StoreResult<bool> {
         let conn = self.lock_conn();
-        let n = conn.execute("DELETE FROM provider_instances WHERE id = ?1", params![id])?;
+        let n = conn.execute(
+            "DELETE FROM provider_instances WHERE id=?1 AND (?2 IS NULL OR updated_at=?2)",
+            params![id, expected],
+        )?;
+        if n == 0 && expected.is_some() {
+            return Err(StoreError::Invalid("instance changed or deleted, reopen settings".into()));
+        }
         Ok(n > 0)
     }
 }
@@ -1346,7 +1365,8 @@ fn query_usage_totals(
            COALESCE(SUM(reasoning_tokens), 0),
            COALESCE(SUM({eff_cost}), 0.0),
            COALESCE(SUM({savings}), 0.0),
-           COUNT(1)
+           COUNT(1),
+           COUNT(*) FILTER (WHERE reported_cost_usd IS NULL AND estimated_cost_usd <= 0)
          FROM usage_ledger{where_sql}"
     );
     conn.query_row(&sql, params_from_iter(args.iter()), |r| {
@@ -1369,6 +1389,7 @@ fn query_usage_totals(
             estimated_cost_usd,
             cache_savings_usd,
             request_count,
+            unpriced_request_count: r.get(8)?,
         })
     })
     .map_err(Into::into)
@@ -1409,6 +1430,7 @@ fn scan_dimension_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UsageDimensionR
         cache_hit_rate: compute_cache_hit_rate(input_tokens, cached_input_tokens),
         estimated_cost_usd,
         request_count,
+        unpriced_request_count: r.get(10)?,
     })
 }
 
@@ -2274,6 +2296,30 @@ INSERT INTO threads (id,worktree_id,repo_id,title,provider,view_mode,pty_session
     }
 
     #[test]
+    fn usage_distinguishes_missing_prices_from_a_reported_zero_and_keeps_paths_private() {
+        let store = Store::open(":memory:").unwrap();
+        let mut row = make_test_usage("unknown", "th", "repo", "2025-02-01T05:00:00Z");
+        row.estimated_cost_usd = 0.0;
+        row.reported_cost_usd = None;
+        store.record_usage(&row).unwrap();
+        row.id = "free".into();
+        row.reported_cost_usd = Some(0.0);
+        store.record_usage(&row).unwrap();
+        row.id = "priced".into();
+        row.estimated_cost_usd = 0.25;
+        row.reported_cost_usd = None;
+        store.record_usage(&row).unwrap();
+        let report = store.usage_analytics("all", "day", &UsageFilter::default(), None).unwrap();
+        assert_eq!(report.totals.request_count, 3);
+        assert_eq!(report.totals.unpriced_request_count, 1);
+        assert_eq!(report.totals.estimated_cost_usd, 0.25);
+        assert_eq!(report.series[0].unpriced_request_count, 1);
+        for dimension in [report.by_model, report.by_source, report.by_repo, report.by_provider, report.top_threads] {
+            assert_eq!(dimension[0].unpriced_request_count, 1);
+        }
+    }
+
+    #[test]
     fn usage_analytics_computes_breakdowns_series_buckets_and_entries_pagination() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("analytics.sqlite")).unwrap();
@@ -2394,6 +2440,7 @@ INSERT INTO threads (id,worktree_id,repo_id,title,provider,view_mode,pty_session
         assert_eq!(a7.by_repo.len(), 2);
         assert_eq!(a7.by_repo[0].key, "repo_2");
         assert_eq!(a7.by_repo[0].label, "Sidecar");
+        assert!(a7.by_repo[0].secondary.is_empty());
         assert_eq!(a7.by_repo[1].label, "PrismRover");
 
         assert_eq!(a7.by_source.len(), 2);

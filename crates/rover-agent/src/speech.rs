@@ -238,23 +238,20 @@ pub fn clean_transcript(raw: &str, cfg: &SpeechDictationConfig) -> String {
         text = EN_FILLERS_RE.replace_all(&text, " ").to_string();
         text = ZH_FILLERS_RE.replace_all(&text, "").to_string();
     }
-    let mut applied = 0usize;
-    for (wrong, right) in &cfg.custom_words {
-        if applied >= MAX_CUSTOM_WORDS {
-            break;
-        }
-        let w = wrong.trim();
-        let r = right.trim();
-        if w.is_empty()
-            || r.is_empty()
-            || w.chars().count() > MAX_CUSTOM_WORD_CHARS
-            || r.chars().count() > MAX_CUSTOM_WORD_CHARS
-        {
-            continue;
-        }
-        applied += 1;
-        if let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(w))) {
-            text = re.replace_all(&text, regex::NoExpand(r)).to_string();
+    // Match the original speech once. A replacement must never be expanded
+    // again by a later rule (a small dictionary can otherwise grow exponentially).
+    let mut terms = BTreeMap::new();
+    for (key, value) in sanitize_custom_words(&cfg.custom_words) {
+        terms.entry(key.to_lowercase()).or_insert(value);
+    }
+    if !terms.is_empty() {
+        let mut words: Vec<_> = terms.keys().collect();
+        words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+        let alternatives = words.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
+        if let Ok(re) = Regex::new(&format!("(?i:{alternatives})")) {
+            text = re.replace_all(&text, |hit: &regex::Captures<'_>| {
+                terms.get(&hit[0].to_lowercase()).cloned().unwrap_or_else(|| hit[0].to_owned())
+            }).into_owned();
         }
     }
     text = MULTI_SPACE_RE.replace_all(&text, " ").to_string();
@@ -291,7 +288,20 @@ impl SpeechService {
         self.config.read().expect("speech config poisoned").clone()
     }
 
-    pub fn set_config(&self, mut next: SpeechDictationConfig) -> Result<SpeechDictationConfig, String> {
+    pub fn set_config(&self, next: SpeechDictationConfig) -> Result<SpeechDictationConfig, String> {
+        self.update_config(next, None, None)
+    }
+
+    fn config_version(cfg: &SpeechDictationConfig) -> String {
+        hex::encode(Sha256::digest(serde_json::json!(cfg).to_string().as_bytes()))
+    }
+
+    pub fn update_config(
+        &self,
+        mut next: SpeechDictationConfig,
+        expected: Option<&str>,
+        expected_profile: Option<&str>,
+    ) -> Result<SpeechDictationConfig, String> {
         if !matches!(next.mode.as_str(), "hybrid" | "web_speech" | "whisper_api") {
             next.mode = "hybrid".into();
         }
@@ -305,11 +315,18 @@ impl SpeechService {
         };
         next.language = validate_language(&next.language)?;
         next.custom_words = sanitize_custom_words(&next.custom_words);
-        if !next.whisper_profile_id.is_empty()
-            && self.profiles.get_raw(&next.whisper_profile_id).is_none_or(|p| p.protocol != "openai_compat") {
-            return Err("choose an existing OpenAI-compatible transcription profile".into());
-        }
         let mut current = self.config.write().expect("speech config poisoned");
+        if expected.is_some_and(|version| version != Self::config_version(&current)) {
+            return Err("dictation configuration changed; reload before saving".into());
+        }
+        if !next.whisper_profile_id.is_empty() {
+            let profile = self.profiles.get_raw(&next.whisper_profile_id)
+                .filter(|p| p.protocol == "openai_compat")
+                .ok_or("choose an existing OpenAI-compatible transcription profile")?;
+            if expected_profile.is_some_and(|version| version != profile.updated_at) {
+                return Err("transcription profile changed; reload before saving".into());
+            }
+        }
         if let Some(ref p) = self.config_path {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -340,7 +357,16 @@ impl SpeechService {
            cfg.whisper_profile_id.clear();
            cfg.custom_words.clear();
         }
+        Self::config_response(&cfg, local, revision)
+    }
+
+    pub fn saved_config(&self, cfg: &SpeechDictationConfig) -> serde_json::Value {
+        Self::config_response(cfg, true, None)
+    }
+
+    fn config_response(cfg: &SpeechDictationConfig, local: bool, revision: Option<String>) -> serde_json::Value {
         let mut result=serde_json::json!(cfg);
+        if local {result["configRevision"]=Self::config_version(cfg).into();}
         if let Some(version)=revision {result["destinationRevision"]=version.into();}
         result
     }
@@ -637,6 +663,30 @@ mod tests {
                 ..Default::default()
             })
             .is_err());
+    }
+
+    #[test]
+    fn dictation_revision_does_not_leak_or_allow_stale_writes() {
+        let profiles = Arc::new(ProfileStore::open(None).unwrap());
+        let svc = SpeechService::open(profiles, None);
+        let before = svc.client_config(true, true);
+        let stamp = before["configRevision"].as_str().unwrap();
+        let next = SpeechDictationConfig {language: "zh".into(), ..Default::default()};
+        let saved = svc.update_config(next, Some(stamp), None).unwrap();
+        assert_eq!(svc.client_config(true, true)["configRevision"], svc.saved_config(&saved)["configRevision"]);
+        assert!(svc.update_config(Default::default(), Some(stamp), None).is_err());
+        assert_eq!(svc.config().language, "zh");
+        for control in [true, false] {
+            assert!(svc.client_config(false, control).get("configRevision").is_none());
+        }
+    }
+
+    #[test]
+    fn glossary_replacements_are_literal_and_never_recursive() {
+        let cfg = SpeechDictationConfig { custom_words: BTreeMap::from([
+            ("a".into(), "bbbb".into()), ("b".into(), "cccc".into()),
+            ("b b".into(), "$&".into())]), ..Default::default()};
+        assert_eq!(clean_transcript("A b b B", &cfg), "bbbb $& cccc");
     }
 
     #[test]

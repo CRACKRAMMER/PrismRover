@@ -159,7 +159,7 @@ export function BotHomeView({ bot, embedded = false, onBack, onEdit }: BotHomeVi
      (zh?"新对话 ":"New chat ")+thread.id.slice(-4);
 
   return (
-    <main
+    <section aria-label={zh ? "角色会话" : "Role conversation"}
       className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
       ref={root}
       data-compact={compact||undefined}
@@ -456,6 +456,6 @@ export function BotHomeView({ bot, embedded = false, onBack, onEdit }: BotHomeVi
             <TriggerPanel botId={bot.id}/>
           </aside>
       </div>
-    </main>
+    </section>
   );
 }

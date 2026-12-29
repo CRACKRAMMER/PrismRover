@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { Worktree, Thread, BotConfig } from "@prism-rover/protocol";
-import { targetFields, choicesFor, webhookExample } from "./triggers.logic";
+import { acceptsTrigger, targetFields, choicesFor, webhookExample } from "./triggers.logic";
 const tree = {
   id: "wt",
   repoId: "pr",
@@ -63,4 +63,15 @@ describe("Automation drafts", () => {
     expect(webhookExample(url, "sig")).toContain("getpass");
     expect(webhookExample(url, "sig")).toContain("--noproxy");
   });
+});
+
+it("only reopens recognized trigger drafts with a typed, revision-bound baseline",()=>{
+  const draft={mode:"session",treeId:"wt",repoId:"pr",threadId:"",botId:"",runtime:model,
+    kind:"cron",spec:"0 * * * *",missed:"skip",name:"Schedule",prompt:"Check"};
+  expect(acceptsTrigger(draft)).toBe(true);
+  expect(acceptsTrigger({...draft,kind:"__proto__"})).toBe(false);
+  expect(acceptsTrigger({...draft,runtime:{...model,profileId:{}}})).toBe(false);
+  const initial={id:"old",revision:"v1",createdAt:"2026-12-01",maxBudgetUsd:"20"};
+  expect(acceptsTrigger({...draft,initial})).toBe(true);
+  expect(acceptsTrigger({...draft,initial:{...initial,revision:""}})).toBe(false);
 });

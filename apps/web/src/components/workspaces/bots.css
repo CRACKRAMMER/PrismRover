@@ -64,3 +64,46 @@
 [data-testid="bot-home-view"][data-compact] .bot-breadcrumb h2 {
   max-width: 36vw;
 }
+
+.role-center {container-type:inline-size; font-size:13px; color:var(--text-primary);}
+.role-center :is(.roles-heading,.saved-role header,.role-definition footer,.bot-initial,.role-templates button span) {
+  display:flex; align-items:center;gap:8px;
+}
+.roles-heading {margin:20px 0 10px;justify-content:space-between}
+.roles-heading h2 {font-size:16px;font-weight:600}
+.roles-heading h2 small {color:var(--text-muted);font-weight:400}
+.role-empty {color:var(--text-muted);padding:20px 0;line-height:1.7}
+.role-templates, .role-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.role-templates button,.saved-role {
+  display:grid;gap:7px;align-content:start;min-width:0;padding:16px;text-align:left;
+  border-radius:calc(var(--wb-radius) + 4px);background:var(--bg-surface);border:1px solid var(--border-subtle);
+  overflow-wrap:anywhere;line-height:1.65;
+}
+.saved-role {margin-bottom:12px}
+.role-templates button:hover {border-color:var(--border-strong);background:var(--bg-elevated)}
+.role-templates button span,.saved-role header button:first-of-type {
+  font-weight:600;font-size:14px;line-height:1.5;min-width:0;text-align:left;flex:1;justify-content:space-between;
+}
+.role-templates svg,.saved-role header svg {flex:none;color:var(--text-muted)}
+.role-center small,.saved-role > p {font-size:13px;color:var(--text-secondary)}
+.saved-role small {font-size:12px;color:var(--text-muted)}
+.saved-role header button:first-of-type:hover {color:var(--accent-sky)}
+.saved-role .bot-initial {margin-top:5px}
+.saved-role .bot-initial button {flex:none}
+.role-definition fieldset,.role-definition label,.role-model {display:grid;gap:6px;min-width:0;}
+.role-definition fieldset {gap:16px;color:var(--text-secondary);margin:16px 0}
+.role-definition .role-enable {display:flex;align-items:center;align-self:end;min-height:36px;gap:8px}
+.role-definition footer {justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--border-subtle);padding:16px 0}
+.role-warning {color:var(--accent-amber);line-height:1.65}
+@container (max-width:530px) {
+  .role-templates,.role-fields {grid-template-columns:minmax(0,1fr)}
+  .role-templates button,.saved-role {padding:12px}
+  .saved-role .bot-initial {flex-wrap:wrap}
+  .saved-role .bot-initial button {margin-left:auto}
+  .rover-root .role-center button {min-height:38px}
+}
+
+.role-definition footer button[data-rover-control] {
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  min-height:36px;padding:7px 12px;white-space:nowrap;border-radius:9px;
+}

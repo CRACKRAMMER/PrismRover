@@ -77,12 +77,12 @@ test.describe("07 · Custom Agent CRUD, API Model Picker, Attachments, Token Met
       await page.getByText("Agents & Grill-Me Session", { exact: true }).first().click();
 
       // =========================================================================
-      // 1. Custom Agent CRUD via Settings -> Models & Engines (save, edit, verify RPC, remove)
+      // 1. Custom Agent CRUD via Settings -> Agents (save, edit, verify RPC, remove)
       // =========================================================================
       await page.keyboard.press("Control+,");
-      const dialog = page.locator("dialog[open]");
+      const dialog = page.locator(".settings-center");
       await expect(dialog).toBeVisible();
-      await dialog.getByRole("button", { name: "Models & Engines", exact: true }).click();
+      await dialog.getByRole("button", { name: "Agents", exact: true }).click();
 
       const cliSection = dialog.locator("#settings-cli-agents");
       await cliSection.getByRole("button", { name: "Add agent", exact: true }).click();
@@ -210,7 +210,9 @@ test.describe("07 · Custom Agent CRUD, API Model Picker, Attachments, Token Met
       await box.press("Enter");
 
       // Structured question bottom sheet appears and raw ```prover-question fence is hidden
-      const questionRegion = page.getByRole("region", { name: /Grill-Me|Agent Question/i });
+      // The enclosing conversation is also named for screen readers. Its
+      // title includes "Grill-Me" even after the decision has been answered.
+      const questionRegion = page.getByRole("region", { name: "Grill-Me Interview", exact: true });
       await expect(questionRegion).toBeVisible();
       await expect(questionRegion.getByText("Continue reviewing docs?", { exact: true })).toBeVisible();
       expect(await page.locator(".thread-events").innerText()).not.toContain("```prover-question");

@@ -23,7 +23,7 @@ use rover_store::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 mod review;
 mod tasks;
@@ -55,6 +55,8 @@ pub struct CreateSwarmCoordinatorInput {
     #[serde(default)]
     pub profile_id: String,
     #[serde(default)]
+    pub profile_revision: Option<String>,
+    #[serde(default)]
     pub instance_id: String,
     #[serde(default)]
     pub policy: String,
@@ -72,6 +74,8 @@ pub struct CreateSwarmMemberInput {
     #[serde(default)]
     pub profile_id: String,
     #[serde(default)]
+    pub profile_revision: Option<String>,
+    #[serde(default)]
     pub instance_id: String,
     #[serde(default)]
     pub workspace_mode: String, // "inherit" | "worktree"
@@ -84,6 +88,12 @@ pub struct CreateSwarmMemberInput {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSwarmInput {
+    #[serde(default)]
+    pub snapshot_stamp: String,
+    #[serde(default)]
+    pub include_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub start_coordinator: bool,
     #[serde(default)]
     pub repo_id: String,
     pub base_worktree_id: String,
@@ -349,6 +359,8 @@ impl SwarmCoordinator {
     pub async fn create_swarm(
         self: &Arc<Self>,
         input: CreateSwarmInput,
+        subject: &str,
+        authorized: impl Fn() -> bool + Send + Sync,
     ) -> Result<SwarmSnapshot, String> {
         let title = input.title.trim();
         if title.is_empty() {
@@ -360,6 +372,28 @@ impl SwarmCoordinator {
             .map_err(|e| format!("base worktree not found: {e}"))?;
         if !input.repo_id.trim().is_empty() && input.repo_id.trim() != base_wt.repo_id {
             return Err("The base checkout belongs to a different project.".into());
+        }
+        if !authorized() || base_wt.status != "ready" {
+            return Err("Swarm access or checkout changed".into());
+        }
+        if input.max_turns.is_some_and(|n| !(1..=500).contains(&n))
+            || input
+                .max_tokens
+                .is_some_and(|n| !(5_000..=20_000_000).contains(&n))
+        {
+            return Err("Swarm budgets must be 1–500 turns and 5000–20000000 tokens".into());
+        }
+        let reviewed = !input.snapshot_stamp.is_empty();
+        if reviewed != input.include_paths.is_some()
+            || (input.start_coordinator
+                && (!reviewed || input.coordinator.is_none() || input.goal.trim().is_empty()))
+        {
+            return Err("Review the selected checkout and goal before starting".into());
+        }
+        let initial_turns = usize::from(input.start_coordinator)
+            + input.members.iter().filter(|m| !m.brief.trim().is_empty()).count();
+        if reviewed && initial_turns > input.max_turns.unwrap_or(DEFAULT_SWARM_MAX_TURNS) as usize {
+            return Err("Increase the turn budget for the first dispatch.".into());
         }
         let mut names = HashSet::new();
         if let Some(coordinator) = &input.coordinator {
@@ -387,16 +421,9 @@ impl SwarmCoordinator {
         } else {
             input.repo_id.trim().to_string()
         };
-        let swarm_id = format!("sw_{}", rand_hex_short(5));
-        let max_turns = input
-            .max_turns
-            .unwrap_or(DEFAULT_SWARM_MAX_TURNS)
-            .clamp(1, 500);
-        let max_tokens = input
-            .max_tokens
-            .unwrap_or(DEFAULT_SWARM_MAX_TOKENS)
-            .clamp(5_000, 20_000_000);
-
+        let swarm_id = format!("sw_{}", rand_hex_short(10));
+        let max_turns = input.max_turns.unwrap_or(DEFAULT_SWARM_MAX_TURNS);
+        let max_tokens = input.max_tokens.unwrap_or(DEFAULT_SWARM_MAX_TOKENS);
         let mut session = SwarmSessionRecord {
             id: swarm_id.clone(),
             repo_id,
@@ -413,83 +440,228 @@ impl SwarmCoordinator {
             created_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         };
-        session = self
-            .store
-            .upsert_swarm(session)
-            .map_err(|e| e.to_string())?;
-
-        if let Some(coord) = input.coordinator {
-            let coord_name = if coord.name.trim().is_empty() {
-                "coordinator".to_string()
-            } else {
-                coord.name.clone()
-            };
-            let coord_role = if coord.role.trim().is_empty() {
-                "Coordinator".to_string()
-            } else {
-                coord.role.clone()
-            };
-            let (m, _) = self
-                .add_member_internal(
-                    &session,
-                    AddSwarmMemberInput {
-                        swarm_id: swarm_id.clone(),
-                        name: coord_name,
-                        role: coord_role,
-                        provider: coord.provider,
-                        model: coord.model,
-                        profile_id: coord.profile_id,
-                        instance_id: coord.instance_id,
-                        workspace_mode: "inherit".into(),
-                        policy: coord.policy,
-                        brief: String::new(),
-                    },
-                    false,
-                    None,
-                )
-                .await?;
-            session.coordinator_member_id = m.id;
-            session = self
-                .store
-                .upsert_swarm(session)
-                .map_err(|e| e.to_string())?;
-        }
-
-        for member_in in input.members {
-            let _ = self
-                .add_member_internal(
-                    &session,
-                    AddSwarmMemberInput {
-                        swarm_id: swarm_id.clone(),
-                        name: member_in.name,
-                        role: member_in.role,
-                        provider: member_in.provider,
-                        model: member_in.model,
-                        profile_id: member_in.profile_id,
-                        instance_id: member_in.instance_id,
-                        workspace_mode: member_in.workspace_mode,
-                        policy: member_in.policy,
-                        brief: member_in.brief,
-                    },
-                    true,
-                    None,
-                )
-                .await?;
-        }
-
-        if !session.goal.is_empty() {
-            let _ = self.store.append_swarm_post(SwarmBoardPostRecord {
-                seq: 0,
+        let mut participants = Vec::with_capacity(names.len());
+        let has_lead = input.coordinator.is_some();
+        let mut revisions = Vec::with_capacity(names.len());
+        if let Some(c) = input.coordinator {
+            revisions.push(c.profile_revision);
+            participants.push(AddSwarmMemberInput {
                 swarm_id: swarm_id.clone(),
-                from_member: "system".into(),
-                mentions: Vec::new(),
-                kind: "system".into(),
-                text: format!("Swarm initialized. Goal: {}", session.goal),
-                attachments: Vec::new(),
-                created_at: Utc::now().to_rfc3339(),
+                name: if c.name.trim().is_empty() {
+                    "coordinator".into()
+                } else {
+                    c.name
+                },
+                role: if c.role.trim().is_empty() {
+                    "Coordinator".into()
+                } else {
+                    c.role
+                },
+                provider: c.provider,
+                model: c.model,
+                profile_id: c.profile_id,
+                instance_id: c.instance_id,
+                workspace_mode: "inherit".into(),
+                policy: c.policy,
+                brief: String::new(),
             });
         }
-
+        for m in input.members {
+            revisions.push(m.profile_revision);
+            participants.push(AddSwarmMemberInput {
+                swarm_id: swarm_id.clone(),
+                name: m.name,
+                role: m.role,
+                provider: m.provider,
+                model: m.model,
+                profile_id: m.profile_id,
+                instance_id: m.instance_id,
+                workspace_mode: m.workspace_mode,
+                policy: m.policy,
+                brief: m.brief,
+            });
+        }
+        // Check every recipient before starting any work. A reviewed request
+        // cannot silently fall back to a different model while copying files.
+        let pin = |m: &AddSwarmMemberInput| {
+            self.agent
+                .prepare_candidate(
+                    CreateThreadOptions {
+                        worktree_id: base_wt.id.clone(),
+                        provider: m.provider.trim().into(),
+                        model: m.model.trim().into(),
+                        profile_id: m.profile_id.trim().into(),
+                        instance_id: m.instance_id.trim().into(),
+                        policy: m.policy.trim().into(),
+                        ..Default::default()
+                    },
+                    subject,
+                )
+                .map_err(|e| e.to_string())
+        };
+        let mut pins = Vec::new();
+        if reviewed {
+            for (m, approved) in participants.iter_mut().zip(revisions) {
+                let (opts, expected) = pin(m)?;
+                // A selected ID can now belong to a different endpoint. Bind the
+                // preview to the version the user actually saw, before any copy.
+                if (input.start_coordinator && m.provider.trim() == "api" && approved.is_none())
+                    || approved.is_some_and(|revision| {
+                        revision.is_empty()
+                            || m.profile_id.trim() != opts.profile_id
+                            || self.agent.profiles.get_raw(&opts.profile_id)
+                                .is_none_or(|p| p.updated_at != revision)
+                    })
+                {
+                    return Err("Model profile changed. Review the team again.".into());
+                }
+                m.model = opts.model;
+                m.profile_id = opts.profile_id;
+                m.instance_id = opts.instance_id;
+                pins.push(expected);
+            }
+        }
+        let lease = if reviewed {
+            Some(
+                self.git
+                    .try_acquire_checkout_lease(&base_wt.id, "prepare swarm")
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let isolated = participants
+            .iter()
+            .any(|p| p.workspace_mode.trim().eq_ignore_ascii_case("worktree"));
+        let baseline = if reviewed && isolated {
+            Some(
+                self.git
+                    .freeze_delivery(
+                        &swarm_id,
+                        &base_wt,
+                        &input.snapshot_stamp,
+                        input.include_paths.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            if input
+                .include_paths
+                .as_ref()
+                .is_some_and(|paths| !paths.is_empty())
+            {
+                return Err("Only isolated members can receive a snapshot".into());
+            }
+            None
+        };
+        if reviewed
+            && !isolated
+            && self
+                .git
+                .source_snapshot(&base_wt)
+                .await
+                .map_err(|e| e.to_string())?
+                .stamp
+                != input.snapshot_stamp
+        {
+            return Err("Checkout changed. Review the source again.".into());
+        }
+        let mut roster = Vec::with_capacity(participants.len());
+        let mut posts = Vec::new();
+        let mut start = Vec::new();
+        if !session.goal.is_empty() {
+            posts.push(SwarmBoardPostRecord {
+                swarm_id: swarm_id.clone(),
+                from_member: "system".into(),
+                kind: "system".into(),
+                text: format!("Swarm initialized. Goal: {}", session.goal),
+                ..Default::default()
+            });
+        }
+        for (i, person) in participants.iter().enumerate() {
+            if !authorized() {
+                return Err("Swarm authorization changed".into());
+            }
+            let member = self
+                .prepare_member(&session, person, None, baseline.as_ref())
+                .await?;
+            if has_lead && i == 0 {
+                session.coordinator_member_id.clone_from(&member.id);
+                if input.start_coordinator {
+                    start.push(member.name.clone());
+                }
+            }
+            if !person.brief.trim().is_empty() {
+                start.push(member.name.clone());
+                posts.push(SwarmBoardPostRecord {
+                    swarm_id: swarm_id.clone(),
+                    from_member: "user".into(),
+                    kind: "brief".into(),
+                    text: format!("@{} {}", member.name, person.brief.trim()),
+                    mentions: vec![member.name.clone()],
+                    ..Default::default()
+                });
+            }
+            roster.push(member);
+        }
+        if let Some(b) = &baseline {
+            self.git.verify_source(b).await.map_err(|e| e.to_string())?;
+        } else if reviewed
+            && self
+                .git
+                .source_snapshot(&base_wt)
+                .await
+                .map_err(|e| e.to_string())?
+                .stamp
+                != input.snapshot_stamp
+        {
+            return Err("Checkout changed. Review the source again.".into());
+        }
+        let mut launches = HashMap::new();
+        for ((person, member), mut expected) in participants.iter().zip(&roster).zip(pins) {
+            if pin(person)?.1 != expected {
+                return Err("Member settings changed. Review the team again.".into());
+            }
+            // Only the team role and the explicitly requested copy may differ.
+            // Keep the original actor, access revision and deployment until
+            // prompt admission, including while earlier members are starting.
+            expected["role"] = json!(format!("swarm:{swarm_id}:{}", member.name));
+            if member.workspace_mode == "worktree" {
+                let wt = self.store.get_worktree(&member.worktree_id, false)
+                    .map_err(|e| e.to_string())?;
+                let (checkout, branch) = self.git.delivery_checkout(&wt).map_err(|e| e.to_string())?;
+                expected["worktreeId"] = json!(wt.id);
+                expected["checkout"] = json!(checkout);
+                expected["checkoutBranch"] = json!(branch);
+            }
+            let thread = self.agent.get_thread(&member.thread_id).map_err(|e| e.to_string())?;
+            if self.agent.queue_snapshot(&thread, subject).map_err(|e| e.to_string())? != expected {
+                return Err("Member settings changed. Review the team again.".into());
+            }
+            launches.insert(member.name.clone(), expected);
+        }
+        if !authorized() {
+            return Err("Swarm authorization changed".into());
+        }
+        self.store
+            .insert_swarm_group(session, roster, posts)
+            .map_err(|e| e.to_string())?;
+        drop(lease);
+        // The goal and every initial brief are now visible to the first recipient.
+        // Embedded @mentions in a brief do not grant additional wakeups.
+        for name in start {
+            let expected = launches.get(&name);
+            if !authorized() || (reviewed && expected.is_none())
+                || !matches!(self.wake_with_recipient(&swarm_id, &name, expected).await, Ok(true))
+            {
+                let _ = self.store.append_swarm_post(SwarmBoardPostRecord {
+                    swarm_id: swarm_id.clone(), from_member:"system".into(), kind:"system".into(),
+                    text:format!("@{name} did not start. Check permissions, availability and budget before sending another instruction."),
+                    ..Default::default()
+                });
+            }
+        }
         self.publish_swarm_updated(&swarm_id);
         self.get_snapshot(&swarm_id)
     }
@@ -505,9 +677,7 @@ impl SwarmCoordinator {
         if session.status == "aborted" || session.status == "completed" {
             return Err(format!("cannot add member to {} swarm", session.status));
         }
-        let (member, _) = self
-            .add_member_internal(&session, input, true, None)
-            .await?;
+        let (member, _) = self.add_member_internal(&session, input, None).await?;
         self.publish_swarm_updated(&session.id);
         let snap = self.get_snapshot(&session.id)?;
         Ok((member, snap))
@@ -553,7 +723,7 @@ impl SwarmCoordinator {
         )
         .to_string();
         let (member, _) = self
-            .add_member_internal(&session, input, true, Some(parent))
+            .add_member_internal(&session, input, Some(parent))
             .await?;
         self.publish_swarm_updated(&session.id);
         Ok(member)
@@ -563,7 +733,6 @@ impl SwarmCoordinator {
         self: &Arc<Self>,
         session: &SwarmSessionRecord,
         input: AddSwarmMemberInput,
-        allow_auto_wake: bool,
         parent: Option<&str>,
     ) -> Result<(SwarmMemberRecord, Vec<String>), String> {
         let name = validate_member_name(&input.name)?;
@@ -579,6 +748,36 @@ impl SwarmCoordinator {
             return Err(format!("member '@{name}' already exists in this swarm"));
         }
 
+        let prepared = self.prepare_member(session, &input, parent, None).await?;
+        let member = self
+            .store
+            .upsert_swarm_member(prepared)
+            .map_err(|e| e.to_string())?;
+        let mut woken = Vec::new();
+        if !input.brief.trim().is_empty() {
+            let (_, woke) = self
+                .post_message(
+                    &session.id,
+                    "coordinator",
+                    "brief",
+                    &format!("@{name} {}", input.brief.trim()),
+                    Vec::new(),
+                )
+                .await?;
+            woken = woke;
+        }
+        Ok((member, woken))
+    }
+
+    async fn prepare_member(
+        &self,
+        session: &SwarmSessionRecord,
+        input: &AddSwarmMemberInput,
+        parent: Option<&str>,
+        baseline: Option<&rover_git::delivery::Baseline>,
+    ) -> Result<SwarmMemberRecord, String> {
+        let name = validate_member_name(&input.name)?;
+        let provider = input.provider.trim().to_string();
         let base_wt = self
             .git
             .get_worktree(&session.base_worktree_id)
@@ -587,21 +786,26 @@ impl SwarmCoordinator {
 
         let target_wt_id = if ws_mode == "worktree" {
             if base_wt.repo_id == session.repo_id && !base_wt.repo_id.is_empty() {
-                let short_sw = &session.id[..session.id.len().min(9)];
+                let short_sw = &session.id;
                 let branch = format!("wt/swarm-{short_sw}-{name}");
-                let wt = self
-                    .git
-                    .create_worktree(CreateWorktreeOptions {
-                        repo_id: base_wt.repo_id.clone(),
-                        branch,
-                        base_branch: base_wt.branch.clone(),
-                        name: format!("swarm-{name}"),
-                        target_id: base_wt.target_id.clone(),
-                        run_setup: false,
-                        trust_setup: false,
-                    })
-                    .await
-                    .map_err(|e| format!("failed to create isolated swarm worktree: {e}"))?;
+                let wt = if let Some(b) = baseline {
+                    self.git
+                        .copy_baseline(b, &branch, &format!("swarm-{name}"))
+                        .await
+                } else {
+                    self.git
+                        .create_worktree(CreateWorktreeOptions {
+                            repo_id: base_wt.repo_id.clone(),
+                            branch,
+                            base_branch: base_wt.branch.clone(),
+                            name: format!("swarm-{name}"),
+                            target_id: base_wt.target_id.clone(),
+                            run_setup: false,
+                            trust_setup: false,
+                        })
+                        .await
+                }
+                .map_err(|e| format!("failed to create isolated swarm worktree: {e}"))?;
                 wt.id
             } else {
                 return Err("Could not validate the isolated checkout".into());
@@ -639,45 +843,24 @@ impl SwarmCoordinator {
             .map_err(|e| e.to_string())?;
 
         let now = Utc::now().to_rfc3339();
-        let member = self
-            .store
-            .upsert_swarm_member(SwarmMemberRecord {
-                id: format!("sm_{}", rand_hex_short(5)),
-                swarm_id: session.id.clone(),
-                name: name.clone(),
-                role: role_label,
-                provider,
-                model: input.model.trim().to_string(),
-                profile_id: input.profile_id.trim().to_string(),
-                instance_id: input.instance_id.trim().to_string(),
-                thread_id: thread.id,
-                worktree_id: target_wt_id,
-                workspace_mode: ws_mode.to_string(),
-                policy,
-                state: "waiting".to_string(),
-                last_seen_seq: 0,
-                turn_count: 0,
-                token_count: 0,
-                merge_status: String::new(),
-                created_at: now.clone(),
-                updated_at: now,
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut woken = Vec::new();
-        if allow_auto_wake && !input.brief.trim().is_empty() {
-            let (_, woke) = self
-                .post_message(
-                    &session.id,
-                    "coordinator",
-                    "brief",
-                    &format!("@{name} {}", input.brief.trim()),
-                    Vec::new(),
-                )
-                .await?;
-            woken = woke;
-        }
-        Ok((member, woken))
+        Ok(SwarmMemberRecord {
+            id: format!("sm_{}", rand_hex_short(10)),
+            swarm_id: session.id.clone(),
+            name,
+            role: role_label,
+            provider,
+            model: thread.model,
+            profile_id: thread.profile_id,
+            instance_id: thread.instance_id,
+            thread_id: thread.id,
+            worktree_id: target_wt_id,
+            workspace_mode: ws_mode.to_owned(),
+            policy,
+            state: "waiting".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        })
     }
 
     pub async fn post_message(
@@ -772,6 +955,15 @@ impl SwarmCoordinator {
         swarm_id: &str,
         member_name: &str,
     ) -> Result<bool, String> {
+        self.wake_with_recipient(swarm_id, member_name, None).await
+    }
+
+    async fn wake_with_recipient(
+        self: &Arc<Self>,
+        swarm_id: &str,
+        member_name: &str,
+        expected: Option<&serde_json::Value>,
+    ) -> Result<bool, String> {
         let session = self.store.get_swarm(swarm_id).map_err(|e| e.to_string())?;
         // Advisory check only. The actual reservation is in Store::accept_prompt.
         if session.status != "active"
@@ -860,6 +1052,7 @@ impl SwarmCoordinator {
                 },
                 member.turn_count,
                 latest_seq,
+                expected,
             )
             .map_err(|e| e.to_string())?;
         Ok(true)

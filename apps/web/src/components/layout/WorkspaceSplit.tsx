@@ -1,5 +1,6 @@
 import { Splitter } from "@crackrammer/prism-design-react";
-import { panelWidth, type Widths } from "./panelWidth.logic";
+import { useInterface } from "@/store/interfacePreferences";
+import { borrowSidebar, panelWidth, widePanel, type Widths } from "./panelWidth.logic";
 import {
   createContext,
   useContext,
@@ -16,6 +17,10 @@ const widths = new LocalDrafts<{ px: number }>("layout", (v) =>
 );
 const handle = 8;
 type Sizes = Widths & { projects?: number };
+// The two splitters retain their own sizes. A wide editor only borrows the
+// project rail for as long as it is actually on screen.
+export const SingleWorkspace=createContext(false);
+const BorrowRail=createContext<((active:boolean)=>void)|null>(null);
 const PanelLayout = createContext<{
   setWide: (value: boolean) => void;
   locked: boolean;
@@ -43,21 +48,35 @@ export function WorkspaceSplit({
   sheet?: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const [width, measure] = useState(0);
+  const [{width,available}, measure] = useState({width:0,available:0});
   useLayoutEffect(() => {
     const el = box.current!;
-    const resize = () => measure(Math.max(1, el.clientWidth - handle));
+    const frame=el.closest(".desktop-layout")??el;
+    const resize=()=>{
+      const next=Math.max(1,el.clientWidth-handle);
+      const total=frame.clientWidth;
+      measure(s=>s.width===next&&s.available===total?s:{width:next,available:total});
+    };
     const observer = new ResizeObserver(resize);
     observer.observe(el);
+    observer.observe(frame);
     resize();
     return () => observer.disconnect();
   }, []);
   const tools = useWorkbenchStore((s) => s.inspectorOpen);
-  const setInspectorOpen = useWorkbenchStore((s) => s.setInspectorOpen);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const key = sidebar ? "projects" : "tools";
-  const [wide, setWide] = useState(false);
+  const [professional,setWide]=useState(false);
+  const preference=useInterface(s=>s.editorLayout);
+  const wide=widePanel(professional,preference);
+  const [borrowed,borrow]=useState(false);
+  const requestRail=useContext(BorrowRail);
+  useLayoutEffect(()=>{
+    if(sidebar||!tools||!wide||!requestRail)return;
+    requestRail(true);
+    return ()=>requestRail(false);
+  },[sidebar,tools,wide,requestRail]);
   const [sizes, resize] = useState<Sizes>(() =>
     sidebar
       ? { projects: widths.get("projects")?.px }
@@ -67,37 +86,41 @@ export function WorkspaceSplit({
           locked: widths.get("locked")?.px,
         },
   );
-  const pane = panelWidth(width, wide, sizes);
+  const pane = panelWidth(width,wide,sizes,available);
   const sizeKey = sidebar ? "projects" : pane.key;
   const update = (k: keyof Sizes, px?: number) => {
     if (px === undefined) widths.delete(k);
     else widths.set(k, { px });
     resize((s) => ({ ...s, [k]: px }));
   };
-  const viewportWidth =
-    typeof window !== "undefined" ? window.innerWidth : width + handle;
-  const open = sidebar
-    ? !collapsed && !(tools && viewportWidth < 1050)
-    : tools && !sheet;
+  const temporary=sidebar&&borrowSidebar(available,tools,borrowed);
+  const open=sidebar?!collapsed&&!temporary:tools&&!sheet;
   const sheetOpen = !sidebar && sheet && tools;
+  const wasSheet=useRef(false);
+  useLayoutEffect(()=>{
+    const returning=wasSheet.current&&!sheetOpen&&!tools;
+    wasSheet.current=sheetOpen;
+    if(!returning)return;
+    const el=box.current;
+    const frame=requestAnimationFrame(()=>{
+      if(!el||el.closest("[inert]")||document.activeElement!==document.body)return;
+      el.querySelector<HTMLElement>(".overview-trigger, .workspace-heading button:not(:disabled)")?.focus({preventScroll:true});
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[sheetOpen,tools]);
   // Preserve the requested size when a temporary window resize clamps either pane.
   const limit = sidebar
     ? Math.min(480, width - (tools ? 724 : 410))
     : width - 320;
-  const min = sidebar ? 208 : Math.min(360, width * 0.43);
+  const min = sidebar ? 220 : Math.min(320, width * 0.43);
   const first = sidebar
-    ? (sizes.projects ?? (width < 952 ? 212 : 248))
+    ? (sizes.projects ?? (width < 952 ? 220 : 256))
     : width - pane.actual;
   const ratio = (px: number) => (width ? (100 * px) / width : 50);
   return (
     <div className="min-w-0 flex-1 h-full relative" ref={box}>
-      {sheetOpen && (
-        <div
-          aria-hidden="true"
-          className="inspector-sheet-backdrop"
-          onClick={() => setInspectorOpen(false)}
-        />
-      )}
+      <BorrowRail.Provider value={sidebar ? borrow : null}>
+      <SingleWorkspace.Provider value={sheetOpen}>
       <PanelLayout.Provider
         value={
           sidebar || sheet
@@ -118,6 +141,7 @@ export function WorkspaceSplit({
           data-side={key}
           data-collapsed={!open || undefined}
           data-sheet={sheetOpen ? "" : undefined}
+          data-temporary={temporary||undefined}
           label={
             sidebar
               ? zh
@@ -148,6 +172,8 @@ export function WorkspaceSplit({
           {children}
         </Splitter>
       </PanelLayout.Provider>
+      </SingleWorkspace.Provider>
+      </BorrowRail.Provider>
     </div>
   );
 }

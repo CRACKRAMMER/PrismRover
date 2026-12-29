@@ -1,6 +1,11 @@
+import { setAssistantDefault, useAssistantDefault } from "@/store/defaultAssistant";
+import { SettingsRow } from "./GeneralSettings";
+import { useSettingsEditor } from "./useSettingsEditor";
+import { leaveSettings } from "@/store/settingsTransitions";
+import { connectedHost } from "@/store/hostStatus.logic";
 import { agentAvailable, agentNotice } from "@/store/agentAvailability";
-import { useEffect, useState, type FormEvent } from "react";
-import { Plus, RefreshCw, Pencil, Trash2, Bot, FolderSearch, Layers, Stethoscope } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Plus, RefreshCw, Pencil, Trash2, FolderSearch } from "lucide-react";
 import type { CustomProvider, ProviderInstance } from "@prism-rover/protocol";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
 import { ModelField } from "@/components/ui/ModelPicker";
@@ -12,10 +17,8 @@ import { homeKey, instanceVariables, type EnvPair } from "./instanceForm.logic";
 
 const input =
   "prism-focus mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs";
-const button =
-  "prism-focus inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] px-2.5 py-1.5 hover:bg-[var(--bg-hover)] disabled:opacity-50";
-const primary =
-  "prism-focus inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-3 py-2 text-[var(--btn-primary-fg)] disabled:opacity-50";
+const button = "wb-secondary";
+const primary = "wb-primary";
 const blank: CustomProvider = {
   id: "",
   label: "",
@@ -33,7 +36,8 @@ export function AgentSettings() {
   const host = useWorkbenchStore((s) =>
     s.nodes.find((n) => n.id === s.activeNodeId),
   );
-  const canManage = useWorkbenchStore((s) => s.canManageAgents);
+  const canManage = useWorkbenchStore((s) => s.canManageAgents && s.access === "control" && !!connectedHost(s));
+  const panel = useRef<HTMLElement>(null);
   const refresh = useWorkbenchStore((s) => s.refreshAgents);
   const scanError = useWorkbenchStore((s) => s.agentError);
   const scanning = useWorkbenchStore((s) => s.scanningAgents);
@@ -64,11 +68,12 @@ export function AgentSettings() {
   };
   const [editing, setEditing] = useState<CustomProvider>();
   const [overrideTarget, setOverrideTarget] = useState<string>("");
+  const [originalPath, setOriginalPath] = useState("");
   const [overridePathInput, setOverridePathInput] = useState<string>("");
   const [draft, setDraft] = useState(blank);
   const [models, setModels] = useState("");
   const [args, setArgs] = useState("");
-  const [remove, setRemove] = useState("");
+  const [remove, setRemove] = useState<CustomProvider>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const providerInstances = useWorkbenchStore((s) => s.providerInstances);
@@ -87,7 +92,7 @@ export function AgentSettings() {
   const [instBase, setInstBase] = useState<ProviderInstance>();
   const [instEnabled, setInstEnabled] = useState(true);
   const [instEnv, setInstEnv] = useState<EnvPair[]>([]);
-  const [confirmRemoveInstance, setConfirmRemoveInstance] = useState("");
+  const [confirmRemoveInstance, setConfirmRemoveInstance] = useState<ProviderInstance>();
   const managedHomes = useV2Store(s => host && s.rateLimitHost === host.id && s.rateLimitStatus?.config.managedEnvsEnabled);
   const [instBusy, setInstBusy] = useState(false);
 
@@ -102,7 +107,7 @@ export function AgentSettings() {
     setInstBase(inst);
     setInstEnabled(inst?.enabled ?? true);
     setInstEnv(Object.entries(inst?.env ?? {}).map(([key,value]) => ({key,value})));
-    setConfirmRemoveInstance("");
+    setConfirmRemoveInstance(undefined);
     if (inst) {
       setInstId(inst.id);
       setInstDriver(inst.driver);
@@ -124,6 +129,7 @@ export function AgentSettings() {
 
   const saveInstance = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManage || instBusy) return;
     if (!instName.trim()) {
       setError(zh ? "请输入实例名称" : "Instance name is required");
       return;
@@ -175,17 +181,18 @@ export function AgentSettings() {
     setModels(value.models?.join(", ") ?? "");
     setArgs(value.args.join("\n"));
     setEditing(value);
-    setRemove("");
+    setRemove(undefined);
     setError("");
   };
   const run = async (action: () => Promise<unknown>) => {
+    if (busy || instBusy || useWorkbenchStore.getState().transport !== transport) return;
     setBusy(true);
     setError("");
     try {
       await action();
       setEditing(undefined);
       setOverrideTarget("");
-      setRemove("");
+      setRemove(undefined);
       if (transport === useWorkbenchStore.getState().transport) await refresh(true);
     } catch (err) {
       setError(String(err));
@@ -195,13 +202,15 @@ export function AgentSettings() {
   };
   const save = (e: FormEvent) => {
     e.preventDefault();
-    if (!editing?.id && agents.some((a) => a.id === draft.id)) {
+    if (!canManage || !editing) return;
+    if (!editing.id && agents.some((a) => a.id === draft.id)) {
       setError(zh ? "此标识已存在" : "This ID is already in use");
       return;
     }
     void run(() =>
       transport.call("agent.saveProvider", {
         ...draft,
+        expectedConfig: editing.id ? editing : null,
         label: draft.label.trim(),
         command: draft.command.trim(),
         args: args
@@ -232,30 +241,57 @@ export function AgentSettings() {
     return hit ? (zh ? hit[0] : hit[1]) : src;
   };
   const manage = useWorkbenchStore((s) => s.setSettingsTab);
+  const prefer=useAssistantDefault(host?.id);
+  const profiles=useWorkbenchStore(s=>s.apiProfiles);
+  const defaults=agents.filter(a=>usable(a) && a.roleAccess!=="full").flatMap(a=>
+    a.protocol==="api" ? profiles.map(p=>({label:"API · "+p.name,agent:a.id,profileId:p.id}))
+    : [{agent:a.id,profileId:undefined as string|undefined,label:a.label}]);
+  const preference=JSON.stringify([prefer?.agent,prefer?.selection.profileId]);
+  const defLabel=zh ? "新聊天默认助手" : "Default for new chats";
+  const canStart=useWorkbenchStore(s=>s.access==="control");
+  const active = !!(editing || showInstanceForm || overrideTarget);
+  const clear = () => {
+    setEditing(undefined); setShowInstanceForm(false); setOverrideTarget("");
+    setInstEnv([]); setInstBase(undefined); setRemove(undefined); setConfirmRemoveInstance(undefined);
+    setError("");
+  };
+  useSettingsEditor(active, {
+    label:zh?"助手配置":"Assistant settings", busy:busy||instBusy, discard:clear
+  });
+  const begin = (proceed:()=>void) => leaveSettings(() => {
+    if (useWorkbenchStore.getState().transport !== transport || !canManage) return;
+    clear();
+    proceed();
+  });
+  useEffect(() => {
+    if (!active) return;
+    const form=panel.current?.querySelector("form");
+    form?.querySelector<HTMLInputElement>("input:not([disabled]):not([type=hidden])")?.focus({preventScroll:true});
+    form?.scrollIntoView({block:"nearest"});
+  },[active, overrideTarget, editing, showInstanceForm, instBase]);
   return (
-    <section className="space-y-3 text-xs">
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="mr-auto flex min-w-0 items-center gap-2 font-semibold">
-          <Bot size={16} />
+    <section className="settings-agents" ref={panel}>
+      {host && canStart && <SettingsRow label={defLabel}
+        detail={zh?"仅影响此设备在当前主机上新建的聊天。已有草稿与会话保持原模型。":"Applies to new chats on this device and host. Existing drafts and chats keep their selection."}>
+        <Choice value={prefer?preference:""} aria-label={defLabel}
+          onChange={e=>{
+            const target=defaults.find(a=>JSON.stringify([a.agent,a.profileId])===e.target.value);
+            if (!target && e.target.value) return;
+            setAssistantDefault(host.id,target?{agent:target.agent,selection:{profileId:target.profileId}}:undefined);
+          }}>
+          <option value="">{zh?"沿用项目选择":"Last used in project"}</option>
+          {prefer && !defaults.some(a=>JSON.stringify([a.agent,a.profileId])===preference) &&
+            <option value={preference} disabled>{zh?"原助手不可用":"Unavailable"}</option>}
+          {defaults.map(a=><option key={JSON.stringify([a.agent,a.profileId])} value={JSON.stringify([a.agent,a.profileId])}>{a.label}</option>)}
+        </Choice>
+      </SettingsRow>}
+      <div className="agent-toolbar">
+        <h2>
           <span className="truncate">
-            {host?.name ?? (zh ? "未连接主机" : "No host connected")}
+            {zh ? "可用助手" : "Available agents"}
           </span>
-          {host && (
-            <span className="text-[var(--text-muted)]">
-              {agents.filter(usable).length}/{agents.length}
-            </span>
-          )}
-        </h3>
-        {host && canManage && (
-          <Action
-            type="button"
-            className={button}
-            onClick={() => manage("doctor")}
-          >
-            <Stethoscope size={13} />
-            {zh ? "环境医生" : "Doctor"}
-          </Action>
-        )}
+          {host && <small>{agents.filter(usable).length} / {agents.length}</small>}
+        </h2>
         {host && (
           <Action
             type="button"
@@ -268,7 +304,7 @@ export function AgentSettings() {
           </Action>
         )}
         {canManage && !editing && (
-          <Action className={primary} onClick={() => edit(blank)}>
+          <Action className={primary} onClick={() => begin(()=>edit(blank))}>
             <Plus size={14} />
             {zh ? "添加助手" : "Add agent"}
           </Action>
@@ -288,18 +324,12 @@ export function AgentSettings() {
           {zh ? "启动本机引擎并检测" : "Start local engine and scan"}
         </Action>
       )}
-      {host && (
-        <p className="leading-relaxed text-[var(--text-secondary)]">
-          {zh
-            ? "已发现表示主机上有可执行程序或 API 配置。登录状态由助手启动时确认。"
-            : "Detection checks executables or API configuration. Sign-in is checked at launch."}
-          {!canManage &&
-            !scanning &&
-            (zh
-              ? " 请在主机上管理启动命令。"
-              : " Manage launch commands on the host.")}
-        </p>
-      )}
+      {host && <p className="wb-note">
+        {host.name} · {zh ? "检测程序与 API 配置。登录状态由助手确认。" : "Detects executables and profiles. Sign-in is checked by the agent."}
+        {canManage ? <Action className="agent-diagnostics" onClick={()=>manage("doctor")}>
+          {zh ? "打开诊断" : "Open diagnostics"}
+        </Action> : (zh ? " 请在主机上管理启动命令。" : " Manage launch commands on the host.")}
+      </p>}
       {((error && !showInstanceForm) || scanError) && (
         <p role="alert" className="break-words text-[var(--accent-rose)]">
           {error || scanError}
@@ -424,9 +454,9 @@ export function AgentSettings() {
             <Action
               type="button"
               className={button}
+              disabled={busy}
               onClick={() => {
-                setEditing(undefined);
-                setError("");
+                clear();
               }}
             >
               {zh ? "取消" : "Cancel"}
@@ -437,16 +467,16 @@ export function AgentSettings() {
           </div>
         </form>
       )}
-      <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
-        {agents.map((a) => (
-          <div key={a.id} className="flex flex-wrap items-center gap-2 p-3">
+      <div className="agent-inventory">
+        {agents.slice().sort((a,b)=>Number(usable(b))-Number(usable(a))).map((a) => (
+          <div key={a.id} data-provider={a.id}>
             <div className="min-w-0 flex-1 basis-44 space-y-1">
-              <div className="flex items-center gap-2">
+              <div className="agent-name">
                 <span
                   className={`h-2 w-2 shrink-0 rounded-full ${usable(a) ? "bg-[var(--accent-emerald)]" : "bg-[var(--text-muted)]"}`}
                 />
                 <strong className="truncate">{a.label}</strong>
-                <span className="text-[var(--text-muted)]">{a.version}</span>
+                {a.version && <small>{a.version}</small>}
                 <span className="shrink-0 text-[var(--text-secondary)]">
                   {agentNotice(a, worktree, zh)
                     ? zh ? "受限" : "Restricted"
@@ -463,7 +493,7 @@ export function AgentSettings() {
                         : "Missing"}
                 </span>
               </div>
-              <p className="text-[11px] text-[var(--text-secondary)]">
+              <div className="agent-details">
                 {[
                   a.protocol.toUpperCase(),
                   a.supportsMcp && "MCP",
@@ -482,16 +512,16 @@ export function AgentSettings() {
                 ]
                   .filter(Boolean)
                   .join(" · ")}
-              </p>
+              </div>
               {agentNotice(a, worktree, zh) && (
                 <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)] wrap-anywhere">
                   {agentNotice(a, worktree, zh)}
                 </p>
               )}
               {usable(a) && (
-                <div className="flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                <div className="agent-details">
                   {canManage && ["codex", "claude_code"].includes(a.id) ? (
-                    <Action className={button} onClick={() => probe(a.id)}>
+                    <Action className="agent-diagnostics" disabled={login[JSON.stringify([host?.id,a.id])]==="…"} onClick={() => probe(a.id)}>
                       {login[JSON.stringify([host?.id, a.id])] ??
                         (zh ? "检查登录" : "Check login")}
                     </Action>
@@ -526,7 +556,7 @@ export function AgentSettings() {
                   )}
                 </div>
               )}
-              {(a.path || a.config) && (
+              {canManage && (a.path || a.config) && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                   <code className="max-w-full truncate" title={a.path}>
                     {a.path || a.config?.command}
@@ -538,14 +568,11 @@ export function AgentSettings() {
                   )}
                 </div>
               )}
-              {a.probeDiagnostic && (!usable(a) || a.probeDiagnostic.includes("override not executable")) && (
-                <p
-                  className="font-mono-num text-[10.5px] leading-relaxed text-[var(--text-muted)] wrap-anywhere"
-                  title={a.probeDiagnostic}
-                >
-                  {a.probeDiagnostic}
-                </p>
-              )}
+              {canManage && a.probeDiagnostic && (!usable(a) || a.probeDiagnostic.includes("override not executable")) &&
+                <details className="agent-reason">
+                  <summary>{zh?"检测详情":"Detection details"}</summary>
+                  <p>{a.probeDiagnostic}</p>
+                </details>}
               {overrideTarget === a.id && canManage && (
                 <form
                   className="mt-2 flex flex-wrap items-center gap-1.5"
@@ -554,7 +581,7 @@ export function AgentSettings() {
                     void run(() =>
                       transport.call("agent.setCliOverride", {
                         providerId: a.id,
-                        path: overridePathInput.trim(),
+                        path: overridePathInput.trim(), expectedPath:originalPath,
                       }),
                     );
                   }}
@@ -581,7 +608,7 @@ export function AgentSettings() {
                         void run(() =>
                           transport.call("agent.setCliOverride", {
                             providerId: a.id,
-                            path: "",
+                            path: "", expectedPath:originalPath,
                           }),
                         )
                       }
@@ -592,7 +619,7 @@ export function AgentSettings() {
                   <Action
                     type="button"
                     className={button}
-                    onClick={() => setOverrideTarget("")}
+                    disabled={busy} onClick={clear}
                   >
                     {zh ? "取消" : "Cancel"}
                   </Action>
@@ -612,26 +639,26 @@ export function AgentSettings() {
               </Action>
             )}
             {!a.custom &&
-              a.id !== "api" &&
+              ["codex","claude_code","opencode","pi"].includes(a.id) &&
               canManage &&
               overrideTarget !== a.id && (
                 <Action
                   type="button"
                   className={button}
                   title={zh ? "覆盖内置 CLI 可执行路径" : "Override built-in CLI binary path"}
-                  onClick={() => {
+                  onClick={() => begin(() => {
                     setOverrideTarget(a.id);
+                    setOriginalPath(a.overridePath || "");
                     setOverridePathInput(a.overridePath || a.path || "");
-                    setError("");
-                  }}
+                  })}
                 >
                   <FolderSearch size={13} />
                   <span>{a.overridePath ? (zh ? "修改路径" : "Edit path") : (zh ? "自定义路径" : "Path")}</span>
                 </Action>
               )}
-            {a.config &&
+            {canManage && a.config &&
               !editing &&
-              (remove === a.id ? (
+              (remove?.id === a.id ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <span>
                     {zh
@@ -641,7 +668,7 @@ export function AgentSettings() {
                   <Action
                     disabled={busy}
                     className={button}
-                    onClick={() => setRemove("")}
+                    onClick={() => setRemove(undefined)}
                   >
                     {zh ? "取消" : "Cancel"}
                   </Action>
@@ -650,7 +677,7 @@ export function AgentSettings() {
                     className={button}
                     onClick={() =>
                       void run(() =>
-                        transport.call("agent.deleteProvider", { id: a.id }),
+                        transport.call("agent.deleteProvider", { id: a.id, expectedConfig:remove }),
                       )
                     }
                   >
@@ -662,14 +689,14 @@ export function AgentSettings() {
                   <Action
                     className={button}
                     aria-label={zh ? "编辑" : "Edit"}
-                    onClick={() => edit(a.config!)}
+                    onClick={() => begin(()=>edit(a.config!))}
                   >
                     <Pencil size={14} />
                   </Action>
                   <Action
                     className={button}
                     aria-label={zh ? "移除" : "Remove"}
-                    onClick={() => setRemove(a.id)}
+                    onClick={() => begin(()=>setRemove(a.config))}
                   >
                     <Trash2 size={14} />
                   </Action>
@@ -681,33 +708,24 @@ export function AgentSettings() {
 
       {/* Multi-Instance Named CLI Registry (M3) */}
       {canManage && (
-        <div className="space-y-2.5 pt-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-              <Layers size={14} className="text-[var(--accent-sky)]" />
-              <span>
-                {zh
-                  ? "命名 CLI 实例（多账号 / 独立配置目录）"
-                  : "Named CLI Instances (Multi-Account / Isolated Home)"}
-              </span>
-            </div>
+        <section id="settings-instances">
+          <div className="agent-toolbar">
+            <h2>{zh ? "CLI 实例" : "CLI instances"}<small>{namedCliInstances.length}</small></h2>
             {!showInstanceForm && (
               <Action
                 type="button"
                 className={button}
-                onClick={() => openInstanceEditor(undefined, "codex")}
+                onClick={() => begin(()=>openInstanceEditor())}
               >
                 <Plus size={13} />
                 {zh ? "新增实例" : "Add instance"}
               </Action>
             )}
           </div>
-          <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            {zh
-              ? "为同一个内置 CLI（如 Codex 或 Claude Code）配置多套独立账号/配置目录（CODEX_HOME / CLAUDE_CONFIG_DIR）。仅修改名称或默认模型将热更新，绝不中断运行中会话。"
-              : "Configure multiple named instances per CLI driver with isolated CODEX_HOME / CLAUDE_CONFIG_DIR. Display/model edits hot-reload without disrupting active turns."}
+          <p className="wb-note">
+            {zh ? "为同一助手指定不同的配置目录和默认模型。运行中的会话会继续使用原配置。"
+              : "Give the same agent separate configuration directories and default models. Active turns keep their current setup."}
           </p>
-
           {showInstanceForm && (
             <form
               onSubmit={(e) => void saveInstance(e)}
@@ -761,7 +779,6 @@ export function AgentSettings() {
                       instanceId: instId || undefined,
                     }}
                     onChange={(sel) => setInstDefaultModel(sel.model ?? "")}
-                    allowManual
                     hideEffort
                     compact
                     label=""
@@ -823,7 +840,7 @@ export function AgentSettings() {
           )}
 
           {namedCliInstances.length > 0 && (
-            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
+            <div className="agent-inventory">
               {namedCliInstances.map((inst) => (
                 <div
                   key={inst.id}
@@ -857,26 +874,26 @@ export function AgentSettings() {
                       type="button"
                       className={button}
                       aria-label={zh ? "编辑实例" : "Edit instance"}
-                      onClick={() => openInstanceEditor(inst)}
+                      onClick={() => begin(()=>openInstanceEditor(inst))}
                     >
                       <Pencil size={13} />
                     </Action>
-                    {confirmRemoveInstance === inst.id ? <>
+                    {confirmRemoveInstance?.id === inst.id ? <>
                       <Action type="button" disabled={instBusy} className={button}
-                        onClick={()=>setConfirmRemoveInstance("")}>{zh?"取消":"Cancel"}</Action>
+                        onClick={()=>setConfirmRemoveInstance(undefined)}>{zh?"取消":"Cancel"}</Action>
                       <Action type="button" disabled={instBusy} className={button} onClick={async()=>{
                         setInstBusy(true);
                         try {
-                          await deleteProviderInstance(inst.id);
+                          await deleteProviderInstance(inst.id, confirmRemoveInstance.updatedAt);
                           if (inst.id === instId) setShowInstanceForm(false);
-                          setConfirmRemoveInstance("");
+                          setConfirmRemoveInstance(undefined);
                         } catch (err) {
                           showToast(err instanceof Error?err.message:String(err),"error");
                         } finally { setInstBusy(false); }
                       }}>{zh?"确认删除实例":"Confirm deletion"}</Action>
                     </> : <Action type="button" className={button}
                       aria-label={zh ? "删除实例" : "Delete instance"}
-                      onClick={()=>setConfirmRemoveInstance(inst.id)}>
+                      onClick={()=>begin(()=>setConfirmRemoveInstance(inst))}>
                       <Trash2 size={13} />
                     </Action>}
                   </div>
@@ -884,7 +901,7 @@ export function AgentSettings() {
               ))}
             </div>
           )}
-        </div>
+        </section>
       )}
     </section>
   );

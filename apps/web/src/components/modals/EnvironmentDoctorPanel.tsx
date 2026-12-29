@@ -1,358 +1,463 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, Download, RefreshCw, XCircle } from "lucide-react";
 import {
-  AlertTriangle,
-  CheckCircle2,
-  Download,
-  FolderSearch,
-  Loader2,
-  RefreshCw,
-  Settings2,
-  Stethoscope,
-  Terminal,
-  XCircle,
-} from "lucide-react";
-import type {
-  BreadcrumbEntry,
-  DiagnosticsSnapshot,
-  DoctorCheckItem,
-  DoctorReport,
+  RpcMethods,
+  type BreadcrumbEntry,
+  type DiagnosticsSnapshot,
+  type DoctorCheckItem,
+  type DoctorReport,
+  type NodeInfo,
 } from "@prism-rover/protocol";
 import { Action } from "@/components/ui/Controls";
-import { AdoptCliSessionModal } from "./AdoptCliSessionModal";
-import { useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { useLocalPlugins } from "@/components/plugins/catalog";
+import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
 import { useTerminalDrawer } from "@/store/terminalDrawer";
-import { platform } from "@/platform";
+import { connectedHost } from "@/store/hostStatus.logic";
+import { saveText } from "@/lib/saveText";
+import { AdoptCliSessionModal } from "./AdoptCliSessionModal";
+import { SettingsRow } from "./GeneralSettings";
+import { diagnosticSummary, diagnosticLogin, checkCounts } from "./diagnostics.logic";
 
-const btnCls =
-  "prism-focus inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50";
+const known = new Set<string>(Object.values(RpcMethods));
+const statusOrder = { error: 0, warn: 1, ok: 2 };
+
+type Snapshot = {
+  node?: NodeInfo;
+  report?: DoctorReport;
+  diag?: DiagnosticsSnapshot;
+  events: BreadcrumbEntry[];
+};
 
 export function EnvironmentDoctorPanel({ close }: { close: () => void }) {
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const probeDoctor = useWorkbenchStore((s) => s.probeDoctor);
-  const setSettingsTab = useWorkbenchStore((s) => s.setSettingsTab);
-  const setMobileTab = useWorkbenchStore((s) => s.setMobileTab);
-  const providersRevision = useWorkbenchStore((s) => s.providersRevision);
-  const showToast = useWorkbenchStore((s) => s.showToast);
-
-  const [report, setReport] = useState<DoctorReport | null>(null);
-  const [diag, setDiag] = useState<DiagnosticsSnapshot | null>(null);
-  const [crumbs, setCrumbs] = useState<BreadcrumbEntry[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const canAdopt = useWorkbenchStore((s) => s.canManageAgents && s.access==="control");
-  const [adoptOpen, setAdoptOpen] = useState(false);
-
-  const runProbe = useCallback(
+  const zh = store((s) => s.locale === "zh");
+  const t = (a: string, b: string) => (zh ? a : b);
+  const host = store(connectedHost);
+  const transport = store((s) => s.transport);
+  const owner = store((s) => s.canManageAgents && s.access === "control");
+  const revision = store((s) => s.providersRevision);
+  const tree = store((s) => s.activeWorktreeId);
+  const open = store((s) => s.openSettings);
+  const toast = store((s) => s.showToast);
+  const plugins = useLocalPlugins();
+  const [adopt, setAdopt] = useState(false);
+  const [loading, load] = useState(false);
+  const [busy, save] = useState(false);
+  const [snapshot, show] = useState<Snapshot>();
+  const [preview, setPreview] = useState<string>();
+  const [login, confirm] = useState<{ command: string; tree: string }>();
+  const sequence = useRef(0);
+  const current = useCallback(() => {
+    const s = store.getState();
+    return (
+      !!host &&
+      host === connectedHost(s) &&
+      transport === s.transport &&
+      owner === (s.canManageAgents && s.access === "control")
+    );
+  }, [host, transport, owner]);
+  const probe = useCallback(
     async (refresh: boolean) => {
-      setLoading(true);
-      setError("");
-      try {
-        const transport = useWorkbenchStore.getState().transport;
-        const [res, diagRes, crumbRes] = await Promise.all([
-          probeDoctor(refresh),
-          transport.call("diagnostics.telemetry", undefined).catch(() => null),
-          transport.call("diagnostics.breadcrumbs", { limit: 24 }).catch(() => null),
-        ]);
-        setReport(res);
-        setDiag(diagRes);
-        setCrumbs(crumbRes?.breadcrumbs ?? []);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setLoading(false);
-      }
+      if (!current()) return;
+      const seq = ++sequence.current;
+      load(true);
+      confirm(undefined);
+      setPreview(undefined);
+      const [node, report, diag, logs] = await Promise.all([
+        transport.call("node.info", undefined).catch(() => undefined),
+        owner ? transport.call("agent.probeDoctor", { refresh }).catch(() => undefined) : undefined,
+        transport.call("diagnostics.telemetry", undefined).catch(() => undefined),
+        transport.call("diagnostics.breadcrumbs", { limit: 24 }).catch(() => undefined),
+      ]);
+      if (seq !== sequence.current || !current()) return;
+      show({ node, report, diag, events: logs?.breadcrumbs ?? [] });
+      load(false);
     },
-    [probeDoctor],
+    [current, owner, transport],
   );
-
   useEffect(() => {
-    void runProbe(false);
-  }, [runProbe, providersRevision]);
-
-  const handleFixAction = (item: DoctorCheckItem) => {
-    const fix = item.fixAction;
-    if (!fix) return;
-    if (fix.kind === "refresh") {
-      void runProbe(true);
+    if (!host) {
+      show(undefined);
+      load(false);
+      setPreview(undefined);
       return;
     }
-    if (fix.kind === "set_cli_override") {
-      setSettingsTab("agents");
-      return;
-    }
-    if (fix.kind === "open_settings") {
-      setSettingsTab(fix.providerId === "api" ? "profiles" : "agents");
-      return;
-    }
-    if (fix.kind === "run_terminal" && fix.command) {
-      close();
-      if (platform.isMobileOS || window.innerWidth < 768) {
-        setMobileTab("pty");
-        showToast(
-          zh
-            ? `请在终端运行: ${fix.command}`
-            : `Run in terminal: ${fix.command}`,
-          "info",
-        );
-      } else {
-        useTerminalDrawer.getState().openAndRunCommand(fix.command,useWorkbenchStore.getState());
-      }
-    }
+    void probe(false);
+    return () => {
+      sequence.current++;
+    };
+  }, [probe, host, revision]);
+  const { node, report, diag, events = [] } = snapshot ?? {};
+  const counts = report && checkCounts(report);
+  const catalog = plugins.catalog;
+  const unknown = t("暂无数据", "Unavailable");
+  const status = { error: t("异常", "Error"), warn: t("需检查", "Check"), ok: t("正常", "Ready") };
+  const names: Record<string, string> = {
+    path_hydration: t("命令搜索路径", "Command search path"),
+    git_health: "Git",
+    vault_encryption: t("凭据存储", "Credential storage"),
+    instances_summary: t("API 与助手实例", "APIs and agent instances"),
   };
-
-  const okCount = report?.items.filter((i) => i.status === "ok").length ?? 0;
-  const warnCount = report?.items.filter((i) => i.status === "warn").length ?? 0;
-  const errCount = report?.items.filter((i) => i.status === "error").length ?? 0;
-
+  function summary(item: DoctorCheckItem) {
+    switch (item.id) {
+      case "path_hydration":
+        return (
+          report &&
+          t(
+            "已发现 " + report.hydratedPathDirs + " 个可执行目录",
+            "Found " + report.hydratedPathDirs + " executable directories",
+          )
+        );
+      case "git_health":
+        return item.status === "ok"
+          ? item.summary
+          : t(
+              "请检查主机上的 Git 安装和搜索路径。",
+              "Check Git installation and the command search path on the host.",
+            );
+      case "vault_encryption":
+        return item.status === "ok"
+          ? t("由操作系统密钥库保护", "Protected by the system keystore")
+          : t(
+              "主机正在使用受限文件存储。检查系统密钥库。",
+              "Host uses restricted file storage. Check the system keystore.",
+            );
+      case "instances_summary":
+        return item.status === "ok"
+          ? t("已发现可用配置", "Configurations detected")
+          : t("尚未添加配置", "No configurations yet");
+    }
+    if (item.category === "cli") {
+      if (item.fixAction?.kind === "set_cli_override")
+        return t(
+          "未发现可执行文件，请检查安装或指定路径。",
+          "Executable missing. Check the installation or choose a path.",
+        );
+      if (item.status === "warn")
+        return t(
+          "已发现程序，未检测到登录配置。",
+          "Executable found. No login configuration detected.",
+        );
+      return t(
+        "已发现程序。实际登录状态以助手为准。",
+        "Executable found. Check sign-in status in the assistant.",
+      );
+    }
+    return status[item.status];
+  }
+  function fix(item: DoctorCheckItem) {
+    const action = item.fixAction;
+    if (!owner || !action) return;
+    if (action.kind === "run_terminal") {
+      const command = diagnosticLogin(action.providerId, action.command);
+      return (
+        command &&
+        tree && (
+          <Action className="wb-secondary" onClick={() => confirm({ command, tree })}>
+            {t("登录…", "Sign in…")}
+          </Action>
+        )
+      );
+    }
+    const refresh = action.kind === "refresh";
+    return (
+      <Action
+        className="wb-secondary"
+        disabled={loading}
+        onClick={() =>
+          refresh ? void probe(true) : open(action.providerId === "api" ? "models" : "agents")
+        }
+      >
+        {refresh
+          ? t("重新检测", "Retry")
+          : action.kind === "set_cli_override"
+            ? t("设置路径", "Set path")
+            : t("管理", "Manage")}
+      </Action>
+    );
+  }
+  async function exportReport() {
+    if (!preview || !current() || busy) return;
+    save(true);
+    try {
+      if ((await saveText("prismrover-diagnostics.json", preview)) && current())
+        toast(t("已导出诊断摘要", "Diagnostics exported"), "success");
+    } catch {
+      if (current())
+        toast(
+          t("无法保存摘要，请检查文件位置。", "Cannot save this report. Check the location."),
+          "error",
+        );
+    } finally {
+      save(false);
+    }
+  }
+  const restricted = t("已省略", "Omitted");
   return (
-    <section className="space-y-4 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-            <Stethoscope size={15} className="text-[var(--accent-sky)]" />
-            <span>
-              {zh
-                ? "宿主机环境医生 (Environment Doctor)"
-                : "Host Environment Doctor"}
-            </span>
-          </div>
-          {report ? (
-            <div className="font-mono-num flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-secondary)]">
-              <span>
-                {report.os}/{report.arch}
-              </span>
-              <span>·</span>
-              <span>
-                {zh
-                  ? `PATH 聚合 ${report.hydratedPathDirs} 目录`
-                  : `${report.hydratedPathDirs} PATH dirs`}
-              </span>
-              <span>·</span>
-              <span>
-                {zh ? "登录 Shell" : "Login shell"}: {report.loginShellStatus} (
-                {report.loginShellElapsedMs}ms)
-              </span>
-            </div>
-          ) : (
-            <p className="text-[11px] text-[var(--text-muted)]">
-              {zh
-                ? "检测 PATH 水合、CLI 路径与凭据状态、Git/Worktree 引擎与多实例注册表。"
-                : "Inspect PATH hydration, CLI binary & login status, Git engine, and instance registry."}
-            </p>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          {report && (
-            <div className="font-mono-num flex items-center gap-2 text-[11px]">
-              <span className="text-[var(--accent-emerald)]">{okCount} OK</span>
-              {warnCount > 0 && (
-                <span className="text-[var(--accent-amber)]">
-                  {warnCount} {zh ? "提醒" : "Warn"}
-                </span>
-              )}
-              {errCount > 0 && (
-                <span className="text-[var(--accent-rose)]">
-                  {errCount} {zh ? "异常" : "Error"}
-                </span>
-              )}
-            </div>
-          )}
-          {canAdopt && <Action
-            type="button"
-            className={btnCls}
-            onClick={() => setAdoptOpen(true)}
-          >
-            <Download size={13} />
-            <span>{zh ? "导入本机 CLI 会话" : "Adopt CLI session"}</span>
-          </Action>}
+    <div className="diagnostic-view">
+      <section id="settings-doctor">
+        <div className="settings-entity-header">
+          <h2>{t("运行状态", "Runtime health")}</h2>
           <Action
-            type="button"
-            className={btnCls}
-            disabled={loading}
-            onClick={() => void runProbe(true)}
+            className="wb-secondary"
+            disabled={!host || loading}
+            onClick={() => {
+              void probe(true);
+              plugins.refresh();
+            }}
           >
-            {loading ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <RefreshCw size={13} />
-            )}
-            <span>{zh ? "强制重新探测" : "Force rescan"}</span>
+            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+            {t("重新检测", "Check again")}
           </Action>
         </div>
-      </div>
-
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-[var(--accent-rose)]/40 bg-[var(--accent-rose)]/10 p-3 text-[var(--accent-rose)]"
+        <SettingsRow
+          label={host ? t("主机已连接", "Host connected") : t("主机离线", "Host offline")}
+          detail={
+            node
+              ? [node.os, node.arch, node.version && "proverd " + node.version]
+                  .filter(Boolean)
+                  .join(" · ")
+              : unknown
+          }
         >
-          {error}
-        </div>
-      )}
-
-      {loading && !report && (
-        <div className="flex items-center gap-2 py-8 text-[var(--text-muted)]">
-          <Loader2 size={14} className="animate-spin" />
-          <span>{zh ? "正在诊断宿主机环境…" : "Diagnosing host environment…"}</span>
-        </div>
-      )}
-
-      {report && (
-        <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
-          {report.items.map((item) => {
-            const Icon =
-              item.status === "ok"
-                ? CheckCircle2
-                : item.status === "error"
-                  ? XCircle
-                  : AlertTriangle;
-            const statusColor =
-              item.status === "ok"
-                ? "text-[var(--accent-emerald)]"
-                : item.status === "error"
-                  ? "text-[var(--accent-rose)]"
-                  : "text-[var(--accent-amber)]";
-            const fix = item.fixAction;
-            return (
-              <div
-                key={item.id}
-                className="flex flex-wrap items-start justify-between gap-3 p-3.5"
-              >
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center gap-2">
-                    <Icon size={14} className={`shrink-0 ${statusColor}`} />
-                    <strong className="text-[var(--text-primary)]">
-                      {item.title}
-                    </strong>
-                    {item.resolutionSource && (
-                      <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-px font-mono-num text-[10px] text-[var(--text-muted)]">
-                        {item.resolutionSource}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11.5px] text-[var(--text-secondary)]">
-                    {item.summary}
-                  </p>
-                  {item.resolvedPath && (
-                    <code className="block truncate font-mono-num text-[10.5px] text-[var(--text-muted)]">
-                      {item.resolvedPath}
-                    </code>
-                  )}
-                  {item.detail && (
-                    <p className="font-mono-num text-[10.5px] leading-relaxed text-[var(--text-muted)] wrap-anywhere">
-                      {item.detail}
-                    </p>
-                  )}
-                </div>
-                {fix && (
-                  <Action
-                    type="button"
-                    className={btnCls}
-                    onClick={() => handleFixAction(item)}
-                  >
-                    {fix.kind === "run_terminal" ? (
-                      <Terminal size={12.5} />
-                    ) : fix.kind === "set_cli_override" ? (
-                      <FolderSearch size={12.5} />
-                    ) : fix.kind === "refresh" ? (
-                      <RefreshCw size={12.5} />
-                    ) : (
-                      <Settings2 size={12.5} />
-                    )}
-                    <span>{fix.label}</span>
-                  </Action>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-      {diag && (
-        <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <strong className="text-[var(--text-primary)]">
-              {zh
-                ? "细粒度资源归因与主循环卡顿看门狗"
-                : "Resource Attribution & Runtime Hang Watchdog"}
-            </strong>
-            <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-              Watchdog: {diag.watchdog.running ? "ON" : "OFF"} · stalls={diag.watchdog.stallCount} · maxLag={diag.watchdog.maxLagMs}ms · RAM={diag.memoryUsedPct}%
-            </span>
-          </div>
-
-          {diag.pressureAlerts.filter((a) => !a.dismissed).length > 0 && (
-            <div className="space-y-1.5">
-              {diag.pressureAlerts
-                .filter((a) => !a.dismissed)
-                .map((alert) => (
-                  <div
-                    key={alert.alertKey}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--accent-amber)]/40 bg-[var(--accent-amber)]/10 px-2.5 py-2 text-[11px] text-[var(--accent-amber)]"
-                  >
-                    <div>
-                      <strong>{alert.title}</strong> · {alert.detail}
-                    </div>
+          <Action className="wb-secondary" onClick={() => open("host")}>
+            {t("连接设置", "Connection settings")}
+          </Action>
+        </SettingsRow>
+        {loading && !snapshot && <p role="status">{t("正在检测…", "Checking…")}</p>}
+        {!loading && host && (!diag || !node || (owner && !report)) && (
+          <p role="alert">
+            {t("部分检测失败，请重新检测。", "Some checks failed. Run them again.")}
+          </p>
+        )}
+        {diag && (
+          <>
+            <SettingsRow
+              label={t("主机响应", "Host responsiveness")}
+              detail={
+                t("内存使用率 ", "Memory used ") +
+                diag.memoryUsedPct +
+                "% · " +
+                t("最大延迟 ", "Peak delay ") +
+                diag.watchdog.maxLagMs +
+                " ms"
+              }
+            >
+              {diag.watchdog.running
+                ? t("累计卡顿 ", "Stalls ") + diag.watchdog.stallCount
+                : t("未监测", "Not monitored")}
+            </SettingsRow>
+            {diag.pressureAlerts
+              .filter((a) => !a.dismissed)
+              .map((a) => (
+                <SettingsRow key={a.alertKey} label={a.title} detail={a.detail}>
+                  {owner && (
                     <Action
-                      type="button"
+                      className="wb-secondary"
+                      disabled={loading}
                       onClick={async () => {
-                        await useWorkbenchStore
-                          .getState()
-                          .transport.call("diagnostics.dismissPressure", {
-                            alertKey: alert.alertKey,
+                        if (!current()) return;
+                        try {
+                          await transport.call("diagnostics.dismissPressure", {
+                            alertKey: a.alertKey,
                             hours: 24,
                           });
-                        void runProbe(false);
+                          if (current()) void probe(false);
+                        } catch {
+                          if (current())
+                            toast(t("暂时无法静默该提醒", "Cannot dismiss this alert"), "error");
+                        }
                       }}
-                      className="rounded border border-[var(--accent-amber)]/40 px-2 py-0.5 text-[10.5px] text-[var(--text-primary)]"
                     >
-                      {zh ? "静默 24h" : "Dismiss 24h"}
+                      {t("静默 24 小时", "Dismiss for 24h")}
                     </Action>
-                  </div>
-                ))}
-            </div>
-          )}
-
-          {diag.attributions.length > 0 && (
-            <div className="max-h-36 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono-num text-[10.5px]">
-              {diag.attributions.slice(0, 12).map((op) => (
-                <div
-                  key={`${op.component}:${op.operation}`}
-                  className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]/50 py-1 last:border-0"
-                >
-                  <span className="truncate text-[var(--text-primary)]">
-                    {op.component}/{op.operation}
-                  </span>
-                  <span className="shrink-0 text-[var(--text-muted)]">
-                    {op.calls} calls · p95={op.p95Ms}ms · max={op.maxMs}ms · {(op.logicalBytes / 1024).toFixed(1)} KiB
-                  </span>
-                </div>
+                  )}
+                </SettingsRow>
               ))}
+          </>
+        )}
+        {plugins.allowed && (
+          <SettingsRow
+            label={t("插件", "Plugins")}
+            detail={
+              catalog
+                ? t("已启用 ", "Enabled ") +
+                  catalog.items.filter((p) => p.enabled).length +
+                  " / " +
+                  catalog.items.length +
+                  " · " +
+                  t("已隔离 ", "Quarantined ") +
+                  catalog.quarantined.length
+                : unknown
+            }
+          >
+            <Action className="wb-secondary" onClick={() => open("plugins")}>
+              {t("管理插件", "Manage plugins")}
+            </Action>
+          </SettingsRow>
+        )}
+      </section>
+      {report && counts && owner && (
+        <section>
+          <div className="settings-entity-header">
+            <div>
+              <h2>{t("开发环境", "Development environment")}</h2>
+              <p className="wb-note">
+                {status.ok} {counts.ok}　{status.warn} {counts.warn}　{status.error} {counts.error}
+              </p>
             </div>
-          )}
-
-          {crumbs.length > 0 && (
-            <details className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
-              <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-secondary)]">
-                {zh ? `环形诊断日志 Breadcrumbs (${crumbs.length})` : `Ring Breadcrumbs (${crumbs.length})`}
-              </summary>
-              <div className="mt-1.5 max-h-32 space-y-1 overflow-auto font-mono-num text-[10.5px] text-[var(--text-muted)]">
-                {crumbs.map((c) => (
-                  <div key={c.seq} className="truncate">
-                    #{c.seq} [{c.component}] {c.message} · {c.detail}
+            <Action className="wb-secondary" onClick={() => setAdopt(true)}>
+              {t("导入本机 CLI 会话", "Import local CLI history")}
+            </Action>
+          </div>
+          {[...report.items]
+            .sort((a, b) => statusOrder[a.status] - statusOrder[b.status])
+            .map((item) => {
+              const Icon =
+                item.status === "ok"
+                  ? CheckCircle2
+                  : item.status === "error"
+                    ? XCircle
+                    : AlertTriangle;
+              return (
+                <div className="diagnostic-check" key={item.id}>
+                  <Icon
+                    size={17}
+                    className={"diagnostic-" + item.status}
+                    aria-label={status[item.status]}
+                  />
+                  <div>
+                    <strong>{names[item.id] ?? item.title}</strong>
+                    <p>{summary(item)}</p>
+                    {(item.resolvedPath || item.resolutionSource) && (
+                      <details>
+                        <summary>{t("检测详情", "Details")}</summary>
+                        <code>
+                          {[item.resolutionSource, item.resolvedPath].filter(Boolean).join(" · ")}
+                        </code>
+                      </details>
+                    )}
                   </div>
-                ))}
-              </div>
-            </details>
-          )}
-        </div>
+                  {fix(item)}
+                  {login && tree === login.tree && item.fixAction?.command === login.command && (
+                    <div className="settings-disclosure">
+                      <p>
+                        {t("在此工作树的终端运行", "Run in this worktree’s terminal")}{" "}
+                        <code>{login.command}</code>
+                      </p>
+                      <Action className="wb-secondary" onClick={() => confirm(undefined)}>
+                        {t("取消", "Cancel")}
+                      </Action>
+                      <Action
+                        className="wb-primary"
+                        onClick={() => {
+                          if (!current() || store.getState().activeWorktreeId !== login.tree)
+                            return;
+                          confirm(undefined);
+                          close();
+                          useTerminalDrawer
+                            .getState()
+                            .openAndRunCommand(login.command, store.getState());
+                        }}
+                      >
+                        {t("在终端运行", "Run in terminal")}
+                      </Action>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+        </section>
       )}
-
-      <AdoptCliSessionModal
-        open={adoptOpen}
-        onClose={() => {
-          setAdoptOpen(false);
-        }}
-      />
-    </section>
+      {!owner && (
+        <p className="wb-note">
+          {t(
+            "请在主机上查看助手和路径信息。",
+            "Inspect assistant configuration and paths on the host.",
+          )}
+        </p>
+      )}
+      <section>
+        <h2>{t("诊断数据", "Diagnostics data")}</h2>
+        {diag && (
+          <details>
+            <summary>{t("操作耗时", "Operation latency")}</summary>
+            {diag.attributions.slice(0, 12).map((op, i) => (
+              <SettingsRow
+                key={i}
+                label={known.has(op.operation) ? op.operation : restricted}
+                detail={
+                  t("调用 ", "Calls ") +
+                  op.calls +
+                  " · " +
+                  t("错误 ", "Errors ") +
+                  op.errors +
+                  " · " +
+                  (op.logicalBytes / 1024).toFixed(1) +
+                  " KiB"
+                }
+              >
+                <span>
+                  p95 {op.p95Ms} ms · max {op.maxMs} ms
+                </span>
+              </SettingsRow>
+            ))}
+          </details>
+        )}
+        {events.length > 0 && (
+          <details>
+            <summary>
+              {t("最近的主机事件", "Recent host events")} · {events.length}
+            </summary>
+            <ol>
+              {events.map((c) => (
+                <li key={c.seq}>
+                  <code>
+                    #{c.seq}{" "}
+                    {c.component === "watchdog"
+                      ? t("响应监测", "Watchdog")
+                      : known.has(c.message)
+                        ? c.message
+                        : restricted}
+                    {/^(\d+ms err=(true|false) bytes=\d+|Tokio event loop lag \d+ms \(stall #\d+\))$/.test(
+                      c.detail,
+                    )
+                      ? " · " + c.detail
+                      : ""}
+                  </code>
+                </li>
+              ))}
+            </ol>
+          </details>
+        )}
+        <SettingsRow
+          label={t("导出诊断摘要", "Export diagnostics")}
+          detail={t(
+            "仅保存版本和汇总指标。省略主机名、路径、凭据和事件原文。",
+            "Includes versions and metrics only. Omits hostnames, paths, credentials and log content.",
+          )}
+        >
+          <Action
+            className="wb-secondary"
+            disabled={loading || busy || (!diag && !report && !node)}
+            onClick={() => setPreview(diagnosticSummary(node, report, diag, catalog))}
+          >
+            {t("预览摘要", "Preview report")}
+          </Action>
+        </SettingsRow>
+        {preview && (
+          <div className="settings-disclosure">
+            <pre data-testid="diagnostic-preview">{preview}</pre>
+            <Action disabled={busy} className="wb-secondary" onClick={() => setPreview(undefined)}>
+              {t("取消", "Cancel")}
+            </Action>
+            <Action disabled={busy} className="wb-primary" onClick={exportReport}>
+              <Download size={14} />
+              {t("导出 JSON", "Export JSON")}
+            </Action>
+          </div>
+        )}
+      </section>
+      {owner && adopt && <AdoptCliSessionModal open onClose={() => setAdopt(false)} />}
+    </div>
   );
 }

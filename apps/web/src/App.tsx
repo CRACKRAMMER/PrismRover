@@ -1,3 +1,5 @@
+import { type CSSProperties } from "react";
+import { useInterface } from "@/store/interfacePreferences";
 import {connectedHost} from "@/store/hostStatus.logic";
 import { useWindowShortcutSetup } from "./shortcuts/windowShortcut";
 import { useKeys } from "@/components/modals/Shortcuts";
@@ -11,6 +13,7 @@ import { scopeOf, useDocuments } from "./store/documents";
 import { QuitController } from "./components/modals/QuitDialog";
 import { AutomationPanel } from "./components/Automation";
 import { useCenterStage } from "./components/layout/useCenterStage";
+import { singlePanel } from "@/components/layout/panelWidth.logic";
 import { WorkspaceSplit } from "@/components/layout/WorkspaceSplit";
 import { Action } from "@/components/ui/Controls";
 import { useV2Store } from "@/store/useV2Store";
@@ -47,16 +50,6 @@ const LazyRoverWorkspace = lazy(() =>
 const LazyAutomationsWorkspace = lazy(() =>
   import("@/components/workspaces/AutomationsWorkspace").then((m) => ({
     default: m.AutomationsWorkspace,
-  })),
-);
-const LazySwarmView = lazy(() =>
-  import("@/components/workspaces/SwarmView").then((m) => ({
-    default: m.SwarmView,
-  })),
-);
-const LazyUsageWorkspace = lazy(() =>
-  import("@/components/workspaces/UsageWorkspace").then((m) => ({
-    default: m.UsageWorkspace,
   })),
 );
 const LazyOnboardingView = lazy(() =>
@@ -155,19 +148,15 @@ function useIsMobile() {
 }
 
 function useIsMediumSheet() {
-  const [sheet, setSheet] = useState(() =>
-    typeof window !== "undefined"
-      ? window.matchMedia("(min-width: 768px) and (max-width: 1049px)").matches
-      : false,
-  );
-  useEffect(() => {
-    const mq = window.matchMedia("(min-width: 768px) and (max-width: 1049px)");
-    const onChange = (e: MediaQueryListEvent) => setSheet(e.matches);
-    setSheet(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-  return sheet;
+  const textSize=useInterface(s=>s.chatSize);
+  const [width,measure]=useState(()=>window.innerWidth);
+  useEffect(()=>{
+    const onResize=()=>measure(window.innerWidth);
+    window.addEventListener("resize",onResize);
+    onResize();
+    return ()=>window.removeEventListener("resize",onResize);
+  },[]);
+  return singlePanel(width,textSize);
 }
 
 function useDesktopTray() {
@@ -208,8 +197,7 @@ function useDesktopTray() {
         action === "settings"
       ) {
         if (action === "schedules") {
-          s.setAutomationsTab("triggers");
-          s.setWorkspaceView("automations");
+          s.openSettings("schedules");
         } else {
           s.openSettings(action === "settings" ? "general" : action);
         }
@@ -412,18 +400,11 @@ export function App() {
         !threads.some((th) => th.id !== "rover_main") &&
         isLocalHost));
 
+  const chatSize=useInterface(s=>s.chatSize);
   const {slot:centerStage,surface}=useCenterStage(
     workspaceView === "automations" ? (
       <Suspense fallback={<WorkspaceFallback />}>
         <LazyAutomationsWorkspace key={`auto:${host}`} />
-      </Suspense>
-    ) : workspaceView === "swarm" ? (
-      <Suspense fallback={<WorkspaceFallback />}>
-        <LazySwarmView key={`swarm:${host}`} />
-      </Suspense>
-    ) : workspaceView === "usage" ? (
-      <Suspense fallback={<WorkspaceFallback />}>
-        <LazyUsageWorkspace key={`usage:${host}`} />
       </Suspense>
     ) : roverOpen ? (
       <Suspense fallback={<WorkspaceFallback />}>
@@ -435,14 +416,12 @@ export function App() {
 
   return (
     <div
-      style={
-        platform.isMobileOS
-          ? {
-              paddingTop: "max(32px,env(safe-area-inset-top))",
-              paddingBottom: "max(16px,env(safe-area-inset-bottom))",
-            }
-          : undefined
-      }
+      style={{
+        "--chat-size":chatSize+"px",
+        ...(platform.isMobileOS ? {
+          paddingTop:"max(32px,env(safe-area-inset-top))",paddingBottom:"max(16px,env(safe-area-inset-bottom))"
+        }:{})
+      } as CSSProperties}
       className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
     >
       {surface}
@@ -469,7 +448,8 @@ export function App() {
           {zh ? "正在恢复工作区…" : "Restoring workspace…"}
         </div>
       ) : isMobile ? (
-        <>
+        <main className="flex min-h-0 flex-1 flex-col" inert={settingsOpen} aria-hidden={settingsOpen||undefined}
+          aria-label={zh ? "工作台" : "Workbench"}>
           {/* Compact Mobile Header */}
           <header className="mobile-header flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5">
             <Action
@@ -499,7 +479,7 @@ export function App() {
             )}
             <Action
               type="button"
-              onClick={() => openSettings("general")}
+              onClick={() => openSettings()}
               aria-label={t("sidebar.settings")}
               className="prism-focus flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -578,9 +558,9 @@ export function App() {
           </div>
           {!showOnboarding && <MobileBottomTabs />}
           <MobileDrawer />
-        </>
+        </main>
       ) : (
-        <div
+        <main inert={settingsOpen} aria-hidden={settingsOpen||undefined} aria-label={zh ? "工作台" : "Workbench"}
           className="desktop-layout flex min-h-0 flex-1 overflow-hidden"
           data-tools={inspectorOpen || undefined}
         >
@@ -600,7 +580,7 @@ export function App() {
               </WorkspaceSplit>
             )}
           </WorkspaceSplit>
-        </div>
+        </main>
       )}
 
       {/* Conditionally-Mounted Lazy Modals */}
@@ -618,13 +598,15 @@ export function App() {
         {handoffOpen && <LazyHandoffModal />}
         {(cmdKOpen || cmdKEverOpened) && <LazyCommandPaletteModal />}
         {nodeManagerOpen && <LazyNodeManagerModal />}
-        {settingsOpen && <LazySettingsManagementModal key={host} />}
         {diagnosticsOpen && <LazyNetworkDiagnosticsModal />}
       </Suspense>
+      {settingsOpen && <Suspense fallback={<div className="fixed inset-0 z-40 grid place-items-center bg-[var(--bg-canvas)]" role="status">{zh ? "正在载入设置…" : "Loading settings…"}</div>}>
+        <LazySettingsManagementModal key={host} />
+      </Suspense>}
       <FolderManager />
       <ExtensionEvents />
       <Outlet at="status" />
-      <GlobalNeedsYouPopup isMobile={isMobile} />
+      {!settingsOpen && <GlobalNeedsYouPopup isMobile={isMobile} />}
 
       {/* Crisp Status Toast */}
       {toast && (

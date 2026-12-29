@@ -104,7 +104,6 @@ function CommandPaletteBody({
   const workbenchPrefix = useWorkbenchStore((s) => s.workbenchPrefix);
   const selectNode = useWorkbenchStore((s) => s.selectNode);
   const selectWorktree = useWorkbenchStore((s) => s.selectWorktree);
-  const setWorkspaceView = useWorkbenchStore((s) => s.setWorkspaceView);
   const createPty = useWorkbenchStore((s) => s.createPty);
 
   const readOnly = useWorkbenchStore((s) => s.access === "view");
@@ -206,7 +205,7 @@ function CommandPaletteBody({
         ? "查看全项目 Token 消耗、缓存命中与成本统计"
         : "Inspect token consumption, cache savings & cost analytics",
       keywords: ["usage", "tokens", "cost", "budget", "analytics", "用量", "账单"],
-      run: () => setWorkspaceView("usage"),
+      run: () => openSettings("usage"),
     });
 
     list.push({
@@ -262,7 +261,7 @@ function CommandPaletteBody({
         : "Appearance, models, shortcuts & hosts",
       shortcut: settingsKey,
       keywords: ["settings", "preferences", "theme", "appearance"],
-      run: () => openSettings("general"),
+      run: () => openSettings(),
     });
 
     if (features.worktree) {
@@ -409,7 +408,6 @@ function CommandPaletteBody({
     zh,
     selectWorktree,
     selectNode,
-    setWorkspaceView,
     setModal,
     openSettings,
     createPty,

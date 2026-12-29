@@ -171,9 +171,20 @@ struct StoredMcpServer {
 
 impl StoredMcpServer {
     fn to_public(&self, secrets: Option<&BTreeMap<String, String>>) -> ManagedMcpServer {
-        let secret_keys: Vec<String> = secrets
+        // Older hosts accepted credential-shaped keys in ordinary maps. Never
+        // echo such values, or silently drop them on a subsequent form save.
+        let mut secret_keys: Vec<String> = secrets
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
+        let mut env = self.env.clone();
+        let mut headers = self.headers.clone();
+        for key in private_fields(&env, &headers) {
+            env.remove(&key);
+            headers.remove(&key);
+            secret_keys.push(key);
+        }
+        secret_keys.sort();
+        secret_keys.dedup();
         ManagedMcpServer {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -181,9 +192,9 @@ impl StoredMcpServer {
             transport: self.transport.clone(),
             command: self.command.clone(),
             args: self.args.clone(),
-            env: self.env.clone(),
+            env,
             url: self.url.clone(),
-            headers: self.headers.clone(),
+            headers,
             secret_keys,
             enabled: self.enabled,
             scope: self.scope.clone(),
@@ -421,6 +432,11 @@ impl McpRegistry {
             return Err("MCP server id already exists. Edit the registration in Settings.".into());
         }
         if let Some(saved) = &prev {
+            if private_fields(&saved.env, &saved.headers).iter().any(|key| {
+                !input.remove_secret_keys.contains(key) && incoming_secrets.get(key).is_none_or(String::is_empty)
+            }) {
+                return Err("MCP credentials in legacy settings must be re-entered as secrets or explicitly removed.".into());
+            }
             let changed = saved.transport != transport || saved.scope != scope || saved.repo_id != repo_id
                 || (transport == TRANSPORT_STDIO && (saved.command != command || saved.args != input.args))
                 || (transport == TRANSPORT_HTTP && saved.url != url);
@@ -451,6 +467,18 @@ impl McpRegistry {
         // Prevent any secret key from also being written into non-secret `env`.
         for secret_key in merged_secrets.keys() {
             env.remove(secret_key);
+        }
+        if !private_fields(&env, &headers).is_empty() {
+            return Err("Store MCP credentials in write-only secrets, not in ordinary variables or headers.".into());
+        }
+        if transport == TRANSPORT_HTTP {
+            let mut names = HashSet::new();
+            for key in headers.keys().chain(merged_secrets.keys()) {
+                if !names.insert(key.to_ascii_lowercase()) {
+                    return Err("Duplicate HTTP header or secret names.".into());
+                }
+            }
+            build_http_headers(&headers, &merged_secrets)?;
         }
 
         let now = Utc::now().to_rfc3339();
@@ -956,6 +984,19 @@ fn validate_http_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn private_fields(env: &BTreeMap<String, String>, headers: &BTreeMap<String, String>) -> Vec<String> {
+    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[-_])(authorization|cookie|api[-_]?key|token|secret|password|private[-_]?key)$")
+            .expect("static credential key regex")
+    });
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:Bearer|Basic) )?\$\{[a-z0-9_-]+\}$").expect("static header reference regex")
+    });
+    env.iter().chain(headers.iter().filter(|(_, v)| !REFERENCE.is_match(v)))
+        .filter(|(name, value)| !value.is_empty() && CREDENTIAL.is_match(name))
+        .map(|(name, _)| name.clone()).collect()
+}
+
 fn sanitize_kv_map(input: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     for (k, v) in input {
@@ -966,7 +1007,9 @@ fn sanitize_kv_map(input: &BTreeMap<String, String>) -> Result<BTreeMap<String, 
         if key.contains('=') || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(format!("invalid env/header key: {key:?}"));
         }
-        out.insert(key.to_string(), v.clone());
+        if out.insert(key.to_string(), v.clone()).is_some() {
+            return Err("Duplicate MCP variable or header name.".into());
+        }
     }
     Ok(out)
 }
@@ -1224,6 +1267,32 @@ mod tests {
                 ..Default::default()
             })
             .is_err());
+    }
+
+    #[test]
+    fn public_maps_reject_literal_credentials_but_accept_header_references() {
+        let dir = tempdir().unwrap();
+        let registry = McpRegistry::open(dir.path());
+        let mut config = UpsertManagedMcpServerInput {
+            id:"test_http".into(), name:"Remote".into(), transport:"http".into(),
+            url:"https://offline.invalid".into(),
+            headers:BTreeMap::from([("Authorization".into(),"Bearer private-value".into())]),
+            ..Default::default()
+        };
+        let message = registry.upsert(config.clone()).unwrap_err();
+        assert!(!message.contains("private-value"));
+        assert!(registry.get("test_http").is_none());
+        config.headers.insert("Authorization".into(),"Bearer ${REMOTE_TOKEN}".into());
+        config.secret_env.insert("REMOTE_TOKEN".into(),"private-value".into());
+        let public = registry.upsert(config.clone()).unwrap();
+        assert_eq!(public.headers["Authorization"],"Bearer ${REMOTE_TOKEN}");
+        config.headers.insert("AUTHORIZATION".into(),"${REMOTE_TOKEN}".into());
+        assert!(registry.upsert(config).is_err());
+        assert!(registry.upsert(UpsertManagedMcpServerInput {
+            id:"test_env".into(), name:"Local".into(), transport:"stdio".into(),
+            command:"node".into(), env:BTreeMap::from([("TOOL_PASSWORD".into(),"private-value".into())]),
+            ..Default::default()
+        }).is_err());
     }
 
     #[test]

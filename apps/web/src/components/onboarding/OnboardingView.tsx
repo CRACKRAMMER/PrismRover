@@ -136,7 +136,7 @@ export function OnboardingView() {
   const candidates =
     localEnv?.detectedRepos.filter((r) => !known.has(r.path)).slice(0, 6) ?? [];
   return (
-    <main className="wb-scroll onboarding">
+    <section className="wb-scroll onboarding">
       <div className="absolute left-3 top-3">
         <ExpandSidebar />
       </div>
@@ -417,6 +417,6 @@ export function OnboardingView() {
           </section>
         )}
       </div>
-    </main>
+    </section>
   );
 }

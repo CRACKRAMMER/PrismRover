@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Thread } from "../../packages/protocol/schema";
+import { prepareFakeBinary } from "../fixtures/webServer";
 import { withChat } from "../fixtures/chat";
 
 test("49 · a running turn or unresolved choice prevents every runtime swap until explicitly finished", async ({
@@ -147,5 +148,26 @@ test("49 · Rover and reusable bots cannot replace a busy runtime or silently re
     expect((await open()).thread.id).toBe(botThread);
     await host.rpcCall("bot.upsert", { ...bot, id, enabled: false });
     await expect(open()).rejects.toThrow(/disabled/);
+  });
+});
+
+test("49 · no native id means no confirmation, no fresh PTY and no lost chat", async ({page})=>{
+  await withChat(page,async({host,create})=>{
+    const path = await prepareFakeBinary(host.home,"fakeCodexServer.mjs");
+    await host.rpcCall("agent.setCliOverride",{providerId:"codex",path});
+    const id = await create("No native session",{provider:"codex",profileId:"",policy:"auto"});
+    await page.locator(".session-row").getByText("No native session",{exact:true}).click();
+    const box=page.locator(".compose-wrap [contenteditable=true]").first();
+    await box.fill("This must stay");
+    await page.getByTestId("more-inspector-tools-btn").click();
+    const menu = page.locator(".workspace-overview");
+    await menu.getByRole("menuitem",{name:"Resume in terminal"}).click();
+    await expect(menu.getByRole("alert")).toContainText("No verified native session");
+    await expect(menu.getByText("Confirm and open")).toHaveCount(0);
+    await menu.getByRole("menuitem",{name:"Back to overview"}).click();
+    await page.keyboard.press("Escape");
+    await expect(box).toHaveText("This must stay");
+    await expect(host.rpcCall("thread.handoffToTerminal",{threadId:id})).rejects.toThrow(/native session unavailable/);
+    expect(await host.rpcCall("pty.list")).toMatchObject({sessions:[]});
   });
 });

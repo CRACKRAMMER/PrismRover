@@ -315,7 +315,7 @@ def register():
     # Explicitly wake the newly installed distributor before implicit registration.
     deliver()
     hit("设置", "Settings")
-    hit("宿主机与互联", "Host & Connectivity")
+    hit("主机与设备", "Host & devices")
     hit("io.heckel.ntfy")
     shell("input", "keyevent", "KEYCODE_MOVE_END")
     shell("input", "keyevent", *(["KEYCODE_DEL"] * 18))
@@ -325,7 +325,7 @@ def register():
         shell("input", "keyevent", "BACK")
     hit("注册 UnifiedPush", "Register Push")
     wait_for(lambda: find(["仅本机注册", "Registered locally"]), "distributor endpoint")
-    hit("关闭", "Close")
+    hit("完成", "Done")
 
 
 def click_notification():
@@ -930,7 +930,7 @@ def journey(no_notifications, tunnel):
     if no_notifications:
         revoked_wake(device_id, reclaim)
     hit("设置", "Settings")
-    hit("宿主机与互联", "Host & Connectivity")
+    hit("主机与设备", "Host & devices")
     if not no_notifications:
         assert deliver("next")
         wait_for(wake_records, "second notification")
@@ -939,7 +939,7 @@ def journey(no_notifications, tunnel):
     assert not deliver()
     assert not wake_records(), "unregister left a stale pending notification"
     print("PASS distributor unregistration clears pending notifications")
-    hit("关闭", "Close")
+    hit("完成", "Done")
     if no_notifications:
         return
     create_recorder("echo1")

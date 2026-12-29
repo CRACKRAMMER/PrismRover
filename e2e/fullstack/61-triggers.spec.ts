@@ -30,7 +30,8 @@ test("61 · a published trigger keeps the selected checkout and API profile, onl
         )
       ).triggers;
     const panel = await open(page);
-    await panel.getByRole("button", { name: "New Trigger" }).click();
+    await page.getByTestId("orchestration-new").click();
+    await page.getByTestId("create-triggers").click();
     const form = panel.getByTestId("trigger-editor");
     await form.getByLabel("Trigger name").fill("Daily summary");
     await form.getByLabel("Cron UTC").fill("77 42 30 2 *");

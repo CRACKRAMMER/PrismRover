@@ -1,3 +1,4 @@
+import { openExtra } from "../fixtures/navigation";
 import { test, expect } from "@playwright/test";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -134,7 +135,7 @@ test("111 · the context tab counts real Markdown, distinguishes a failed source
     await mkdir(dir, { recursive: true });
     const path = join(dir, "decisions.md");
     await writeFile(path, "Decision saved by the project team");
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     await page.getByRole("tab", { name: /Context Hub/ }).click();
     const counts = page.locator(".hub-counts");
     await expect(counts).toContainText("1 memory");

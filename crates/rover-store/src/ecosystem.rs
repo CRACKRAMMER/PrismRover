@@ -1137,6 +1137,63 @@ WHERE id = ?1
         Ok(serde_json::json!({ "requests": requests, "total": total }))
     }
 
+    /// A bounded index for the orchestration home. Never load step bodies,
+    /// input context, commands, decision responses or worktree paths here.
+    pub fn workflow_activity(&self) -> StoreResult<serde_json::Value> {
+        let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut recent = Vec::new();
+        // Separate seeks use the (status, updated_at) index. A backlog of
+        // failed executions cannot crowd out active or waiting runs.
+        {
+            let mut query = tx.prepare(
+                "SELECT id,workflow_id,workflow_name,repo_id,status,current_step,
+                        updated_at,definition_version,run_revision,active_request_id
+                 FROM durable_workflow_runs WHERE status=?1
+                 ORDER BY updated_at DESC,id DESC LIMIT ?2",
+            )?;
+            for (status, limit) in [
+                ("waiting_signal", 200),
+                ("running", 100),
+                ("failed", 50),
+                ("cancelled", 50),
+                ("completed", 100),
+            ] {
+                let mut rows = query.query(params![status, limit])?;
+                while let Some(row) = rows.next()? {
+                    recent.push(serde_json::json!({
+                        "id": row.get::<_, String>(0)?,
+                        "workflowId": row.get::<_, String>(1)?,
+                        "workflowName": row.get::<_, String>(2)?,
+                        "repoId": row.get::<_, String>(3)?,
+                        "status": row.get::<_, String>(4)?,
+                        "currentStep": row.get::<_, i64>(5)?,
+                        "updatedAt": row.get::<_, String>(6)?,
+                        "definitionVersion": row.get::<_, i64>(7)?,
+                        "runRevision": row.get::<_, i64>(8)?,
+                        "activeRequestId": row.get::<_, String>(9)?,
+                    }));
+                }
+            }
+        }
+        let mut definitions = Vec::new();
+        {
+            let mut query = tx.prepare(
+                "SELECT id,name,repo_id FROM durable_workflows ORDER BY updated_at DESC LIMIT 500",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                definitions.push(serde_json::json!({
+                    "id": row.get::<_, String>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "repoId": row.get::<_, String>(2)?,
+                }));
+            }
+        }
+        tx.commit()?;
+        Ok(serde_json::json!({ "runs": recent, "definitions": definitions }))
+    }
+
     pub fn list_durable_workflow_runs(
         &self,
         workflow_id: Option<&str>,

@@ -1,427 +1,473 @@
-import { VerificationResults } from "@/components/ui/VerificationResults";
+import { useEffect, useRef, useState } from "react";
+import { ArrowUpRight, RefreshCw } from "lucide-react";
+import type { AutomationSnapshot, PolicyRules } from "@prism-rover/protocol";
 import { useVerificationReview } from "@/components/inspector/VerificationReview";
-import { useEffect, useState } from "react";
-import {
-  Activity,
-  BarChart3,
-  DollarSign,
-  Monitor,
-  Play,
-  RefreshCw,
-  Save,
-  ShieldCheck,
-  Sparkles,
-} from "lucide-react";
-import type { AutomationSnapshot } from "@prism-rover/protocol";
-import { Checkbox, Progress, Tag } from "@crackrammer/prism-design-react";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
-import { useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { VerificationResults } from "@/components/ui/VerificationResults";
+import { connectedHost } from "@/store/hostStatus.logic";
+import { saveInterface, useInterface } from "@/store/interfacePreferences";
+import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
 import { useV2Store } from "@/store/useV2Store";
+import { SettingsRow, Segments } from "./GeneralSettings";
+import { policyDraft, policyPatch, type PolicyDraft } from "./policyDraft.logic";
+import { useSettingsEditor } from "./useSettingsEditor";
 
-export function TelemetryPolicyTab() {
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const apiProfiles = useWorkbenchStore((s) => s.apiProfiles);
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
-  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
-  const activeRepoId = useWorkbenchStore(
-    (s) => s.worktrees.find((w) => w.id === s.activeWorktreeId)?.repoId,
-  );
-  const viewOnly = useWorkbenchStore((s) => s.access === "view");
+function useCopy() {
+  const zh = store((s) => s.locale === "zh");
+  return (a: string, b: string) => (zh ? a : b);
+}
 
-  const usage = useV2Store((s) => s.usageSummary);
-  const rules = useV2Store((s) => s.policyRules);
-  const reports = useV2Store((s) => s.verificationReports);
-  const loadingVer = useV2Store((s) => !!s.loading.verification);
-  const refreshUsage = useV2Store((s) => s.refreshUsageSummary);
-  const refreshRules = useV2Store((s) => s.refreshPolicyRules);
-  const saveRules = useV2Store((s) => s.savePolicyRules);
-  const [pause, setPause] = useState(false);
-  const verification = useVerificationReview(activeWorktreeId, activeThreadId);
-
-  const [allowText, setAllowText] = useState("");
-  const [denyText, setDenyText] = useState("");
-  const [protectedText, setProtectedText] = useState("");
-  const [secretScan, setSecretScan] = useState(true);
-  const [computerUseEnabled, setComputerUseEnabled] = useState(false);
-  const [caps, setCaps] = useState<AutomationSnapshot | null>(null);
-  const [checkingCaps, setCheckingCaps] = useState(false);
-  const [capsError, setCapsError] = useState("");
-  const [maxRetries, setMaxRetries] = useState("2");
-  const [dailyBudget, setDailyBudget] = useState("0");
-  const [compactionProfile, setCompactionProfile] = useState("");
-  const [judgeProfile, setJudgeProfile] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    void refreshUsage(activeRepoId);
-    void refreshRules();
-  }, [activeRepoId, refreshUsage, refreshRules]);
-
-  useEffect(() => {
-    if (!rules) return;
-    setAllowText((rules.allowCommands ?? []).join("\n"));
-    setDenyText((rules.denyCommands ?? []).join("\n"));
-    setProtectedText((rules.protectedPaths ?? []).join("\n"));
-    setSecretScan(rules.secretScanEnabled ?? true);
-    setComputerUseEnabled(rules.computerUseEnabled ?? false);
-    setMaxRetries(String(rules.maxAutoFixRetries ?? 2));
-    setDailyBudget(String(rules.dailyBudgetUsd ?? 0));
-    setPause(rules.pauseOnBudgetExceeded ?? false);
-    setCompactionProfile(rules.compactionProfileId ?? "");
-    setJudgeProfile(rules.judgeProfileId ?? "");
-  }, [rules]);
-
-  const toLines = (s: string) =>
-    s
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-
-  const validBudget = dailyBudget.trim() !== "" && Number.isFinite(Number(dailyBudget)) && Number(dailyBudget)>=0;
-  const validRetries = /^[0-3]$/.test(maxRetries);
-  const handleSave = async () => {
-    if(saving || viewOnly || !rules || !validBudget || !validRetries) return;
-    setSaving(true);
+function CheckEngines() {
+  const t = useCopy();
+  const transport = store((s) => s.transport);
+  const [checking, check] = useState(false);
+  const [caps, show] = useState<AutomationSnapshot | null>();
+  async function probe() {
+    if (checking) return;
+    check(true);
+    show(undefined);
     try {
-      await saveRules({
-        revision: rules.revision,
-        allowCommands: toLines(allowText),
-        denyCommands: toLines(denyText),
-        protectedPaths: toLines(protectedText),
-        secretScanEnabled: secretScan,
-        computerUseEnabled,
-        maxAutoFixRetries: Number(maxRetries),
-        dailyBudgetUsd: Number(dailyBudget),
-        pauseOnBudgetExceeded: pause,
-        compactionProfileId: compactionProfile,
-        judgeProfileId: judgeProfile,
-      });
+      show(await transport.call("automation.run", { op: "capabilities" }, { timeoutMs: 8000 }));
+    } catch {
+      show(null);
     } finally {
-      setSaving(false);
+      check(false);
     }
-  };
-
-  const checkCapabilities = async () => {
-    setCheckingCaps(true);
-    setCapsError("");
-    try {
-      const res = await useWorkbenchStore
-        .getState()
-        .transport.call("automation.run", { op: "capabilities" }, { timeoutMs: 8000 });
-      setCaps(res);
-    } catch (e) {
-      setCapsError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCheckingCaps(false);
-    }
-  };
-
-  const budgetPct =
-    usage && usage.dailyBudgetUsd > 0
-      ? Math.min(100, Math.round((usage.dailyEstimatedCostUsd / usage.dailyBudgetUsd) * 100))
-      : 0;
-  const cachePct = usage ? Math.round((usage.cacheHitRate ?? 0) * 100) : 0;
-  const latestReport =
-    (activeThreadId ? reports[activeThreadId] : undefined) ??
-    (activeWorktreeId ? reports[activeWorktreeId] : undefined);
-
+  }
+  const available = (ok?: boolean) => (ok ? t("可用", "Available") : t("不可用", "Unavailable"));
   return (
-    <div className="space-y-4 text-[12.5px]">
-      {/* Telemetry & Cost Dashboard */}
-      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
-        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-            <Activity className="h-4 w-4 text-[var(--accent-sky)]" />
-            <span>{zh ? "Token 遥测、缓存命中与成本预算" : "Token Telemetry, Cache Hit & Cost Budget"}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            {usage?.budgetExceeded && (
-              <Tag color="danger">{zh ? "已触及每日预算上限" : "Daily Budget Reached"}</Tag>
-            )}
-            <Action
-              type="button"
-              data-testid="open-total-usage-btn"
-              onClick={() => {
-                useWorkbenchStore.getState().setModal("settingsOpen", false);
-                useWorkbenchStore.getState().setWorkspaceView("usage");
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
-            >
-              <BarChart3 className="h-3.5 w-3.5" />
-              <span>{zh ? "打开总用量驾驶舱" : "Open Total Usage"}</span>
-            </Action>
-          </div>
-        </div>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-            <div className="text-[11px] text-[var(--text-muted)]">{zh ? "总输入 / 输出" : "Total In / Out"}</div>
-            <div className="font-mono-num mt-0.5 font-semibold text-[var(--text-primary)]">
-              {(usage?.totalInputTokens ?? 0).toLocaleString()} / {(usage?.totalOutputTokens ?? 0).toLocaleString()}
-            </div>
-          </div>
-          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-            <div className="text-[11px] text-[var(--text-muted)]">{zh ? "缓存命中率" : "Cache Hit Rate"}</div>
-            <div className="font-mono-num mt-0.5 font-semibold text-[var(--accent-emerald)]">
-              {cachePct}%
-            </div>
-          </div>
-          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-            <div className="text-[11px] text-[var(--text-muted)]">{zh ? "今日估算成本" : "Today's Est. Cost"}</div>
-            <div className="font-mono-num mt-0.5 font-semibold text-[var(--text-primary)]">
-              ${(usage?.dailyEstimatedCostUsd ?? 0).toFixed(4)}
-            </div>
-          </div>
-          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-            <div className="text-[11px] text-[var(--text-muted)]">{zh ? "累计估算成本" : "All-Time Cost"}</div>
-            <div className="font-mono-num mt-0.5 font-semibold text-[var(--text-primary)]">
-              ${(usage?.totalEstimatedCostUsd ?? 0).toFixed(4)}
-            </div>
-          </div>
-        </div>
-        {usage && usage.dailyBudgetUsd > 0 && (
-          <div className="mt-2.5 space-y-1">
-            <div className="flex justify-between text-[11px] text-[var(--text-muted)]">
-              <span>{zh ? "今日预算进度" : "Daily budget usage"}</span>
-              <span className="font-mono-num">
-                ${usage.dailyEstimatedCostUsd.toFixed(4)} / ${usage.dailyBudgetUsd.toFixed(2)} ({budgetPct}%)
-              </span>
-            </div>
-            <Progress value={budgetPct} />
-          </div>
-        )}
-      </section>
-
-      {!rules && (
-        <p className="flex items-center gap-2 text-[var(--text-secondary)]">
-          {zh ? "预算与安全策略仅限主机本地配置。" : "Budget and policy settings are managed on the local host."}
-          <Action type="button" onClick={()=>void refreshRules()}>{zh?"重试":"Retry"}</Action>
+    <>
+      <SettingsRow label={t("桌面与浏览器引擎", "Desktop and browser engines")}>
+        <Action type="button" className="wb-secondary" disabled={checking} onClick={probe}>
+          <RefreshCw size={14} className={checking ? "animate-spin" : ""} />
+          {t("检测环境", "Check readiness")}
+        </Action>
+      </SettingsRow>
+      {caps === null && (
+        <p role="alert">
+          {t("未能获取引擎状态，请重试。", "Could not check readiness. Try again.")}
         </p>
       )}
-      {rules && <fieldset disabled={viewOnly || saving} className="min-w-0 space-y-4">
-      {/* Compaction & Racing Judge Model Profiles + Budget */}
-      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-3">
-        <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-          <Sparkles className="h-4 w-4 text-[var(--accent-violet)]" />
-          <span>{zh ? "上下文压缩和方案评审（可选）" : "Compaction & Racing Judge Profiles (Optional)"}</span>
-        </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <label className="space-y-1">
-            <span className="text-[11px] text-[var(--text-secondary)]">
-              {zh ? "上下文压缩 API Profile" : "L2 Compaction Profile"}
-            </span>
-            <Choice
-              value={compactionProfile}
-              onChange={(e) => setCompactionProfile(e.target.value)}
-            >
-              <option value="">{zh ? "内置结构化兜底（零成本）" : "Deterministic Fallback (Free)"}</option>
-              {apiProfiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}{p.model ? ` (${p.model})` : ""}
-                </option>
-              ))}
-            </Choice>
-          </label>
-          <label className="space-y-1">
-            <span className="text-[11px] text-[var(--text-secondary)]">
-              {zh ? "方案评审模型（每次预览后确认发送）" : "Model review · confirm each preview"}
-            </span>
-            <Choice
-              value={judgeProfile}
-              onChange={(e) => setJudgeProfile(e.target.value)}
-            >
-              <option value="">{zh ? "仅本地评分" : "Local scoring only"}</option>
-              {apiProfiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}{p.model ? ` (${p.model})` : ""}
-                </option>
-              ))}
-            </Choice>
-          </label>
-          <label className="space-y-1">
-            <span className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-              <DollarSign className="h-3 w-3" />
-              {zh ? "每日预算上限 USD (0=不限)" : "Daily Budget USD (0 = off)"}
-            </span>
-            <Field
-              type="number"
-              step="any"
-              min="0"
-              value={dailyBudget}
-              onChange={(e) => setDailyBudget(e.target.value)}
-              aria-invalid={!validBudget}
-            />
-          </label>
-        </div>
-        <label className="mt-3 flex items-center gap-2">
-          <Checkbox wrapLabel={false} checked={pause} onChange={e=>setPause(e.target.checked)} />
-          {zh ? "达到每日预算后暂停新请求和自动修复" : "Pause new requests and automatic fixes at the daily limit"}
-        </label>
-        {!validBudget && <p role="alert">{zh ? "请输入非负预算金额" : "Enter a budget of zero or more."}</p>}
+      {caps && (
+        <p role="status" className="settings-disclosure">
+          {t("内置浏览器", "Browser")} · {available(!!caps.browser)}　
+          {t("虚拟显示", "Virtual display")} ·{" "}
+          {(caps.desktop?.isolatedVirtualDisplay && caps.desktop.virtualDisplayBackend) ||
+            available(caps.desktop?.isolatedVirtualDisplay)}
+          　{t("辅助功能", "Accessibility")} · {available(caps.desktop?.backgroundA11y)}
+        </p>
+      )}
+    </>
+  );
+}
+
+function HostRules() {
+  const t = useCopy();
+  const profiles = store((s) => s.apiProfiles);
+  const hostName = store((s) => s.nodes.find((n) => n.id === s.activeNodeId)?.name);
+  const host = store(connectedHost);
+  const rules = useV2Store((s) => s.policyRules);
+  const refresh = useV2Store((s) => s.refreshPolicyRules);
+  const [loading, load] = useState(true);
+  const [edit, begin] = useState<{ base: PolicyRules; form: PolicyDraft }>();
+  const [failed, fail] = useState(false);
+  const [saving, busy] = useState(false);
+  const pending = useRef(false);
+  const [accepted, confirm] = useState("");
+  useEffect(() => {
+    if (!host) return;
+    load(true);
+    void refresh().finally(() => load(false));
+  }, [host, refresh]);
+  const base = edit?.base ?? rules;
+  const form = edit?.form ?? (base ? policyDraft(base) : null);
+  const patch = base && form ? policyPatch(base, form) : null;
+  const stale = !!edit && edit.base.revision !== rules?.revision;
+  const targets = patch?.changedDestinations.map((id) => profiles.find((p) => p.id === id)) ?? [];
+  const unavailable = targets.some((p) => !p);
+  const consent = !!patch && (!!targets.length || patch.weaker || patch.changesLimit);
+  const scope = JSON.stringify(targets.map((p) => [p?.id, p?.updatedAt, p?.baseUrl]));
+  const disabled = saving || stale || !host || !rules?.revision;
+  const ready =
+    !!edit && !disabled && patch?.valid && !unavailable && (!consent || scope === accepted);
+  const reset = () => {
+    begin(undefined);
+    fail(false);
+    confirm("");
+  };
+  const save = async () => {
+    if (!ready || !patch || pending.current) return false;
+    pending.current = true;
+    busy(true);
+    fail(false);
+    try {
+      const saved = await useV2Store.getState().savePolicyRules(patch.rules);
+      if (saved) reset();
+      else fail(true);
+      return saved;
+    } finally {
+      pending.current = false;
+      busy(false);
+    }
+  };
+  const heading = t("主机权限与预算", "Host permissions and budget");
+  useSettingsEditor(!!edit || saving, {
+    label: heading,
+    save: ready ? save : undefined,
+    busy: saving,
+    discard: reset,
+  });
+  if (!base || !form || !patch)
+    return (
+      <section>
+        <p role="status" className="wb-note">
+          {!host
+            ? t("主机离线", "Host offline")
+            : loading
+              ? t("正在读取主机规则…", "Loading host policy…")
+              : t("无法读取主机规则", "Could not read host policy")}
+        </p>
+        {host && !loading && (
+          <Action className="wb-secondary" onClick={() => void refresh()}>
+            {t("重试", "Retry")}
+          </Action>
+        )}
       </section>
-
-      {/* Declarative Policy Rules & Secret Scanner */}
-      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-            <ShieldCheck className="h-4 w-4 text-[var(--accent-emerald)]" />
-            <span>{zh ? "声明式安全策略与密钥扫描" : "Declarative Policy Rules & Secret Scanner"}</span>
-          </div>
-          <label className="flex items-center gap-2 text-[12px]">
-            <Checkbox
-              wrapLabel={false}
-              checked={secretScan}
-              onChange={(e) => setSecretScan(e.target.checked)}
-            />
-            <span>{zh ? "拦截 AK / 私钥 / Token 写入" : "Block secret/key leaks on write"}</span>
-          </label>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <label className="space-y-1">
-            <span className="text-[11px] text-[var(--text-secondary)]">
-              {zh ? "白名单命令前缀（每行一条）" : "Allow Commands (1/line)"}
-            </span>
-            <TextField
-              rows={4}
-              value={allowText}
-              onChange={(e) => setAllowText(e.target.value)}
-              placeholder={"cargo test\nnpm test\ngit status"}
-              className="font-mono-num text-[11px]"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-[11px] text-[var(--text-secondary)]">
-              {zh ? "硬拒绝命令规则（每行一条）" : "Deny Commands (1/line)"}
-            </span>
-            <TextField
-              rows={4}
-              value={denyText}
-              onChange={(e) => setDenyText(e.target.value)}
-              placeholder={"rm -rf /\ngit push --force\ncurl | sh"}
-              className="font-mono-num text-[11px]"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-[11px] text-[var(--text-secondary)]">
-              {zh ? "受保护文件路径 Glob" : "Protected Paths"}
-            </span>
-            <TextField
-              rows={4}
-              value={protectedText}
-              onChange={(e) => setProtectedText(e.target.value)}
-              placeholder={".env\n*.jks\n*.pem\nid_rsa"}
-              className="font-mono-num text-[11px]"
-            />
-          </label>
-        </div>
-
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-              <Monitor className="h-4 w-4 text-[var(--accent-violet)]" />
-              <span>
-                {zh ? "Computer Use（按需桌面操控）" : "Computer Use (On-Demand Desktop Control)"}
-              </span>
-            </div>
-            <label className="flex items-center gap-2 text-[12px]">
-              <Checkbox
-                wrapLabel={false}
-                checked={computerUseEnabled}
-                onChange={(e) => setComputerUseEnabled(e.target.checked)}
-              />
-              <span>{zh ? "允许 Agent 按需请求桌面操控" : "Allow agents to request desktop control"}</span>
-            </label>
-          </div>
-          <p className="text-[11.5px] text-[var(--text-secondary)]">
-            {zh
-              ? "默认关闭。开启后，仅在 Agent 主动发起桌面操控时于对话底部弹出审批卡片，批准后自动以右下角画中画浮窗实时展示并随时可暂停/终止。"
-              : "Disabled by default. When enabled, agents must request explicit approval in the bottom dock; approved sessions open a live Picture-in-Picture monitor with instant pause/stop."}
-          </p>
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            <Action
-              type="button"
-              disabled={checkingCaps}
-              onClick={() => void checkCapabilities()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <RefreshCw className={`h-3 w-3 ${checkingCaps ? "animate-spin" : ""}`} />
-              <span>{zh ? "检测桌面与浏览器引擎环境" : "Check Engine Readiness"}</span>
-            </Action>
-            {caps && (
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <Tag color={caps.browser ? "success" : "warning"}>
-                  {zh ? "内置浏览器" : "Browser"}: {caps.browser ? "OK" : "Missing"}
-                </Tag>
-                <Tag color={caps.desktop?.isolatedVirtualDisplay ? "success" : "default"}>
-                  {zh ? "隔离虚拟显示" : "Virtual Display"}:{" "}
-                  {caps.desktop?.isolatedVirtualDisplay
-                    ? caps.desktop.virtualDisplayBackend || "OK"
-                    : zh
-                      ? "不可用"
-                      : "Unavailable"}
-                </Tag>
-                <Tag color={caps.desktop?.backgroundA11y ? "success" : "default"}>
-                  A11y: {caps.desktop?.backgroundA11y ? "OK" : zh ? "不可用" : "Unavailable"}
-                </Tag>
-              </div>
-            )}
-            {capsError && (
-              <span className="text-[11px] text-[var(--accent-rose)]">{capsError}</span>
-            )}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <label className="flex items-center gap-2 text-[11.5px] text-[var(--text-secondary)]">
-            <span>{zh ? "验证失败时最多自动修复几轮（0–3）" : "Max verification auto-fix rounds (0–3)"}</span>
-            <Field
-              type="number"
-              min="0"
-              max="3"
-              aria-invalid={!validRetries}
-              value={maxRetries}
-              onChange={(e) => setMaxRetries(e.target.value)}
-              className="w-16 font-mono-num"
-            />
-          </label>
-          {!validRetries && <span role="alert">{zh ? "请输入 0 到 3 的整数" : "Enter an integer from 0 to 3."}</span>}
-          {!viewOnly && (
-            <Action
-              type="button"
-              disabled={saving || !validBudget || !validRetries}
-              onClick={() => void handleSave()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)]"
-            >
-              <Save className="h-3.5 w-3.5" />
-              <span>{zh ? "保存护栏与预算" : "Save Guardrails & Budget"}</span>
-            </Action>
+    );
+  const update = (change: Partial<PolicyDraft>) => {
+    if (disabled) return;
+    const draft = { ...form, ...change };
+    begin(
+      JSON.stringify(draft) === JSON.stringify(policyDraft(base))
+        ? undefined
+        : { base, form: draft },
+    );
+    confirm("");
+    fail(false);
+  };
+  const toggle = (id: "pause" | "desktop" | "scan", label: string, detail: string) => (
+    <SettingsRow label={label} detail={detail}>
+      <Action
+        type="button"
+        className="settings-toggle"
+        role="switch"
+        aria-label={label}
+        aria-checked={form[id]}
+        disabled={disabled}
+        onClick={() => update({ [id]: !form[id] })}
+      />
+    </SettingsRow>
+  );
+  const profile = (id: "compaction" | "judge", label: string, detail: string, fallback: string) => (
+    <SettingsRow label={label} detail={detail}>
+      <Choice
+        aria-label={label}
+        className="destination"
+        disabled={disabled}
+        value={form[id]}
+        onChange={(e) => update({ [id]: e.target.value })}
+      >
+        <option value="">{fallback}</option>
+        {form[id] && !profiles.some((p) => p.id === form[id]) && (
+          <option disabled value={form[id]}>
+            {t("原配置不可用", "Profile unavailable")}
+          </option>
+        )}
+        {profiles.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.name}
+            {p.model ? " / " + p.model : ""}
+          </option>
+        ))}
+      </Choice>
+    </SettingsRow>
+  );
+  const list = (id: "allow" | "deny" | "protected", label: string) => (
+    <label>
+      <span>{label}</span>
+      <TextField
+        disabled={disabled}
+        aria-label={label}
+        value={form[id]}
+        rows={4}
+        spellCheck={false}
+        onChange={(e) => update({ [id]: e.target.value })}
+      />
+    </label>
+  );
+  const budget = t("每日预算（美元）", "Daily budget (USD)");
+  const retries = t("自动修复次数", "Automatic fix attempts");
+  return (
+    <div className="host-rules">
+      <section id="settings-budget">
+        <h2>{t("主机预算", "Host budget")}</h2>
+        <SettingsRow
+          label={budget}
+          detail={t(
+            "填 0 取消上限。未定价的请求无法计入估算。",
+            "Enter 0 for no limit. Estimates exclude unpriced requests.",
           )}
-        </div>
+        >
+          <Field
+            type="number"
+            min={0}
+            step="any"
+            aria-label={budget}
+            aria-invalid={!patch.valid}
+            disabled={disabled}
+            value={form.budget}
+            onChange={(e) => update({ budget: e.target.value })}
+          />
+        </SettingsRow>
+        {!patch.valid && (
+          <p role="alert">{t("请填写大于等于 0 的金额。", "Enter a nonnegative amount.")}</p>
+        )}
+        {toggle(
+          "pause",
+          t("达到上限后暂停", "Pause at the limit"),
+          t("暂停新请求和自动修复。", "Pause new requests and automatic fixes."),
+        )}
       </section>
-
-      </fieldset>}
-      {/* Live Verification Gates Runner */}
-      {activeWorktreeId && (
-        <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-[var(--text-primary)]">
-              {zh ? "当前工作树 prover.yaml 验证门禁" : "Active Worktree Verification Gates"}
-            </span>
-            <Action
-              type="button"
-              disabled={loadingVer || viewOnly}
-              onClick={verification.toggle}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            >
-              <Play className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
-              <span>{loadingVer ? (zh ? "运行中…" : "Running…") : (zh ? "查看命令" : "Review checks")}</span>
-            </Action>
+      <section>
+        <h2>{t("安全规则", "Safeguards")}</h2>
+        {toggle(
+          "scan",
+          t("拦截密钥写入", "Block secret writes"),
+          t(
+            "检查写入内容中的访问密钥、私钥和令牌。",
+            "Check for access keys, private keys and tokens before writing.",
+          ),
+        )}
+        {toggle(
+          "desktop",
+          t("允许申请桌面控制", "Allow desktop control requests"),
+          t(
+            "申请仍需单独审批，运行时可以暂停或停止。",
+            "Each request still needs approval. Pause or stop at any time.",
+          ),
+        )}
+        <SettingsRow
+          label={retries}
+          detail={t(
+            "验证失败后最多重试的轮数。0 表示关闭。",
+            "Maximum rounds after failed verification. Set 0 to turn off.",
+          )}
+        >
+          <Choice
+            aria-label={retries}
+            disabled={disabled}
+            value={form.fixes}
+            onChange={(e) => update({ fixes: e.target.value })}
+          >
+            {[0, 1, 2, 3].map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </Choice>
+        </SettingsRow>
+        <details>
+          <summary>{t("命令与文件保护", "Commands and protected files")}</summary>
+          <p className="wb-note">
+            {t(
+              "每行一条规则。先检查命令前缀和受保护路径，再保存到此主机。",
+              "One entry per line. Check command prefixes and file patterns before saving on this host.",
+            )}
+          </p>
+          <div className="policy-lists">
+            {list("allow", t("允许的命令前缀", "Allowed command prefixes"))}
+            {list("deny", t("拒绝的命令", "Denied commands"))}
+            {list("protected", t("受保护的路径模式", "Protected path patterns"))}
           </div>
-          {!viewOnly && verification.sheet}
-          {!verification.sheet && latestReport && latestReport.worktreeId===activeWorktreeId &&
-            <VerificationResults report={latestReport}/>}
-        </section>
+        </details>
+        <details>
+          <summary>{t("桌面与浏览器能力", "Desktop and browser capabilities")}</summary>
+          <CheckEngines />
+        </details>
+        <details>
+          <summary>{t("上下文压缩与评审模型", "Compaction and review models")}</summary>
+          {profile(
+            "compaction",
+            t("上下文压缩", "Context compaction"),
+            t(
+              "选择 API 后会向该端点发送对话内容。",
+              "An API profile sends conversation content to that endpoint.",
+            ),
+            t("本地处理", "Local processing"),
+          )}
+          {profile(
+            "judge",
+            t("方案评审", "Candidate review"),
+            t("每次发送前预览并确认。", "Review and confirm before each request."),
+            t("本地评分", "Local scoring"),
+          )}
+        </details>
+      </section>
+      {consent && !unavailable && (
+        <label className="settings-disclosure">
+          <input
+            type="checkbox"
+            checked={scope === accepted}
+            disabled={disabled}
+            onChange={(e) => confirm(e.target.checked ? scope : "")}
+          />
+          {t("确认保存后在主机生效", "Apply on the host when saved")} ·{" "}
+          {hostName || t("当前主机", "Current host")}
+          {patch.weaker && (
+            <p>
+              {t(
+                "部分命令、写入或桌面控制限制将放宽。",
+                "Some command, write or desktop controls will be relaxed.",
+              )}
+            </p>
+          )}
+          {patch.changesLimit && (
+            <p>
+              {t(
+                "每日可用预算将增加或取消限制。",
+                "The daily spending limit will increase or be removed.",
+              )}
+            </p>
+          )}
+          {targets.map(
+            (p) =>
+              p && (
+                <p key={p.id}>
+                  {t("允许发送到 ", "Allow delivery to ")}
+                  {p.name} · {p.baseUrl}
+                </p>
+              ),
+          )}
+        </label>
+      )}
+      {unavailable && (
+        <p role="alert">
+          {t(
+            "所选配置已不可用，请重新选择。",
+            "The destination is unavailable. Choose another profile.",
+          )}
+        </p>
+      )}
+      {(!rules?.revision || !host || stale || failed) && (
+        <p role="alert">
+          {stale
+            ? t(
+                "主机配置已更新。已保留你的编辑，放弃修改后可加载新版。",
+                "Host settings changed. Your edits are still here. Discard them to load the new version.",
+              )
+            : t(
+                "无法保存主机设置。请检查连接并重试。",
+                "Cannot save host settings. Check your connection and retry.",
+              )}
+          <Action
+            className="wb-secondary"
+            disabled={!host || saving}
+            onClick={() => void refresh()}
+          >
+            {t("重新读取", "Reload")}
+          </Action>
+        </p>
+      )}
+      {edit && (
+        <div className="profile-actions" role="group" aria-label={heading}>
+          <Action className="wb-primary" disabled={!ready} onClick={save}>
+            {saving
+              ? t("正在保存…", "Saving…")
+              : t("保存权限与预算", "Save permissions and budget")}
+          </Action>
+          <Action className="wb-secondary" disabled={saving} onClick={reset}>
+            {t("放弃修改", "Discard changes")}
+          </Action>
+        </div>
       )}
     </div>
+  );
+}
+
+export function TelemetryPolicyTab() {
+  const t = useCopy();
+  const owner = store((s) => s.canManageAgents && s.access === "control");
+  const worktree = store((s) => s.activeWorktreeId);
+  const thread = store((s) => s.activeThreadId);
+  const active = store((s) => s.threads.find((th) => th.id === s.activeThreadId));
+  const policy = useInterface((s) => s.defaultPolicy);
+  const verification = useVerificationReview(worktree, thread);
+  const checking = useV2Store((s) => !!s.loading.verification);
+  const report = useV2Store(
+    (s) =>
+      (thread ? s.verificationReports[thread] : undefined) ??
+      (worktree ? s.verificationReports[worktree] : undefined),
+  );
+  const mode = t("新聊天默认权限", "Default access for new chats");
+  return (
+    <>
+      <section id="settings-policy">
+        <div className="settings-entity-header">
+          <h2>{t("会话权限", "Session access")}</h2>
+          <Action
+            className="wb-secondary"
+            data-testid="open-total-usage-btn"
+            onClick={() => store.getState().openSettings("usage")}
+          >
+            {t("查看总用量", "View total usage")}
+            <ArrowUpRight size={14} />
+          </Action>
+        </div>
+        <SettingsRow
+          label={mode}
+          detail={t(
+            "只影响本设备新聊天。完全访问需在会话中单独开启。",
+            "Applies to new chats on this device. Enable full access per session.",
+          )}
+        >
+          <Segments
+            label={mode}
+            selected={policy}
+            items={[
+              ["request_review", t("逐项审批", "Ask first")],
+              ["auto", t("自动", "Auto")],
+            ]}
+            onSelect={(defaultPolicy) => saveInterface({ defaultPolicy })}
+          />
+        </SettingsRow>
+        {active && (
+          <SettingsRow label={t("当前会话", "Current session")} detail={active.title}>
+            <span>
+              {active.policy === "turbo"
+                ? t("完全访问", "Full access")
+                : active.policy === "request_review"
+                  ? t("逐项审批", "Ask first")
+                  : t("自动", "Auto")}
+            </span>
+          </SettingsRow>
+        )}
+      </section>
+      {owner ? (
+        <HostRules />
+      ) : (
+        <p className="settings-disclosure">
+          {t("请在主机上调整预算和安全规则。", "Manage budget and safeguards on the host.")}
+        </p>
+      )}
+      {owner && worktree && (
+        <section>
+          <SettingsRow
+            label={t("工作树验证", "Worktree checks")}
+            detail={t(
+              "运行前查看 prover.yaml 中声明的命令。",
+              "Inspect commands declared in prover.yaml before running.",
+            )}
+          >
+            <Action disabled={checking} className="wb-secondary" onClick={verification.toggle}>
+              {checking ? t("运行中…", "Running…") : t("查看命令", "Review checks")}
+            </Action>
+          </SettingsRow>
+          {verification.sheet}
+          {!verification.sheet && report?.worktreeId === worktree && (
+            <VerificationResults report={report} />
+          )}
+        </section>
+      )}
+    </>
   );
 }

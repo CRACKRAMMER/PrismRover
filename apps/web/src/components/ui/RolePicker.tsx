@@ -106,7 +106,7 @@ export function RolePicker({
             aria-label={title}
             tabIndex={-1}
           >
-            <header>{title}</header>
+            <header role="presentation">{title}</header>
             {roles.map((r) => (
               <Action
                 key={r.id}

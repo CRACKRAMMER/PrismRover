@@ -6,13 +6,17 @@ import { useDocuments } from "@/store/documents";
 import { initialTransport, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { Action } from "../ui/Controls";
 import { Modal } from "../ui/Modal";
-import { exitAction } from "./quit.logic";
+import { settingsHaveChanges } from "@/store/settingsTransitions";
+import { useInterface } from "@/store/interfacePreferences";
+import { scratchText } from "@/store/starterDrafts";
+import { exitAction, closeIntent } from "./quit.logic";
 
 type State = {
   nodeId?: string;
   instance?: string;
   remote?: boolean;
   busy?: boolean;
+  ask?:boolean;
   activeTurns?: number;
   pendingDecisions?: number;
   activePtys?: number;
@@ -23,7 +27,9 @@ type State = {
   errorDetail?: string;
 };
 const changes = () =>
-  useDocuments.getState().tabs.some((t) => t.dirty || t.saving);
+  useDocuments.getState().tabs.some((t) => t.dirty || t.saving) ||
+  settingsHaveChanges() || !!scratchText(useWorkbenchStore.getState().activeNodeId??"") ||
+  !!document.querySelector(".prompt-box .rich-message:not([data-empty]), .prompt-box [data-ref-id]");
 
 function isConflictActiveWorkError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -53,23 +59,36 @@ export function QuitController() {
     return () => clearInterval(timer);
   }, [power]);
   useEffect(() => {
-    const off = platform.native.listenQuit?.(async () => {
+    const off = platform.native.listenQuit?.(async (fromWindow) => {
       if (pending.current) return;
       pending.current = true;
       const nodeId = initialTransport.localId;
+      const preference=useInterface.getState().closeWindow;
+      let unavailable=false;
+      const hide=async()=>{
+        if(unavailable || !platform.native.hideToTray || !(await platform.native.hideToTray().catch(()=>false))){
+          unavailable=true;return false;
+        }
+        pending.current=false;
+        return true;
+      };
       try {
+        if(fromWindow && preference==="tray" && await hide())return;
         if (nodeId) {
           const state = await initialTransport.call(
             "engine.status",
             undefined,
             { nodeId, timeoutMs: 5000 },
           );
+          const hasBusy = !!(state.busy || state.scheduled);
+          const work=hasBusy || !!state.remote || changes();
+          const intent=closeIntent(fromWindow,preference,work);
+          if(intent==="hide" && await hide())return;
+          if(intent!=="quit"){
+            show({ ...state, instance:state.managed?state.instance:undefined, busy:hasBusy, nodeId,ask:!work });
+            return;
+          }
           if (state.managed) {
-            const hasBusy = !!(state.busy || state.scheduled);
-            if (hasBusy || state.remote || changes()) {
-              show({ ...state, busy: hasBusy, nodeId });
-              return;
-            }
             try {
               const { accepted } = await initialTransport.call(
                 "engine.quit",
@@ -90,6 +109,7 @@ export function QuitController() {
                     undefined,
                     { nodeId, timeoutMs: 4000 },
                   );
+                  if(closeIntent(fromWindow,preference,true)==="hide" && await hide())return;
                   show({
                     ...fresh,
                     busy: true,
@@ -110,8 +130,11 @@ export function QuitController() {
             }
           }
         }
-        if (changes()) {
-          show({ nodeId });
+        const work=changes();
+        const intent=closeIntent(fromWindow,preference,work);
+        if(intent==="hide" && await hide())return;
+        if(intent!=="quit") {
+          show({ nodeId,ask:!work });
           return;
         }
         await platform.native.exit?.();
@@ -246,7 +269,7 @@ export function QuitDialog({
                 ? t("正在执行的工作会中断", "Running work will be interrupted")
                 : active
                   ? t("让工作在后台继续", "Keep working in the background")
-                  : t("有文件尚未保存", "Unsaved changes")}
+                  : request.ask ? t("确认关闭窗口？","Close this window?") : t("有工作尚未保存","Unsaved changes")}
           </h2>
           <p>
             {failed
@@ -269,7 +292,7 @@ export function QuitDialog({
                       "关闭界面后，任务和终端会继续运行。重新打开即可接管。",
                       `Tasks and terminals will keep running. Reopen ${brandName} to resume control.`,
                     )
-                  : t(
+                  : request.ask ? t("没有检测到正在运行的任务。","No active tasks detected.") : t(
                       "返回工作区保存更改，或直接退出。",
                       "Return to the workspace to save changes, or quit now.",
                     )}

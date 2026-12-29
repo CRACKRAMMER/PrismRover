@@ -10,10 +10,8 @@ import {
 
 async function profiles(page: Page) {
   await page.keyboard.press("Control+,");
-  const dialog = page.locator("dialog[open]");
-  await dialog
-    .getByRole("button", { name: "Models & Engines", exact: true })
-    .click();
+  const dialog = page.locator(".settings-center");
+  await dialog.getByTestId("settings-group-models").click();
   return dialog.locator("#settings-api-profiles");
 }
 
@@ -132,12 +130,11 @@ test("34 · a draft key is not probed while typing and settings never silently d
     );
     expect(metadata).not.toContain("offline-marker");
     expect(metadata).toContain("secretSlot");
-    const remove = box.getByRole("button", { name: "Delete profile" }).last();
+    await box.locator(".settings-entity").filter({hasText:"Offline fixture"}).getByRole("button",{name:"View profile"}).click();
+    const remove = box.getByRole("button", { name: "Delete profile" });
     await remove.click();
-    await box.getByRole("button", { name: "Cancel", exact: true }).click();
-    await expect(
-      box.getByText("Offline fixture", { exact: true }),
-    ).toBeVisible();
+    await box.getByRole("button", { name: "Keep profile", exact: true }).click();
+    await expect(box.getByLabel("Profile Name")).toHaveValue("Offline fixture");
     await remove.click();
     await box.getByRole("button", { name: "Confirm deletion" }).click();
     await expect(box.getByText("Offline fixture", { exact: true })).toHaveCount(

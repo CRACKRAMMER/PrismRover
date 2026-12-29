@@ -1,7 +1,11 @@
-import { useState, useMemo, useId, type ReactNode } from "react";
+import { reviewWorkspace } from "../layout/navigation";
+import { useShortcutHint } from "@/shortcuts/bindings";
+import { connectedHost } from "@/store/hostStatus.logic";
+import { useState, useMemo, useId, useEffect, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
+  ArrowUpRight,
   BookMarked,
   Bot,
   ChevronRight,
@@ -30,6 +34,7 @@ import { delegationStatus, useDelegationActivity } from "./DelegationCard";
 import { formatProviderBadge } from "./delegationCard.logic";
 import {
   changeTotals,
+  handoffIdentity,
   conversationPlans,
   currentChildren,
   planTitle,
@@ -85,6 +90,32 @@ export function WorkspaceOverview() {
   );
 }
 
+function CheckTerminal({threadId, provider, children}: {
+  threadId:string; provider:string; children:ReactNode;
+}) {
+  const transport = store(s => s.transport);
+  const zh = store(s => s.locale === "zh");
+  const [result, setResult] = useState<{transport: typeof transport; available:boolean}>();
+  const launch = provider === "opencode";
+  useEffect(() => {
+    if (launch) return;
+    let cancelled = false;
+    const done = (available:boolean) => { if (!cancelled) setResult({transport,available}); };
+    void transport.call("context.status", {threadId}).then(status => {
+      done(status?.threadId === threadId && status.provider === provider && status.nativeSessionBound === true);
+    }).catch(()=>done(false));
+    return () => { cancelled = true; };
+  }, [launch, provider, threadId, transport]);
+  if (launch) return children;
+  if (!result || result.transport !== transport) return <p className="overview-hint" role="status">
+    {zh ? "正在检查原生会话…" : "Checking native session…"}
+  </p>;
+  if (!result.available) return <p className="overview-hint" role="alert">
+    {zh ? "无法确认原生会话。请继续聊天，或返回总览打开新终端。" : "No verified native session. Continue in chat or open a new terminal from the overview."}
+  </p>;
+  return children;
+}
+
 function MenuBody({
   menu,
   id,
@@ -116,6 +147,13 @@ function MenuBody({
   );
   const { catalog, allowed, error } = useLocalPlugins();
   const [more, show] = useState<string[]>([]);
+  const [confirmedTarget, setTarget] = useState<string | null>(null);
+  const control = store(s => s.access === "control" && !!connectedHost(s));
+  const pending = store(s =>
+    s.permissions.some(p => p.threadId === thread?.id && p.status === "pending") ||
+    s.questions.some(q => q.threadId === thread?.id && q.status === "pending"));
+  const handoff = handoffIdentity(thread, control, pending);
+  const find = useShortcutHint("find"), terminal = useShortcutHint("terminal"), files = useShortcutHint("file.open");
   const mobile = window.matchMedia("(max-width:767px)").matches;
   const t = (a: string, b: string) => (zh ? a : b);
   const act = store.getState;
@@ -211,7 +249,29 @@ function MenuBody({
         }
       }}
     >
-      {next ? (
+      {menu.target === "handoff" ? (
+        <>
+          <button className="model-row" type="button" role="menuitem" onClick={() => change(undefined)}>
+            <ArrowLeft size={16}/>{t("返回总览", "Back to overview")}
+          </button>
+          {handoff && confirmedTarget === handoff && thread ? (
+            <CheckTerminal key={handoff} provider={thread.provider} threadId={thread.id}>
+              <p className="overview-hint">{thread.provider === "opencode"
+                ? t("在独立终端新开 OpenCode。此助手不继承当前聊天记录。", "Start OpenCode in a new terminal without chat history.")
+                : t("在独立终端接续此助手的原生会话。原聊天和文件保留。", "Resume this assistant’s native session in a separate terminal. Chat and files are preserved.")}</p>
+              <button type="button" role="menuitem" className="model-row" onClick={(event) => {
+                const s = act();
+                const current = s.threads.find(item => item.id === s.activeThreadId);
+                const waiting = [...s.permissions,...s.questions].some(item => item.status === "pending" && item.threadId === current?.id);
+                event.currentTarget.disabled = true;
+                change(null);
+                if (handoffIdentity(current, s.access==="control" && !!connectedHost(s), waiting) === handoff)
+                  void s.handoffToTerminal(thread.id);
+              }}><ArrowUpRight size={16}/>{t("确认打开", "Confirm and open")}</button>
+            </CheckTerminal>
+          ) : <p role="alert" className="overview-hint">{t("会话已变化，请返回重试。", "Conversation changed. Go back and try again.")}</p>}
+        </>
+      ) : next ? (
         <>
           <button
             className="model-row"
@@ -240,14 +300,15 @@ function MenuBody({
           )}
           {allowed &&
             row("settings", Settings2, t("管理插件", "Manage plugins"), () =>
-              act().openSettings("extensions"),
+              act().openSettings("plugins"),
             )}
         </>
       ) : (
         <>
           <div className="overview-heading">{t("总览", "Overview")}</div>
-          {mobile && row("find", Search, t("在会话中查找", "Find in thread"), () =>
+          {thread && row("find", Search, t("在会话中查找", "Find in thread"), () =>
             window.dispatchEvent(new Event("rover-find-in-thread")),
+            !mobile && <small aria-hidden>{find}</small>,
           )}
           {coding &&
             hasGit(tree) &&
@@ -255,10 +316,7 @@ function MenuBody({
               "diff",
               GitCompareArrows,
               t("Git 更改", "Git changes"),
-              () => {
-                if (act().checkpointDiffView) act().clearCheckpointDiff();
-                act().setInspectorTab("diff");
-              },
+              reviewWorkspace,
               totals && (
                 <strong>
                   <b>+{totals.plus}</b> <i>−{totals.minus}</i>
@@ -266,11 +324,11 @@ function MenuBody({
               ),
             )}
           {row("files", FolderTree, t("文件", "Files"), () =>
-            act().setInspectorTab("files"),
+            act().setInspectorTab("files"), !mobile && <small aria-hidden>{files}</small>,
           )}
           {features.terminal &&
             row("term", SquareTerminal, t("终端", "Terminal"), () =>
-              act().setInspectorTab("pty"),
+              act().setInspectorTab("pty"), !mobile && <small aria-hidden>{terminal}</small>,
             )}
           {row(
             "browser",
@@ -278,6 +336,9 @@ function MenuBody({
             t("浏览器", "Browser"),
             () => void runCommand("core.browser.open"),
           )}
+          {features.terminal && handoff && row("handoff", ArrowUpRight,
+            thread?.provider === "opencode" ? t("新开助手终端","New assistant terminal") : t("终端接续","Resume in terminal"),
+            () => {setTarget(handoff); change("handoff")}, undefined, true)}
           {!mobile &&
             allowed &&
             row(

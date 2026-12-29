@@ -202,7 +202,7 @@ export function RoverWorkspace() {
       ];
 
   return (
-    <main className="rover-hub chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <section aria-label="Rover" className="rover-hub chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Unified Header Bar */}
       <header className="hub-head flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
@@ -714,6 +714,6 @@ export function RoverWorkspace() {
           </div>
         </div>
       )}
-    </main>
+    </section>
   );
 }

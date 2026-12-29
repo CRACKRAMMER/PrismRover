@@ -37,6 +37,7 @@ use webrtc::ice_transport::ice_server::RTCIceServer;
 mod bots;
 mod catalog;
 mod connectors;
+mod coordination;
 mod decisions;
 mod files;
 mod references;
@@ -1396,9 +1397,12 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .or_else(|| raw.get("id"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| RpcError::invalid_params("profileId required"))?;
+                let expected = raw.get("expectedUpdatedAt")
+                    .map(|v| v.as_str().ok_or_else(|| RpcError::invalid_params("invalid profile version")))
+                    .transpose()?;
                 let deleted = agent
                     .profiles
-                    .delete(id)
+                    .delete_version(id, expected)
                     .map_err(RpcError::internal)?;
                 if deleted {
                     let _ = agent.list_provider_instances("api");
@@ -1453,8 +1457,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .or_else(|| raw.get("id"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| RpcError::invalid_params("instanceId required"))?;
+                let expected = raw.get("expectedUpdatedAt").map(|v| v.as_str()
+                    .ok_or_else(|| RpcError::invalid_params("invalid instance version"))).transpose()?;
                 let deleted = agent
-                    .delete_provider_instance(id)
+                    .delete_provider_instance(id, expected)
                     .map_err(|e| RpcError::internal(e.to_string()))?;
                 Ok(json!({ "deleted": deleted }))
             }
@@ -1610,8 +1616,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .ok_or_else(|| RpcError::invalid_params("providerId required"))?;
                 let path = raw.get("path").and_then(Value::as_str)
                     .ok_or_else(|| RpcError::invalid_params("CLI path required, use empty string to reset"))?;
+                let expected = raw.get("expectedPath").map(|v| v.as_str()
+                    .ok_or_else(|| RpcError::invalid_params("invalid path reference"))).transpose()?;
                 let overrides = agent
-                    .set_cli_override(provider_id, path)
+                    .set_cli_override(provider_id, path, expected)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 Ok(json!({ "saved": true, "overrides": overrides }))
             }
@@ -1625,10 +1633,15 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 if !ctx.conn.local {
                     return Err(RpcError::permission_denied("local desktop only"));
                 }
+                // Missing for legacy clients, null for create-only, or the
+                // immutable configuration that was originally opened.
+                let expected = raw.get("expectedConfig").cloned()
+                    .map(serde_json::from_value::<Option<CustomProviderConfig>>).transpose()
+                    .map_err(|_| RpcError::invalid_params("invalid agent reference"))?;
                 let cfg: CustomProviderConfig = serde_json::from_value(raw)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 agent
-                    .save_custom_provider(cfg)
+                    .save_custom_provider(cfg, expected.as_ref())
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 invalidate_model_cache();
                 agent.publish_providers_updated("custom_provider_save", false, "");
@@ -1648,8 +1661,11 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| RpcError::invalid_params("id required"))?;
+                let expected = raw.get("expectedConfig").cloned()
+                    .map(serde_json::from_value::<CustomProviderConfig>).transpose()
+                    .map_err(|_| RpcError::invalid_params("invalid agent reference"))?;
                 let deleted = agent
-                    .delete_custom_provider(id)
+                    .delete_custom_provider(id, expected.as_ref())
                     .map_err(|e| RpcError::internal(e.to_string()))?;
                 if deleted {
                     invalidate_model_cache();
@@ -2111,8 +2127,17 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .is_ok_and(|th| rover_agent::is_delegated_child(&th, &th.parent_thread_id)) {
                     return Err(RpcError::invalid_params("delegated sessions are read-only"));
                 }
+                let expected = match (raw.get("expectedProvider"), raw.get("expectedTurn")) {
+                    (None, None) => None,
+                    (Some(Value::String(provider)), Some(turn)) => Some((
+                        provider.as_str(),
+                        serde_json::from_value::<i32>(turn.clone())
+                            .map_err(|_| RpcError::invalid_params("invalid expected turn"))?,
+                    )),
+                    _ => return Err(RpcError::invalid_params("expected provider and turn required together")),
+                };
                 let (session, command) = agent
-                    .handoff_to_terminal(tid)
+                    .handoff_to_terminal(tid, expected)
                     .map_err(|e| RpcError::internal(e.to_string()))?;
                 Ok(json!({ "session": session, "command": command }))
             }
@@ -2623,6 +2648,15 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 }
                 let subject = if ctx.conn.local { "local".to_string() }
                     else { format!("device:{}",ctx.conn.paired_id()) };
+                if req.action == "job.review" {
+                    let receiver = tokio::task::spawn_blocking(move || {
+                        rover_orchestrator::DeskSchedule::review_target(&agent, req.thread_id, req.schedule_mode)
+                    })
+                    .await
+                    .map_err(|_| RpcError::invalid_params("schedule preview unavailable"))?
+                    .map_err(RpcError::invalid_params)?;
+                    return Ok(json!({"ok":true, "receiverHash":receiver}));
+                }
                 if req.action=="job.run" {
                     // A connection closing after confirmation must not abandon a
                     // claimed execution between checkout creation and its receipt.
@@ -2863,9 +2897,14 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             if !matches!(access, "control" | "view" | "revoke") {
                 return Err(RpcError::invalid_params("access must be control, view, or revoke"));
             }
-            if !ctx.server.store.change_device_access(id,access)
+            let expected = match raw.get("expectedAccess") {
+                None => None,
+                Some(value) => Some(value.as_str().filter(|v| matches!(*v, "pending" | "view" | "control"))
+                    .ok_or_else(|| RpcError::invalid_params("invalid expectedAccess"))?),
+            };
+            if !ctx.server.store.change_device_access_if(id, access, expected)
                 .map_err(|_| RpcError::internal("device change failed"))? {
-                return Err(RpcError::invalid_params("paired device not found"));
+                return Err(RpcError::conflict("pairing changed or no longer available"));
             }
             ctx.server.device_changed(id);
             Ok(json!({ "updated": true }))
@@ -2929,10 +2968,11 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .expect("coord lock")
                     .clone()
                     .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
-                client
+                let response = client
                     .request_signed("GET", "/api/v1/devices", None)
                     .await
-                    .map_err(RpcError::internal)
+                    .map_err(RpcError::internal)?;
+                coordination::directory(response, client.coord_url())
             }
         });
     }
@@ -2958,10 +2998,14 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     return Err(RpcError::invalid_params("invalid deviceId"));
                 }
                 let path = format!("/api/v1/admin/devices/{dev_id}/revoke");
-                let _ = client
+                coordination::check_endpoint(&raw, client.coord_url())?;
+                let reply = client
                     .request_signed("POST", &path, Some(&json!({})))
                     .await
                     .map_err(RpcError::internal)?;
+                if reply["revoked"] != true || reply["deviceId"] != dev_id {
+                    return Err(RpcError::conflict("coordinator did not confirm revocation"));
+                }
                 Ok(json!({ "revoked": true }))
             }
         });
@@ -2980,10 +3024,13 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     .expect("coord lock")
                     .clone()
                     .ok_or_else(|| RpcError::invalid_params("coordinator not configured"))?;
-                client
-                    .request_signed("POST", "/api/v1/admin/tokens", Some(&raw))
+                coordination::check_endpoint(&raw, client.coord_url())?;
+                let request = coordination::token_request(&raw)?;
+                let reply = client
+                    .request_signed("POST", "/api/v1/admin/tokens", Some(&request))
                     .await
-                    .map_err(RpcError::internal)
+                    .map_err(RpcError::internal)?;
+                coordination::token_response(reply, &request["role"])
             }
         });
     }
@@ -3157,8 +3204,10 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
             let agent = agent.clone();
             async move {
                 let tid = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
-                let st = agent
-                    .context_status(tid)
+                let tid = tid.to_owned();
+                let st = tokio::task::spawn_blocking(move || agent.context_status(&tid))
+                    .await
+                    .map_err(|_| RpcError::internal("context worker unavailable"))?
                     .map_err(|e| RpcError::not_found(e.to_string()))?;
                 serde_json::to_value(st).map_err(|e| RpcError::internal(e.to_string()))
             }
@@ -3342,11 +3391,15 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                 let bucket = raw.get("bucket").and_then(Value::as_str).unwrap_or("day");
                 let filter = parse_usage_filter(&raw, false);
                 let budget = agent.cfg.lock().expect("cfg").telemetry.daily_budget_usd;
-                let analytics = ctx
-                    .server
-                    .store
-                    .usage_analytics(range, bucket, &filter, budget)
-                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                let store = ctx.server.store.clone();
+                let range = range.to_owned();
+                let bucket = bucket.to_owned();
+                let analytics = tokio::task::spawn_blocking(move || {
+                    store.usage_analytics(&range, &bucket, &filter, budget)
+                })
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .map_err(|e| RpcError::internal(e.to_string()))?;
                 serde_json::to_value(analytics).map_err(|e| RpcError::internal(e.to_string()))
             }
         });

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import type { ActionId } from "./registry.logic";
 
-type Command = { action: ActionId; slot?: number; target: HTMLElement | null };
+type Command = { action: ActionId | 'continuity.open'; slot?: number; target: HTMLElement | null };
 type Handler = (event: Command) => boolean | undefined;
 const local = new Set<Handler>();
 /** Only mounted views may claim an action. A handler returning false lets
@@ -20,7 +20,7 @@ export function useKeyActions(fn: Handler) {
   }, []);
 }
 export function dispatchViewAction(
-  action: ActionId,
+  action: Command["action"],
   slot?: number,
   target: HTMLElement | null = null,
 ) {

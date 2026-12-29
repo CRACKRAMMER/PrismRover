@@ -15,7 +15,7 @@ test("118 · scoped find stays in the current diff and respects split context, I
     await writeFile(file, updated);
     const input = page.locator(".prompt-box [role=textbox]").first();
     await input.fill("Hello draft");
-    await page.getByRole("button", { name: /^Diff/ }).first().click();
+    await page.getByTestId("nav-review").click();
     const review = page.locator(".patch-review");
     await expect(review.getByText(/Hello again/).first()).toBeVisible();
     const unified = review.getByRole("button", { name: "Unified" });

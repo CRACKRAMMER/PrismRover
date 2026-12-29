@@ -39,7 +39,7 @@ test("67 · large reviews keep a bounded list, load by selection and validate ea
       ),
     ).toBe(true);
     expect(JSON.stringify(diff)).not.toContain("value-of-");
-    await page.getByRole("button", { name: /^Diff/ }).first().click();
+    await page.getByTestId("nav-review").click();
     const list = page.getByTestId("review-files");
     const field = list.getByRole("searchbox", { name: "Filter files" });
     const row = (i: number) =>

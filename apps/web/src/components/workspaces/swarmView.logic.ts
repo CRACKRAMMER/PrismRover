@@ -14,7 +14,7 @@ export function canConfirmMerge(preview?: SwarmMergeMemberResult): boolean {
 
 export const SWARM_MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
-const RESERVED_MEMBER_NAMES = new Set(["all"]);
+const RESERVED_MEMBER_NAMES = new Set(["all", "system", "user", "human"]);
 
 const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   codex: "Codex",
@@ -272,18 +272,18 @@ export function validateCreateSwarmDraft(
   }
 
   if (draft.maxTurns !== undefined) {
-    if (!Number.isFinite(draft.maxTurns) || Math.floor(draft.maxTurns) < 1) {
+    if (!Number.isSafeInteger(draft.maxTurns) || draft.maxTurns < 1 || draft.maxTurns > 500) {
       pushError(
         "maxTurns",
-        zh ? "最大轮次预算必须为正整数" : "Max turns budget must be at least 1.",
+        zh ? "轮次预算必须为 1–500 的正整数" : "Use 1 to 500 whole turns.",
       );
     }
   }
   if (draft.maxTokens !== undefined) {
-    if (!Number.isFinite(draft.maxTokens) || Math.floor(draft.maxTokens) < 1) {
+    if (!Number.isSafeInteger(draft.maxTokens) || draft.maxTokens < 5000 || draft.maxTokens > 20_000_000) {
       pushError(
         "maxTokens",
-        zh ? "最大 Token 预算必须为正整数" : "Max tokens budget must be at least 1.",
+        zh ? "Token 预算必须为 5,000–20,000,000 的正整数" : "Use 5,000 to 20,000,000 whole tokens.",
       );
     }
   }

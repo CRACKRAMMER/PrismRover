@@ -5,6 +5,7 @@ import {
   isInterviewCommand,
   chatMention,
   shouldSubmitOnEnter,
+  modifierSend,
   shouldTriggerHistoryNav,
   type TriggerKeys,
   defaultPrefixes,
@@ -118,6 +119,17 @@ describe("promptInput.logic", () => {
       inListItem: false,
     };
     expect(shouldSubmitOnEnter(base)).toBe(true);
+    const ctrl={key:"Enter",ctrlKey:true,metaKey:false,shiftKey:false,altKey:false};
+    expect(modifierSend(ctrl,false,"modEnter")).toBe(true);
+    expect(modifierSend(ctrl,true,"modEnter")).toBe(false);
+    expect(modifierSend(ctrl,false,"enter")).toBe(false);
+    expect(modifierSend({...ctrl,shiftKey:true},false,"modEnter")).toBe(false);
+    expect(modifierSend({...ctrl,ctrlKey:false,metaKey:true},true,"modEnter")).toBe(true);
+    const manual={...base, sendKey:"modEnter" as const};
+    expect(shouldSubmitOnEnter(manual)).toBe(false);
+    expect(shouldSubmitOnEnter({...manual,modified:true,inListItem:true})).toBe(true);
+    expect(shouldSubmitOnEnter({...manual,modified:true,isComposing:true})).toBe(false);
+    expect(shouldSubmitOnEnter({...manual,modified:true,msSinceCompositionEnd:25})).toBe(false);
     expect(shouldSubmitOnEnter({ ...base, shiftKey: true })).toBe(false);
     expect(shouldSubmitOnEnter({ ...base, isComposing: true })).toBe(false);
     expect(shouldSubmitOnEnter({ ...base, keyCode: 229 })).toBe(false);

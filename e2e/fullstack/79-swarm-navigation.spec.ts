@@ -78,13 +78,14 @@ test("79 · sidebar, picker, board draft and command target stay on the same swa
       locale: "en",
     });
     await page.goto(web.url);
-    const nav = page.getByTestId("nav-swarm");
+    const nav = page.getByTestId("nav-automations");
     await nav.click();
-    const sidebar = page.getByTestId("contextual-sidebar-swarm");
+    const history = page.getByTestId("run-history");
     const pane = page.getByTestId("swarm-workspace");
     const input = page.getByTestId("swarm-board-input");
     const choose = async (name: string) => {
-      await sidebar.getByText(name + " group", { exact: true }).click();
+      await page.getByTestId("automations-subtab-runs").click();
+      await history.getByText(name + " group", { exact: true }).click();
       await expect(page.getByTestId("swarm-member-" + name)).toBeVisible({
         timeout: 3000,
       });
@@ -115,7 +116,7 @@ test("79 · sidebar, picker, board draft and command target stay on the same swa
       .poll(() => readBoard("orange"))
       .toContain("publish to orange only");
     expect(await readBoard("purple")).not.toContain("publish to orange only");
-    await expect(nav.locator("span").last()).toHaveText("Swarm");
+    await expect(nav.locator("span").last()).toHaveText("Orchestration");
     expect(
       await nav
         .locator("span")
@@ -124,23 +125,28 @@ test("79 · sidebar, picker, board draft and command target stay on the same swa
     ).toBe(true);
     await expect(pane.locator("select")).toHaveCount(0);
     const picker = pane.getByRole("button", {
-      name: "Select Swarm session",
+      name: "Select Swarm session · orange group (Active)",
       exact: true,
     });
     await picker.click();
     await page.getByRole("option", { name: /purple group/ }).click();
+    await expect(pane.getByRole("button", {
+      name: "Select Swarm session · purple group (Active)", exact: true,
+    })).toBeVisible();
     await expect(input).toHaveValue("unposted purple instructions");
-    await page.getByTestId("swarm-create-toggle").click();
+    await page.getByTestId("orchestration-new").click();
+    await page.getByTestId("create-swarm").click();
     const form = page.getByTestId("swarm-create-form");
+    await form.getByRole("button",{name:/Coordinator · @lead/}).click();
     await expect(form.locator("select")).toHaveCount(0);
     await form
-      .getByRole("button", { name: "Framework", exact: true })
+      .getByRole("button", { name: "Assistant · API", exact: true })
       .first()
       .click();
     await expect(page.getByRole("listbox")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("listbox")).toHaveCount(0);
-    await page.getByTestId("swarm-create-toggle").click();
+    await page.getByRole("button",{name:"Back to list"}).click();
     await page.setViewportSize({ width: 390, height: 780 });
     await expect(input).toBeInViewport();
     const sections = page.getByRole("navigation", { name: "Swarm sections" });

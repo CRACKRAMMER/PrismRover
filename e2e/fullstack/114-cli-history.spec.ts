@@ -1,3 +1,4 @@
+import { openExtra } from "../fixtures/navigation";
 import { expect, test } from "@playwright/test";
 import { mkdir, writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -186,7 +187,7 @@ test("114 · import picker previews the destination, keeps a stale selection saf
 }) => {
   await withChat(page, async ({ host, api, repoPath }) => {
     const { update } = await transcript(host, repoPath, "picker");
-    await page.getByRole("button", { name: "Adopt local CLI session" }).click();
+    await openExtra(page,"import");
     const dialog = page.getByRole("dialog", {
       name: "Import local CLI history",
     });
@@ -245,12 +246,12 @@ test("114 · narrow import keeps both actions readable and distinguishes filter 
     const { update } = await transcript(host, repoPath, "narrow");
     const name = "ProjectOverview" + "longTitle".repeat(12);
     await update("narrow", [name, "done"]);
-    const open = page.getByRole("button", { name: "Adopt local CLI session" });
+    const open = page.getByTestId("nav-more");
     if (!(await open.isVisible()))
       await page
         .getByRole("button", { name: "Open nodes and worktrees drawer" })
         .click();
-    await open.click();
+    await openExtra(page,"import");
     const dialog = page.getByRole("dialog", {
       name: "Import local CLI history",
     });
@@ -399,7 +400,7 @@ test("114 · large histories have a resumable byte budget and a filtered match c
       { length: 10 },
       (_, i) => "History entry " + i,
     ).find((title) => !first.sessions.some((row) => row.title === title))!;
-    await page.getByRole("button", { name: "Adopt local CLI session" }).click();
+    await openExtra(page,"import");
     const dialog = page.getByRole("dialog", {
       name: "Import local CLI history",
     });
@@ -512,7 +513,9 @@ test("114 · only the host can list, index and import native CLI history, both r
           .locator(".session-row")
           .getByText("Interaction tests", { exact: true }),
       ).toBeVisible();
-      await expect(remote.getByLabel("Adopt local CLI session")).toHaveCount(0);
+      await remote.getByTestId("nav-more").click();
+      await expect(remote.getByTestId("nav-import")).toHaveCount(0);
+      await remote.keyboard.press("Escape");
       await remote.keyboard.press("Control+k");
       const history = remote
         .locator("dialog[open]")

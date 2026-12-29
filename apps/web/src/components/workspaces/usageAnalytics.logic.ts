@@ -499,3 +499,42 @@ export async function collectUsageRows(
   } while(rows.length<total);
   return rows;
 }
+
+/** The host groups in UTC. Clamp partial weeks/months to the selected period
+ * so drilling into their first bar cannot silently widen the ledger. */
+export function ledgerInterval(range: UsageRange, unit: UsageBucket, key: string, now = Date.now()) {
+  if (!key) return {};
+  const quarter = /^(\d{4})-Q([1-4])$/.exec(key);
+  const first = unit === "quarter" && quarter
+    ? quarter[1] + "-" + String(1 + (Number(quarter[2])-1)*3).padStart(2,"0") + "-01"
+    : unit === "month" ? key + "-01" : key;
+  if (!/^\d{4}-\d\d-\d\d$/.test(first)) return {};
+  const start = new Date(first + "T00:00:00Z");
+  if (!Number.isFinite(start.getTime()) || start.toISOString().slice(0,10)!==first) return {};
+  const end = new Date(start);
+  if (unit === "week") end.setUTCDate(end.getUTCDate()+6);
+  if (unit === "quarter" || unit === "month") end.setUTCMonth(end.getUTCMonth()+(unit==="quarter"?3:1),0);
+  const floor = range === "all" ? "" :
+    new Date(now - (range==="today" ? 0 : range==="7d" ? 6 : 29)*86_400_000).toISOString().slice(0,10);
+  return { since: first < floor ? floor : first, until: end.toISOString().slice(0,10) };
+}
+
+export function usagePrice(row:{requestCount:number;estimatedCostUsd:number;unpricedRequestCount?:number},zh:boolean) {
+  const missing = row.unpricedRequestCount;
+  const none = missing == null ? row.estimatedCostUsd === 0 : missing >= row.requestCount;
+  if (!row.requestCount) return "—";
+  if (none) return zh ? "暂无价格" : "Unpriced";
+  return formatUsd(row.estimatedCostUsd) + (missing ? (zh ? " · 部分未计价" : " · Partial") : "");
+}
+
+export function redactUsage(analytics: UsageAnalyticsResponse, entries: UsageEntry[]) {
+  // Names/paths must not leak via either detail rows or the breakdown summary.
+  return {
+    analytics: {
+      ...analytics,
+      byRepo: analytics.byRepo.map(r=>({...r,label:r.key,secondary:""})),
+      topThreads: analytics.topThreads.map(r=>({...r,label:r.key,secondary:""})),
+    },
+    entries: entries.map(e=>({...e,threadTitle:undefined,repoName:undefined})),
+  };
+}

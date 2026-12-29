@@ -151,3 +151,66 @@ test("44 · reopening a long catalog reveals the actual selection without scroll
  });
 });
 
+
+test("44 · opening a submenu keeps the pointer over its agent, draft visible and custom model editing in Settings",async({page})=>{
+  await withChat(page,async({host,api})=>{
+    const prompt=page.locator(".prompt-box");
+    await prompt.locator("[contenteditable=true]").fill("Preserve composer");
+    const trigger=page.locator("button.agent-choice");
+    await trigger.click();
+    const picker=page.locator(".runtime-picker");
+    const agent=picker.locator('[data-provider="api"]');
+    const start=await agent.boundingBox();
+    await agent.hover();
+    await expect(picker.getByPlaceholder("Search models")).toBeVisible();
+    await picker.locator(".catalog-items .model-row").filter({hasText:"fixture"}).hover();
+    await expect(picker.locator(".runtime-effort")).toBeVisible();
+    const after=await agent.boundingBox();
+    expect(Math.abs(start!.x-after!.x)).toBeLessThanOrEqual(10);
+    expect(Math.abs(start!.y-after!.y)).toBeLessThanOrEqual(3);
+    const rect=(await picker.boundingBox())!;
+    expect(rect.y+rect.height).toBeLessThan((await prompt.boundingBox())!.y);
+    await expect(picker.locator('input:not([type="search"])')).toHaveCount(0);
+    const search=picker.getByPlaceholder("Search models");
+    await search.fill("missing-from-this-catalog");
+    await expect(picker.getByText("No matching models")).toBeVisible();
+    await search.press("Enter");
+    const configure=picker.getByRole("button",{name:"Configure models"});
+    await expect(configure).toHaveCount(1);
+    await configure.click();
+    await expect(page.getByTestId("settings-group-models")).toBeVisible();
+    await expect(page.getByTestId("utility-model-section")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(prompt).toContainText("Preserve composer");
+    expect((await host.rpcCall<{threads:unknown[]}>("thread.list")).threads).toHaveLength(1);
+    expect(api.requests).toHaveLength(0);
+  });
+});
+
+test.describe("tablet model browsing",()=>{
+  test.use({hasTouch:true,viewport:{width:1024,height:750}});
+  test("44 · touch always opens one level and back never applies a preview",async({page})=>{
+    await withChat(page,async({host,threadId,api})=>{
+      const current=async()=>(await host.rpcCall<{thread:Thread}>("thread.get",{threadId})).thread;
+      const before=await current();
+      const picker=page.locator(".runtime-picker");
+      await page.locator("button.agent-choice").tap();
+      const agent=picker.locator('[data-provider="api"]');
+      await agent.tap();
+      await expect(agent).not.toBeVisible();
+      const row=picker.locator(".catalog-items .model-row").filter({hasText:"fake-e2e-model"});
+      await row.tap();
+      await expect(row).not.toBeVisible();
+      await picker.getByTitle("Back to models").tap();
+      await expect(row).toBeVisible();
+      await picker.getByPlaceholder("Search models").fill("missing-from-this-catalog");
+      await expect(picker.getByRole("button",{name:"Configure models"})).toBeVisible();
+      await picker.getByTitle("Back to agents").tap();
+      await expect(agent).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(picker).toHaveCount(0);
+      expect(await current()).toEqual(before);
+      expect(api.requests).toHaveLength(0);
+    });
+  });
+});

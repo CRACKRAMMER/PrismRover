@@ -1,3 +1,4 @@
+import { openUsage, backFromSettings } from "../fixtures/navigation";
 import { test, expect } from "@playwright/test";
 import { withChat } from "../fixtures/chat";
 
@@ -76,12 +77,14 @@ test("75 · sidebar opens the exact pending question, preserves the first reply 
     await dock.getByRole("button", { name: "Submit" }).click();
     expect(await first).toEqual({ answers: { channel: ["Keep this reply"] } });
     await expect(total).toHaveText("7");
-    await page.getByTestId("nav-usage").click();
-    await expect(page.getByTestId("usage-workspace")).toBeVisible();
+    await page.getByTestId("nav-automations").click();
+    await openUsage(page);
+    await backFromSettings(page);
+    await expect(page.getByTestId("run-history")).toBeVisible();
     await queue.getByText("Confirm channel 2?", { exact: true }).click();
     await expect(dock).toContainText("Confirm channel 2?");
     await page.locator(".decision-return").click();
-    await expect(page.getByTestId("usage-workspace")).toBeVisible();
+    await expect(page.getByTestId("run-history")).toBeVisible();
     await queue.getByText("Confirm channel 2?", { exact: true }).click();
     if (process.env.PRISM_EVIDENCE)
       await page.screenshot({
@@ -135,6 +138,11 @@ test("75 · a question compacts an empty composer but preserves the IME, selecte
     await expect(editor).toBeFocused();
     expect(await height()).toBeGreaterThanOrEqual(normal - 1);
     await editor.dispatchEvent("compositionend");
+    await expect.poll(height).toBeLessThan(normal - 10);
+    await editor.fill("A draft in progress");
+    await expect.poll(height).toBeGreaterThanOrEqual(normal - 1);
+    await expect(card).toContainText("Which day?");
+    await editor.fill("");
     await expect.poll(height).toBeLessThan(normal - 10);
     await page.locator(".compose-wrap input[type=file]").setInputFiles({
       name: "totals.txt",

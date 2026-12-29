@@ -156,7 +156,7 @@ test("66 · staged rename resets both paths, push retries do not repeat the comm
     const button = (name: string | RegExp) =>
       page.getByRole("button", { name, exact: true });
     git(repoPath, "mv", "README.md", "Guide.md");
-    await page.getByRole("button", { name: /^Diff/ }).first().click();
+    await page.getByTestId("nav-review").click();
     await button("Staged").click();
     await expect(page.getByText("Guide.md", { exact: true })).toBeVisible();
     await button("Unstage").click();
@@ -209,7 +209,7 @@ test("66 · unresolved conflicts have an explicit editor link and block bulk ind
       clean: false,
       files: [{ path: "README.md", conflict: "UU" }],
     });
-    await page.getByRole("button", { name: /^Diff/ }).first().click();
+    await page.getByTestId("nav-review").click();
     const conflicts = page.getByTestId("git-conflicts");
     await expect(conflicts).toContainText("README.md");
     await expect(
@@ -243,7 +243,7 @@ test("66 · dismiss a failed push after checkout drift without dropping the loca
   await withChat(page, async ({ repoPath }) => {
     await writeFile(join(repoPath, "note.md"), "my work");
     git(repoPath, "add", "--", "note.md");
-    await page.getByRole("button", { name: /^Diff/ }).first().click();
+    await page.getByTestId("nav-review").click();
     await expect(page.getByText("note.md", { exact: true })).toBeVisible();
     await page.locator("textarea").last().fill("Keep local");
     await page.getByRole("button", { name: /Commit [^ ]+ Push/i }).click();

@@ -27,7 +27,7 @@
   flex: 1;
   min-width: 128px;
 }
-.plug-center h3 {
+.plug-center :is(h2,h3) {
   font-size: 16px;
   font-weight: 620;
   margin: 0;

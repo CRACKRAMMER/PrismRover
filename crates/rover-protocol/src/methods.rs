@@ -284,6 +284,7 @@ pub const METHOD_WORKFLOW_UPSERT: &str = "workflow.upsert";
 pub const METHOD_WORKFLOW_DELETE: &str = "workflow.delete";
 pub const METHOD_WORKFLOW_START: &str = "workflow.start";
 pub const METHOD_WORKFLOW_PENDING: &str = "workflow.pending";
+pub const METHOD_WORKFLOW_ACTIVITY: &str = "workflow.activity";
 pub const METHOD_WORKFLOW_RUNS: &str = "workflow.runs";
 pub const METHOD_WORKFLOW_SIGNAL: &str = "workflow.signal";
 pub const METHOD_WORKFLOW_CANCEL: &str = "workflow.cancel";

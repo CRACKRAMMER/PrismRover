@@ -89,7 +89,7 @@ test("80 · one selection never sends through the foreground agent, parallel dra
     await page.locator("button.agent-choice").click();
     await picker.getByRole("button", { name: /Multi-model/ }).click();
     await expect(
-      page.getByRole("button", { name: "Fan-out (0)" }),
+      page.getByRole("button", { name: "Fan-out (0)", exact: true }),
     ).toBeDisabled();
     const select = async (name: string) => {
       await picker
@@ -106,12 +106,12 @@ test("80 · one selection never sends through the foreground agent, parallel dra
     await box.press("Enter");
     await expect(box).toContainText("Parallel draft");
     await expect(
-      page.getByRole("button", { name: "Fan-out (1)" }),
+      page.getByRole("button", { name: "Fan-out (1)", exact: true }),
     ).toBeDisabled();
     await page.locator("button.agent-choice").click();
     await select("fixture");
     await page.keyboard.press("Escape");
-    const launch = page.getByRole("button", { name: "Fan-out (2)" });
+    const launch = page.getByRole("button", { name: "Fan-out (2)", exact: true });
     await expect(launch).toBeEnabled();
     await page.reload();
     await page
@@ -141,11 +141,11 @@ test("80 · one selection never sends through the foreground agent, parallel dra
     ]);
     const attachment = box.locator("[data-rover-ref=external]");
     await expect(attachment).toHaveCount(1);
-    await page.getByRole("button", { name: "Fan-out (2)" }).click();
+    await page.getByRole("button", { name: "Fan-out (2)", exact: true }).click();
     await expect(box).toContainText("Parallel draft");
     await expect(attachment).toHaveCount(1);
     await expect(
-      page.getByRole("button", { name: "Fan-out (2)" }),
+      page.getByRole("button", { name: "Fan-out (2)", exact: true }),
     ).toBeEnabled();
     expect(api.requests).toHaveLength(0);
     expect(

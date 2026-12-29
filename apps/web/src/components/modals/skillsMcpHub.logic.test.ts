@@ -485,3 +485,24 @@ describe("skillsMcpHub.logic", () => {
     });
   });
 });
+
+describe("MCP variable editor",()=>{
+  const form={id:"editor",name:"Editor",scope:"global",transport:"stdio",command:"node"} as const;
+  it("round trips whitespace, equals signs and literal quotes in row values",()=>{
+    expect(buildUpsertMcpServerInput({
+      ...form,fields:[{key:"LOG",value:"  one=two  "}],secrets:[{key:"SPECIAL",value:"'x=y'"}]
+    })).toMatchObject({env:{LOG:"  one=two  "},secretEnv:{SPECIAL:"'x=y'"}});
+  });
+  it("rejects duplicate entries, incomplete secrets, and credentials in ordinary fields",()=>{
+    for(const invalid of [
+      {fields:[{key:"LOG",value:"ok"}],secrets:[{key:"log",value:"other"}]},
+      {fields:[{key:"API_TOKEN",value:"example"}]},
+      {secrets:[{key:"PASS",value:""}]},
+    ]) expect(validateMcpServerDraft({...form,...invalid},false).ok).toBe(false);
+    const http={...form,transport:"http",url:"https://invalid.example/mcp"} as const;
+    expect(validateMcpServerDraft({...http,url:http.url+"?x=1"},false).ok).toBe(false);
+    const secrets=[{key:"REMOTE",value:"value"}];
+    expect(validateMcpServerDraft({...http,secrets},false).ok).toBe(false);
+    expect(validateMcpServerDraft({...http,secrets,fields:[{key:"Authorization",value:"Bearer ${REMOTE}"}]},false).ok).toBe(true);
+  });
+});

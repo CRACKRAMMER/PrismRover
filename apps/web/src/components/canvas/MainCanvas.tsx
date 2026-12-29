@@ -29,7 +29,7 @@ export function MainCanvas({ compact = false }: { compact?: boolean }) {
   }
 
   return (
-    <main key={JSON.stringify([host, thread.worktreeId, thread.id])} className="chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <section aria-label={thread.title} key={JSON.stringify([host, thread.worktreeId, thread.id])} className="chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {!compact && <ThreadControlBar key={thread.id} thread={thread} worktree={worktree} />}
       <PaneErrorBoundary name="Chat Timeline" resetKey={thread.id}>
         <EventTimeline key={thread.id} thread={thread} />
@@ -39,6 +39,6 @@ export function MainCanvas({ compact = false }: { compact?: boolean }) {
         <BtwQuickAskCard key={thread.id + ":btw"} thread={thread} />
         <Composer key={thread.id + ":composer"} thread={thread} />
       </div>
-    </main>
+    </section>
   );
 }

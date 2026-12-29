@@ -5,6 +5,7 @@ import {
 import { useKeyActions } from "@/shortcuts/actions";
 import { agentAvailable } from "@/store/agentAvailability";
 import { useEffect, useId, useState, useRef } from "react";
+import { enteringColumn,type PointerSample } from "./pickerGeometry.logic";
 import { useAnchoredMenu } from "./useAnchoredMenu";
 import "./modelPicker.css";
 import { createPortal } from "react-dom";
@@ -16,6 +17,7 @@ import {
   Layers3,
   RefreshCw,
   Search,
+  Settings2,
   Sparkles,
   X,
 } from "lucide-react";
@@ -134,7 +136,7 @@ function useCatalog(provider: string, threadId?: string, instanceId?: string) {
       data?.tag === cacheTag ? data.currentReasoningEffort : undefined,
     source: data?.tag === cacheTag ? data.source : undefined,
     loading: !!provider && data?.tag !== cacheTag,
-    failed: data?.failed,
+    failed: data?.tag===cacheTag&&data.failed,
     refresh: () => retry((n) => n + 1),
   };
 }
@@ -171,7 +173,7 @@ function ModelList({
   onChange,
   catalog,
   commit,
-  close,
+  onConfigure,
   preview,
   cancel,
   resetPreview,
@@ -184,7 +186,7 @@ function ModelList({
   cancel?: () => void;
   resetPreview?: () => void;
   commit?: (v: Selection) => void;
-  close?: () => void;
+  onConfigure?: () => void;
   filterProfileId?: string;
 }) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
@@ -258,7 +260,7 @@ function ModelList({
       data-browsing={matchesModel(o, browsing) || undefined}
       data-submenu={!!commit && efforts(agent, o.id ? { model: o.id, profileId: o.profileId } : {}, options).length > 0 || undefined}
       onPointerMove={(e) => {
-        if (preview && e.pointerType === "mouse" && innerWidth >= 820)
+        if (preview && !matchesModel(o,browsing) && e.pointerType === "mouse" && innerWidth >= 820)
           pick(o, true);
       }}
       onPointerLeave={cancel}
@@ -269,6 +271,7 @@ function ModelList({
     >
       <span className="model-name">
         {o.id || (zh ? "使用助手默认模型" : "Agent default")}
+        {o.id && o.name && o.name!==o.id && !o.name.includes(o.id) && <small>{o.name}</small>}
         {!o.id && detectedDefault && (
           <small>
             {zh ? `当前: ${detectedDefault}` : `Current: ${detectedDefault}`}
@@ -353,17 +356,9 @@ function ModelList({
             : "Model discovery failed. Refresh to retry."}
         </p>
       )}
-      {!loading && !matches.length && commit && (
-        <Action
-          className="wb-secondary"
-          type="button"
-          onClick={() => {
-            close?.();
-            useModelSettings.setState({ provider });
-            useWorkbenchStore.getState().openSettings("models");
-          }}
-        >
-          {zh ? "配置模型" : "Configure models"}
+      {!loading && !matches.length && onConfigure && (
+        <Action className="picker-configure" type="button" onClick={onConfigure}>
+          <Settings2 size={15}/>{zh ? "配置模型" : "Configure models"}
         </Action>
       )}
     </div>
@@ -373,8 +368,6 @@ function ModelList({
 export interface ModelFieldProps extends Props {
   /** Optional fixed API profile filter (only show models for this profileId). */
   filterProfileId?: string;
-  /** Optional manual model ID fallback input inside the expanded picker. */
-  allowManual?: boolean;
   /** Hide the reasoning effort selector (e.g. for Swarm/Bots/Automations/AgentSettings). */
   hideEffort?: boolean;
   /** Compact visual styling for dense inline forms. */
@@ -395,7 +388,6 @@ export function ModelField(props: ModelFieldProps) {
     value,
     onChange,
     filterProfileId,
-    allowManual,
     hideEffort,
     compact,
     placeholder,
@@ -403,7 +395,6 @@ export function ModelField(props: ModelFieldProps) {
     disabled,
   } = props;
   const [expanded, expand] = useState(false);
-  const [manualDraft, setManualDraft] = useState(value.model ?? "");
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const agent = useWorkbenchStore((s) =>
     s.agents.find((a) => a.id === provider),
@@ -419,9 +410,6 @@ export function ModelField(props: ModelFieldProps) {
     value.instanceId,
   );
   const choices = hideEffort ? [] : efforts(agent, value, catalog.options);
-  useEffect(() => {
-    setManualDraft(value.model ?? "");
-  }, [value.model]);
   const fallbackEmpty =
     placeholder ??
     (isApi
@@ -444,16 +432,6 @@ export function ModelField(props: ModelFieldProps) {
     onChange({
       ...next,
       profileId: filterProfileId ?? next.profileId,
-    });
-    expand(false);
-  };
-
-  const applyManual = () => {
-    const clean = manualDraft.trim();
-    onChange({
-      ...value,
-      model: clean || undefined,
-      profileId: filterProfileId ?? value.profileId,
     });
     expand(false);
   };
@@ -490,37 +468,6 @@ export function ModelField(props: ModelFieldProps) {
             catalog={catalog}
             filterProfileId={filterProfileId}
           />
-          {allowManual && (
-            <div className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
-              <Field
-                value={manualDraft}
-                onChange={(e) => setManualDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.nativeEvent.isComposing &&
-                    e.keyCode !== 229
-                  ) {
-                    e.preventDefault();
-                    applyManual();
-                  }
-                }}
-                placeholder={
-                  zh
-                    ? "手动输入自定义 Model ID（兜底）"
-                    : "Manual custom Model ID (fallback)"
-                }
-                className="font-mono-num min-w-0 flex-1 text-[11px]"
-              />
-              <Action
-                type="button"
-                onClick={applyManual}
-                className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-              >
-                {zh ? "应用" : "Apply"}
-              </Action>
-            </div>
-          )}
           {!!choices.length && (
             <label className="manual-line mt-2">
               {zh ? "思考强度" : "Reasoning effort"}
@@ -617,11 +564,20 @@ export function ModelPicker({
     level === (value.reasoningEffort ?? "");
   const blocked = disabled || locked;
   const timer = useRef<number | undefined>(undefined);
-  const cancel = () => window.clearTimeout(timer.current);
+  const pointer=useRef<PointerSample|undefined>(undefined);
+  const trajectory=useRef(false);
+  const touch=useRef(false);
+  const cancel = () => {
+    window.clearTimeout(timer.current);
+    timer.current=undefined;
+  };
   useEffect(() => cancel, [menu, busy, blocked]);
   const hover = (fn: () => void) => {
-    cancel();
-    if (!blocked && !busy) timer.current = window.setTimeout(fn, 130);
+    if (timer.current!==undefined||blocked||busy||touch.current)return;
+    timer.current=window.setTimeout(()=>{
+      timer.current=undefined;
+      fn();
+    },trajectory.current?360:145);
   };
   const close = (restore = true) => {
     setMenu(null);
@@ -866,6 +822,12 @@ export function ModelPicker({
       !inst.id.startsWith("inst_api_") &&
       !inst.id.startsWith("inst_default_"),
   );
+  const configureModels = () => {
+    cancel();
+    close(false);
+    useModelSettings.setState({ provider: target });
+    useWorkbenchStore.getState().openSettings("models");
+  };
   const targetInstanceObj = targetInstanceId
     ? providerInstances.find((i) => i.id === targetInstanceId)
     : undefined;
@@ -875,8 +837,6 @@ export function ModelPicker({
         type="button"
         ref={trigger}
         className="wb-chip agent-choice"
-        aria-label={labels.agent}
-        aria-description={fanOutMode ? undefined : chip.summary}
         title={
           locked
             ? zh
@@ -889,8 +849,11 @@ export function ModelPicker({
         aria-expanded={!!menu}
         aria-controls={menu ? id : undefined}
         disabled={blocked || busy}
+        onPointerDown={e=>{touch.current=e.pointerType==="touch"||e.pointerType==="pen"}}
+        onKeyDown={()=>{touch.current=false}}
         onClick={(e) => toggle("agent", e.currentTarget)}
       >
+        <span className="sr-only">{labels.agent} </span>
         {fanOutMode ? (
           <span className="inline-flex min-w-0 items-center gap-1 text-[var(--accent-sky)]">
             <Sparkles size={12} />
@@ -927,12 +890,22 @@ export function ModelPicker({
             className="runtime-menu runtime-picker"
             onKeyDown={cancel}
             data-page={menu.page}
+            data-touch={touch.current||undefined}
+            onPointerMoveCapture={e=>{
+              if(e.pointerType!=="mouse")return;
+              const row=(e.target as Element).closest(".model-row");
+              const next={x:e.clientX,y:e.clientY,time:e.timeStamp};
+              const child=row?.closest("fieldset")?.nextElementSibling;
+              trajectory.current=!!child&&enteringColumn(pointer.current,next,child.getBoundingClientRect());
+              if(!child||row?.hasAttribute("data-browsing"))pointer.current=next;
+            }}
+            onPointerLeave={()=>{cancel();pointer.current=undefined}}
             data-nested={menu.target ? "" : undefined}
-            role="group"
+            role="region"
             aria-label={labels[menu.page]}
           >
             <fieldset disabled={busy || blocked} className="runtime-agents">
-              <header>{labels.agent}</header>
+              <header role="presentation">{labels.agent}</header>
               {agents
                 .filter((a) => agentAvailable(a, worktree))
                 .map((a) => (
@@ -1010,7 +983,7 @@ export function ModelPicker({
                 ))}
               {enabledNamedInstances.length > 0 && (
                 <>
-                  <header className="mt-1">
+                  <header role="presentation" className="mt-1">
                     {zh ? "命名实例" : "Named instances"}
                   </header>
                   {enabledNamedInstances.map((inst) => {
@@ -1073,6 +1046,9 @@ export function ModelPicker({
                   })}
                 </>
               )}
+              <Action className="picker-configure" type="button" onClick={configureModels}>
+                <Settings2 size={15}/>{zh?"配置模型":"Configure models"}
+              </Action>
               <div data-current-model="">
                 <span>{zh ? "当前模型" : "Current model"}</span>
                 {chip.summary}
@@ -1127,7 +1103,7 @@ export function ModelPicker({
                 </div>
               )}
               <div className="runtime-presets">
-                <header>{zh ? "模型预设" : "Presets"}</header>
+                <header role="presentation">{zh ? "模型预设" : "Presets"}</header>
                 <div className="preset-list">
                   {[...getBuiltinModelPresets(zh), ...customPresets].map((preset) => (
                     <span className="preset-entry" key={preset.id}>
@@ -1198,7 +1174,7 @@ export function ModelPicker({
             </fieldset>
             {menu.target && (
               <fieldset className="runtime-detail" disabled={busy || blocked}>
-                <header>
+                <header role="presentation">
                   <Action
                     type="button"
                     title={zh ? "返回助手" : "Back to agents"}
@@ -1217,7 +1193,7 @@ export function ModelPicker({
                 </header>
                 <ModelList
                   key={`${target}:${targetInstanceId ?? ""}`}
-                  close={() => close(false)}
+                  onConfigure={configureModels}
                   provider={target}
                   value={pending}
                   applied={
@@ -1273,7 +1249,7 @@ export function ModelPicker({
             )}
             {menu.page === "effort" && (
               <fieldset className="runtime-effort" disabled={busy || blocked}>
-                <header>
+                <header role="presentation">
                   <Action
                     type="button"
                     title={zh ? "返回模型" : "Back to models"}

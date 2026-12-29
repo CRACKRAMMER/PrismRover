@@ -171,7 +171,8 @@ export function runIsOpen(
   run: ActivityRun,
   live: boolean,
   expanded: ReadonlySet<string>,
+  autoFold=true,
 ) {
   if (expanded.has("fold:" + run.id)) return false;
-  return live || run.failed || expanded.has("run:" + run.id);
+  return !autoFold || live || run.failed || expanded.has("run:" + run.id);
 }

@@ -57,7 +57,7 @@ export function PolicyPicker({
             aria-label={title}
             tabIndex={-1}
           >
-            <header>{title}</header>
+            <header role="presentation">{title}</header>
             {modes.map((mode) => (
               <Action
                 key={mode}

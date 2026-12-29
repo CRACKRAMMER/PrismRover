@@ -113,7 +113,7 @@ test.describe("02 · Repo -> Isolated Worktree -> Diff Inline Comment -> Fail-Cl
       expect(repo.statusPorcelain(repo.path)).toBe("");
 
       // Open Diff Reviewer pane and verify diff renders
-      await page.getByRole("button", { name: /^Diff/ }).first().click();
+      await page.getByTestId("nav-review").click();
       await expect(page.getByText("src/app.ts").first()).toBeVisible();
       const addedLineBtn = page
         .getByRole("button")

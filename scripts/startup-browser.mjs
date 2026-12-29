@@ -140,7 +140,7 @@ try {
   await title.getByText("Beta chat").waitFor();
   await page.reload();
   await title.getByText("Beta chat").waitFor();
-  await page.locator(".side-repo").filter({ hasText: "Alpha" }).click();
+  await page.locator(".side-tree").filter({hasText:"Alpha"}).first().locator(".side-new").click();
   await page.locator(".workspace-heading").getByText("Alpha").waitFor();
   await page.goto(url + "?warm");
   await page.locator(".workspace-heading").getByText("Alpha").waitFor();

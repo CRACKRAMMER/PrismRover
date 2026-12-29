@@ -11,6 +11,8 @@ pub(super) enum TurnStep {
 
 pub(super) struct VerificationChain {
     pub(super) root: i32,
+    /// Explicit destination approved by the caller, even without verification.
+    pub(super) admission_pin: Option<Value>,
     path: String,
     rules: PolicyRuleSet,
     plan: Option<VerificationProjectConfig>,
@@ -59,6 +61,7 @@ impl VerificationChain {
             .and_then(|_| agent.queue_snapshot(thread, subject).ok());
         Self {
             root,
+            admission_pin: None,
             limit,
             rules,
             plan,

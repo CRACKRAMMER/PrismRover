@@ -55,28 +55,37 @@ export function EngineCard() {
   const zh = useStore((s) => s.locale === "zh"),
     host = useStore((s) => s.activeNodeId),
     transport = useStore((s) => s.transport),
-    local = useStore((s) => s.canManageAgents);
+    local = useStore((s) => s.canManageAgents && s.access === "control");
   const [status, set] = useState<RpcResult<"engine.status">>();
   const [error, fail] = useState("");
   const [retry, mark] = useState(false);
 
+  const [unavailable, setUnavailable] = useState(false);
   useEffect(() => {
     if (!local) return;
     let alive = true;
-    const refresh = () =>
-      transport
-        .call("engine.status", undefined)
-        .then((r) => {
-          if (alive) set(r);
-        })
-        .catch((e) => {
-          if (alive) fail(String(e));
-        });
+    let active = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      clearTimeout(timer);
+      if (active || !alive || document.hidden) return;
+      active = true;
+      try {
+        const result = await transport.call("engine.status", undefined);
+        if (alive) { set(result); setUnavailable(false); }
+      } catch {
+        if (alive) { set(undefined); setUnavailable(true); }
+      } finally {
+        active = false;
+        if (alive && !document.hidden) timer = setTimeout(refresh, 2500);
+      }
+    };
     void refresh();
-    const timer = setInterval(refresh, 2500);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
       alive = false;
-      clearInterval(timer);
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
   }, [transport, local]);
 
@@ -110,6 +119,9 @@ export function EngineCard() {
             className="wb-secondary"
             disabled={retry}
             onClick={async () => {
+              const now = useStore.getState();
+              if (now.transport !== transport || now.activeNodeId !== host ||
+                  !now.canManageAgents || now.access !== "control" || retry) return;
               mark(true);
               fail("");
               try {
@@ -117,7 +129,7 @@ export function EngineCard() {
               } catch (e) {
                 fail(String(e));
               } finally {
-                setTimeout(() => mark(false), 2500);
+                mark(false);
               }
             }}
           >
@@ -138,7 +150,7 @@ export function EngineCard() {
           ? " / " + (zh ? "备用" : "Standby") + " · " + c.standby
           : ""}
       </p>
-      <p>{info}</p>
+      <p>{unavailable ? (zh ? "暂时无法查询，正在重试…" : "Service unavailable, retrying…") : info}</p>
       {(error || c?.error) && <p role="alert">{error || c?.error}</p>}
     </section>
   );

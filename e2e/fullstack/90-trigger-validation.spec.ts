@@ -97,9 +97,14 @@ test("90 · an unenforceable currency cap cannot silently become an unlimited tr
     const editor = panel.getByTestId("trigger-editor");
     const confirm = editor.getByRole("button", { name: "Save and enable" });
     await expect(confirm).toBeDisabled();
-    await editor
-      .getByRole("checkbox", { name: /Remove the old USD limit/ })
-      .check();
+    const acknowledge=editor.getByRole("checkbox",{name:/Remove the old USD limit/});
+    await acknowledge.check();
+    await editor.getByLabel("Trigger name").fill("Updated scope");
+    await expect(acknowledge).not.toBeChecked();
+    await expect(confirm).toBeDisabled();
+    await editor.getByRole("button",{name:"Undo"}).click();
+    await expect(acknowledge).not.toBeChecked();
+    await acknowledge.check();
     await confirm.click();
     await expect(editor).toHaveCount(0);
     const [active] = await all();

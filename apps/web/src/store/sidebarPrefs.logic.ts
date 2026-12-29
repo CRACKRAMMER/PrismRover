@@ -33,7 +33,7 @@ const DEFAULTS: PersistedSidebarPrefs = {
   unreadOnly: false,
   subtitle: "none",
   showDiffStats: true,
-  showProviderBadge: true,
+  showProviderBadge: false,
   showUnreadDot: true,
   autoPin: false,
   pinnedRepoIdsByHost: {},

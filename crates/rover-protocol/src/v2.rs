@@ -72,6 +72,9 @@ pub struct UsageTotals {
     pub estimated_cost_usd: f64,
     pub cache_savings_usd: f64,
     pub request_count: i64,
+    /// Entries lacking both a reported charge and a positive price estimate.
+    #[serde(default)]
+    pub unpriced_request_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -128,6 +131,9 @@ pub struct UsageDimensionRow {
     pub cache_hit_rate: f64,
     pub estimated_cost_usd: f64,
     pub request_count: i64,
+    /// Entries lacking both a reported charge and a positive price estimate.
+    #[serde(default)]
+    pub unpriced_request_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -141,6 +147,9 @@ pub struct UsageSeriesPoint {
     pub total_tokens: i64,
     pub estimated_cost_usd: f64,
     pub request_count: i64,
+    /// Entries lacking both a reported charge and a positive price estimate.
+    #[serde(default)]
+    pub unpriced_request_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

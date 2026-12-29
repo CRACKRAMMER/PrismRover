@@ -542,3 +542,45 @@ fn bot_home_cannot_drift_to_an_unrelated_checkout() {
     let stale=store.upsert_bot(rover_protocol::BotConfig{thread_id:th.id,..bound}).unwrap();
     assert!(agent.ensure_bot_thread(&stale).unwrap_err().to_string().contains("rebinding"));
 }
+
+
+// A single-threaded executor lets us rotate the profile between synchronous
+// admission and the first poll of the provider task without racing a timer.
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_scheduled_turn_cannot_send_to_a_replacement_endpoint() {
+    let dir = tempdir().unwrap();
+    let (agent, store) = make_test_agent(dir.path());
+    let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let profile = |id: String, path: &str| {
+        agent.profiles.upsert(UpsertProfileInput {
+            id,
+            name: "fixture".into(),
+            model: "test".into(),
+            protocol: API_PROTOCOL_OPENAI_COMPAT.into(),
+            base_url: format!("http://{}/{path}", server.local_addr().unwrap()),
+            ..Default::default()
+        }).unwrap()
+    };
+    let first = profile(String::new(), "first");
+    let thread = agent.ensure_rover_thread("api", "test", &first.id).unwrap();
+    let pin = agent.queue_snapshot(&thread, "local").unwrap();
+    agent.prompt_scheduled(crate::manager::PromptOptions {
+        thread_id: thread.id.clone(),
+        text: "Fixture".into(),
+        mode: "execute".into(),
+        ..Default::default()
+    }, "run-1", &pin).unwrap();
+    profile(first.id, "replacement");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while agent.active_turn_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(server.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(store.list_thread_events(&thread.id, 0, 100).unwrap().iter().any(|event| {
+        event.kind == "error" && event.payload["message"].as_str()
+            .is_some_and(|message| message.contains("receiver_drifted"))
+    }));
+    assert_eq!(store.get_thread(&thread.id).unwrap().status, "error");
+}

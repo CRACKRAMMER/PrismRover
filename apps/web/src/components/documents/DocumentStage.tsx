@@ -2,10 +2,10 @@ import { useKeyActions } from "@/shortcuts/actions";
 import { useShortcutHint } from "@/shortcuts/bindings";
 import { DocumentRail, RailPicker, useRailOrder, type RailTab } from "./DocumentRail";
 import {useFolders} from "../modals/Folders";
-import {useEditorWidth} from "../layout/WorkspaceSplit";
+import {useEditorWidth,SingleWorkspace} from "../layout/WorkspaceSplit";
 import {discardExtension, host, frame} from "@/platform/runtime";
 import {ExtensionDocument} from "@/platform/Outlet";
-import { Suspense, lazy, useEffect, useSyncExternalStore, useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, useContext, useLayoutEffect, useEffect, useSyncExternalStore, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   Bot,
@@ -163,6 +163,14 @@ export function DocumentStage({
     !current.folderId && !current.continuationRevision &&
     host.contributions("editor", { ...frame(), path: current.path })[0]?.preferredLayout === "wide";
   const layout = useEditorWidth(professional);
+  const single=useContext(SingleWorkspace)&&panel;
+  const returnButton=useRef<HTMLButtonElement>(null);
+  useLayoutEffect(()=>{
+    const button=returnButton.current;
+    if(!single||!button||button.closest("[inert]")||stage.current?.contains(document.activeElement))return;
+    if(document.activeElement===document.body||!document.activeElement?.getClientRects().length)
+      button.focus({preventScroll:true});
+  },[single]);
   const toolTabs = openToolTabs ?? [];
   const activeTool = !current
     ? toolTabs.find((tt) => tt.id === activeToolTab)
@@ -354,6 +362,16 @@ export function DocumentStage({
       className={"document-stage" + (full && hasTab ? " expanded" : "")}
     >
       <header className="document-rail">
+        {single&&!full&&<Action ref={returnButton} type="button" className="doc-return"
+          aria-label={t("返回工作台","Back to workspace")}
+          onClick={()=>useStore.getState().setInspectorOpen(false)}
+          onKeyDown={e=>{
+            if(e.key==="Escape"&&!e.defaultPrevented&&!e.nativeEvent.isComposing){
+              e.preventDefault();useStore.getState().setInspectorOpen(false);
+            }
+          }}>
+          <ArrowLeft size={16}/><span>{t("返回","Back")}</span>
+        </Action>}
         {tools ??
           (!panel && (
             <Action
@@ -531,7 +549,7 @@ export function DocumentStage({
             {full ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </Action>
         )}
-        {panel && (
+        {panel && !single && (
           <Action
             title={t("收起工作面板", "Collapse panel")}
             onClick={() => useStore.getState().setInspectorOpen(false)}

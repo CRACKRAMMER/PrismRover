@@ -8,10 +8,7 @@ import { quotaName, quotaReading, quotaValue, type QuotaTarget } from "./quota.l
 import { useAnchoredMenu } from "./useAnchoredMenu";
 import "./quota.css";
 
-const prefKey = "prismrover.usage.preferredDimension.v1";
-function preference() {
-  try { return localStorage.getItem(prefKey) ?? ""; } catch { return ""; }
-}
+import {saveInterface, useInterface} from "@/store/interfacePreferences";
 
 export function QuotaMeter({provider, selection}: {provider: string; selection: Omit<QuotaTarget, "provider">}) {
   const zh = useWorkbenchStore(s => s.locale === "zh");
@@ -22,7 +19,7 @@ export function QuotaMeter({provider, selection}: {provider: string; selection: 
   const transport = useWorkbenchStore(s => s.transport);
   const status = useV2Store(s => s.rateLimitHost === host ? s.rateLimitStatus : null);
   const refresh = useV2Store(s => s.refreshRateLimitStatus);
-  const [preferred, prefer] = useState(preference);
+  const preferred = useInterface(s => s.quota);
   const [now, tick] = useState(Date.now);
   const [menu, show] = useState<{page:string; anchor:HTMLElement} | null>(null);
   const id = useId();
@@ -34,9 +31,9 @@ export function QuotaMeter({provider, selection}: {provider: string; selection: 
   const deadline = snap && Math.min(...[snap.expiresAt, snap.cooldown?.cooldownUntil,
     ...snap.windows.map(w => w.resetsAt)].map(d => d ? Date.parse(d) : Infinity));
   useEffect(() => {
-    if (connected && host) void refresh();
+    if (connected && host && preferred !== "hidden") void refresh();
     show(null);
-  }, [host, connected, transport, refresh]);
+  }, [host, connected, transport, refresh, preferred === "hidden"]);
   useEffect(() => {
     tick(Date.now());
     show(null);
@@ -49,7 +46,7 @@ export function QuotaMeter({provider, selection}: {provider: string; selection: 
     }, Math.min(2_100_000_000, Math.max(10, deadline - Date.now() + 5)));
     return () => window.clearTimeout(timer);
   }, [deadline]);
-  if (!snap) return null;
+  if (!snap || preferred === "hidden") return null;
   const { primary, cooldown, windows } = snap;
   const label = cooldown ? t("冷却中", "Cooling down") :
     (primary.remainingPercent == null ? quotaName(primary, zh) + " " : "") + quotaValue(primary, zh);
@@ -57,8 +54,7 @@ export function QuotaMeter({provider, selection}: {provider: string; selection: 
     : quotaName(primary, zh) + " · " + t("剩余额度 ", "Remaining ") + label);
   const Icon = cooldown ? Clock3 : Gauge;
   const change = (dimension: string) => {
-    try { localStorage.setItem(prefKey, dimension); } catch { /* session only */ }
-    prefer(dimension);
+    if (!saveInterface({quota:dimension})) return;
     show(null);
     menu?.anchor.focus();
   };
@@ -92,6 +88,9 @@ export function QuotaMeter({provider, selection}: {provider: string; selection: 
         </>}
         {snap.observedAt && <small>{t("由供应商报告于 ", "Provider report at ") +
           new Date(snap.observedAt).toLocaleTimeString()}</small>}
+        <button type="button" onClick={() => {show(null); useWorkbenchStore.getState().openSettings("usage");}}>
+          {t("查看总用量", "View total usage")}
+        </button>
       </div>, document.body)}
   </>;
 }

@@ -1,5 +1,7 @@
+import { isDelegatedThread } from "./needsYou.logic";
 import type {
   ThreadEvent,
+  Thread,
   PortForward,
   PtySession,
   Worktree,
@@ -94,4 +96,11 @@ export function changeTotals(
   const minus = base?.totalDeletions ?? worktree.deletions;
   if (plus > 0 || minus > 0)
     return { plus: Math.max(0, plus || 0), minus: Math.max(0, minus || 0) };
+}
+
+export function handoffIdentity(thread: Thread | undefined, control: boolean, pending: boolean): string | null {
+  if (!thread || !control || pending || thread.status === "working" || thread.status === "blocked" ||
+    (thread.lifecycle && thread.lifecycle !== "active") || thread.sideChatParentId || isDelegatedThread(thread) ||
+    !["codex","claude_code","opencode"].includes(thread.provider)) return null;
+  return JSON.stringify([thread.id, thread.provider, thread.turnCount, thread.instanceId, thread.worktreeId, thread.model, thread.profileId, thread.stateVersion]);
 }

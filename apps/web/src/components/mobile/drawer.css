@@ -1,21 +1,7 @@
 /* Touch actions participate in layout. Sidebar hover overlays would cover
    the provider, unread and diff badges on touch or mixed-input devices. */
 .rover-root .rover-drawer {
-  width: min(352px, 91dvw);
-}
-.rover-root .rover-drawer .wb-brand {
-  min-height: 48px;
-  padding-inline: 13px;
-  font-size: 13px;
-}
-.rover-drawer .wb-brand > div {
-  justify-content: space-between;
-}
-.rover-drawer .wb-brand .side-host-pill {
-  min-height: 36px;
-  max-width: min(164px, 45dvw);
-  padding-inline: 10px;
-  font-size: 13px;
+  width: min(352px, 88dvw);
 }
 .rover-drawer :is(.side-thread, .side-repo) .truncate {
   font-size: 13px;
@@ -40,8 +26,8 @@
 .rover-root .rover-drawer .session-row :is(.side-pin-btn, .session-more) {
   position: static;
   transform: none;
-  min-width: 38px;
-  height: 42px;
+  min-width: 44px;
+  height: 44px;
   background: transparent;
   opacity: 1;
   pointer-events: auto;
@@ -60,8 +46,8 @@
     .side-search-kbd,
     .side-search-clear
   ) {
-  height: 38px;
-  width: 38px;
+  height: 44px;
+  width: 44px;
   flex-shrink: 0;
   opacity: 1;
   pointer-events: auto;
@@ -70,29 +56,17 @@
   height: 40px;
   padding-right: 0;
 }
-.rover-root .rover-drawer .side-search-kbd {
-  display: grid;
-  place-items: center;
-  border: none;
-  background: transparent;
-}
-.rover-root .rover-drawer .side-mode-btn {
-  min-height: 36px;
-  font-size: 12px;
-}
 .rover-root .rover-drawer .side-repo {
-  min-height: 42px;
+  min-height: 44px;
 }
-.rover-root .mobile-header > button {
-  width: 40px;
-  height: 40px;
+.rover-root .mobile-header > button,
+.rover-root .rover-drawer > header button {
+  min-width: 44px;
+  min-height: 44px;
   flex-shrink: 0;
 }
 @media (max-width: 370px) {
   .rover-root .rover-drawer .session-row .side-thread-meta {
-    display: none;
-  }
-  .rover-root .rover-drawer .side-mode-btn svg {
     display: none;
   }
 }

@@ -34,7 +34,7 @@ test("53 · verification requires an explicit preview, scoped to command, actor 
     await checks(repoPath, cmd);
     const trigger = page.getByTitle("Run Verification Gates");
     if (!(await trigger.isVisible()))
-      await page.getByRole("button", { name: /^Diff/ }).first().click();
+      await page.getByTestId("nav-review").click();
     await trigger.click();
     const preview = page.getByRole("region", {
       name: "Review verification commands",
@@ -274,7 +274,11 @@ test("53 · a successful verification continuation follows its receipt, while a 
     const box = page.locator(".prompt-box [contenteditable=true]");
     await box.fill("keep my draft");
     await page.getByRole("button", { name: "Edit fix request" }).click();
+    await expect(box).toHaveText("keep my draft");
+    await page.getByRole("button", { name: "Keep draft and edit separately" }).click();
     await expect(box).toContainText("one failed test");
+    await page.getByRole("button", { name: "Cancel edit" }).click();
+    await expect(box).toHaveText("keep my draft");
     expect(api.requests).toHaveLength(3);
     expect((await look(other)).thread.turnCount).toBe(1);
   });

@@ -1,29 +1,21 @@
-import { useShortcutHint } from "@/shortcuts/bindings";
+import { createPortal } from "react-dom";
+import { useAnchoredMenu } from "../ui/useAnchoredMenu";
 import { NeedsYouIndicator } from "./GlobalNeedsYouPopup";
 import { useEffect, useRef, useState } from "react";
 import { WorkspaceOverview } from "./WorkspaceOverview";
-import { runCommand } from "@/platform/runtime";
-import { allowed, hasGit, features } from "@/platform/workspaces";
 import { ExpandSidebar, ResumePanel } from "./WorkspaceStart";
 import { Action } from "@/components/ui/Controls";
 import {
   ArrowUpLeft,
-  ArrowUpRight,
-  FolderTree,
-  GitBranch,
-  GitCompareArrows,
-  Globe,
-  LoaderCircle,
-  Search,
+  ChevronRight,
+  Ellipsis,
+  Pencil,
   Sparkles,
-  SquareTerminal,
 } from "lucide-react";
 import type { Thread, Worktree } from "@prism-rover/protocol";
 import { ThreadStatusDot } from "@/components/ui/Badges";
 import {
-  useT,
   useWorkbenchStore,
-  type InspectorTab,
 } from "@/store/useWorkbenchStore";
 
 export function ThreadControlBar({
@@ -35,28 +27,10 @@ export function ThreadControlBar({
   thread: Thread;
   worktree?: Worktree;
 }) {
-  const t = useT();
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
-  const handoffToTerminal = useWorkbenchStore((s) => s.handoffToTerminal);
-  const inspectorOpen = useWorkbenchStore((s) => s.inspectorOpen);
-  const inspectorTab = useWorkbenchStore((s) => s.inspectorTab);
-  const findKey = useShortcutHint("find");
-  const terminalKey = useShortcutHint("terminal");
   const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const toggleInspectorTab = useWorkbenchStore((s) => s.toggleInspectorTab);
-  const gitDiffMap = useWorkbenchStore((s) => s.gitDiff);
-  const terminalOpen = inspectorOpen && inspectorTab === "pty";
-  const runningPtys = useWorkbenchStore(
-    (s) =>
-      s.ptySessions.filter(
-        (p) =>
-          p.status === "running" &&
-          !p.internalMirror &&
-          (!p.worktreeId || p.worktreeId === (worktree?.id ?? s.activeWorktreeId)),
-      ).length,
-  );
-  const [confirmHandoff, setConfirmHandoff] = useState(false);
-  const [handingOff, setHandingOff] = useState(false);
+  const [menu, setMenu] = useState<{anchor:HTMLElement;page:string} | null>(null);
+  const popup = useAnchoredMenu(menu, () => setMenu(null));
   const [editingTitle, setEditingTitle] = useState(false);
   const [summarizingTitle, setSummarizingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(thread.title);
@@ -149,41 +123,6 @@ export function ThreadControlBar({
     thread.status !== "working" &&
     thread.status !== "blocked";
 
-  const diffFiles = worktree ? (gitDiffMap[worktree.id]?.files.length ?? 0) : 0;
-  const deciding = useWorkbenchStore(s =>
-    s.permissions.some(p => p.threadId === thread.id && p.status === "pending") ||
-    s.questions.some(q => q.threadId === thread.id && q.status === "pending"));
-  const canHandoffCli =
-    !deciding && thread.status !== "working" && !thread.sideChatParentId &&
-    (!thread.lifecycle || thread.lifecycle === "active") &&
-    features.terminal &&
-    !viewOnly &&
-    ["codex", "claude_code", "opencode"].includes(
-      thread.provider,
-    );
-
-  useEffect(() => setConfirmHandoff(false), [canHandoffCli, thread.id, thread.provider]);
-
-  const drawerButtons: Array<{
-    id: InspectorTab | "browser";
-    icon: typeof GitCompareArrows;
-    label: string;
-    badge?: number;
-  }> = [
-    {
-      id: "diff",
-      icon: GitCompareArrows,
-      label: t("inspector.diff"),
-      badge: diffFiles,
-    },
-    { id: "files", icon: FolderTree, label: t("inspector.files") },
-    {
-      id: "browser",
-      icon: Globe,
-      label: zh ? "浏览器" : "Browser",
-    },
-  ];
-
   const titleControl = editingTitle ? (
     <input
       ref={titleInputRef}
@@ -207,7 +146,7 @@ export function ThreadControlBar({
       className="h-7 min-w-[120px] max-w-[260px] rounded-md border border-[var(--accent-sky)] bg-[var(--bg-surface)] px-2 text-[13px] font-semibold text-[var(--text-primary)] outline-none"
     />
   ) : (
-    <div className="group flex min-w-0 items-center gap-0.5">
+    <div className="group thread-identity flex min-w-0 items-center gap-1">
       <h2
         title={
           viewOnly
@@ -221,23 +160,22 @@ export function ThreadControlBar({
       >
         {thread.title}
       </h2>
-      {canSummarizeTitle && (
-        <Action
-          type="button"
-          disabled={summarizingTitle}
-          onClick={() => void summarizeTitle()}
-          title={zh ? "整理标题" : "Summarize title"}
-          aria-label={zh ? "整理标题" : "Summarize title"}
-          data-testid="summarize-title-btn"
-          className="prism-focus inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] opacity-60 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] hover:opacity-100 group-hover:opacity-100 disabled:opacity-40"
-        >
-          {summarizingTitle ? (
-            <LoaderCircle className="h-3 w-3 animate-spin" />
-          ) : (
-            <Sparkles className="h-3 w-3" />
-          )}
+      {!viewOnly && <>
+        <Action type="button" data-testid="thread-actions" aria-haspopup="menu"
+          aria-label={zh ? "会话操作" : "Conversation actions"} aria-expanded={!!menu}
+          onClick={e => setMenu(menu ? null : {anchor:e.currentTarget, page:"thread"})}
+          className="prism-focus thread-options">
+          <Ellipsis size={17} />
         </Action>
-      )}
+        {menu && createPortal(
+          <div ref={popup} className="workspace-overview" role="menu" aria-label={zh?"会话操作":"Conversation actions"}>
+            <button type="button" role="menuitem" className="model-row"
+              onClick={() => {setMenu(null); startRename()}}><Pencil size={16}/>{zh?"重命名":"Rename"}</button>
+            {canSummarizeTitle && <button type="button" role="menuitem" className="model-row"
+              data-testid="summarize-title-btn" disabled={summarizingTitle}
+              onClick={() => {setMenu(null); void summarizeTitle()}}><Sparkles size={16}/>{zh?"整理标题":"Summarize title"}</button>}
+          </div>,menu.anchor.closest(".rover-root") ?? document.body)}
+      </>}
     </div>
   );
   if (compact) {
@@ -264,10 +202,8 @@ export function ThreadControlBar({
 
   return (
     <header className="thread-head flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-4">
-      {/* Left: Collapsed Sidebar Expand + T3 Code Breadcrumb (Project / Title / Branch / Origin) */}
       <div className="flex min-w-0 items-center gap-1.5">
         <ExpandSidebar />
-        <ThreadStatusDot status={thread.status} />
         {repo?.name && (
           <>
             <span
@@ -280,18 +216,11 @@ export function ThreadControlBar({
               aria-hidden="true"
               className="hidden text-[12px] text-[var(--text-muted)]/60 md:inline"
             >
-              /
+              <ChevronRight size={14} />
             </span>
           </>
         )}
         {titleControl}
-
-        {worktree?.branch && !thread.title.endsWith(" · " + worktree.branch) && (
-          <span className="font-mono-num hidden items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] sm:inline-flex">
-            <GitBranch className="h-3 w-3 text-[var(--text-muted)]" />
-            <span className="max-w-[130px] truncate">{worktree.branch}</span>
-          </span>
-        )}
 
         {parentThread && (
           <Action
@@ -312,135 +241,8 @@ export function ThreadControlBar({
         )}
       </div>
 
-      {/* Right: In-thread Find + One-way CLI Handoff + Right-Pane Terminal & Inspector Toggles */}
       <div className="flex shrink-0 items-center gap-1">
         <NeedsYouIndicator threadId={thread.id} />
-        <Action
-          type="button"
-          onClick={() =>
-            window.dispatchEvent(new Event("rover-find-in-thread"))
-          }
-          title={(zh ? "在当前会话中查找" : "Find in thread") + (findKey ? " ("+findKey+")" : "")}
-          aria-label={zh ? "在会话中查找" : "Find in thread"}
-          className="prism-focus hidden h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:inline-flex"
-        >
-          <Search className="h-3.5 w-3.5" />
-        </Action>
-        {canHandoffCli &&
-          (confirmHandoff ? (
-            <div className="hidden items-center gap-1 rounded-lg border border-[var(--accent-amber)]/40 bg-[var(--accent-amber)]/10 px-2 py-0.5 text-[11px] md:inline-flex">
-              <span className="text-[var(--text-primary)]">
-                {zh ? "在独立终端打开助手？" : "Hand off to terminal?"}
-              </span>
-              <Action
-                type="button"
-                disabled={handingOff}
-                onClick={async () => {
-                  setHandingOff(true);
-                  try {
-                    await handoffToTerminal(thread.id);
-                    setConfirmHandoff(false);
-                  } finally {
-                    setHandingOff(false);
-                  }
-                }}
-                className="rounded bg-[var(--btn-primary-bg)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--btn-primary-fg)]"
-              >
-                {zh ? "确认" : "Confirm"}
-              </Action>
-              <Action
-                type="button"
-                onClick={() => setConfirmHandoff(false)}
-                className="rounded px-1 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                {zh ? "取消" : "Cancel"}
-              </Action>
-            </div>
-          ) : (
-            <Action
-              type="button"
-              onClick={() => setConfirmHandoff(true)}
-              title={
-                zh
-                  ? "在右侧终端启动助手，有可恢复记录时接续会话"
-                  : "Open the assistant in the terminal. Resume if a saved session is available."
-              }
-              className="prism-focus hidden h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:inline-flex"
-            >
-              <ArrowUpRight className="h-3.5 w-3.5" />
-              <span>{zh ? "终端接续" : "CLI Terminal"}</span>
-            </Action>
-          ))}
-
-        {features.terminal && (
-          <Action
-            type="button"
-            onClick={() => toggleInspectorTab("pty")}
-            title={(zh ? "切换工作区终端" : "Toggle workspace terminal") + (terminalKey ? " ("+terminalKey+")" : "")}
-              className={`prism-focus hidden h-7 items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium transition-colors md:inline-flex ${
-              terminalOpen
-                ? "bg-[var(--accent-emerald)]/15 text-[var(--accent-emerald)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <SquareTerminal className="h-3.5 w-3.5" />
-            <span className="drawer-label">{t("inspector.pty")}</span>
-            {runningPtys > 0 && (
-              <span className="font-mono-num rounded bg-[var(--bg-elevated)] px-1 text-[10px]">
-                {runningPtys}
-              </span>
-            )}
-          </Action>
-        )}
-
-        {!inspectorOpen && (
-          <div className="thread-tools hidden items-center gap-0.5 md:flex">
-            <div className="mx-0.5 h-3.5 w-px bg-[var(--border-subtle)]" />
-            {drawerButtons
-              .filter((b) => allowed(b.id, hasGit(worktree)))
-              .map((btn) => {
-                const Icon = btn.icon;
-                return (
-                  <Action
-                    key={btn.id}
-                    type="button"
-                    title={btn.label}
-                    aria-label={btn.label}
-                    onClick={() =>
-                      btn.id === "browser"
-                        ? void runCommand("core.browser.open")
-                        : toggleInspectorTab(btn.id)
-                    }
-                    className="prism-focus inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    {btn.id !== "diff" && (
-                      <span className="drawer-label">{btn.label}</span>
-                    )}
-                    {btn.id === "diff" && (
-                      <span className="font-mono-num">
-                        {worktree &&
-                        (worktree.additions > 0 || worktree.deletions > 0) ? (
-                          <>
-                            <span className="text-[var(--accent-emerald)]">
-                              +{worktree.additions}
-                            </span>{" "}
-                            <span className="text-[var(--accent-rose)]">
-                              -{worktree.deletions}
-                            </span>
-                          </>
-                        ) : btn.badge ? (
-                          btn.badge
-                        ) : (
-                          btn.label
-                        )}
-                      </span>
-                    )}
-                  </Action>
-                );
-              })}
-          </div>
-        )}
         <WorkspaceOverview key={thread.id} />
         <ResumePanel />
       </div>

@@ -28,7 +28,7 @@ export function WorkflowRunCard({item,update,canAct,focused=false,checking=false
   const project=useStore(s=>s.repos.find(r=>r.id===run.repoId));
   const waiting=isWaiting(item);
   const requiresIndex=pendingCommit(item);
-  const [open,expand]=useState(waiting||run.status==="running"||run.status==="failed");
+  const [open,expand]=useState(focused||waiting||run.status==="running"||run.status==="failed");
   const [answer,setAnswer]=useState("");
   const [snapshot,setSnapshot]=useState<GitStatusResult>();
   const [request,setRequest]=useState(0);

@@ -1,3 +1,13 @@
+import type { InterfacePreferences } from "@/store/interfacePreferences.logic";
+
+// Close requests can be mapped to hiding. Explicit Quit must never be
+// translated to Hide, even when the tray preference is enabled.
+export function closeIntent(fromWindow:boolean, preference:InterfacePreferences["closeWindow"], work:boolean){
+  if(!fromWindow)return work?"review":"quit";
+  if(preference==="ask")return "review";
+  return preference==="tray" || work ? "hide":"quit";
+}
+
 /** Close the client, shut down the known instance through authenticated RPC,
  * or explicitly terminate a verified process after a failed RPC. Never
  * escalate silently between those operations. */

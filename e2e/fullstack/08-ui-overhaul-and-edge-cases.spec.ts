@@ -1,3 +1,4 @@
+import { openUsage, openExtra, backFromSettings } from "../fixtures/navigation";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startFakeLlmServer } from "../fixtures/fakeLlmServer";
@@ -286,7 +287,7 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
       const appRail = page.getByRole("navigation", {
         name: "Application rail",
       });
-      await appRail.getByTestId("nav-rover").click();
+      await openExtra(page,"rover");
       await expect(
         page.getByRole("main").getByRole("heading", {
           name: "Rover",
@@ -297,8 +298,8 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
       await expect(page.getByRole("tablist", { name: "Rover views" })).toBeVisible();
       await appRail.getByTestId("nav-automations").click();
       await expect(page.getByTestId("automations-subtabs")).toBeVisible();
-      await appRail.getByTestId("nav-usage").click();
-      await expect(page.getByTestId("usage-workspace")).toBeVisible();
+      await openUsage(page);
+      await backFromSettings(page);
       await appRail.getByTestId("nav-chats").click();
       await expect(page.locator("header.thread-head h2")).toHaveText(
         "Overhaul Primary Thread",

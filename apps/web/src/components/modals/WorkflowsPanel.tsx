@@ -1,5 +1,7 @@
+import { DraftLibrary, useDesignDraft } from "../automation/DesignDraft";
+import { useCreateIntent } from "../automation/orchestration";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronRight, GitBranch, ListChecks, Pencil, Plus, RefreshCw, Trash2, Workflow } from "lucide-react";
+import { ChevronRight, GitBranch, ListChecks, Pencil, RefreshCw, Trash2, Workflow } from "lucide-react";
 import type { DurableWorkflowView } from "@prism-rover/protocol";
 import { Action, Choice } from "@/components/ui/Controls";
 import { useWorkbenchStore as useStore } from "@/store/useWorkbenchStore";
@@ -10,7 +12,7 @@ import { useWorkflowTarget } from "../automation/workflowInbox";
 import { connectedHost } from "@/store/hostStatus.logic";
 import { ManualWorkflowRun } from "../automation/ManualWorkflowRun";
 import { WorkflowRunCard } from "../automation/WorkflowRunCard";
-import { isWaiting,mergeRun,runOrder,newStep,type Draft,type Run } from "../automation/workflow.logic";
+import { isWorkflowDraft,isWaiting,mergeRun,runOrder,newStep,type Draft,type Run } from "../automation/workflow.logic";
 import "../automation/workflow.css";
 import {scopeOf} from "@/store/documents";
 import {usePluginRecipe} from "../plugins/catalog";
@@ -49,7 +51,8 @@ function HostWorkflows() {
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState("");
   const scope=useStore(scopeOf);
-  const [draft,edit]=useState<Draft>();
+  const shelf=useDesignDraft("workflow",owner,isWorkflowDraft,d=>d.name);
+  const {value:draft,open:edit}=shelf;
   const recipe=usePluginRecipe(s=>s.recipe);
   useEffect(()=>{
     if(!owner||!activeRepo||!recipe||recipe.scope!==scope||draft)return;
@@ -101,6 +104,7 @@ function HostWorkflows() {
     }
     edit(next);
   };
+  useCreateIntent("workflows",owner&&!busy,()=>{if(!draft)startDraft()});
   async function apply(fn:()=>Promise<void>){
     if(busy||!current()||!canAct)return;
     setBusy(true);setError("");
@@ -112,12 +116,16 @@ function HostWorkflows() {
     if(!draft||!owner)return;
     await transport.call("workflow.upsert",{id:draft.id,name:draft.name.trim(),steps:draft.steps,
       description:draft.description,repoId:draft.repoId,baseBranch:draft.baseBranch,enabled:draft.enabled,expectedVersion:draft.version??0});
-    if(current())edit(undefined);
+    if(current())shelf.finish();
   });
 
   const waiting=runs.filter(isWaiting);
   const history=runs.filter(r=>!isWaiting(r));
   const card=(r:Run)=><WorkflowRunCard key={r.run.id+"."+r.run.activeRequestId} item={r} update={update} canAct={canAct}/>;
+  if(owner&&draft) return <div className="workflow-studio" data-testid="workflow-studio">
+    <WorkflowDesigner draft={draft} update={shelf.update} submit={save} ui={shelf.ui} local={shelf.local} busy={busy}
+      offline={!canAct} error={error} stale={!!draft.id&&!loading&&!error&&!templates.some(t=>t.id===draft.id&&t.version===draft.version)} />
+  </div>;
   return <div className="workflow-studio" data-testid="workflow-studio">
     <header className="flow-heading">
       <div className="flow-spacer"><h2>{zh?"工作流":"Workflows"}</h2>
@@ -125,12 +133,11 @@ function HostWorkflows() {
       </div>
       <Action variant="text" aria-label={zh?"刷新工作流":"Refresh workflows"} disabled={loading}
         onClick={()=>void refresh()}><RefreshCw size={15} className={loading?"animate-spin":""}/></Action>
-      {owner&&!draft&&<Action variant="solid" onClick={()=>startDraft()} disabled={busy}><Plus size={16}/>{zh?"新建工作流":"New workflow"}</Action>}
     </header>
     {error&&<p className="flow-error" role="alert">{error}</p>}
+    <DraftLibrary ui={shelf.ui} items={shelf.items} disabled={busy}/>
     {owner&&<UnconfirmedWrites controller={book} zh={zh}/>}
     {waiting.length>0&&<section><h3>{zh?"待确认":"Needs review"} · {waiting.length}</h3>{waiting.map(card)}</section>}
-    {owner&&draft?<WorkflowDesigner draft={draft} update={edit} submit={save} cancel={()=>edit(undefined)} busy={busy}/>:
       <section>
         {!loading&&!templates.length&&<div className="flow-empty">
           <Workflow size={26}/>
@@ -182,7 +189,7 @@ function HostWorkflows() {
             {owner&&!dropping&&<ScheduleLine workflow={w} tree={tree?.id} controller={book} zh={zh}/>}
           </article>
         })}
-      </section>}
+      </section>
     {history.length>0&&<section><h3>{zh?"运行记录":"Run history"} · {history.length}</h3>{history.map(card)}</section>}
   </div>
 }

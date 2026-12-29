@@ -19,6 +19,14 @@ export const stepNames = {
   git_commit: ["Commit staged files", "提交已暂存文件"],
 } satisfies Record<Step["kind"],string[]>;
 
+export function isWorkflowDraft(v: object): v is Draft {
+  const d = v as Partial<Draft>;
+  return typeof d.name==="string" && typeof d.repoId==="string" && typeof d.enabled==="boolean" &&
+    (!d.id||typeof d.id==="string" && Number.isInteger(d.version)) &&
+    Array.isArray(d.steps) && d.steps.every(s=>s && typeof s.id==="string" && typeof s.title==="string" &&
+      Object.hasOwn(stepNames,s.kind) && (!s.flow || Array.isArray(s.flow.needs) && s.flow.needs.every((n:unknown)=>typeof n==="string")));
+}
+
 export function newStep(steps: Step[], kind: Step["kind"], zh: boolean): Step {
   let n = steps.length + 1;
   // Keep broken edges visible after deletion. Reusing a referenced id

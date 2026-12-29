@@ -1,3 +1,6 @@
+import { useInterface } from "@/store/interfacePreferences";
+import { modifierSend } from "@/components/canvas/promptInput.logic";
+import { usageActive, canUseSettingsKey } from "@/store/navigation.logic";
 import { openStarter } from "@/shortcuts/starter";
 import {
   useWorkbenchStore as store,
@@ -177,7 +180,7 @@ export function performAction(
       return true;
     }
     case "sidebar":
-      if (mobile || (s.inspectorOpen && innerWidth < 1050))
+      if (mobile || document.querySelector(".workspace-split[data-temporary]"))
         s.setMobileDrawerOpen(!s.mobileDrawerOpen);
       else s.setSidebarCollapsed(!s.sidebarCollapsed);
       return true;
@@ -188,7 +191,7 @@ export function performAction(
       s.setModal("cmdKOpen", true);
       return true;
     case "settings":
-      s.openSettings("general");
+      s.openSettings();
       return true;
     case "theme":
     case "theme.edit":
@@ -204,7 +207,7 @@ export function performAction(
       );
       return true;
     case "usage":
-      s.setWorkspaceView("usage");
+      s.openSettings("usage");
       return true;
     case "terminal":
       if (!features.terminal || !wt) return false;
@@ -308,7 +311,10 @@ function keyContext(s: Store, el: HTMLElement | null): KeyContext {
     "input,textarea,select,[contenteditable=true],[role=textbox],.cm-editor,.monaco-editor",
   );
   const status = working(s)?.status;
+  // A focused recorder owns even globally bound accelerators. Dispatching
+  // Mod+U here would unmount the editor before it can report a conflict.
   const blocked =
+    !!el?.closest('.key-record[aria-pressed="true"]') ||
     !!document.querySelector(
       "dialog[open],[aria-modal=true]:not([hidden]),.composer-options,.project-reference",
     ) ||
@@ -332,7 +338,7 @@ function keyContext(s: Store, el: HTMLElement | null): KeyContext {
       !!s.activeThreadId &&
       s.workspaceView === "chat" &&
       (status === "working" || status === "blocked"),
-    usage: s.workspaceView === "usage",
+    usage: usageActive(s),
     panel: s.inspectorOpen,
     upload: useKeys.getState().upload,
   };
@@ -362,12 +368,12 @@ export function installWorkbenchKeys() {
       !e.ctrlKey &&
       e.key !== "Escape" &&
       !/^F\d+$/.test(e.key) &&
-      s.workspaceView !== "usage"
+      !usageActive(s)
     )
       return;
     const el = e.target instanceof HTMLElement ? e.target : null;
     const context = keyContext(s, el);
-    if (context.blocked) return;
+    if (context.blocked || (s.settingsOpen && e.key === "Escape")) return;
     if (
       e.key === "Escape" &&
       !e.altKey &&
@@ -384,15 +390,16 @@ export function installWorkbenchKeys() {
         )
       )
         return;
-      if (innerWidth >= 768 && innerWidth < 1050 && s.inspectorOpen) {
+      if (s.inspectorOpen && document.querySelector(".workspace-split[data-sheet]")) {
         s.setInspectorOpen(false);
         e.preventDefault();
         e.stopPropagation();
         return;
       }
     }
+    if(context.composer && el?.closest(".rich-message") && modifierSend(e,isMac,useInterface.getState().sendKey))return;
     const rule = resolveShortcut(e, context, useKeybindings.getState());
-    if (!rule) return;
+    if (!rule || (s.settingsOpen && !canUseSettingsKey(rule.action, !!context.usage))) return;
     if (rule.action === "stash" && el?.closest(".document-stage")) return;
     if (performAction(rule.action, rule.slot, el)) {
       e.preventDefault();

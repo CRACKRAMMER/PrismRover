@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { saveText } from "@/lib/saveText";
+import { useEffect, useId, useRef, useState } from "react";
 import { Choice as Select } from "../ui/Controls";
 import { Button, Checkbox } from "@crackrammer/prism-design-react";
 import { Check, RotateCcw } from "lucide-react";
@@ -20,9 +21,13 @@ import {
   type Design,
 } from "@/theme/appearance";
 import { useSync, syncNow } from "@/theme/sync";
-import { Field } from "@/components/ui/Controls";
+import { Action, Field } from "@/components/ui/Controls";
 
-const tints = ["#0284c7", "#635bdb", "#0d9488", "#c2410c", "#be185d", "#584135"];
+import { Segments, SettingsRow } from "./GeneralSettings";
+import { useSettingsEditor } from "./useSettingsEditor";
+import { saveInterface, useInterface } from "@/store/interfacePreferences";
+
+const tints = ["#305fc2", "#7854bb", "#087c70", "#ae5315", "#344256"];
 const labels: Record<string, [string, string]> = {
   density: ["界面密度", "Density"],
   font: ["界面字体", "Typeface"],
@@ -161,6 +166,36 @@ function SyncPanel({ zh }: { zh: boolean }) {
   );
 }
 
+function ThemeGallery({zh}:{zh:boolean}) {
+  const preference = useWorkbenchStore(s=>s.themePreference);
+  const setTheme = useWorkbenchStore(s=>s.setThemePreference);
+  const id = useId().replace(/:/g,"");
+  return <section id="settings-appearance">
+    <h2>{zh?"主题":"Theme"}</h2>
+    <div className="settings-looks">
+      {(["system","light","dark"] as const).map((mode,i)=> <Action key={mode} data-theme-mode={mode}
+        aria-pressed={preference===mode} onClick={()=>setTheme(mode)}>
+        <svg viewBox="0 0 230 126" aria-hidden>
+          <clipPath id={id+mode}><rect x={mode==="system"?115:0} width={mode==="system"?115:230} height={126}/></clipPath>
+          {[false,true].map(dark=>mode===(dark?"light":"dark") ? null :
+            <g key={String(dark)} clipPath={dark?"url(#"+id+mode+")":undefined}>
+              <rect width={230} height={126} fill={dark?"#3b4760":"#d5e5ff"}/>
+              <path d="M0 25L88 72L230 0V126H0" fill={dark?"#4c5d7e":"#bdd2fc"}/>
+              <path d="M0 25L104 86L230 38V126H0" fill={dark?"#546799":"#9db9f0"}/>
+              <rect x="24" y="14" width="182" height="112" rx="8" fill={dark?"#252830":"white"}/>
+              <path d="M72 14H32Q24 14 24 22V118Q24 126 32 126H72Z" fill={dark?"#191c23":"#f4f5f7"}/>
+              <path stroke="#98a2b4" strokeWidth="3.5" strokeLinecap="round" d="M33 23h.5m6 0h.5m6 0h.5M33 41h26M33 51h16M33 61h21M87 58h87M87 68h64"/>
+              <rect x="124" y="30" width="68" height="16" rx="8" fill={dark?"#1a1d24":"#f4f5f7"}/>
+              <rect x="84" y="87" width="108" height="27" rx="9" fill="none" stroke={dark?"#6d7588":"#bec6d6"}/>
+              <circle cx="179" cy="100" r="6.5" fill={dark?"#90b5fa":"#4c7be9"}/>
+            </g>)}
+        </svg>
+        <span>{(zh?["跟随系统","浅色","深色"]:["System","Light","Dark"])[i]}{mode===preference&&<Check size={14}/>}</span>
+      </Action>)}
+    </div>
+  </section>;
+}
+
 export function AppearancePanel() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const { saved, draft, previous, preview, commit } = useAppearance();
@@ -168,6 +203,12 @@ export function AppearancePanel() {
   const { shared, local, custom } = value;
   const config = configFor(value);
   const reader = useRef<HTMLInputElement>(null);
+  const {chatSize,editorLayout}=useInterface();
+  const t=(a:string,b:string)=>zh?a:b;
+  const language=t("设计语言","Design language");
+  const size=t("聊天字号","Chat text size");
+  const layout=t("专业编辑布局","Editor layout");
+  useSettingsEditor(!!draft, {label:t("外观预览","Appearance preview"), save:()=>commit(value), discard:()=>preview()});
   const [msg, message] = useState("");
   const [error, fail] = useState("");
   const [mode, setMode] = useState<"standard" | "full">("standard");
@@ -186,13 +227,15 @@ export function AppearancePanel() {
   const select = (style: Design) =>
     preview({ ...value, shared: { style, accent: shared.accent, config: style === "custom" ? custom : undefined } });
   const text = () => (mode === "standard" ? JSON.stringify(config) : exportBackup(value));
-  function download() {
-    const url = URL.createObjectURL(new Blob([text()], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = mode === "standard" ? "prism.json" : "rover-appearance.json";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  const [exporting, setExporting] = useState(false);
+  async function download() {
+    if(exporting)return;
+    setExporting(true);fail("");message("");
+    try {
+      if(await saveText(mode === "standard" ? "prism.json" : "rover-appearance.json",text()))
+        message(t("已导出外观","Appearance exported"));
+    } catch {fail(t("导出失败，请检查文件位置。","Could not export. Check the file location."))}
+    finally {setExporting(false)}
   }
   const fallback = {
     fontSize: config.variables?.fontSize ?? 14,
@@ -202,72 +245,22 @@ export function AppearancePanel() {
   };
   return (
     <div className="appearance-panel">
-      <div className="appearance-bar">
-        <strong>{draft ? (zh ? "正在预览" : "Preview") : zh ? "当前外观" : "Appearance"}</strong>
-        <Button
-          size="small"
-          disabled={!draft && !previous}
-          onClick={() => attempt(() => preview(draft ? undefined : previous))}
-        >
-          {draft ? (zh ? "取消" : "Cancel") : zh ? "上次外观" : "Previous"}
-        </Button>
-        <Button size="small" onClick={() => attempt(() => preview(defaults))}>
-          {zh ? "恢复默认" : "Reset"}
-        </Button>
-        <Button
-          size="small"
-          preset="primary"
-          disabled={!draft}
-          onClick={() =>
-            attempt(() => {
-              commit(value);
-              message(zh ? "已应用" : "Applied");
-            })
-          }
-        >
-          {zh ? "应用" : "Apply"}
-        </Button>
-      </div>
-      {error && (
-        <p role="alert" className="break-words text-[var(--accent-rose)]">
-          {error}
-        </p>
-      )}
+      <ThemeGallery zh={zh}/>
+      {draft && <div className="appearance-bar" data-preview>
+        <strong>{t("正在预览","Preview")}</strong>
+        <Button size="small" onClick={()=>attempt(()=>preview())}>{t("取消","Cancel")}</Button>
+        <Button size="small" preset="primary" onClick={()=>attempt(()=>{commit(value);message(t("已应用","Applied"));})}>{t("应用","Apply")}</Button>
+      </div>}
+      {error && <p role="alert" className="break-words text-[var(--accent-rose)]">{error}</p>}
       {msg && <span role="status">{msg}</span>}
-      <section className="appearance-section">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {(Object.keys(names) as Design[])
-            .filter((k) => k !== "custom" || custom)
-            .map((style) => {
-              const v = configFor({
-                shared: { style, config: style === "custom" ? custom : undefined },
-                local: {},
-              }).variables;
-              return (
-                <Button
-                  key={style}
-                  aria-pressed={style === shared.style}
-                  className="look-tile"
-                  onClick={() => select(style)}
-                >
-                  <span
-                    className="look-swatch"
-                    style={{ background: v?.light?.canvas ?? "#fafafa", borderRadius: Math.min(v?.radius ?? 8, 12) }}
-                  >
-                    <i style={{ background: v?.light?.surface ?? "#fff" }} />
-                    <i style={{ background: v?.light?.accent ?? "#0284c7" }} />
-                    <i style={{ background: v?.dark?.surface ?? "#202128" }} />
-                  </span>
-                  <span className="flex items-center gap-1">
-                    {style === "custom" && zh ? "已导入" : names[style]}
-                    {shared.style === style && <Check size={13} />}
-                  </span>
-                </Button>
-              );
-            })}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span>{zh ? "强调色" : "Accent"}</span>
+      <section>
+        <SettingsRow id="style" label={language} detail={t("使用内置样式或导入 PrismDesign 工坊配置。","Use a preset or import a PrismDesign Workshop configuration.")}>
+          <Select value={shared.style} aria-label={language} onChange={e=>select(e.target.value as Design)}>
+            {(Object.keys(names) as Design[]).filter(k=>k!=="custom"||custom).map(k=>
+              <option key={k} value={k}>{k==="custom" && zh?"已导入":names[k]}</option>)}
+          </Select>
+        </SettingsRow>
+        <SettingsRow label={t("强调色","Accent")}>
           {tints.map((hex) => (
             <Button
               key={hex}
@@ -276,7 +269,7 @@ export function AppearancePanel() {
               aria-pressed={shared.accent === hex}
               aria-label={hex}
               onClick={() => preview({ ...value, shared: { ...shared, accent: hex } })}
-            />
+            >{shared.accent===hex && <Check size={14} color="white"/>}</Button>
           ))}
           <input
             type="color"
@@ -287,12 +280,30 @@ export function AppearancePanel() {
           <Button size="small" onClick={() => preview({ ...value, shared: { ...shared, accent: undefined } })}>
             {zh ? "随预设" : "Preset"}
           </Button>
-        </div>
+        </SettingsRow>
       </section>
-      <section className="appearance-section">
-        <strong>{zh ? "本机显示" : "On this device"}</strong>
+      <section id="settings-read">
+        <h2>{t("阅读与布局","Reading & layout")}</h2>
+        <SettingsRow label={size} detail={t("只调整消息正文。","Only change the size of chat messages.")}>
+          <Segments label={size} selected={chatSize} items={[[14,"14"],[15,"15"],[16,"16"],[18,"18"]]}
+            onSelect={v=>saveInterface({chatSize:v})}/>
+        </SettingsRow>
+        <SettingsRow label={label("density")} detail={t("控制导航和列表行距。","Space between navigation and list items.")}>
+          <Segments label={label("density")} selected={local.density??"auto"}
+            items={choices.density.map(v=>[v,label(v)] as const)} onSelect={density=>adjust({density})}/>
+        </SettingsRow>
+        <SettingsRow label={layout} detail={t("在宽屏上为看板和编辑器分配更多空间。","Give dashboards and editors more space on wide screens.")}>
+          <Select value={editorLayout} aria-label={layout} onChange={e=>saveInterface({editorLayout:e.target.value==="keep"?"keep":e.target.value==="wide"?"wide":"auto"})}>
+            <option value="auto">{t("自动调整","Automatic")}</option>
+            <option value="keep">{t("保留栏宽","Keep widths")}</option>
+            <option value="wide">{t("保持加宽","Keep wide")}</option>
+          </Select>
+        </SettingsRow>
+      </section>
+      <details className="appearance-section">
+        <summary>{t("字体、动效与配色","Typography, motion & colors")}</summary>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {(Object.keys(choices) as (keyof typeof choices)[]).map((k) => (
+          {(Object.keys(choices) as (keyof typeof choices)[]).filter(k=>k!=="density").map((k) => (
             <label key={k} className="grid gap-1">
               {label(k)}
               <Select value={local[k] ?? choices[k][0]} onChange={(e) => adjust({ [k]: e.target.value })}>
@@ -334,8 +345,13 @@ export function AppearancePanel() {
             </div>
           ))}
         </div>
-      </section>
-      <section className="appearance-section">
+      </details>
+      <section id="settings-import" className="appearance-section">
+        <h2>{t("设计配置","Design configuration")}</h2>
+        <div className="flex flex-wrap gap-2">
+          <Button size="small" disabled={!previous||!!draft} onClick={()=>attempt(()=>preview(previous))}>{t("上次外观","Previous")}</Button>
+          <Button size="small" onClick={()=>attempt(()=>preview(defaults))}>{t("恢复默认","Reset")}</Button>
+        </div>
         <strong>{zh ? "导入与导出" : "Import and export"}</strong>
         <p>
           {zh
@@ -386,7 +402,7 @@ export function AppearancePanel() {
           >
             {zh ? "粘贴导入" : "Paste JSON"}
           </Button>
-          <Button onClick={() => attempt(download)}>{zh ? "导出" : "Export"}</Button>
+          <Button disabled={exporting} onClick={download}>{zh ? "导出" : "Export"}</Button>
           <Button
             onClick={() =>
               void platform.clipboard
@@ -402,7 +418,7 @@ export function AppearancePanel() {
       {!draft && <SyncPanel zh={zh} />}
       {draft && saved.shared.style !== shared.style && (
         <p>
-          {zh ? "预览时暂停同步，离开此外观页会取消预览。" : "Sync pauses during preview. Leaving cancels changes."}
+          {zh ? "预览时暂停同步，应用后恢复。" : "Sync pauses during preview. Apply to resume."}
         </p>
       )}
     </div>

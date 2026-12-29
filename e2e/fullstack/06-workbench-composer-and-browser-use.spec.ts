@@ -115,6 +115,8 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       // Edit sent prompt restores formatted content without losing draft when cancelled
       await box.fill("Keep my current draft");
       await page.locator(".sent-prompt").first().getByLabel("Edit prompt").click();
+      await expect(box).toContainText("Keep my current draft");
+      await page.getByRole("button", { name: "Keep draft and edit separately" }).click();
       await expect(box.locator("a[href='https://example.com/guide']")).toBeVisible();
       await page.getByRole("button", { name: "Cancel edit", exact: true }).click();
       await expect(box).toContainText("Keep my current draft");
@@ -166,7 +168,8 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
         remotePort: devPort,
         label: "E2E Dev Preview",
       });
-      await page.getByRole("button", { name: "Browser", exact: true }).first().click();
+      await page.getByRole("button",{name:"Workspace overview",exact:true}).click();
+      await page.getByRole("menuitem",{name:"Browser",exact:true}).click();
       await expect(page.getByText(/Pages are private by default/)).toBeVisible();
       const addr = page.getByLabel("Browser address");
       await addr.fill(`http://127.0.0.1:${devPort}`);
@@ -178,10 +181,12 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       await devFrame.getByLabel("State Probe").fill("Alive");
       await expect(devFrame.getByLabel("State Probe")).toHaveValue("Alive");
 
-      // 5b. 4-zone App Rail, pinned Rover entry, double-click inline rename (thread.rename), closed-tab undo (Ctrl+Shift+T), and medium Sheet overlay
+      // 5b. Vertical rail, optional Rover entry, double-click inline rename (thread.rename), closed-tab undo (Ctrl+Shift+T), and medium Sheet overlay
       const appRail = page.getByRole("navigation", { name: "Application rail" });
       await expect(appRail).toBeVisible();
-      await expect(appRail.getByTestId("nav-rover")).toBeVisible();
+      await appRail.getByTestId("nav-more").click();
+      await expect(page.getByTestId("nav-rover")).toBeVisible();
+      await page.keyboard.press("Escape");
       await expect(appRail.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
 
       const headerTitle = page.locator("header.thread-head h2");
@@ -203,13 +208,22 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       await page.keyboard.press("Control+Shift+T");
       await expect(page.getByLabel("Browser address")).toBeVisible();
 
-      // Medium viewport (880px): right panel becomes a slide-out Sheet over full-width canvas & closes on Escape
+      // Keep the document open across two-column and single-view widths.
       await page.setViewportSize({ width: 880, height: 820 });
+      await expect(page.locator(".workspace-split[data-side=projects]")).toHaveAttribute("data-temporary","true");
+      const chat=page.getByRole("main").locator(".chat-canvas");
+      const documentPanel=page.locator(".document-stage:visible");
+      await expect(chat).toBeVisible();
+      await expect(documentPanel).toBeVisible();
+      await expect.poll(async()=> (await chat.boundingBox())!.width).toBeGreaterThan(360);
+      await page.setViewportSize({width:820,height:820});
       await expect(page.locator(".workspace-split[data-sheet]")).toBeVisible();
-      const canvasBox = await page.locator("main.chat-canvas").boundingBox();
-      expect((canvasBox?.width ?? 0) >= 780, "Medium Sheet must not squeeze main chat canvas").toBe(true);
+      await expect(chat).toBeHidden();
+      await expect.poll(async()=> (await documentPanel.boundingBox())!.width).toBeGreaterThanOrEqual(816);
       await page.keyboard.press("Escape");
       await expect(page.locator(".workspace-split[data-sheet]")).toHaveCount(0);
+      await expect(chat).toBeVisible();
+      await expect(headerTitle).toHaveText("Workbench Renamed");
 
       // 6. Responsive mobile viewport (390x820): zero horizontal overflow & bottom tabs visible
       await page.setViewportSize({ width: 390, height: 820 });

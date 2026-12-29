@@ -1,3 +1,4 @@
+import { openExtra } from "../fixtures/navigation";
 import { expect, test } from "@playwright/test";
 import { withChat } from "../fixtures/chat";
 
@@ -34,7 +35,7 @@ test("110 · opening Rover chat never indexes every project, context loads once 
     server.onMessage((raw) => client.send(raw));
   });
   await withChat(page, async ({ host }) => {
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     const tabs = page.getByRole("tablist", { name: "Rover views" });
     await expect(tabs.getByRole("tab", { name: "Chat" })).toHaveAttribute(
       "aria-selected",

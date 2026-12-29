@@ -429,6 +429,7 @@ test.describe("11 · P1+P2 Workbench Closure (DnD/Batch, Virtualization, Queue/P
       });
       await page.goto(web.url);
       await page.getByTestId("nav-automations").click();
+      await page.getByTestId("automations-subtab-bots").click();
       await page.getByRole("button", { name: "Open Home" }).click();
       await expect(page.getByTestId("bot-home-view")).toBeVisible();
       await expect(page.getByTestId("bot-home-view")).toContainText("Scout");

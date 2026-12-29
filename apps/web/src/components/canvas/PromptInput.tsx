@@ -1,3 +1,5 @@
+import { useInterface } from "@/store/interfacePreferences";
+import { isMac } from "@/shortcuts/bindings";
 import {draftSelections} from "./chatPosition";
 import {relayTargets} from "./delegationRoute.logic";
 import {isDelegatedThread} from "./needsYou.logic";
@@ -64,6 +66,7 @@ import { WORKBENCH_COMMANDS } from "./workbenchCommands";
 import {
   detectInlineCommandTrigger,
   shouldSubmitOnEnter,
+  modifierSend,
   shouldTriggerHistoryNav,
   chatMention,
   type PromptMenuKind,
@@ -771,7 +774,9 @@ export function PromptInput({
     }
     // Modifier sends are dispatched by the active composer only. Never fall
     // through to the plain Enter path after an unavailable or repeated action.
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey || e.altKey || e.repeat)) return true;
+    const sendKey=useInterface.getState().sendKey;
+    const modified=modifierSend(e,isMac,sendKey);
+    if (e.key === "Enter" && (e.repeat || ((e.ctrlKey || e.metaKey || e.altKey) && (!modified || search)))) return true;
     if (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       // Protect atomic inline chips: if cursor sits right after a roverRef, select it first before deleting.
       const { selection } = ed.state;
@@ -846,7 +851,8 @@ export function PromptInput({
         ) {
           show(undefined);
           range.current = undefined;
-          if (keys[search.menu] === "#") return ed.commands.splitBlock();
+          if (keys[search.menu] === "#" || sendKey!=="enter" || platform.isMobileOS || isSoftwareKeyboardOpen())
+            return ed.commands.splitBlock();
           submit();
           return true;
         }
@@ -880,6 +886,7 @@ export function PromptInput({
     }
     if (
       shouldSubmitOnEnter({
+        sendKey,modified,
         key: e.key,
         shiftKey: e.shiftKey,
         isComposing: false,

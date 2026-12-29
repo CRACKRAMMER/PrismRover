@@ -35,7 +35,7 @@ test("64 · review a second hunk without clobbering the first or applying stale 
     await writeFile(file,both);
 
     const button=(name:string)=>page.getByRole("button",{name,exact:true});
-    await page.getByRole("button",{name:/^Diff/}).first().click();
+    await page.getByTestId("nav-review").click();
     const hunks=page.getByTestId("hunk-actions");
     await expect(hunks).toHaveCount(2);
     const field=page.locator("textarea").last();
@@ -83,7 +83,7 @@ test("64 · load the selected image on demand and compare two real PNG blobs",as
    const {worktrees:[wt]}=await host.rpcCall<RpcResult<"worktree.list">>("worktree.list");
    const summary=await host.rpcCall<RpcResult<"git.diff">>("git.diff",{worktreeId:wt.id});
    expect(summary.files[0].imageDiff).toBeUndefined();
-   await page.getByRole("button",{name:/^Diff/}).first().click();
+   await page.getByTestId("nav-review").click();
    const image=page.getByTestId("review-image");
    const dimensions=()=>image.locator("img").evaluateAll(images=>images.map(i=>(i as HTMLImageElement).naturalWidth));
    await expect.poll(dimensions).toEqual([32,128]);

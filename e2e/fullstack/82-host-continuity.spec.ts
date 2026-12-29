@@ -1,3 +1,4 @@
+import { openUsage, openExtra, backFromSettings } from "../fixtures/navigation";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
@@ -27,8 +28,9 @@ async function attach(page: Page, second: IsolatedProverd) {
 }
 
 async function choose(page: Page, index: 0 | 1) {
+  if(await page.locator(".settings-center").isVisible())await backFromSettings(page);
   await page.locator(".side-host-pill").click();
-  const hosts = page.locator(".wb-brand button[aria-pressed]");
+  const hosts = page.getByTestId("host-choice");
   await expect(hosts).toHaveCount(2);
   await hosts.nth(index).click();
 }
@@ -38,7 +40,14 @@ test("82 · a late quota response from A never replaces offline B's dated report
 }) => {
   const held: (() => void)[] = [];
   let delay = false;
+  let offlineHost = "";
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (client) => {
+    // Once B has stopped, reject each retry on that socket deterministically.
+    // Don't dial a released port, which could already belong to another test.
+    if (new URL(client.url()).host === offlineHost) {
+      void client.close({ code: 1013, reason: "Fixture offline" });
+      return;
+    }
     const socket = client.connectToServer();
     const ids = new Set<string>();
     client.onMessage((raw) => {
@@ -127,17 +136,19 @@ test("82 · a late quota response from A never replaces offline B's dated report
       await report(remote, thread.id, 34);
       await attach(page, remote);
       const quota = page.getByTestId("usage-quota-card");
-      const usage = page.getByTestId("nav-usage");
       await choose(page, 1);
       await page
         .locator(".session-row")
         .getByText("Other budget", { exact: true })
         .click();
-      await usage.click();
+      await openUsage(page);
+      await quota.getByRole("button",{name:"Limits, cooldown & daily budget"}).click();
       await expect(quota).toContainText("34%");
       await choose(page, 0);
-      await usage.click();
+      await openUsage(page);
+      await quota.getByRole("button",{name:"Limits, cooldown & daily budget"}).click();
       await expect(quota).toContainText("71%");
+      offlineHost = new URL(remote.runtime.localHttpUrl).host;
       await remote.stop();
       delay = true;
       await page
@@ -145,7 +156,8 @@ test("82 · a late quota response from A never replaces offline B's dated report
         .click();
       await expect.poll(() => held.length).toBeGreaterThan(0);
       await choose(page, 1);
-      await usage.click();
+      await openUsage(page);
+      await quota.getByRole("button",{name:"Limits, cooldown & daily budget"}).click();
       delay = false;
       for (const release of held.splice(0)) release();
       await expect(quota).toContainText("Host offline");
@@ -160,7 +172,8 @@ test("82 · a late quota response from A never replaces offline B's dated report
         quota.getByRole("button", { name: "Clear cooldown" }),
       ).toHaveCount(0);
       await choose(page, 0);
-      await usage.click();
+      await openUsage(page);
+      await quota.getByRole("button",{name:"Limits, cooldown & daily budget"}).click();
       await expect(quota).toContainText("71%");
       await expect(quota).not.toContainText("34%");
     } finally {
@@ -580,7 +593,7 @@ test("82 · changing hosts isolates the live skill list and ignores old Context 
       await install(remote, "only-secondary");
       await attach(page, remote);
       const open = async () => {
-        await page.getByTestId("nav-rover").click();
+        await openExtra(page,"rover");
         await page.getByRole("tab", { name: /Context Hub/ }).click();
         await page
           .getByRole("button", { name: "Browse skills and tools" })

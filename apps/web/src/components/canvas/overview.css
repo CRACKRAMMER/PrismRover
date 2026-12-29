@@ -104,7 +104,29 @@
     font-size: 14px;
   }
   .rover-root .overview-trigger {
-    min-height: 42px;
-    min-width: 42px;
+    min-height: 44px;
+    min-width: 44px;
   }
+}
+
+.rover-root .thread-head {
+  height: 56px;
+  padding-inline: 20px 12px;
+  border-bottom: 0;
+}
+.rover-root .thread-head h2 { font-size: 15px; letter-spacing: normal; }
+.rover-root .thread-options {
+  width: 28px;
+  min-height: 30px;
+  color: var(--text-secondary);
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.rover-root .thread-options:is(:hover,[aria-expanded=true]) { background: var(--bg-hover); }
+.rover-root .thread-head .overview-trigger {font-size: 13px}
+.overview-hint {font-size: 13px;line-height:1.6;padding:8px 10px;color:var(--text-secondary)}
+@media (pointer: coarse), (max-width:767px) {
+  .rover-root .thread-options {min-width:44px; min-height:44px}
 }

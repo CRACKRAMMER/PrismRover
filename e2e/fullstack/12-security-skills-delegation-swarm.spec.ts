@@ -96,7 +96,9 @@ test.describe("12 · P0 Security Hardening, P1 Universal Skills/MCP Hub, P2 Cros
       await page.getByTestId("mcp-input-id").fill("shared-tools");
       await page.getByTestId("mcp-input-command").fill("node");
       await page.getByTestId("mcp-input-args").fill("-v");
-      await page.getByTestId("mcp-input-secret-env").fill("HUB_SECRET_KEY=super-secret-value-e2e");
+      await page.getByTestId("mcp-add-secret").click();
+      await page.getByTestId("mcp-secret-name-0").fill("HUB_SECRET_KEY");
+      await page.getByTestId("mcp-secret-value-0").fill("super-secret-value-e2e");
       await page.getByTestId("mcp-upsert-submit").click();
 
       const mcpRow = page.getByTestId("mcp-row-shared-tools");
@@ -385,7 +387,8 @@ test.describe("12 · P0 Security Hardening, P1 Universal Skills/MCP Hub, P2 Cros
       await page.goto(web.url);
 
       // Open Swarm workspace from sidebar
-      await page.getByTestId("nav-swarm").click();
+      await page.getByTestId("nav-automations").click();
+      await page.getByTestId("automations-subtab-swarm").click();
       await expect(page.getByTestId("swarm-workspace")).toBeVisible();
       await expect(page.getByTestId("swarm-member-architect")).toBeVisible();
       await expect(page.getByTestId("swarm-member-coder")).toBeVisible();

@@ -1,3 +1,5 @@
+import { SwarmEditor, useTeamEditor } from "./SwarmEditor";
+import { DraftLibrary } from "../automation/DesignDraft";
 import {
   useEffect,
   useId,
@@ -26,13 +28,10 @@ import {
   Send,
   ShieldAlert,
   Square,
-  Trash2,
   Users,
-  X,
 } from "lucide-react";
 import type {
   AddSwarmMemberParams,
-  CreateSwarmParams,
   SwarmBoardPostKind,
   SwarmMember,
   SwarmMemberState,
@@ -47,7 +46,6 @@ import { emptyBoard } from "@/store/workspaceNavigation";
 import "./swarm.css";
 import SwarmMergePreview from "./SwarmMergePreview";
 import { ModelField } from "@/components/ui/ModelPicker";
-import { ExpandSidebar, ResumePanel } from "@/components/canvas/WorkspaceStart";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import {
   appendOrMergeBoardPost,
@@ -62,8 +60,6 @@ import {
   partitionMergeQueue,
   segmentBoardTextWithMentions,
   summarizeMemberStates,
-  validateCreateSwarmDraft,
-  type CreateSwarmMemberDraft,
 } from "./swarmView.logic";
 import { useSwarmBoardFollow } from "./useSwarmBoardFollow";
 
@@ -258,36 +254,10 @@ function mergeStatusMeta(
   }
 }
 
-function makeDefaultWorker(index: number): CreateSwarmMemberDraft {
-  if (index === 0) {
-    return {
-      name: "coder",
-      role: "Implementer",
-      provider: "codex",
-      model: "",
-      profileId: "",
-      workspaceMode: "worktree",
-      brief: "",
-    };
-  }
-  return {
-    name: `worker-${index + 1}`,
-    role: "Reviewer",
-    provider: "claude_code",
-    model: "",
-    profileId: "",
-    workspaceMode: "inherit",
-    brief: "",
-  };
-}
-
 export function SwarmView() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const readOnly = useWorkbenchStore((s) => s.access === "view");
   const transport = useWorkbenchStore((s) => s.transport);
-  const repos = useWorkbenchStore((s) => s.repos);
-  const worktrees = useWorkbenchStore((s) => s.worktrees);
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
   const agents = useWorkbenchStore((s) => s.agents);
   const apiProfiles = useWorkbenchStore((s) => s.apiProfiles);
   const showToast = useWorkbenchStore((s) => s.showToast);
@@ -304,24 +274,7 @@ export function SwarmView() {
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
 
-  // Create Swarm form state
-  const [createOpen, setCreateOpen] = useState(false);
-  const [creatingSwarm, setCreatingSwarm] = useState(false);
-  const [createTitle, setCreateTitle] = useState("");
-  const [createGoal, setCreateGoal] = useState("");
-  const [createBaseWorktreeId, setCreateBaseWorktreeId] = useState("");
-  const [createMaxTurns, setCreateMaxTurns] = useState("40");
-  const [createMaxTokens, setCreateMaxTokens] = useState("250000");
-  const [coordName, setCoordName] = useState("architect");
-  const [coordRole, setCoordRole] = useState("Coordinator / Architect");
-  const [coordProvider, setCoordProvider] = useState("claude_code");
-  const [coordModel, setCoordModel] = useState("");
-  const [coordProfileId, setCoordProfileId] = useState("");
-  const [workerDrafts, setWorkerDrafts] = useState<CreateSwarmMemberDraft[]>([
-    makeDefaultWorker(0),
-  ]);
-  const [createErrors, setCreateErrors] = useState<string[]>([]);
-  const [createFieldErrors, setCreateFieldErrors] = useState<Record<string, string>>({});
+  const editor = useTeamEditor();
 
   // Add Member inline form state
   const [addMemberOpen, setAddMemberOpen] = useState(false);
@@ -374,14 +327,6 @@ export function SwarmView() {
     setNewTaskStatus("pending");
   }, [focus]);
 
-  // Seed default base worktree when worktrees load
-  useEffect(() => {
-    if (!createBaseWorktreeId) {
-      const fallback = activeWorktreeId || worktrees[0]?.id || "";
-      if (fallback) setCreateBaseWorktreeId(fallback);
-    }
-  }, [activeWorktreeId, worktrees, createBaseWorktreeId]);
-
   const providerOptions = useMemo(() => {
     const out: Array<{ id: string; label: string }> = [...BASE_PROVIDERS];
     const seen = new Set(out.map((p) => p.id));
@@ -393,12 +338,6 @@ export function SwarmView() {
     }
     return out;
   }, [agents]);
-
-  const repoNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const r of repos) map.set(r.id, r.name);
-    return map;
-  }, [repos]);
 
   const handleOpenMemberThread = async (member: SwarmMember) => {
     if (!member.threadId || openingThreadId) return;
@@ -445,111 +384,6 @@ export function SwarmView() {
       showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setOpeningThreadId(null);
-    }
-  };
-
-  const clearCreateFieldError = (key: string) => {
-    if (!createFieldErrors[key]) return;
-    setCreateFieldErrors((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-  };
-
-  const handleCreateSwarm = async (e: FormEvent) => {
-    e.preventDefault();
-    if (readOnly || creatingSwarm) return;
-
-    const parsedMaxTurns = createMaxTurns.trim()
-      ? Number(createMaxTurns.trim())
-      : undefined;
-    const parsedMaxTokens = createMaxTokens.trim()
-      ? Number(createMaxTokens.trim())
-      : undefined;
-
-    const validation = validateCreateSwarmDraft(
-      {
-        title: createTitle,
-        goal: createGoal,
-        baseWorktreeId: createBaseWorktreeId,
-        maxTurns: parsedMaxTurns,
-        maxTokens: parsedMaxTokens,
-        coordinator: {
-          name: coordName,
-          role: coordRole,
-          provider: coordProvider,
-          model: coordModel || undefined,
-          profileId: coordProvider === "api" ? coordProfileId || undefined : undefined,
-        },
-        members: workerDrafts,
-      },
-      zh,
-    );
-
-    if (!validation.valid) {
-      setCreateErrors(validation.errors);
-      setCreateFieldErrors(validation.fieldErrors);
-      return;
-    }
-
-    setCreateErrors([]);
-    setCreateFieldErrors({});
-    setCreatingSwarm(true);
-    try {
-      const selectedWt = worktrees.find((w) => w.id === createBaseWorktreeId);
-      const params: CreateSwarmParams = {
-        repoId: selectedWt?.repoId || undefined,
-        baseWorktreeId: createBaseWorktreeId.trim(),
-        title: createTitle.trim(),
-        goal: createGoal.trim(),
-        maxTurns: parsedMaxTurns ? Math.floor(parsedMaxTurns) : undefined,
-        maxTokens: parsedMaxTokens ? Math.floor(parsedMaxTokens) : undefined,
-        coordinator: {
-          name: coordName.trim() || "coordinator",
-          role: coordRole.trim() || "Coordinator",
-          provider: coordProvider.trim(),
-          model: coordModel.trim() || undefined,
-          profileId:
-            coordProvider === "api" && coordProfileId.trim()
-              ? coordProfileId.trim()
-              : undefined,
-        },
-        members: workerDrafts.map((w) => ({
-          name: w.name.trim(),
-          role: w.role.trim() || "Worker",
-          provider: w.provider.trim(),
-          model: w.model?.trim() || undefined,
-          profileId:
-            w.provider === "api" && w.profileId?.trim()
-              ? w.profileId.trim()
-              : undefined,
-          workspaceMode: w.workspaceMode ?? "worktree",
-          brief: w.brief?.trim() || undefined,
-        })),
-      };
-
-      const res = await transport.call("swarm.create", params);
-      if (isCurrent() || !activeSwarmId) selectSwarm(res.swarm.session.id);
-      setSwarms((prev) => [
-        res.swarm.session,
-        ...prev.filter((s) => s.id !== res.swarm.session.id),
-      ]);
-      setMergeResults({});
-      setCreateOpen(false);
-      setCreateTitle("");
-      setCreateGoal("");
-      setWorkerDrafts([makeDefaultWorker(0)]);
-      showToast(
-        zh
-          ? `已创建多框架协同「${res.swarm.session.title}」`
-          : `Created Swarm "${res.swarm.session.title}"`,
-        "success",
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setCreatingSwarm(false);
     }
   };
 
@@ -953,15 +787,20 @@ export function SwarmView() {
     );
   };
 
+  if(editor.value) return <SwarmEditor shelf={editor} d={editor.value} created={({session})=>{
+    selectSwarm(session.id);
+    setSwarms(prev=>[session,...prev.filter(s=>s.id!==session.id)]);
+    void useWorkbenchStore.getState().refreshDesk();
+  }}/>;
   return (
-    <main
+    <section
       data-testid="swarm-workspace"
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
     >
-      {/* Top Header Bar */}
+      {editor.items.length>0&&<div className="team-shelf auto-column"><DraftLibrary ui={editor.ui} items={editor.items}/></div>}
+      {swarms.length>0&&<>
       <header className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 sm:px-4">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <ExpandSidebar />
           <Network
             className="h-3.5 w-3.5 shrink-0 text-[var(--accent-sky)]"
             aria-hidden="true"
@@ -1063,20 +902,6 @@ export function SwarmView() {
             </>
           )}
 
-          {!readOnly && (
-            <Action
-              type="button"
-              aria-expanded={createOpen}
-              onClick={() => setCreateOpen((v) => !v)}
-              data-testid="swarm-create-toggle"
-              className="prism-focus inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{zh ? "新建协同" : "New Swarm"}</span>
-            </Action>
-          )}
-
-          <ResumePanel />
         </div>
       </header>
 
@@ -1163,637 +988,7 @@ export function SwarmView() {
         </div>
       )}
 
-      {/* Inline Create Swarm Form */}
-      {createOpen && !readOnly && (
-        <section
-          aria-labelledby={`${formUid}-create-heading`}
-          className="shrink-0 max-h-[70dvh] overflow-y-auto overscroll-contain border-b border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-3.5 sm:px-5"
-        >
-          <form
-            noValidate
-            onSubmit={handleCreateSwarm}
-            data-testid="swarm-create-form"
-            aria-labelledby={`${formUid}-create-heading`}
-            className="mx-auto max-w-5xl space-y-3.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h2
-                  id={`${formUid}-create-heading`}
-                  className="text-[13px] font-semibold text-[var(--text-primary)]"
-                >
-                  {zh ? "新建跨框架多 Agent 协同（Swarm）" : "Create Cross-Framework Swarm"}
-                </h2>
-                <p className="text-[11.5px] text-[var(--text-muted)]">
-                  {zh
-                    ? "自由混编 Codex、Claude Code、OpenCode 与 API 成员；编码成员自动隔离在独立 Git Worktree 中。"
-                    : "Mix Codex, Claude Code, OpenCode, and API members; coding workers run in isolated Git worktrees."}
-                </p>
-              </div>
-              <Action
-                type="button"
-                aria-label={zh ? "关闭创建表单" : "Close create swarm form"}
-                onClick={() => setCreateOpen(false)}
-                className="prism-focus flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </Action>
-            </div>
-
-            {createErrors.length > 0 && (
-              <div
-                role="alert"
-                aria-live="assertive"
-                className="rounded-lg border border-[var(--accent-rose)]/40 bg-[var(--accent-rose)]/8 px-3 py-2 text-[11.5px] text-[var(--accent-rose)]"
-              >
-                <ul className="list-disc space-y-0.5 pl-4">
-                  {createErrors.map((err, i) => (
-                    <li key={i}>{err}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="space-y-1 sm:col-span-2">
-                <label
-                  htmlFor={`${formUid}-title`}
-                  className="block text-[11.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {zh ? "协同标题 *" : "Swarm Title *"}
-                </label>
-                <input
-                  id={`${formUid}-title`}
-                  name="title"
-                  required
-                  aria-invalid={Boolean(createFieldErrors.title) || undefined}
-                  value={createTitle}
-                  onChange={(e) => {
-                    setCreateTitle(e.target.value);
-                    clearCreateFieldError("title");
-                  }}
-                  placeholder={
-                    zh ? "例如：认证模块重构与安全审计" : "e.g., Auth refactor & security review"
-                  }
-                  className={INPUT_CLASS}
-                />
-              </div>
-
-              <div className="space-y-1 sm:col-span-2">
-                <label
-                  htmlFor={`${formUid}-worktree`}
-                  className="block text-[11.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {zh ? "基础工作树（目标分支）*" : "Base Worktree (Target Branch) *"}
-                </label>
-                <Choice
-                  aria-label={zh ? "基础工作树（必选）" : "Base worktree (required)"}
-                  id={`${formUid}-worktree`}
-                  name="baseWorktreeId"
-                  aria-invalid={Boolean(createFieldErrors.baseWorktreeId) || undefined}
-                  value={createBaseWorktreeId}
-                  onChange={(e) => {
-                    setCreateBaseWorktreeId(e.target.value);
-                    clearCreateFieldError("baseWorktreeId");
-                  }}
-                  className={SELECT_CLASS}
-                >
-                  {worktrees.length === 0 && (
-                    <option value="">
-                      {zh ? "暂无可用工作树，请先打开 Git 仓库" : "No worktrees available"}
-                    </option>
-                  )}
-                  {worktrees.map((wt) => {
-                    const repoName = repoNameById.get(wt.repoId) ?? wt.repoId;
-                    return (
-                      <option key={wt.id} value={wt.id}>
-                        {repoName} · {wt.branch} ({wt.path})
-                      </option>
-                    );
-                  })}
-                </Choice>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
-              <div className="space-y-1 sm:col-span-2">
-                <label
-                  htmlFor={`${formUid}-goal`}
-                  className="block text-[11.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {zh ? "总目标与验收标准 *" : "Shared Goal & Acceptance Criteria *"}
-                </label>
-                <textarea
-                  id={`${formUid}-goal`}
-                  name="goal"
-                  required
-                  rows={2}
-                  aria-invalid={Boolean(createFieldErrors.goal) || undefined}
-                  value={createGoal}
-                  onChange={(e) => {
-                    setCreateGoal(e.target.value);
-                    clearCreateFieldError("goal");
-                  }}
-                  placeholder={
-                    zh
-                      ? "描述分工边界、需要修改的文件及验收测试标准"
-                      : "Describe the shared deliverable, scope boundaries, and verification criteria"
-                  }
-                  className={INPUT_CLASS}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label
-                  htmlFor={`${formUid}-max-turns`}
-                  className="block text-[11.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {zh ? "最大轮次预算" : "Max Turns Budget"}
-                </label>
-                <input
-                  id={`${formUid}-max-turns`}
-                  name="maxTurns"
-                  type="text"
-                  inputMode="numeric"
-                  value={createMaxTurns}
-                  onChange={(e) => {
-                    setCreateMaxTurns(e.target.value);
-                    clearCreateFieldError("maxTurns");
-                  }}
-                  className={`${INPUT_CLASS} font-mono-num`}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label
-                  htmlFor={`${formUid}-max-tokens`}
-                  className="block text-[11.5px] font-medium text-[var(--text-secondary)]"
-                >
-                  {zh ? "最大 Token 预算" : "Max Tokens Budget"}
-                </label>
-                <input
-                  id={`${formUid}-max-tokens`}
-                  name="maxTokens"
-                  type="text"
-                  inputMode="numeric"
-                  value={createMaxTokens}
-                  onChange={(e) => {
-                    setCreateMaxTokens(e.target.value);
-                    clearCreateFieldError("maxTokens");
-                  }}
-                  className={`${INPUT_CLASS} font-mono-num`}
-                />
-              </div>
-            </div>
-
-            {/* Coordinator Fieldset */}
-            <fieldset className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
-              <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                {zh ? "协调者（Coordinator）" : "Coordinator"}
-              </legend>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
-                <div className="space-y-1">
-                  <label
-                    htmlFor={`${formUid}-coord-name`}
-                    className="block text-[11px] text-[var(--text-secondary)]"
-                  >
-                    {zh ? "代号" : "Handle"}
-                  </label>
-                  <input
-                    id={`${formUid}-coord-name`}
-                    name="coordinatorName"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={coordName}
-                    onChange={(e) => setCoordName(e.target.value)}
-                    className={`${INPUT_CLASS} font-mono-num`}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label
-                    htmlFor={`${formUid}-coord-role`}
-                    className="block text-[11px] text-[var(--text-secondary)]"
-                  >
-                    {zh ? "角色" : "Role"}
-                  </label>
-                  <input
-                    id={`${formUid}-coord-role`}
-                    name="coordinatorRole"
-                    value={coordRole}
-                    onChange={(e) => setCoordRole(e.target.value)}
-                    className={INPUT_CLASS}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label
-                    htmlFor={`${formUid}-coord-provider`}
-                    className="block text-[11px] text-[var(--text-secondary)]"
-                  >
-                    {zh ? "框架 / 引擎" : "Framework"}
-                  </label>
-                  <Choice
-                    aria-label={zh ? "框架" : "Framework"}
-                    id={`${formUid}-coord-provider`}
-                    name="coordinatorProvider"
-                    value={coordProvider}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setCoordProvider(next);
-                      if (next === "api") {
-                        const firstProf =
-                          apiProfiles.find((p) => p.id === coordProfileId) ??
-                          apiProfiles[0];
-                        setCoordProfileId(firstProf?.id ?? "");
-                        setCoordModel(firstProf?.model ?? "");
-                      } else {
-                        setCoordProfileId("");
-                        setCoordModel("");
-                      }
-                    }}
-                    className={SELECT_CLASS}
-                  >
-                    {providerOptions.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </Choice>
-                </div>
-                {coordProvider === "api" && (
-                  <div className="space-y-1">
-                    <label
-                      htmlFor={`${formUid}-coord-profile`}
-                      className="block text-[11px] text-[var(--text-secondary)]"
-                    >
-                      API Profile
-                    </label>
-                    <Choice
-                      aria-label={zh ? "API 配置" : "API Profile"}
-                      id={`${formUid}-coord-profile`}
-                      name="coordinatorProfileId"
-                      value={coordProfileId}
-                      onChange={(e) => {
-                        const pid = e.target.value;
-                        setCoordProfileId(pid);
-                        const prof = apiProfiles.find((p) => p.id === pid);
-                        setCoordModel(prof?.model ?? "");
-                      }}
-                      className={SELECT_CLASS}
-                    >
-                      <option value="">{zh ? "全部配置" : "Any profile"}</option>
-                      {apiProfiles.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                          {p.model ? ` · ${p.model}` : ""}
-                        </option>
-                      ))}
-                    </Choice>
-                  </div>
-                )}
-                <div className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">
-                    {zh ? "模型（可选）" : "Model (optional)"}
-                  </span>
-                  <ModelField
-                    provider={coordProvider}
-                    filterProfileId={
-                      coordProvider === "api"
-                        ? coordProfileId || undefined
-                        : undefined
-                    }
-                    value={{
-                      model: coordModel || undefined,
-                      profileId:
-                        coordProvider === "api"
-                          ? coordProfileId || undefined
-                          : undefined,
-                    }}
-                    onChange={(sel) => {
-                      setCoordModel(sel.model ?? "");
-                      if (coordProvider === "api" && sel.profileId) {
-                        setCoordProfileId(sel.profileId);
-                      }
-                    }}
-                    allowManual
-                    hideEffort
-                    compact
-                    label=""
-                    placeholder={zh ? "默认模型" : "Default model"}
-                  />
-                </div>
-              </div>
-            </fieldset>
-
-            {/* Heterogeneous Workers Fieldset */}
-            <fieldset className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  {zh
-                    ? `异构协作成员（${workerDrafts.length}）`
-                    : `Heterogeneous Workers (${workerDrafts.length})`}
-                </legend>
-                <Action
-                  type="button"
-                  onClick={() =>
-                    setWorkerDrafts((prev) => [
-                      ...prev,
-                      makeDefaultWorker(prev.length),
-                    ])
-                  }
-                  className="prism-focus inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <Plus className="h-3 w-3" aria-hidden="true" />
-                  <span>{zh ? "添加成员行" : "Add Worker"}</span>
-                </Action>
-              </div>
-
-              <div className="space-y-2">
-                {workerDrafts.map((w, idx) => (
-                  <div
-                    key={idx}
-                    className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5"
-                  >
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-6">
-                      <div className="space-y-1">
-                        <label
-                          htmlFor={`${formUid}-w-${idx}-name`}
-                          className="block text-[10.5px] text-[var(--text-secondary)]"
-                        >
-                          {zh ? "代号 *" : "Handle *"}
-                        </label>
-                        <input
-                          id={`${formUid}-w-${idx}-name`}
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          aria-invalid={
-                            Boolean(createFieldErrors[`member.${idx}.name`]) || undefined
-                          }
-                          value={w.name}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setWorkerDrafts((prev) =>
-                              prev.map((row, i) =>
-                                i === idx ? { ...row, name: val } : row,
-                              ),
-                            );
-                            clearCreateFieldError(`member.${idx}.name`);
-                          }}
-                          placeholder="coder"
-                          className={`${INPUT_CLASS} font-mono-num`}
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label
-                          htmlFor={`${formUid}-w-${idx}-role`}
-                          className="block text-[10.5px] text-[var(--text-secondary)]"
-                        >
-                          {zh ? "职责" : "Role"}
-                        </label>
-                        <input
-                          id={`${formUid}-w-${idx}-role`}
-                          value={w.role}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setWorkerDrafts((prev) =>
-                              prev.map((row, i) =>
-                                i === idx ? { ...row, role: val } : row,
-                              ),
-                            );
-                          }}
-                          placeholder="Implementer"
-                          className={INPUT_CLASS}
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label
-                          htmlFor={`${formUid}-w-${idx}-provider`}
-                          className="block text-[10.5px] text-[var(--text-secondary)]"
-                        >
-                          {zh ? "框架 *" : "Framework *"}
-                        </label>
-                        <Choice
-                          aria-label={zh ? "成员框架" : "Worker framework"}
-                          id={`${formUid}-w-${idx}-provider`}
-                          value={w.provider}
-                          onChange={(e) => {
-                            const nextProvider = e.target.value;
-                            const firstProf =
-                              nextProvider === "api" ? apiProfiles[0] : undefined;
-                            setWorkerDrafts((prev) =>
-                              prev.map((row, i) =>
-                                i === idx
-                                  ? {
-                                      ...row,
-                                      provider: nextProvider,
-                                      profileId: firstProf?.id ?? "",
-                                      model:
-                                        nextProvider === "api"
-                                          ? (firstProf?.model ?? "")
-                                          : "",
-                                    }
-                                  : row,
-                              ),
-                            );
-                          }}
-                          className={SELECT_CLASS}
-                        >
-                          {providerOptions.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.label}
-                            </option>
-                          ))}
-                        </Choice>
-                      </div>
-
-                      <div className="space-y-1">
-                        <label
-                          htmlFor={`${formUid}-w-${idx}-mode`}
-                          className="block text-[10.5px] text-[var(--text-secondary)]"
-                        >
-                          {zh ? "工作区隔离" : "Workspace Mode"}
-                        </label>
-                        <Choice
-                          aria-label={zh ? "工作区隔离" : "Workspace mode"}
-                          id={`${formUid}-w-${idx}-mode`}
-                          value={w.workspaceMode ?? "worktree"}
-                          onChange={(e) => {
-                            const mode = e.target.value as "worktree" | "inherit";
-                            setWorkerDrafts((prev) =>
-                              prev.map((row, i) =>
-                                i === idx ? { ...row, workspaceMode: mode } : row,
-                              ),
-                            );
-                          }}
-                          className={SELECT_CLASS}
-                        >
-                          <option value="worktree">
-                            {zh ? "worktree（独立分支）" : "worktree (isolated)"}
-                          </option>
-                          <option value="inherit">
-                            {zh ? "inherit（共享只读/协调）" : "inherit (shared)"}
-                          </option>
-                        </Choice>
-                      </div>
-
-                      <div className="space-y-1">
-                        <span className="block text-[10.5px] text-[var(--text-secondary)]">
-                          {w.provider === "api"
-                            ? "API Profile / Model"
-                            : zh
-                              ? "模型（可选）"
-                              : "Model (optional)"}
-                        </span>
-                        <div className="space-y-1">
-                          {w.provider === "api" && apiProfiles.length > 0 && (
-                            <Choice
-                              id={`${formUid}-w-${idx}-profile`}
-                              aria-label="API Profile"
-                              value={w.profileId ?? ""}
-                              onChange={(e) => {
-                                const pid = e.target.value;
-                                const prof = apiProfiles.find((p) => p.id === pid);
-                                setWorkerDrafts((prev) =>
-                                  prev.map((row, i) =>
-                                    i === idx
-                                      ? {
-                                          ...row,
-                                          profileId: pid,
-                                          model: prof?.model ?? "",
-                                        }
-                                      : row,
-                                  ),
-                                );
-                              }}
-                              className={SELECT_CLASS}
-                            >
-                              <option value="">{zh ? "全部配置" : "Any profile"}</option>
-                              {apiProfiles.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name}
-                                  {p.model ? ` · ${p.model}` : ""}
-                                </option>
-                              ))}
-                            </Choice>
-                          )}
-                          <ModelField
-                            provider={w.provider}
-                            filterProfileId={
-                              w.provider === "api"
-                                ? w.profileId || undefined
-                                : undefined
-                            }
-                            value={{
-                              model: w.model || undefined,
-                              profileId:
-                                w.provider === "api"
-                                  ? w.profileId || undefined
-                                  : undefined,
-                            }}
-                            onChange={(sel) =>
-                              setWorkerDrafts((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx
-                                    ? {
-                                        ...row,
-                                        model: sel.model ?? "",
-                                        profileId:
-                                          w.provider === "api"
-                                            ? (sel.profileId ?? row.profileId ?? "")
-                                            : "",
-                                      }
-                                    : row,
-                                ),
-                              )
-                            }
-                            allowManual
-                            hideEffort
-                            compact
-                            label=""
-                            placeholder={zh ? "默认模型" : "Default model"}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="flex items-end justify-end">
-                        <Action
-                          type="button"
-                          disabled={workerDrafts.length <= 1}
-                          aria-label={
-                            zh
-                              ? `移除成员 ${w.name || idx + 1}`
-                              : `Remove worker ${w.name || idx + 1}`
-                          }
-                          onClick={() =>
-                            setWorkerDrafts((prev) =>
-                              prev.filter((_, i) => i !== idx),
-                            )
-                          }
-                          className="prism-focus inline-flex h-[30px] items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 text-[11px] text-[var(--text-muted)] hover:border-[var(--accent-rose)]/40 hover:text-[var(--accent-rose)] disabled:opacity-35"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>{zh ? "移除" : "Remove"}</span>
-                        </Action>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label
-                        htmlFor={`${formUid}-w-${idx}-brief`}
-                        className="block text-[10.5px] text-[var(--text-muted)]"
-                      >
-                        {zh ? "初始任务简报（可选）" : "Initial Brief (optional)"}
-                      </label>
-                      <input
-                        id={`${formUid}-w-${idx}-brief`}
-                        value={w.brief ?? ""}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setWorkerDrafts((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, brief: val } : row,
-                            ),
-                          );
-                        }}
-                        placeholder={
-                          zh
-                            ? "例如：负责 crates/rover-auth 重构并补全单测"
-                            : "e.g., Own auth token refresh implementation and unit tests"
-                        }
-                        className={INPUT_CLASS}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </fieldset>
-
-            <div className="flex items-center justify-end gap-2">
-              <Action
-                type="button"
-                onClick={() => setCreateOpen(false)}
-                className="prism-focus rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                {zh ? "取消" : "Cancel"}
-              </Action>
-              <Action
-                type="submit"
-                disabled={creatingSwarm}
-                className="prism-focus inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-50"
-              >
-                {creatingSwarm && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                )}
-                <span>{zh ? "启动协同 Swarm" : "Launch Swarm"}</span>
-              </Action>
-            </div>
-          </form>
-        </section>
-      )}
-
+      </>}
       {/* Main Content: Empty State or 3-Pane Collaborative Workspace */}
       {!snapshot && (loadingList || loadingSnapshot || activeSwarmId || loadFailed) ? (
         <div className="flex flex-1 items-center justify-center" role="status">
@@ -1802,30 +997,16 @@ export function SwarmView() {
             : <Loader2 className="animate-spin" aria-label={zh ? "正在加载" : "Loading"} />}
         </div>
       ) : !snapshot ? (
-        <div className="flex flex-1 items-center justify-center overflow-y-auto p-6">
-          <div className="max-w-md space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 text-center">
-            <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-sky)]">
-              <Network className="h-5 w-5" aria-hidden="true" />
-            </div>
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-              {loadingList
-                ? zh
-                  ? "正在加载协同会话…"
-                  : "Loading Swarm sessions…"
-                : zh
-                  ? "尚未创建多框架协同会话"
-                  : "No Cross-Framework Swarm Yet"}
-            </h2>
-            <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              {zh
-                ? "在同一个共享留言板与任务账本中混编 Codex、Claude Code、OpenCode 与 API 成员。休眠成员零 Token 消耗，所有分支合并均需人工 Diff 预览与显式确认。"
-                : "Coordinate Codex, Claude Code, OpenCode, and API agents on one live message board & task ledger. Idle members cost zero tokens, and every worktree merge requires explicit diff preview & confirmation."}
-            </p>
-            {!readOnly && !createOpen && (
+        <div className="orchestration-scroll">
+          <div className="activity-empty auto-column">
+            <Network size={23}/>
+            <strong>{zh?"开始第一次团队协作":"Start a Swarm"}</strong>
+            <p>{zh?"让不同助手围绕同一目标分工，按成员查看进度并审查成果。":"Share a goal, track assignments and review each member’s results."}</p>
+            {!readOnly && (
               <div className="pt-1">
                 <Action
                   type="button"
-                  onClick={() => setCreateOpen(true)}
+                  onClick={editor.begin}
                   className="prism-focus inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)]"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2076,7 +1257,6 @@ export function SwarmView() {
                         setNewMemberProfileId(sel.profileId);
                       }
                     }}
-                    allowManual
                     hideEffort
                     compact
                     label=""
@@ -2713,6 +1893,6 @@ export function SwarmView() {
           </aside>
         </div>
       )}
-    </main>
+    </section>
   );
 }

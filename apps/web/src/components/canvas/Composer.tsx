@@ -1,3 +1,4 @@
+import { appendPrompt } from "./reedit.logic";
 import {commandsFor} from "@/store/commandCatalog.logic";
 import {cycleChat, startChat} from "@/shortcuts/workbench";
 import {useKeyActions} from "@/shortcuts/actions";
@@ -154,6 +155,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
   const editingQueueId=editing?.id;
   const setEditingQueueId=(id:string|null)=>setEditing(id?{id,revision:queue?.queue.find(q=>q.id===id)?.revision}:undefined);
   const [dragQueueId, setDragQueueId] = useState<string | null>(null);
+  const promptRoot = useRef<HTMLDivElement>(null);
   const [continuation,openContinuation]=useState<HTMLElement>();
   const [composing,setComposing]=useState(false);
   const [stashOpen, setStashOpen] = useState(false);
@@ -281,30 +283,46 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     refreshEditor((n) => n + 1);
     consumeTerminalAtt(pendingTerminalAtt.id);
   }, [pendingTerminalAtt, consumeTerminalAtt, viewOnly,key]);
-  useEffect(() => {
-    if (!request || request.threadId !== thread.id || viewOnly || sending)
+  const [proposal, propose] = useState<{request:NonNullable<typeof request>; draft:Message}>();
+  const editBusy = viewOnly || sending || !!previous || !!editingQueueId || hasFanOut ||
+    differentTarget || !!direct || composing || borrowed;
+  const beginEdit = (selected:NonNullable<typeof request>, append:boolean) => {
+    const state = useWorkbenchStore.getState();
+    if (editBusy || selected.threadId !== thread.id || state.activeNodeId !== host ||
+        state.activeThreadId !== thread.id || state.access !== "control") return;
+    const payload = selected.event.payload;
+    const original = {
+      text:payload.text,
+      attachments:payload.attachments ?? [],
+      grillMe:payload.grillMe || isInterviewCommand(payload.text, keys),
+    };
+    const next = append ? appendPrompt(message, original, newRef) : original;
+    if (!next) {
+      showError(zh ? "引用冲突，已保留当前草稿。请单独编辑。" : "Conflicting references. Your draft was kept. Edit separately.", "error");
       return;
-    const payload = request.event.payload;
-    savePrevious((prev) => prev ?? { message, mode });
-    edit(
-      restoreMessage({
-        text: payload.text,
-        attachments: payload.attachments ?? [],
-        grillMe:
-          payload.grillMe || isInterviewCommand(payload.text, keys),
-      }, commandsFor(useWorkbenchStore.getState(),thread.id)),
-    );
-    setMode(payload.mode === "plan" ? "plan" : "execute");
-    refreshEditor((n) => n + 1);
+    }
+    inputGeneration.current++;
+    savePrevious({ message, mode });
+    edit(restoreMessage(next, commandsFor(state, thread.id)));
+    if (!append) setMode(payload.mode === "plan" ? "plan" : "execute");
+    historyRef.current = { cursor:null, draft:"" };
+    refreshEditor(n => n + 1);
+    propose(undefined);
+  };
+  useEffect(() => {
+    if (!request || request.threadId !== thread.id || useWorkbenchStore.getState().editRequest !== request) return;
     useWorkbenchStore.setState({ editRequest: undefined });
-    if (hasThreadPending)
-      showError(
-        zh
-          ? "处理当前提问或审批后可编辑"
-          : "Edit after resolving the pending request",
-        "info",
-      );
-  }, [request, thread.id, viewOnly, sending]);
+    if (editBusy) {
+      showError(zh ? "请先完成当前操作。草稿已保留。" : "Finish the current action first. Your draft was kept.", "info");
+    } else if (message.text || message.attachments.length) {
+      propose({ request, draft:message });
+    } else {
+      beginEdit(request,false);
+    }
+  }, [request, thread.id]);
+  useEffect(() => {
+    if (proposal && (editBusy || proposal.draft !== message)) propose(undefined);
+  }, [proposal, message, editBusy]);
   const restoreDraft = () => {
     setEditingQueueId(null);
     if (!previous) {
@@ -339,6 +357,10 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
   };
   const startEditQueueItem = (q: NonNullable<typeof queue>["queue"][number]) => {
     if (q.sending || viewOnly || (sending && !staged)) return;
+    if (previous || editingQueueId || hasFanOut || differentTarget || composing || borrowed) {
+      showError(zh ? "请先完成当前编辑" : "Finish the current edit first", "info");
+      return;
+    }
     // A broadcast can make the queued row editable before the matching
     // dispatch receipt. Treat the edit as a new generation of user input.
     inputGeneration.current++;
@@ -531,9 +553,13 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
       }
     }
     if (!relay && isUsageCommand(text, keys.workbench)) {
-      edit(emptyMessage);
-      refreshEditor((n) => n + 1);
-      s.setWorkspaceView("usage");
+      // Navigation may consume only a standalone command. Keep queued edits,
+      // pending submissions and all in-flow attachments intact.
+      if (!attachments.length && !editingQueueId && !previous && !message.submission && !message.grillMe && mode === "execute") {
+        edit(emptyMessage);
+        refreshEditor((n) => n + 1);
+      }
+      s.openSettings("usage");
       return;
     }
     const planMatch = relay ? null : text.trim().match(/^\/plan(?:\s+([\s\S]*))?$/i);
@@ -698,6 +724,12 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     const s=useWorkbenchStore.getState();
     if(viewOnly || (sending && !(staged && action==="queue.edit")) || composing || s.activeNodeId!==host || s.activeThreadId!==thread.id || s.workspaceView!=="chat")return false;
     switch(action){
+      case "continuity.open": {
+        const anchor = promptRoot.current?.querySelector<HTMLElement>(".compose-add");
+        if (!anchor?.getClientRects().length || s.settingsOpen) return false;
+        openContinuation(anchor);
+        return true;
+      }
       case "stash":
         if((!message.text.trim()&&!message.attachments.length) || previous || editingQueueId)return false;
         handleStashCurrent();return true;
@@ -949,6 +981,14 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
             {zh ? "使用当前助手继续队列" : "Resume queue with current agent"}
           </Action>
         )}
+        {proposal && proposal.draft === message && !editBusy && (
+          <div className="prompt-edit-choice" role="group" aria-label={zh ? "重新编辑" : "Edit prompt"}>
+            <span>{zh ? "已有草稿，如何加入这条消息？" : "You have a draft. How should this message be added?"}</span>
+            <Action onClick={() => propose(undefined)}>{zh ? "取消" : "Cancel"}</Action>
+            <Action onClick={() => beginEdit(proposal.request,true)}>{zh ? "追加到草稿" : "Append to draft"}</Action>
+            <Action className="wb-primary" onClick={() => beginEdit(proposal.request,false)}>{zh ? "保留草稿，单独编辑" : "Keep draft and edit separately"}</Action>
+          </div>
+        )}
         {(previous || editingQueueId) && (
           <div className="edit-notice">
             <span>
@@ -1026,7 +1066,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
         {!viewOnly && <Continuity thread={thread} anchor={continuation} close={()=>openContinuation(undefined)}
            paused={sending||!!previous||!!editingQueueId||composing||borrowed||differentTarget} draft={{...message,mode}}
            adopt={draft=>updateStash({kind:"adopt",draft})}/>}
-        <div className="prompt-box">
+        <div ref={promptRoot} className="prompt-box">
           {chartNeedsRole && !viewOnly && <ChartRoleNotice/>}
           <PromptMode
             disabled={viewOnly || (sending && !staged)}

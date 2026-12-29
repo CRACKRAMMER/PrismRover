@@ -9,7 +9,7 @@ import {
   type WebPreviewHandle,
 } from "../fixtures/webServer";
 
-test.describe("13 · 4-Zone UX Redesign, Zero-ID Model Flow, Utility Model & Total Usage Cockpit", () => {
+test.describe("13 · Workbench navigation, Zero-ID Model Flow, Utility Model & Total Usage Cockpit", () => {
   let web: WebPreviewHandle;
 
   test.beforeAll(async () => {
@@ -20,7 +20,7 @@ test.describe("13 · 4-Zone UX Redesign, Zero-ID Model Flow, Utility Model & Tot
     await web.close();
   });
 
-  test("verifies 4-zone contextual sidebar, 6-group settings, zero-manual-ID API profile, utility model auto-title/prediction, and Total Usage cockpit", async ({
+  test("verifies vertical rail, 12 settings pages, zero-manual-ID API profile, utility model auto-title/prediction, and Total Usage cockpit", async ({
     page,
   }, testInfo) => {
     const daemon = await startIsolatedProverd();
@@ -120,43 +120,31 @@ test.describe("13 · 4-Zone UX Redesign, Zero-ID Model Flow, Utility Model & Tot
       }));
       await page.goto(web.url);
 
-      // 2. Verify 4-zone single-row sidebar switcher & contextual left sidebar per mode
+      // The action rail stays in place across orchestration views.
       await expect(page.getByTestId("nav-chats")).toBeVisible();
-      await expect(page.getByTestId("nav-automations")).toBeVisible();
-      await expect(page.getByTestId("nav-swarm")).toBeVisible();
-      await expect(page.getByTestId("nav-usage")).toBeVisible();
-      await expect(page.getByTestId("nav-rover")).toBeVisible();
-
-      // Automations zone switches contextual left sidebar & mounts 3 sub-tabs (Bots / Triggers / Workflows)
+      await expect(page.getByTestId("nav-usage")).toHaveCount(0);
+      await expect(page.getByTestId("nav-swarm")).toHaveCount(0);
       await page.getByTestId("nav-automations").click();
-      await expect(page.getByTestId("contextual-sidebar-automations")).toBeVisible();
       await expect(page.getByTestId("automations-subtabs")).toBeVisible();
-
-      // Swarm zone switches contextual left sidebar
-      await page.getByTestId("nav-swarm").click();
-      await expect(page.getByTestId("contextual-sidebar-swarm")).toBeVisible();
-
-      // Back to Chats workbench
+      await expect(page.getByTestId("contextual-sidebar-automations")).toHaveCount(0);
+      await page.getByTestId("automations-subtab-swarm").click();
+      await expect(page.getByTestId("nav-more")).toBeVisible();
       await page.getByTestId("nav-chats").click();
+      await page.getByTestId("nav-more").click();
       await expect(page.getByTestId("nav-rover")).toBeVisible();
+      await page.keyboard.press("Escape");
 
-      // 3. Verify 6-group Settings consolidation & Utility Model section
       await page.keyboard.press("Control+,");
-      const dialog = page.locator("dialog[open]");
+      const dialog = page.locator(".settings-center");
       await expect(dialog).toBeVisible();
       for (const tabLabel of [
-        "General & Appearance",
-        "Models & Engines",
-        "Skills & MCP",
-        "Policy & Guardrails",
-        "Host & Connectivity",
-        "Diagnostics",
+        "General", "Appearance", "Shortcuts", "Sessions & input", "Agents",
+        "Models & API", "Skills & MCP", "Plugins", "Total usage",
+        "Permissions & budget", "Host & devices", "Diagnostics",
       ]) {
-        await expect(
-          dialog.getByRole("button", { name: tabLabel, exact: true }),
-        ).toBeVisible();
+        await expect(dialog.getByRole("button", { name: tabLabel, exact: true })).toBeVisible();
       }
-      await dialog.getByRole("button", { name: "Models & Engines", exact: true }).click();
+      await dialog.getByTestId("settings-group-models").click();
       await expect(dialog.getByTestId("utility-model-section")).toBeVisible();
       await expect(dialog.locator("#settings-api-profiles").getByText("Zero-ID Gateway")).toBeVisible();
       const utility = dialog.getByTestId("utility-model-section");
@@ -166,14 +154,22 @@ test.describe("13 · 4-Zone UX Redesign, Zero-ID Model Flow, Utility Model & Tot
       await load.click();
       await expect(utility.getByRole("button",{ name: "fake-e2e-model", exact: true })).toBeVisible();
       expect(probes).toBe(1);
-      await utility.getByRole("button", {name:"Lightweight CLI (cli)"}).click();
-      await utility.getByRole("button", {name:"API Profile Model (api)"}).click();
+      const provider=utility.locator(".rover-choice").first();
+      await provider.click();
+      await page.getByText("CLI assistant",{exact:true}).last().click();
+      await expect(utility.getByRole("button",{name:"Save",exact:true})).toBeDisabled();
+      await utility.locator(".settings-disclosure input").check();
+      await expect(utility.getByRole("button",{name:"Save",exact:true})).toBeEnabled();
+      await provider.click();
+      await page.getByText("API profile",{exact:true}).last().click();
       await expect(load).toBeVisible();
       await expect(utility.getByRole("button",{ name: "fake-e2e-model", exact: true })).toHaveCount(0);
       expect(probes).toBe(1);
 
       // Verify Host & Connectivity wires Network Diagnostics button
-      await dialog.getByRole("button", { name: "Host & Connectivity", exact: true }).click();
+      const cancel=utility.getByRole("button",{name:"Cancel",exact:true});
+      if(await cancel.count()) await cancel.click();
+      await dialog.getByTestId("settings-group-host").click();
       await expect(
         dialog.getByRole("button", { name: /Network Diagnostics/i }),
       ).toBeVisible();
@@ -229,7 +225,10 @@ test.describe("13 · 4-Zone UX Redesign, Zero-ID Model Flow, Utility Model & Tot
       await box.press("Enter");
 
       await expect(page.getByTestId("usage-workspace")).toBeVisible({ timeout: 10_000 });
-      await expect(page.getByTestId("contextual-sidebar-usage")).toBeVisible();
+      await expect(page.getByTestId("contextual-sidebar-usage")).toHaveCount(0);
+      await expect(dialog.getByTestId("usage-workspace")).toBeVisible();
+      await page.getByRole("button",{name:"Limits, cooldown & daily budget"}).click();
+      await page.getByRole("button",{name:"Request details"}).click();
       await expect(page.getByTestId("usage-kpi-tokens")).toBeVisible();
       await expect(page.getByTestId("usage-kpi-budget")).toBeVisible();
       await expect(page.getByTestId("usage-kpi-cost")).toBeVisible();

@@ -1,6 +1,7 @@
 import { it, expect } from "vitest";
 import type {
   ThreadEvent,
+  Thread,
   GitDiffResult,
   Worktree,
   PtySession,
@@ -8,6 +9,7 @@ import type {
 } from "@prism-rover/protocol";
 import {
   changeTotals,
+  handoffIdentity,
   conversationPlans,
   planTitle,
   currentChildren,
@@ -71,4 +73,19 @@ it("uses the latest delegated activity and isolates objects by worktree", () => 
   expect(changeTotals(tree,full)).toEqual({ plus:9,minus:2 });
   expect(changeTotals(tree,{...full,staged:true})).toEqual({ plus:3,minus:1 });
   expect(changeTotals(tree,{...full,ignoreWhitespace:true})).toEqual({ plus:3,minus:1 });
+});
+
+it("only offers handoff for controlled idle chats and invalidates confirmation on change", () => {
+  const thread={id:"t",worktreeId:"wt",provider:"codex",status:"idle",turnCount:1} as Thread;
+  const identity=handoffIdentity(thread,true,false);
+  expect(identity).toBeTruthy();
+  expect(handoffIdentity(thread,false,false)).toBeNull();
+  expect(handoffIdentity(thread,true,true)).toBeNull();
+  expect(handoffIdentity(undefined,true,false)).toBeNull();
+  for(const extra of [{status:"working"},{status:"blocked"},{provider:"api"},{lifecycle:"archived"},{sideChatParentId:"p"}]){
+    expect(handoffIdentity({...thread,...extra} as Thread,true,false)).toBeNull();
+  }
+  for(const change of [{provider:"claude_code"},{turnCount:2},{instanceId:"x"},{worktreeId:"other"},{stateVersion:4},{model:"other"}]){
+    expect(handoffIdentity({...thread,...change} as Thread,true,false)).not.toEqual(identity);
+  }
 });

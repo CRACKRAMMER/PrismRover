@@ -18,25 +18,16 @@ import { memo, useCallback, useLayoutEffect, useEffect, useMemo, useRef, useStat
 import {
   Archive,
   ArchiveRestore,
-  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
-  Clock,
-  Command,
   Copy,
-  Download,
   Ellipsis,
-  FolderGit2,
-  FolderKanban,
   FolderMinus,
   FolderOpen,
   GitBranch,
   Laptop,
   ListChecks,
-  Monitor,
-  Moon,
-  Network,
   PanelLeftClose,
   Pin,
   PinOff,
@@ -48,13 +39,11 @@ import {
   Settings,
   Sparkles,
   SquarePen,
-  Sun,
   Trash2,
   X,
 } from "lucide-react";
 import { SidebarRequests } from "./SidebarRequests";
 import { useNeedsYou } from "../canvas/useNeedsYou";
-import { useV2Store } from "@/store/useV2Store";
 import { editDesk } from "@/store/outbox";
 import { BatchReceipts } from "./BatchReceipts";
 import { prepareBatch, type BatchTarget, type BatchAction, type BatchResult } from "@/store/sessionBatch.logic";
@@ -73,7 +62,7 @@ import {
   ThreadStatusDot,
 } from "@/components/ui/Badges";
 import { platform } from "@/platform";
-import { ContextualSidebar } from "./ContextualSidebar";
+import { WorkbenchActions } from "./WorkbenchActions";
 import { SidebarFilterMenu } from "./SidebarFilterMenu";
 
 import {
@@ -82,7 +71,6 @@ import {
   isThreadUnread,
 } from "./sidebarFilter.logic";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
-import type { ThemePreference } from "@/theme/useTheme";
 
 const SidebarThreadRow = memo(function SidebarThreadRow({
   thread,
@@ -315,8 +303,6 @@ export function SidebarContent({
   const setOnboardingDismissed = useWorkbenchStore(
     (s) => s.setOnboardingDismissed,
   );
-  const themePreference = useWorkbenchStore((s) => s.themePreference);
-  const setThemePreference = useWorkbenchStore((s) => s.setThemePreference);
   const remoteControlEnabled = useWorkbenchStore((s) => s.remoteControlEnabled);
   const remoteControlBusy = useWorkbenchStore((s) => s.remoteControlBusy);
   const toggleRemoteControl = useWorkbenchStore((s) => s.toggleRemoteControl);
@@ -328,8 +314,9 @@ export function SidebarContent({
   const roverOpen = useWorkbenchStore((s) => s.roverOpen);
   const setWorkspaceView = useWorkbenchStore((s) => s.setWorkspaceView);
   const pendingRequests = useNeedsYou();
-  const automationTriggers = useV2Store((s) => s.automationTriggers);
-  const bots = useV2Store((s) => s.bots);
+  const [filterOpen, showFilter] = useState(false);
+  const [collapsed, fold] = useState<Set<string>>(() => new Set());
+  const projectSearch = useRef<HTMLInputElement>(null);
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [multiSelectMode, setMultiSelectMode] = useState(false);
@@ -348,9 +335,6 @@ export function SidebarContent({
     for (const th of threads) if (th.status === "blocked") set.add(owner(th.id));
     return set;
   }, [pendingRequests, threads]);
-  const totalAutomations =
-    bots.length + (desk?.jobs?.length ?? 0) + automationTriggers.length;
-
   const hostMenu = useRef<HTMLDivElement>(null);
   const hostButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -379,25 +363,6 @@ export function SidebarContent({
   const supportsLocal = localEnv
     ? localEnv.supportsLocal
     : !platform.isMobileOS;
-
-  const cycleTheme = () => {
-    const order: ThemePreference[] = ["system", "light", "dark"];
-    const idx = order.indexOf(themePreference);
-    setThemePreference(order[(idx + 1) % order.length]);
-  };
-
-  const ThemeIcon =
-    themePreference === "light"
-      ? Sun
-      : themePreference === "dark"
-        ? Moon
-        : Monitor;
-  const themeLabel =
-    themePreference === "light"
-      ? t("settings.theme.light")
-      : themePreference === "dark"
-        ? t("settings.theme.dark")
-        : t("settings.theme.system");
 
   const toggleSelectedThread = useCallback((threadId: string) => {
     if(batchBusy)return;
@@ -444,7 +409,6 @@ export function SidebarContent({
     markThreadRead,
   ]);
 
-  const commandsKey = useShortcutHint("commands");
   const settingsKey = useShortcutHint("settings");
 
   const unreadThreadIds = useMemo(() => {
@@ -649,6 +613,9 @@ export function SidebarContent({
   const selectedRoute=useWorkbenchStore(s=>s.transport);
   useLayoutEffect(()=>{
     setSelectedThreadIds([]);
+    setSidebarQuery("");
+    showFilter(false);
+    fold(new Set());
     setMultiSelectMode(false);
     setBatchTrash(undefined);
     setBatchResults([]);
@@ -724,323 +691,7 @@ export function SidebarContent({
     worktrees.find((w) => w.isMain) ??
     worktrees[0];
 
-  return (
-    <aside className="rover-side flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
-      <nav
-        aria-label={zh ? "应用主栏" : "Application rail"}
-        className="flex min-h-0 flex-1 flex-col"
-      >
-        {/* Top Brand + Inline Host Pill + Collapse Header (40px aligned with canvas) */}
-        <div className="wb-brand">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            {mobileDrawer ? (
-              <span className="inline-flex shrink-0 items-center gap-2 font-medium">
-                <Monitor size={16} />{zh ? "当前主机" : "Host"}
-              </span>
-            ) : (
-              <>
-                <PrismLogo size={17} />
-                <span className="side-brand-name truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
-                  {brandName}
-                </span>
-              </>
-            )}
-            {features.remoteAccess && (
-              <div
-                className="side-host-switch min-w-0"
-                ref={hostMenu}
-                onKeyDown={(e) => {
-                  if (!hostMenuOpen || e.key !== "Escape") return;
-                  e.preventDefault();
-                  setHostMenuOpen(false);
-                  hostButton.current?.focus();
-                }}
-              >
-                <Action
-                  type="button"
-                  ref={hostButton}
-                  aria-expanded={hostMenuOpen}
-                  title={hostLabel}
-                  onClick={() => setHostMenuOpen((v) => !v)}
-                  className="side-host-pill prism-focus inline-flex max-w-[96px] items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  {activeNode ? (
-                    <NodeStatusDot status={activeNode.status} />
-                  ) : (
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]" />
-                  )}
-                  <span className="truncate">
-                    {hostLabel}
-                  </span>
-                  <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-                </Action>
-
-                {hostMenuOpen && (
-                  <div className="side-host-menu absolute top-full z-40 mt-1 max-h-[55dvh] overflow-y-auto rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1 shadow-xl">
-                    <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                      {t("sidebar.nodes")}
-                    </div>
-                    {nodes.length === 0 ? (
-                      <div className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[12px] text-[var(--text-secondary)]">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-emerald)]" />
-                        <span>{t("sidebar.localHost")}</span>
-                      </div>
-                    ) : (
-                      nodes.map((node) => {
-                        const active = node.id === activeNode?.id;
-                        return (
-                          <Action
-                            key={node.id}
-                            aria-pressed={active}
-                            type="button"
-                            onClick={() => {
-                              selectNode(node.id);
-                              setHostMenuOpen(false);
-                              onNavigate?.();
-                            }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors ${
-                              active
-                                ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
-                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                            }`}
-                          >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <NodeStatusDot status={node.status} />
-                              <span className="min-w-0 [overflow-wrap:anywhere]">{hostLabels.get(node.id)}</span>
-                            </span>
-                            {node.rttMs !== undefined && (
-                              <span className="font-mono-num shrink-0 text-[10px] text-[var(--text-muted)]">
-                                {node.rttMs}ms
-                              </span>
-                            )}
-                          </Action>
-                        );
-                      })
-                    )}
-                    <div className="my-1 border-t border-[var(--border-subtle)]" />
-                    <Action
-                      type="button"
-                      onClick={() => {
-                        setHostMenuOpen(false);
-                        onNavigate?.();
-                        setModal("addNodeOpen", true);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>{t("sidebar.addNode")}</span>
-                    </Action>
-                    <Action
-                      type="button"
-                      onClick={() => {
-                        setHostMenuOpen(false);
-                        onNavigate?.();
-                        setModal("nodeManagerOpen", true);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <Server className="h-3.5 w-3.5" />
-                      <span>{t("top.nodes")}</span>
-                    </Action>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-          {!mobileDrawer && (
-            <Action
-              type="button"
-              onClick={() => setSidebarCollapsed(true)}
-              title={t("top.toggleSidebar")}
-              aria-label={t("top.toggleSidebar")}
-              className="prism-focus hidden h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
-            >
-              <PanelLeftClose className="h-3.5 w-3.5" />
-            </Action>
-          )}
-        </div>
-
-        {/* Integrated t3code-style Inline Search + Quick Palette + New Thread Row */}
-        <div className="side-search-row">
-          <div className="side-search-box">
-            <Search size={12.5} className="shrink-0 text-[var(--text-muted)]" />
-            <input
-              type="text"
-              value={sidebarQuery}
-              onChange={(e) => setSidebarQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  if (sidebarQuery) {
-                    e.preventDefault();
-                    setSidebarQuery("");
-                  } else {
-                    e.currentTarget.blur();
-                  }
-                } else if (e.key === "Enter" && sidebarQuery.trim()) {
-                  const firstMatch =
-                    sidebarView.pinnedThreads[0]?.thread ??
-                    sidebarView.sections.flatMap((g) => g.threads)[0];
-                  if (firstMatch) {
-                    e.preventDefault();
-                    handleSelectThread(firstMatch.id, firstMatch.id === activeThreadId);
-                  }
-                }
-              }}
-              aria-label={zh ? "筛选项目或会话" : "Filter projects or threads"}
-              placeholder={zh ? "搜索…" : "Search…"}
-              autoComplete="off"
-              spellCheck={false}
-              className="side-search-input"
-            />
-            {sidebarQuery ? (
-              <button
-                type="button"
-                aria-label={zh ? "清除筛选" : "Clear filter"}
-                onClick={() => setSidebarQuery("")}
-                className="side-search-clear"
-              >
-                <X size={12} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => { onNavigate?.(); setModal("cmdKOpen", true); }}
-                title={`${t("modal.cmdk.title")}${commandsKey ? " ("+commandsKey+")" : ""}`}
-                aria-label={t("modal.cmdk.title")}
-                className="side-search-kbd"
-              >
-                {mobileDrawer ? <Command size={16} /> : commandsKey || "…"}
-              </button>
-            )}
-          </div>
-          {!viewOnly && primaryWorktree && (
-            <Action
-              type="button"
-              title={t("sidebar.newThread")}
-              aria-label={t("sidebar.newThread")}
-              onClick={() => {
-                openStarter(primaryWorktree.id);
-                onNavigate?.();
-              }}
-              className="side-new-top prism-focus"
-            >
-              <SquarePen size={13.5} />
-            </Action>
-          )}
-        </div>
-
-        {/* Sleek Single-Row 4-Zone Segmented Workspace Switcher */}
-        <div className="side-mode-wrap">
-          <div className="side-mode-tabs">
-            {(
-              [
-                {
-                  id: "chat" as const,
-                  icon: FolderKanban,
-                  aria: zh ? "工作台与会话" : "Chats",
-                  short: zh ? "工作台" : "Chats",
-                  testId: "nav-chats",
-                },
-                {
-                  id: "automations" as const,
-                  icon: Clock,
-                  aria: zh ? "自动化（Bots / 定时 / 工作流）" : "Automations",
-                  short: zh ? "自动化" : "Auto",
-                  count: totalAutomations,
-                  testId: "nav-automations",
-                },
-                {
-                  id: "swarm" as const,
-                  icon: Network,
-                  aria: zh ? "多框架蜂群" : "Swarm",
-                  short: zh ? "蜂群" : "Swarm",
-                  testId: "nav-swarm",
-                },
-                {
-                  id: "usage" as const,
-                  icon: BarChart3,
-                  aria: zh ? "总用量" : "Total Usage",
-                  short: zh ? "总用量" : "Usage",
-                  testId: "nav-usage",
-                },
-              ] as Array<{
-                id: "chat" | "automations" | "swarm" | "usage";
-                icon: typeof Sparkles;
-                aria: string;
-                short: string;
-                count?: number;
-                testId?: string;
-              }>
-            ).map((item) => {
-              const Icon = item.icon;
-              const active = !roverOpen && workspaceView === item.id;
-              return (
-                <Action
-                  key={item.id}
-                  type="button"
-                  data-testid={item.testId}
-                  aria-label={item.aria}
-                  title={item.count ? `${item.aria} (${item.count})` : item.aria}
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => {
-                    setWorkspaceView(item.id);
-                    onNavigate?.();
-                  }}
-                  className={`side-mode-btn prism-focus ${active ? "is-active" : ""}`}
-                >
-                  <Icon size={12} className="shrink-0" />
-                  <span aria-hidden="true" className="truncate">
-                    {item.short}
-                  </span>
-                </Action>
-              );
-            })}
-          </div>
-        </div>
-
-        <Outlet at="activity" />
-        <Outlet at="sidebar" />
-
-        {/* Needs You Triage Banner */}
-        <SidebarRequests entries={pendingRequests} onNavigate={onNavigate} />
-
-        {workspaceView !== "chat" ? (
-          <ContextualSidebar onNavigate={onNavigate} />
-        ) : (
-          <>
-        {/* Pinned Rover Chief-of-Staff & Global Context Hub Entry */}
-        <div className="px-2 pb-1">
-          <Action
-            type="button"
-            data-testid="nav-rover"
-            aria-current={roverOpen ? "page" : undefined}
-            onClick={() => {
-              setWorkspaceView("rover");
-              onNavigate?.();
-            }}
-            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
-              roverOpen
-                ? "bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-subtle)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <Sparkles
-                size={13}
-                className={
-                  roverOpen
-                    ? "shrink-0 text-[var(--accent-sky)]"
-                    : "shrink-0 text-[var(--accent-violet)]"
-                }
-              />
-              <span className="truncate">
-                {zh ? "Rover 总控与全局记忆" : "Rover & Context Hub"}
-              </span>
-            </span>
-          </Action>
-        </div>
-
-        {/* Projects Section Header */}
+  const projectHeader = (
         <div className="side-projects">
           <span>
             {archivedOnly
@@ -1068,52 +719,79 @@ export function SidebarContent({
               <ListChecks size={13.5} />
             </Action>
           )}
-          {!viewOnly && repos.length > 0 && (
-            <>
-              {features.worktree && worktrees.some(hasGit) && (
-                <Action
-                  title={t("sidebar.newWorktree")}
-                  onClick={() => {
-                    setModal("newWorktreeOpen", true);
-                    onNavigate?.();
-                  }}
-                >
-                  <GitBranch size={13.5} />
-                </Action>
-              )}
-              {supportsLocal && mayImportHistory && (
-                <Action
-                  title={
-                    zh
-                      ? "导入本机 Codex / Claude CLI 历史会话"
-                      : "Adopt local Codex / Claude CLI session"
-                  }
-                  aria-label={
-                    zh ? "导入本机 CLI 会话" : "Adopt local CLI session"
-                  }
-                  onClick={() => {
-                    setModal("adoptOpen", true);
-                    onNavigate?.();
-                  }}
-                >
-                  <Download size={13.5} />
-                </Action>
-              )}
-              {supportsLocal && (
-                <Action
-                  title={t("sidebar.openRepo")}
-                  onClick={() => {
-                    setOnboardingDismissed(false);
-                    onNavigate?.();
-                  }}
-                >
-                  <FolderGit2 size={14} />
-                </Action>
-              )}
-            </>
+          {!viewOnly && supportsLocal && !archivedOnly && (
+            <Action type="button" title={t("sidebar.openRepo")} aria-label={t("sidebar.openRepo")}
+              onClick={()=>{setWorkspaceView("chat"); setOnboardingDismissed(false);onNavigate?.()}}>
+              <Plus size={16}/>
+            </Action>
           )}
         </div>
+  );
 
+  return (
+    <aside className="rover-side flex h-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
+      <nav
+        aria-label={zh ? "应用主栏" : "Application rail"}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        {!mobileDrawer && <div className="wb-brand">
+          <Action type="button" className="rail-home prism-focus" data-testid="nav-chats"
+            title={zh?"返回会话":"Back to chat"} onClick={()=>setWorkspaceView("chat")}>
+            <PrismLogo size={19} />
+            <span className="side-brand-name truncate">{brandName}</span>
+          </Action>
+          <Action type="button" onClick={()=>setSidebarCollapsed(true)} className="rail-collapse prism-focus"
+            title={t("top.toggleSidebar")} aria-label={t("top.toggleSidebar")}>
+            <PanelLeftClose size={16}/>
+          </Action>
+        </div>}
+        <div className="rail-scroll">
+          <WorkbenchActions key={activeNodeId} tree={primaryWorktree?.id} mobile={mobileDrawer} leave={onNavigate}
+            canImport={supportsLocal && mayImportHistory}
+            filter={()=>{showFilter(true); requestAnimationFrame(()=>projectSearch.current?.focus())}}/>
+          <Outlet at="activity" />
+          <Outlet at="sidebar" />
+          <SidebarRequests entries={pendingRequests} onNavigate={onNavigate} />
+        {filterOpen && (
+        <div className="side-search-row">
+          <div className="side-search-box">
+            <Search size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+            <input
+              type="text"
+              ref={projectSearch}
+              value={sidebarQuery}
+              onChange={(e) => setSidebarQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode===229)return;
+                if (e.key === "Escape") {
+                  if (sidebarQuery) {
+                    e.preventDefault();
+                    setSidebarQuery("");
+                  } else {
+                    showFilter(false);
+                  }
+                } else if (e.key === "Enter" && sidebarQuery.trim()) {
+                  const firstMatch =
+                    sidebarView.pinnedThreads[0]?.thread ??
+                    sidebarView.sections.flatMap((g) => g.threads)[0];
+                  if (firstMatch) {
+                    e.preventDefault();
+                    handleSelectThread(firstMatch.id, firstMatch.id === activeThreadId);
+                  }
+                }
+              }}
+              aria-label={zh ? "筛选项目或会话" : "Filter projects or threads"}
+              placeholder={zh ? "搜索…" : "Search…"}
+              autoComplete="off"
+              spellCheck={false}
+              className="side-search-input"
+            />
+            <button type="button" aria-label={zh ? "清除筛选" : "Clear filter"}
+              onClick={()=>{setSidebarQuery("");showFilter(false)}} className="side-search-clear">
+              <X size={14} />
+            </button>
+          </div>
+        </div>)}
         {/* Active Filter Indicator Strip */}
         {activeFiltersCount > 0 && (
           <div className="mx-2 mb-1 flex items-center justify-between gap-1.5 rounded-md border border-[var(--accent-sky)]/30 bg-[var(--accent-sky)]/8 px-2 py-1 text-[10.5px] text-[var(--accent-sky)]">
@@ -1137,9 +815,10 @@ export function SidebarContent({
         )}
 
         {/* Dense t3code/Orca-Style Projects, Pinned & Grouped Threads Tree */}
-        <div className="side-projects-list min-h-0 flex-1 overflow-y-auto px-2 pb-2" ref={groupContainer}>
+        <div className="side-projects-list px-2 pb-2" ref={groupContainer}>
           {!archivedOnly&&!filterMode&&<SessionGroups query={sidebarQuery} showAll={showGrouped} toggle={()=>setShowGrouped(!showGrouped)}
             batch={multiSelectMode} selected={selectedThreadSet} choose={handleSelectThread} onNavigate={onNavigate}/>}
+          {(archivedOnly||!repos.length || sidebarView.pinnedThreads.length===0 || !sidebarView.sections.length) && projectHeader}
           {archivedOnly ? (
             <div className="space-y-3 py-1">
               {sidebarView.archivedRepos.length === 0 &&
@@ -1227,6 +906,7 @@ export function SidebarContent({
                   type="button"
                   onClick={() => {
                     if (supportsLocal) {
+                      setWorkspaceView("chat");
                       setOnboardingDismissed(false);
                       void platform.native.pickLocalFolder().then((path) => {
                         if (path)
@@ -1308,6 +988,7 @@ export function SidebarContent({
                 </div>
               )}
 
+              {repos.length>0 && sidebarView.pinnedThreads.length>0 && sidebarView.sections.length>0 && projectHeader}
               {/* Grouped Sections */}
               {sidebarView.sections.map((section) => {
                 if (section.kind === "project" || section.kind === "repo") {
@@ -1317,8 +998,17 @@ export function SidebarContent({
                   const current = repoWts.find((w) => w.id === activeWorktreeId);
                   const target =
                     current ?? repoWts.find((w) => w.isMain) ?? repoWts[0];
+                  const folded = collapsed.has(repo.id) && !sidebarQuery;
                   const open = (compose: boolean) => {
                     if (!target) return;
+                    if (!compose && repoThreads.length > 0) {
+                      fold(prev => {
+                        const next = new Set(prev);
+                        if (folded) next.delete(repo.id); else next.add(repo.id);
+                        return next;
+                      });
+                      return;
+                    }
                     if (compose) openStarter(target.id);
                     else void selectWorktree(target.id, true);
                     onNavigate?.();
@@ -1423,6 +1113,7 @@ export function SidebarContent({
                       >
                         <Action
                           className="side-repo flex-1"
+                          aria-expanded={repoThreads.length ? !folded : undefined}
                           title={repo.name}
                           disabled={!target}
                           onClick={() => open(false)}
@@ -1440,32 +1131,6 @@ export function SidebarContent({
                             />
                           )}
                         </Action>
-                        <Action
-                          type="button"
-                          className="side-pin"
-                          title={
-                            section.pinned
-                              ? zh
-                                ? "取消置顶项目"
-                                : "Unpin project"
-                              : zh
-                                ? "置顶项目"
-                                : "Pin project"
-                          }
-                          aria-label={
-                            section.pinned
-                              ? zh
-                                ? "取消置顶项目"
-                                : "Unpin project"
-                              : zh
-                                ? "置顶项目"
-                                : "Pin project"
-                          }
-                          aria-pressed={!!section.pinned}
-                          onClick={() => togglePinRepo(activeNodeId, repo.id)}
-                        >
-                          {section.pinned ? <PinOff size={12.5} /> : <Pin size={12.5} />}
-                        </Action>
                         <ProjectMenu
                           repoId={repo.id}
                           trees={repoWts}
@@ -1481,11 +1146,11 @@ export function SidebarContent({
                             aria-label={t("sidebar.newThread")}
                             onClick={() => open(true)}
                           >
-                            <SquarePen size={13.5} />
+                            <SquarePen size={15} />
                           </Action>
                         )}
                       </div>
-                      {roots.map((th) => renderRow(th, 0))}
+                      {!folded && roots.map((th) => renderRow(th, 0))}
                     </div>
                   );
                 }
@@ -1572,10 +1237,7 @@ export function SidebarContent({
             </div>
           )}
         </div>
-          </>
-        )}
-
-        {/* Anchored Bottom-Left Footer (t3code SidebarChromeFooter pattern — Desktop & Mobile) */}
+        </div>
         {workspaceView === "chat" && multiSelectMode && (
           <div className="side-batch-bar" role="region" aria-label={zh ? "批量操作栏" : "Batch actions"}>
             <div className="flex items-center justify-between gap-1 text-[11px]">
@@ -1654,27 +1316,115 @@ export function SidebarContent({
             aria-label={t("sidebar.settings")}
             title={`${t("sidebar.settings")}${settingsKey ? " ("+settingsKey+")" : ""}`}
             onClick={() => {
-              openSettings("general");
+              openSettings();
               onNavigate?.();
             }}
             className="side-footer-settings prism-focus"
           >
-            <Settings size={13.5} className="shrink-0" />
+            <Settings size={16} className="shrink-0" />
             <span aria-hidden="true" className="truncate">
               {t("sidebar.settings")}
             </span>
           </Action>
 
-          <Action
-            type="button"
-            onClick={cycleTheme}
-            title={`${t("settings.theme.title")}: ${themeLabel}`}
-            aria-label={`${t("settings.theme.title")}: ${themeLabel}`}
-            className="side-footer-icon prism-focus"
-          >
-            <ThemeIcon size={13.5} />
-          </Action>
+            {features.remoteAccess && (
+              <div
+                className="side-host-switch min-w-0"
+                ref={hostMenu}
+                onKeyDown={(e) => {
+                  if (!hostMenuOpen || e.key !== "Escape") return;
+                  e.preventDefault();
+                  setHostMenuOpen(false);
+                  hostButton.current?.focus();
+                }}
+              >
+                <Action
+                  type="button"
+                  ref={hostButton}
+                  aria-expanded={hostMenuOpen}
+                  title={hostLabel}
+                  onClick={() => setHostMenuOpen((v) => !v)}
+                  className="side-host-pill prism-focus inline-flex items-center gap-1 rounded-md px-2 text-[13px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {activeNode ? (
+                    <NodeStatusDot status={activeNode.status} />
+                  ) : (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]" />
+                  )}
+                  <span className="truncate">
+                    {hostLabel}
+                  </span>
+                  <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                </Action>
 
+                {hostMenuOpen && (
+                  <div className="side-host-menu absolute bottom-full z-40 mb-1 max-h-[55dvh] overflow-y-auto rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1 shadow-xl">
+                    <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+                      {t("sidebar.nodes")}
+                    </div>
+                    {nodes.length === 0 ? (
+                      <div className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[12px] text-[var(--text-secondary)]">
+                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-emerald)]" />
+                        <span>{t("sidebar.localHost")}</span>
+                      </div>
+                    ) : (
+                      nodes.map((node) => {
+                        const active = node.id === activeNode?.id;
+                        return (
+                          <Action
+                            key={node.id}
+                            data-testid="host-choice"
+                            aria-pressed={active}
+                            type="button"
+                            onClick={() => {
+                              selectNode(node.id);
+                              setHostMenuOpen(false);
+                              onNavigate?.();
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors ${
+                              active
+                                ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <NodeStatusDot status={node.status} />
+                              <span className="min-w-0 [overflow-wrap:anywhere]">{hostLabels.get(node.id)}</span>
+                            </span>
+                            {node.rttMs !== undefined && (
+                              <span className="font-mono-num shrink-0 text-[10px] text-[var(--text-muted)]">
+                                {node.rttMs}ms
+                              </span>
+                            )}
+                          </Action>
+                        );
+                      })
+                    )}
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <Action
+                      type="button"
+                      onClick={() => {
+                        setHostMenuOpen(false);
+                        onNavigate?.();
+                        setModal("addNodeOpen", true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{t("sidebar.addNode")}</span>
+                    </Action>
+                    <Action
+                      type="button"
+                      onClick={() => {
+                        setHostMenuOpen(false);
+                        onNavigate?.();
+                        setModal("nodeManagerOpen", true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Server className="h-3.5 w-3.5" />
+                      <span>{t("top.nodes")}</span>
+                    </Action>
           {features.remoteAccess && supportsLocal && (
             <Action
               type="button"
@@ -1691,19 +1441,18 @@ export function SidebarContent({
                   ? t("sidebar.remoteOn")
                   : t("sidebar.remoteOff")
               }
-              className={`side-footer-icon prism-focus relative disabled:opacity-50 ${
+              className={`w-full flex gap-2 items-center px-2 py-2 text-xs hover:bg-[var(--bg-hover)] rounded-lg disabled:opacity-50 ${
                 remoteControlEnabled ? "text-[var(--accent-emerald)]" : ""
               }`}
             >
               <Radio size={14} />
-              {remoteControlEnabled && (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-emerald)]"
-                />
-              )}
+              {remoteControlEnabled ? t("sidebar.remoteOn") : t("sidebar.remoteOff")}
             </Action>
           )}
+                  </div>
+                )}
+              </div>
+            )}
         </footer>
       </nav>
       <Modal

@@ -11,7 +11,7 @@ export async function withChat(page: Page, run: (scope: {
   create: (title: string, overrides?: object) => Promise<string>;
   repoPath: string;
   profileId: string;
-}) => Promise<void>, initial?: {roleId: string}, locale: "en" | "zh" = "en") {
+}) => Promise<void>, initial?: {roleId?: string; policy?: "request_review"|"auto"|"turbo"}, locale: "en" | "zh" = "en") {
   const host = await startIsolatedProverd();
   const api = await startFakeLlmServer();
   const web = await startWebPreview();

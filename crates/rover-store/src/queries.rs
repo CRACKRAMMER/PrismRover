@@ -1612,12 +1612,30 @@ impl Store {
 
     /// Role edits cannot create devices or reinsert a record after concurrent revocation.
     pub fn change_device_access(&self, id: &str, access: &str) -> StoreResult<bool> {
-        if id.trim().is_empty() { return Ok(false); }
+        self.change_device_access_if(id, access, None)
+    }
+
+    /// Apply a decision to the role the user actually reviewed. Older clients
+    /// can omit expected, but an explicit stale value never alters a pairing.
+    pub fn change_device_access_if(
+        &self,
+        id: &str,
+        access: &str,
+        expected: Option<&str>,
+    ) -> StoreResult<bool> {
+        if id.trim().is_empty() {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
         let changed = match access {
-            "revoke" => conn.execute("DELETE FROM paired_devices WHERE id=?1", [id])?,
+            "revoke" => conn.execute(
+                "DELETE FROM paired_devices WHERE id=?1 AND (?2 IS NULL OR access=?2)",
+                params![id, expected],
+            )?,
             "control" | "view" => conn.execute(
-                "UPDATE paired_devices SET access=?2 WHERE id=?1", params![id,access])?,
+                "UPDATE paired_devices SET access=?2 WHERE id=?1 AND (?3 IS NULL OR access=?3)",
+                params![id, access, expected],
+            )?,
             _ => return Ok(false),
         };
         Ok(changed == 1)

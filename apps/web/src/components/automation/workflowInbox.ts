@@ -16,6 +16,7 @@ import {
 
 interface Origin {
   workspace: WorkbenchState["workspaceView"];
+  automation: WorkbenchState["automationsTab"];
   tab: WorkbenchState["mobileTab"];
   thread: string | null;
   document: string | null;
@@ -140,6 +141,7 @@ export function openWorkflow(target?: WorkflowRequest) {
     return;
   const origin = s.origin ?? {
     workspace: w.workspaceView,
+    automation:w.automationsTab,
     tab: w.mobileTab,
     thread: w.activeThreadId,
     document: useDocuments.getState().active,
@@ -163,13 +165,8 @@ export function returnFromWorkflow() {
   const back = s.origin;
   if (!matches(s, w) || !back) return;
   clearTarget();
-  w.setWorkspaceView(
-    back.rover
-      ? "rover"
-      : back.workspace === "automations"
-        ? "chat"
-        : back.workspace,
-  );
+  if(back.workspace==="automations")w.setAutomationsTab(back.automation);
+  w.setWorkspaceView(back.rover?"rover":back.workspace);
   if (w.activeThreadId !== back.thread) return;
   w.setMobileTab(back.tab);
   if (

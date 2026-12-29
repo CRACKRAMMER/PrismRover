@@ -1,3 +1,4 @@
+import { openUsage, openExtra, backFromSettings } from "../fixtures/navigation";
 import { attachBrowserErrorCollector, seedLiveConnection } from "../fixtures/webServer";
 import { expect, test, type Page } from "@playwright/test";
 import { withChat } from "../fixtures/chat";
@@ -10,7 +11,7 @@ test("76 · reading the context hub and trying a suggestion never spends tokens 
     const box = page.locator(".prompt-box [role=textbox]").first();
     await box.fill("Preserve this project draft");
     const enter = async () => {
-      await page.getByTestId("nav-rover").click();
+      await openExtra(page,"rover");
       await expect(
         page.getByRole("tablist", { name: "Rover views" }),
       ).toBeVisible();
@@ -64,8 +65,8 @@ test("76 · reading the context hub and trying a suggestion never spends tokens 
     // to unrelated first-party or external API chats.
     expect(JSON.stringify(api.requests[0].body)).not.toContain(JSON.stringify(repoPath).slice(1, -1));
     await box.fill("Rover followup");
-    await page.getByTestId("nav-usage").click();
-    await expect(page.getByTestId("usage-workspace")).toBeVisible();
+    await openUsage(page);
+    await backFromSettings(page);
     await page.getByTestId("nav-chats").click();
     await expect(page.locator(".thread-head")).toContainText(
       "Interaction tests",
@@ -132,7 +133,7 @@ test("76 · a delayed Rover receipt cannot send into or navigate away from anoth
   await withChat(page,async({host,api})=>{
     const box=page.locator(".prompt-box [role=textbox]").first();
     await box.fill("Project only");
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     await expect(page.getByRole("tablist",{name:"Rover views"})).toBeVisible();
     await box.fill("Review tasks in Rover");
     await box.press("Enter");
@@ -140,11 +141,11 @@ test("76 · a delayed Rover receipt cannot send into or navigate away from anoth
     await page.getByTestId("nav-chats").click();
     await expect(box).toContainText("Project only");
     release!();
-    await page.getByTestId("nav-usage").click();
-    await expect(page.getByTestId("usage-workspace")).toBeVisible();
+    await openUsage(page);
+    await backFromSettings(page);
     await page.getByTestId("nav-chats").click();
     await expect(box).toContainText("Project only");
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     await expect(page.getByRole("tablist",{name:"Rover views"})).toBeVisible();
     await expect(box).toContainText("Review tasks in Rover");
     expect((await host.rpcCall<{thread:Thread}>("thread.get",{threadId:"rover_main"})).thread.turnCount).toBe(0);
@@ -157,7 +158,7 @@ for (const mode of ["menu","inline"]) {
   test("76 · a first Rover /btw "+mode+" stays local until sent and starts only an isolated side turn",async ({page})=>{
     await withChat(page,async({host,api})=>{
       const sessions=async()=>(await host.rpcCall<{threads:Thread[]}>("thread.list")).threads;
-      await page.getByTestId("nav-rover").click();
+      await openExtra(page,"rover");
       const box=page.locator(".prompt-box [role=textbox]").first();
       const quick=page.getByRole("region",{name:"/btw quick ask"});
       const prompt="First isolated question";
@@ -199,7 +200,7 @@ test("76 · two unsent Rover drafts retain their chosen models independently", a
     const errors = attachBrowserErrorCollector(other);
     const box = (p: Page) => p.locator(".prompt-box [contenteditable=true]");
     async function enter(p: Page) {
-      await p.getByTestId("nav-rover").click();
+      await openExtra(p,"rover");
       await expect(box(p)).toBeVisible();
     }
     async function select(p: Page, model: string) {

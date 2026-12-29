@@ -1,3 +1,6 @@
+import { runLabel } from "../modals/schedule.logic";
+import { useCreateIntent } from "./orchestration";
+import { connectedHost } from "@/store/hostStatus.logic";
 import { useState } from "react";
 import {
   CalendarClock,
@@ -22,7 +25,8 @@ import {
   modes,
   sourceLabels,
 } from "./triggers.logic";
-import { TriggerEditor, type TriggerScope } from "./TriggerEditor";
+import { DraftLibrary } from "./DesignDraft";
+import { TriggerEditor, useTriggerDesign, type TriggerScope } from "./TriggerEditor";
 import { WebhookSettings } from "./WebhookSettings";
 import "./triggers.css";
 
@@ -49,6 +53,7 @@ export function TriggerPanel(scope: TriggerScope) {
 function ScopedTriggers({ scope }: { scope: TriggerScope }) {
   const locale = store((s) => s.locale);
   const zh = locale === "zh";
+  const online=!!store(connectedHost);
   const owner = store((s) => s.access === "control" && s.canManageAgents);
   const control = store((s) => s.access === "control");
   const trees = store((s) => s.worktrees);
@@ -66,11 +71,14 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
   const remove = v2((s) => s.deleteAutomationTrigger);
   const pause = v2((s) => s.pauseAutomationTrigger);
   const save = v2((s) => s.upsertAutomationTrigger);
-  const [editing, edit] = useState<Trigger | "new">();
+  const standalone=!scope.botId&&!scope.treeId;
+  const draft=useTriggerDesign(scope,owner);
+  const editing=draft.value;
   const [confirm, ask] = useState<Trigger>();
   const [busy, wait] = useState(false);
+  useCreateIntent("triggers",owner&&standalone&&online&&!busy,()=>{if(!editing)draft.create()});
   const change = async (run: () => Promise<boolean>) => {
-    if (busy) return;
+    if (busy||!connectedHost(store.getState())||store.getState().access!=="control") return;
     wait(true);
     try {
       if (await run()) ask(undefined);
@@ -79,15 +87,9 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
     }
   };
   const label = zh ? 0 : 1;
-  const editor = owner && editing && (
-    <TriggerEditor
-      key={editing === "new" ? "new" : editing.id}
-      scope={scope}
-      initial={editing === "new" ? undefined : editing}
-      zh={zh}
-      close={() => edit(undefined)}
-    />
-  );
+  if (editing && owner) return <section className="trigger-panel" data-testid="trigger-panel">
+    <TriggerEditor scope={scope} draft={draft} value={editing} zh={zh}/>
+  </section>;
   return (
     <section className="trigger-panel" data-testid="trigger-panel">
       <header>
@@ -96,13 +98,13 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
           {zh ? "事件与定时触发器" : "Triggers"}{" "}
           <small>{triggers.length}</small>
         </h3>
-        {owner && !editing && (
+        {owner && !standalone && (
           <Action
             size="small"
             variant="outlined"
             onClick={() => {
               ask(undefined);
-              edit("new");
+              draft.create();
             }}
           >
             <Plus size={14} />
@@ -110,7 +112,7 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
           </Action>
         )}
       </header>
-      {editing === "new" && editor}
+      {owner && <DraftLibrary items={draft.items} ui={draft.ui} disabled={busy}/>}
       {!triggers.length && !editing && (
         <p className="trigger-empty">
           {owner
@@ -160,11 +162,10 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
           .join(" · ");
         const deleting =
           confirm?.id === t.id && confirm?.revision === t.revision;
-        const updating = editing !== "new" && editing?.id === t.id;
         return (
           <article
             key={t.id}
-            className="trigger-row"
+            className="trigger-row" data-trigger={t.id}
             data-state={review ? "review" : t.enabled ? "active" : "paused"}
           >
             <div className="trigger-title">
@@ -198,8 +199,10 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
               <p className="trigger-prompt">{t.prompt}</p>
               {t.lastStatus && (
                 <small>
-                  {t.lastRunAt && new Date(t.lastRunAt).toLocaleString()} ·{" "}
-                  {t.lastStatus}
+                  {t.lastRunAt && !review && t.lastStatus !== "skipped_missed" && (
+                    <>{new Date(t.lastRunAt).toLocaleString()} · </>
+                  )}
+                  {runLabel(t.lastStatus, zh)}
                 </small>
               )}
             </details>
@@ -211,7 +214,6 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
                 zh={zh}
               />
             )}
-            {updating && editor}
             {deleting && (
               <small role="status">
                 {zh
@@ -219,7 +221,7 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
                   : "Remove this trigger? Existing sessions will be kept."}
               </small>
             )}
-            {!updating && control && (
+            {control && (
               <div className="trigger-actions">
                 {deleting && owner ? (
                   <>
@@ -232,7 +234,7 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
                     </Action>
                     <Action
                       size="small"
-                      disabled={busy}
+                      disabled={!online||busy}
                       onClick={() => void change(() => remove(t))}
                     >
                       {zh ? "确认移除" : "Confirm removal"}
@@ -242,7 +244,7 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
                   <>
                     {t.enabled && (
                       <Action
-                        disabled={busy || !t.revision}
+                        disabled={!online || busy || !t.revision}
                         size="small"
                         onClick={() => void change(() => pause(t))}
                       >
@@ -255,7 +257,7 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
                         {!t.enabled && !review && (
                           <Action
                             size="small"
-                            disabled={busy || !t.revision}
+                            disabled={!online || busy || !t.revision}
                             onClick={() =>
                               void change(() => save({ ...t, enabled: true }))
                             }
@@ -265,11 +267,11 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
                           </Action>
                         )}
                         <Action
-                          disabled={busy || !!editing}
+                          disabled={!online || busy || !!editing}
                           size="small"
                           onClick={() => {
                             ask(undefined);
-                            edit(t);
+                            draft.create(t);
                           }}
                         >
                           <Pencil size={14} />
@@ -282,7 +284,7 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
                               : "Edit"}
                         </Action>
                         <Action
-                          disabled={busy || !t.revision || !!editing}
+                          disabled={!online || busy || !t.revision || !!editing}
                           size="small"
                           aria-label={(zh ? "移除 " : "Remove ") + t.name}
                           onClick={() => ask(t)}
@@ -298,9 +300,6 @@ function ScopedTriggers({ scope }: { scope: TriggerScope }) {
           </article>
         );
       })}
-      {typeof editing === "object" &&
-        !triggers.some((t) => t.id === editing.id) &&
-        editor}
     </section>
   );
 }

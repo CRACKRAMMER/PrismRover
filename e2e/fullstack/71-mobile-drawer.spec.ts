@@ -32,9 +32,7 @@ test("71 · narrow drawer has one brand, no overlapping actions and returns from
           return (
             button.right <= pin.left + 1 &&
             pin.right <= more.left + 1 &&
-            more.width >= 36 &&
-            pin.width >= 36 &&
-            button.height >= 40 &&
+            Math.min(more.width,more.height,pin.width,pin.height,button.height) >= 44 &&
             el.scrollWidth <= el.clientWidth + 1
           );
         });

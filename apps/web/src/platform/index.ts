@@ -224,7 +224,8 @@ export interface PlatformBridge {
     closeSshGateway(gatewayId: string): Promise<void>;
     listenNotice?(handler:(route:string)=>void):Promise<()=>void>;
     listenTray?(handler: (action:string)=>void): Promise<() => void>;
-    listenQuit?(handler: () => void): Promise<() => void>;
+    hideToTray?(): Promise<boolean>;
+    listenQuit?(handler: (fromWindow:boolean) => void): Promise<() => void>;
     exit?(): Promise<void>;
     listenDisconnect?(handler: (nodeId: string) => void): Promise<() => void>;
     listenRpcEvents(handler: (ev: NativeRpcEventEnvelope) => void): Promise<() => void>;
@@ -528,7 +529,8 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
       listenTray: (handler) => listen("prover://tray-action", (action) => {
         if (typeof action === "string") handler(action);
       }),
-      listenQuit: (handler) => listen("prover://request-quit", handler),
+      hideToTray: () => invoke("prover_hide_to_tray") as Promise<boolean>,
+      listenQuit: (handler) => listen("prover://request-quit", origin=>handler(origin==="window")),
       listenDisconnect: (handler) => listen("prover://node-disconnected", (payload) => {
         const id = (payload as {nodeId?:string})?.nodeId;
         if (id) handler(id);

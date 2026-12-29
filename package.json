@@ -32,6 +32,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
+    "axe-core": "4.14.1",
     "jszip": "3.10.2",
     "playwright": "^1.66.1"
   }

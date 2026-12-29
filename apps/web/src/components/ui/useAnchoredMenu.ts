@@ -1,4 +1,6 @@
 import { useRef, useLayoutEffect, useEffectEvent } from "react";
+import {pickerPlacement} from "./pickerGeometry.logic";
+
 export function useAnchoredMenu(
   menu: { anchor: HTMLElement; page: string; target?: string; hover?:boolean } | null,
   dismissAction: () => void,
@@ -20,27 +22,28 @@ export function useAnchoredMenu(
       const left = viewport?.offsetLeft ?? 0;
       const w = viewport?.width ?? innerWidth;
       const h = viewport?.height ?? innerHeight;
-      const above = rect.top - top,
-        below = top + h - rect.bottom;
-      el.style.maxWidth = w - 16 + "px";
-      el.style.maxHeight =
-        Math.max(100, Math.min(h - 16, Math.max(above, below) - 16)) + "px";
-      const picker = el.classList.contains("runtime-picker") && w>=640;
-      const reverse = picker && rect.left + (w>=820?786:580) > left+w-8;
-      el.toggleAttribute("data-reverse",reverse);
+      const picker=el.classList.contains("runtime-picker");
+      const stack=picker&&(w<640||el.hasAttribute("data-touch"));
+      const box=picker?anchor.closest(".prompt-box")?.getBoundingClientRect():undefined;
+      // A normal-size composer stays in full view. If the keyboard takes
+      // most of the screen, anchor to the button instead of hiding the menu.
+      const surface=box&&Math.max(box.top-top,top+h-box.bottom)>=192?box:rect;
+      const above=surface.top-top,below=top+h-surface.bottom;
+      el.style.maxWidth=Math.max(w-16,0)+"px";
+      el.style.maxHeight=Math.max(0,Math.min(h-16,picker&&!stack?394:h,Math.max(100,Math.max(above,below)-16)))+"px";
+      el.toggleAttribute("data-stacked",stack);
+      const side=picker?pickerPlacement({left:rect.left,right:box?.right??rect.right,top:surface.top,bottom:surface.bottom},
+        {left,top,right:left+w,bottom:top+h},el.offsetWidth,stack):undefined;
+      el.toggleAttribute("data-reverse",!!side?.reverse);
       el.toggleAttribute("data-above",above>=below);
-      const preferredLeft = el.dataset.align === "end" ? rect.right - el.offsetWidth : rect.left;
-      el.style.left =
-        Math.max(left + 8, Math.min(reverse?Math.max(rect.right,left+(w>=820?794:588))-el.offsetWidth:preferredLeft, left + w - el.offsetWidth - 8)) +
-        "px";
-      el.style.top =
-        Math.max(
-          top + 8,
-          Math.min(
-            top + h - el.offsetHeight - 8,
-            above >= below ? rect.top - el.offsetHeight - 6 : rect.bottom + 6,
-          ),
-        ) + "px";
+      if(picker&&!stack&&menu.page==="agent") {
+        // Opening a column above the button must not move agents under the mouse.
+        el.style.setProperty("--picker-height",Math.max(266,el.offsetHeight)+"px");
+      }
+      const preferredLeft=el.dataset.align==="end"?rect.right-el.offsetWidth:rect.left;
+      el.style.left=(side?.left??Math.max(left+8,Math.min(preferredLeft,left+w-el.offsetWidth-8)))+"px";
+      el.style.top=Math.max(top+8,Math.min(top+h-el.offsetHeight-8,
+        above>=below?surface.top-el.offsetHeight-8:surface.bottom+8))+"px";
     };
     const dismiss = (event: Event) => {
       if (
@@ -104,6 +107,8 @@ export function useAnchoredMenu(
     const resize = new ResizeObserver(place);
     resize.observe(el);
     resize.observe(anchor);
+    const box=anchor.closest(".prompt-box");
+    if(box&&el.classList.contains("runtime-picker"))resize.observe(box);
     place();
     const group =
       el.querySelector(".runtime-effort") ??

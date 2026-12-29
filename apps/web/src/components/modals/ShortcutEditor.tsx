@@ -60,6 +60,11 @@ export function ShortcutEditor({
   const title = (r: HotkeyRule) => (zh ? r.zh : r.en);
   const scope = (r: HotkeyRule) => groups[r.scope][zh ? 0 : 1];
   const key = (r: HotkeyRule) => formatChord(bindingFor(r, bindings), isMac);
+  const display = (id: BindingId | "window", chord: string) =>
+    recording === id
+      ? zh ? "请按键…" : "Press keys…"
+      : chord || (zh ? "已停用" : "Disabled");
+  const windowChord = display("window", formatChord(windowKey, isMac));
   const rows = shortcuts.filter(
     (r) =>
       platformAllows(r, { mac: isMac, mobile: platform.isMobileOS }) &&
@@ -165,10 +170,10 @@ export function ShortcutEditor({
       className="keyboard-settings"
       aria-label={zh ? "工作台快捷键" : "Workbench shortcuts"}
     >
-      <h4>
+      <h2>
         <Keyboard size={16} />
         {zh ? "工作台快捷键" : "Workbench shortcuts"}
-      </h4>
+      </h2>
       <p>
         {zh
           ? "点击按键后输入新组合，Esc 取消。仅在当前设备生效，修改自动保存。"
@@ -233,7 +238,7 @@ export function ShortcutEditor({
             <Action
               type="button"
               className="key-record"
-              aria-label={windowTitle}
+              aria-label={windowTitle + " · " + windowChord}
               aria-pressed={recording === "window"}
               onClick={() => {
                 explain("");
@@ -244,11 +249,7 @@ export function ShortcutEditor({
                 capture(e, "window", (next) => assignWindow(next))
               }
             >
-              {recording === "window"
-                ? zh
-                  ? "请按键…"
-                  : "Press keys…"
-                : formatChord(windowKey, isMac) || (zh ? "已停用" : "Disabled")}
+              {windowChord}
             </Action>
             <Action
               type="button"
@@ -270,7 +271,7 @@ export function ShortcutEditor({
             <Action
               type="button"
               className="key-record"
-              aria-label={(zh ? "设置快捷键 " : "Set shortcut ") + title(r)}
+              aria-label={(zh ? "设置快捷键 " : "Set shortcut ") + title(r) + " · " + display(r.id, key(r))}
               aria-pressed={recording === r.id}
               onClick={() => {
                 explain("");
@@ -279,11 +280,7 @@ export function ShortcutEditor({
               onBlur={() => record(undefined)}
               onKeyDown={(e) => capture(e, r.id, (next) => assign(r, next))}
             >
-              {recording === r.id
-                ? zh
-                  ? "请按键…"
-                  : "Press keys…"
-                : key(r) || (zh ? "已停用" : "Disabled")}
+              {display(r.id, key(r))}
             </Action>
             <Action
               type="button"

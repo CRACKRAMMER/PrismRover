@@ -289,6 +289,8 @@ class Desktop:
         view = display.Display()
         try:
             window = wait_for(lambda: self.main_window(view), "visible main GTK window")
+            js("""localStorage.setItem("prismrover.interface.v1", JSON.stringify({closeWindow:"tray"}));
+              window.dispatchEvent(new StorageEvent("storage",{key:"prismrover.interface.v1"}));""")
             self.request_close(view, window)
             wait_for(lambda: window.get_attributes().map_state != X.IsViewable, "hide to tray")
             settings_id, _ = current["Settings…"]
@@ -308,6 +310,8 @@ class Desktop:
         print("Native Wayland viewport", js("return [innerWidth,innerHeight,screen.width,screen.height]"))
         self.verify_portal(invoke)
         menu = self.menu()
+        js("""localStorage.setItem("prismrover.interface.v1", JSON.stringify({closeWindow:"tray"}));
+              window.dispatchEvent(new StorageEvent("storage",{key:"prismrover.interface.v1"}));""")
         path = ROOT / "window-test.js"
         report = ROOT / ".kwin-window"
         path.write_text("""
@@ -414,12 +418,8 @@ class Desktop:
         else:
             raise AssertionError("native accepted a reserved pin chord")
         assert not registered()
-        js("document.querySelector('[data-testid=settings-group-general]').click()")
+        js("document.querySelector('[data-testid=settings-group-shortcuts]').click()")
         wait_for(lambda: js("return !!document.querySelector('#settings-shortcuts')"), "shortcuts pane")
-        js("""
-            const pane=document.querySelector('#settings-shortcuts');
-            if (!pane.open) pane.querySelector('summary').click();
-        """)
         row = "#settings-shortcuts [data-binding=window]"
         button = row + " .key-record"
         wait_for(lambda: js(f"return !!document.querySelector('{button}')?.offsetHeight"),
@@ -934,6 +934,9 @@ def verify_sharing(invoke, js, request, session, record):
     assert rpc("device.access", "peer")["access"] == "view"
     refused("prover_rpc_call", nodeId="peer", method="engine.setRemote", params={"enabled":False})
     click(".pair-device .pair-tools button:first-child")
+    wait_for(lambda: js("return !!document.querySelector('[data-testid=confirm-device-access]')"), "preview control grant")
+    assert rpc("device.access", "peer")["access"] == "view"
+    click("[data-testid=confirm-device-access]")
     wait_for(lambda: rpc("device.access","peer")["access"]=="control", "live control grant")
     for action in ("power", "heartbeat", "retention"):
         refused("prover_rpc_call", nodeId="peer", method="desk.edit", params={"action":action,"text":"engine","days":7})

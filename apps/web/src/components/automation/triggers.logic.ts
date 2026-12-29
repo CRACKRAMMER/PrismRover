@@ -152,3 +152,31 @@ export function webhookExample(url: string, header: string) {
       ': sha256=$SIG" --data-binary "$BODY"',
   ].join("\n");
 }
+
+export interface TriggerDraft {
+  initial?:Pick<Trigger,"id"|"revision"|"createdAt"|"maxBudgetUsd">;
+  mode: Execution;
+  botId:string;
+  treeId:string;
+  repoId:string;
+  threadId:string;
+  runtime:Receiver;
+  kind:SourceKind;
+  spec:string;
+  missed:NonNullable<Trigger["missedPolicy"]>;
+  name:string;
+  prompt:string;
+}
+
+export function acceptsTrigger(value:object):value is TriggerDraft {
+  const v=value as Partial<TriggerDraft>;
+  return typeof v.kind==="string" && Object.hasOwn(sourceLabels, v.kind) &&
+    ["session","bot","tree","reuse"].includes(v.mode??"") &&
+    [v.botId,v.treeId,v.repoId,v.threadId,v.spec,v.name,v.prompt,v.runtime?.provider].every(x=>typeof x==="string") &&
+    (v.missed==="skip"||v.missed==="catchup_latest") &&
+    [v.runtime?.instanceId,v.runtime?.model,v.runtime?.profileId,v.runtime?.reasoningEffort].every(x=>x===undefined||typeof x==="string") &&
+    (!v.initial || (typeof v.initial.id==="string" && !!v.initial.id && typeof v.initial.revision==="string" &&
+      !!v.initial.revision && typeof v.initial.createdAt==="string" &&
+      (v.initial.maxBudgetUsd==null||typeof v.initial.maxBudgetUsd==="string")));
+}
+export const triggerDraftName=(v:TriggerDraft)=>v.name.trim();

@@ -59,14 +59,22 @@ pub fn register_swarm_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
     }
     {
         let swarm = h.swarm.clone();
-        server.register_method("swarm.create", move |_, raw| {
+        server.register_method("swarm.create", move |ctx, raw| {
             let swarm = swarm.clone();
             async move {
                 let input: CreateSwarmInput = serde_json::from_value(raw).map_err(|e| {
                     RpcError::invalid_params(format!("invalid swarm.create params: {e}"))
                 })?;
+                let epoch = ctx.server.auth_epoch();
+                let subject = if ctx.conn.local && ctx.conn.paired_id().is_empty() {
+                    "local".to_owned()
+                } else {
+                    format!("device:{}", ctx.conn.paired_id())
+                };
                 let snap = swarm
-                    .create_swarm(input)
+                    .create_swarm(input, &subject, || {
+                        ctx.server.auth_epoch() == epoch && ctx.conn.can_control()
+                    })
                     .await
                     .map_err(RpcError::invalid_params)?;
                 Ok(json!({ "swarm": snap }))

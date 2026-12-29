@@ -116,7 +116,7 @@ impl AgentManager {
 }
 
 pub(super) enum Gate<'a> {
-    Swarm { member_turn: i64, through: i64 },
+    Swarm { member_turn: i64, through: i64, pin: Option<&'a Value> },
     Interactive(&'a Value),
     Queued(&'a Value),
     Interrupt { pin: &'a Value, turn: i32 },
@@ -169,8 +169,8 @@ impl AgentManager {
             )),
             Some(Gate::Interactive(receiver)) => Self::verify_expected_receiver(th, receiver),
             Some(Gate::Swarm { .. }) if !th.role_id.starts_with("swarm:") || th.status == "blocked" => Err(changed()),
-            Some(Gate::Swarm { .. }) => Ok(()),
-            Some(Gate::Queued(pin)) => self.check_queued_receiver(th, pin),
+            Some(Gate::Swarm { pin: None, .. }) => Ok(()),
+            Some(Gate::Swarm { pin: Some(pin), .. } | Gate::Queued(pin)) => self.check_queued_receiver(th, pin),
             None => Ok(()),
         }
     }

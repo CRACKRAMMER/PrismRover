@@ -140,9 +140,9 @@ test("50 · create an isolated instance in Settings, keep its variables, and req
 }) => {
   await withChat(page, async ({ host, create }) => {
     await page.keyboard.press("Control+,");
-    const dialog = page.locator("dialog[open]");
+    const dialog = page.locator(".settings-center");
     await dialog
-      .getByRole("button", { name: "Models & Engines", exact: true })
+      .getByRole("button", { name: "Agents", exact: true })
       .click();
     const panel = dialog.locator("#settings-cli-agents");
     const button = (name: string) =>

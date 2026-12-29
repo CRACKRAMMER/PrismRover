@@ -17,13 +17,14 @@ test("62 · edit a configured bot, run from its home and safely start an indepen
       (await host.rpcCall<RpcResult<"thread.list">>("thread.list")).threads;
     await page.getByTestId("nav-automations").click();
     await page.getByTestId("automations-subtab-bots").click();
-    await page.getByRole("button", { name: "New Bot", exact: true }).click();
+    await page.getByTestId("orchestration-new").click();
+    await page.getByTestId("create-bots").click();
     const form = page.getByTestId("bot-definition");
     await form.getByPlaceholder("e.g., Security Auditor").fill("Reporting");
     await form
       .getByRole("textbox", { name: /Role System Prompt/ })
       .fill("Report totals using local numbers.");
-    const save = form.getByRole("button", { name: "Save Bot" });
+    const save = form.getByRole("button", { name: "Save role" });
     if (process.env.PRISM_EVIDENCE)
       await page.screenshot({
         path: join(process.env.PRISM_EVIDENCE, "bot-create.png"),
@@ -47,7 +48,8 @@ test("62 · edit a configured bot, run from its home and safely start an indepen
     await save.click();
     await expect(home).toContainText("Summary");
     await page.getByTestId("automations-subtab-triggers").click();
-    await page.getByTestId("contextual-sidebar-automations").getByText("Summary", {exact: true}).click();
+    await page.getByTestId("automations-subtab-bots").click();
+    if(!await home.isVisible())await card.getByRole("button", { name: "Open Home" }).click();
     await expect(home).toContainText("Summary");
     expect(await threads()).toHaveLength(1);
     await expect(
@@ -154,7 +156,7 @@ test("62 · edit a configured bot, run from its home and safely start an indepen
       profileId,
     });
     await home.getByRole("button", { name: "All Bots" }).click();
-    await card.getByTitle("Delete bot").click();
+    await card.getByTitle("Delete role").click();
     expect(await bots()).toHaveLength(1);
     await card.getByRole("button", { name: "Confirm deletion" }).click();
     await expect(card).toHaveCount(0);

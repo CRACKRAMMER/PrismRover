@@ -48,6 +48,7 @@ pub fn run() {
                 commands::prover_local_engine_force_stop,
                 commands::prover_stage_engine_upgrade,
                 prover_exit,
+                prover_hide_to_tray,
                 commands::prover_pick_local_folder,
                 commands::prover_native_status,
                 commands::prover_set_window_shortcut,
@@ -165,6 +166,19 @@ pub extern "system" fn Java_com_crackrammer_prismrover_MainActivity_nativeSetVau
                 rover_crypto::VaultSecurityBackend::AndroidKeystore,
             );
         }
+    }
+}
+
+#[tauri::command]
+async fn prover_hide_to_tray(window: tauri::WebviewWindow) -> bool {
+    #[cfg(desktop)]
+    {
+        tray::desktop::hide_if_restorable(window).await
+    }
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        false
     }
 }
 

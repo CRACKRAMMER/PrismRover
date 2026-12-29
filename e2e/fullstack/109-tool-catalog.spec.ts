@@ -1,3 +1,4 @@
+import { openExtra } from "../fixtures/navigation";
 import { test, expect } from "@playwright/test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -101,7 +102,7 @@ test("109 · the virtual Rover workspace offers global skills before and after t
       ).toEqual(["/briefing"]);
     };
     check(await list());
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     const editor = page.locator(".prompt-box [role=textbox]").first();
     const useSkill = async () => {
       await editor.click();
@@ -229,7 +230,7 @@ test("109 · inventory matches the runtime and separates global, project and con
         .map((t) => t.name)
         .sort(),
     );
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     await page.getByRole("tab", { name: /Context Hub/ }).click();
     const jump = page.getByRole("button", { name: "Browse skills and tools" });
     await expect(jump).toContainText("3 · " + tools.length);
@@ -309,7 +310,7 @@ test("109 · skill changes reach the active conversation, unopened Rover draft a
     });
     await expect(option).toBeHidden({ timeout: 4000 });
     await editor.fill("");
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     await editor.click();
     await editor.pressSequentially(":brief");
     await host.rpcCall("skill.toggle", {

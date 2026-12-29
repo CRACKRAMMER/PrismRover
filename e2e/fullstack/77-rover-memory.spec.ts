@@ -1,3 +1,4 @@
+import { openExtra } from "../fixtures/navigation";
 import { expect, test, type Page } from "@playwright/test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { withChat } from "../fixtures/chat";
 
 type Saved = {memory: GlobalMemoryEntry};
 async function hub(page: Page) {
-  await page.getByTestId("nav-rover").click();
+  await openExtra(page,"rover");
   await page.getByRole("tab",{name:/Context Hub/}).click();
   await expect(page.getByText("Global Memories",{exact:true})).toBeVisible();
 }
@@ -14,7 +15,7 @@ async function hub(page: Page) {
 test("77 · assistant memory examples are inert, only explicitly pinned memories enter other requests",async ({page})=>{
   await withChat(page,async({host,api,threadId})=>{
     const list=async()=>(await host.rpcCall<{globalMemories:GlobalMemoryEntry[]}>("rover.contextHub")).globalMemories;
-    await page.getByTestId("nav-rover").click();
+    await openExtra(page,"rover");
     const box=page.locator(".prompt-box [role=textbox]").first();
     const fence="\x60\x60\x60";
     const example={title:"Documentation example",category:"fact",content:"NoAutoMemory77",pinned:true};

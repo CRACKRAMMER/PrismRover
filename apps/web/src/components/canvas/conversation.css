@@ -1,0 +1,209 @@
+/* The event body keeps a single reading edge. Technical details are opt-in. */
+.reply-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.reply-footer,
+.reply-origin,
+.reply-info summary,
+.reply-info[open] > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.reply-footer {
+  align-items: flex-start;
+  gap: 6px;
+}
+.reply-info {
+  flex: 1;
+  min-width: 95px;
+}
+.reply-info summary {
+  gap: 3px;
+  padding: 0 5px;
+  min-height: 28px;
+  width: fit-content;
+  border-radius: 6px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  list-style: none;
+}
+.reply-info summary::-webkit-details-marker {
+  display: none;
+}
+.reply-info summary:hover,
+.reply-info[open] summary {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.reply-info[open] summary svg {
+  transform: rotate(180deg);
+}
+.reply-info[open] > div {
+  margin-top: 5px;
+  padding: 4px 6px;
+  gap: 3px 14px;
+  color: var(--text-secondary);
+}
+.reply-info[open] > div span,
+.reply-origin span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.thread-events .reply-review {
+  margin-top: 18px;
+}
+.reply-review .turn-review {
+  margin: 0;
+  border-radius: calc(var(--wb-radius) + 5px);
+  font-size: 13px;
+}
+.rover-root .reply-review .turn-summary button {
+  min-height: 32px;
+  font-size: inherit;
+}
+.reply-review .turn-summary {
+  padding-block: 7px;
+}
+.rover-root .thread-events .chat-actions {
+  opacity: 1;
+}
+.rover-root .thread-events .chat-actions svg {
+  width: 15px;
+  height: 15px;
+}
+.rover-root .thread-events .chat-actions button {
+  color: var(--text-muted);
+}
+.rover-root .thread-events .chat-actions button:hover {
+  color: var(--text-primary);
+}
+.thread-events .sent-footer time {
+  font-variant-numeric: tabular-nums;
+}
+.rover-root .thread-events .process-summary {
+  max-width: 100%;
+  text-align: left;
+  white-space: normal;
+  padding: 4px;
+  gap: 6px;
+}
+.thread-events .process-summary span {
+  font-size: 13px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.thread-events .process-summary svg {
+  flex: none;
+}
+.thread-events .process-summary .process-duration {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+@media (pointer: fine) and (min-width: 768px) {
+  .rover-root .thread-events .chat-actions button {
+    min-width: 28px;
+    height: 28px;
+  }
+  .thread-events .sent-footer time {
+    opacity: 0;
+  }
+  .thread-events .sent-prompt:is(:hover, :focus-within) time {
+    opacity: 1;
+  }
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .reply-info summary {
+    min-height: 36px;
+    padding-inline: 8px;
+  }
+  .rover-root .reply-review .turn-summary button {
+    min-height: 36px;
+  }
+}
+@media (min-width: 768px) and (min-height: 660px) {
+  .chat-canvas .conversation-dock .compose-wrap {
+    padding-bottom: clamp(14px, 2.8vh, 24px);
+  }
+  .chat-canvas .conversation-dock:has(.request-dock) .compose-wrap {
+    padding-bottom: 14px;
+  }
+  .chat-canvas .conversation-dock .prompt-box {
+    border-radius: calc(var(--wb-radius) + 12px);
+    box-shadow:
+      0 4px 18px color-mix(in srgb, var(--text-primary) 6%, transparent),
+      0 1px 2px color-mix(in srgb, var(--text-primary) 5%, transparent);
+  }
+  .chat-canvas .conversation-dock .prompt-box:focus-within {
+    border-color: color-mix(in srgb, var(--text-primary) 25%, var(--border-subtle));
+  }
+  @container (min-width:515px) {
+    .chat-canvas
+      .compose-wrap:not(.conversation-dock:has(.request-dock) [data-compact])
+      .prompt-box
+      .rich-message {
+      padding: 14px 17px 7px;
+    }
+    .chat-canvas
+      .compose-wrap:not(.conversation-dock:has(.request-dock) [data-compact])
+      .prompt-box
+      .rich-message[data-empty]::before {
+      inset: 14px 17px auto;
+    }
+    .chat-canvas
+      .compose-wrap:not(.conversation-dock:has(.request-dock) [data-compact])
+      .prompt-box
+      .compose-bar {
+      padding: 5px 11px 10px;
+    }
+    .rover-root
+      .chat-canvas
+      .compose-wrap:not(.conversation-dock:has(.request-dock) [data-compact])
+      .compose-send
+      :is(.wb-send, .stop-turn) {
+      min-width: 34px;
+      min-height: 34px;
+    }
+    .rover-root
+      .chat-canvas
+      .compose-wrap:not(.conversation-dock:has(.request-dock) [data-compact])
+      .compose-send
+      .wb-send
+      svg {
+      width: 17px;
+      height: 17px;
+    }
+  }
+}
+
+.prompt-edit-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--wb-radius);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.prompt-edit-choice > span {
+  flex: 1 1 190px;
+}
+.rover-root .prompt-edit-choice button {
+  padding: 6px 9px;
+  min-height: 34px;
+}
+@media (max-width: 639px) {
+  .rover-root .prompt-edit-choice button {
+    min-height: 40px;
+  }
+}

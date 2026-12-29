@@ -126,7 +126,52 @@ impl Store {
             .optional()?)
     }
 
-    pub fn upsert_swarm(&self, mut s: SwarmSessionRecord) -> StoreResult<SwarmSessionRecord> {
+    /// A member must never be able to start on a partially built roster.
+    /// Publish the budget, all participants and the initial board together.
+    pub fn insert_swarm_group(
+        &self,
+        group: SwarmSessionRecord,
+        members: Vec<SwarmMemberRecord>,
+        posts: Vec<SwarmBoardPostRecord>,
+    ) -> StoreResult<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let id = group.id.clone();
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM swarms WHERE id=?)",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )? || members.iter().any(|m| m.swarm_id != id)
+            || posts.iter().any(|p| p.swarm_id != id)
+        {
+            return Err(StoreError::Invalid("Swarm identity changed".into()));
+        }
+        Self::write_swarm_session(&tx, group)?;
+        for m in members {
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM swarm_members WHERE id=?)",
+                [&m.id],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(StoreError::Invalid("Duplicate member".into()));
+            }
+            Self::write_swarm_member(&tx, m)?;
+        }
+        for p in posts {
+            Self::write_swarm_post(&tx, p)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_swarm(&self, s: SwarmSessionRecord) -> StoreResult<SwarmSessionRecord> {
+        Self::write_swarm_session(&self.lock_conn(), s)
+    }
+
+    fn write_swarm_session(
+        conn: &rusqlite::Connection,
+        mut s: SwarmSessionRecord,
+    ) -> StoreResult<SwarmSessionRecord> {
         let now = now_utc();
         if s.created_at.is_empty() {
             s.created_at = now.clone();
@@ -135,7 +180,6 @@ impl Store {
         if s.status.is_empty() {
             s.status = "active".to_string();
         }
-        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO swarms (
                 id, repo_id, base_worktree_id, target_branch, title, goal,
@@ -250,7 +294,14 @@ impl Store {
         Ok(out)
     }
 
-    pub fn upsert_swarm_member(&self, mut m: SwarmMemberRecord) -> StoreResult<SwarmMemberRecord> {
+    pub fn upsert_swarm_member(&self, m: SwarmMemberRecord) -> StoreResult<SwarmMemberRecord> {
+        Self::write_swarm_member(&self.lock_conn(), m)
+    }
+
+    fn write_swarm_member(
+        conn: &rusqlite::Connection,
+        mut m: SwarmMemberRecord,
+    ) -> StoreResult<SwarmMemberRecord> {
         let now = now_utc();
         if m.created_at.is_empty() {
             m.created_at = now.clone();
@@ -259,7 +310,6 @@ impl Store {
         if m.state.is_empty() {
             m.state = "waiting".to_string();
         }
-        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO swarm_members (
                 id, swarm_id, name, role, provider, model, profile_id, instance_id,
@@ -348,6 +398,13 @@ impl Store {
 
     pub fn append_swarm_post(
         &self,
+        post: SwarmBoardPostRecord,
+    ) -> StoreResult<SwarmBoardPostRecord> {
+        Self::write_swarm_post(&self.lock_conn(), post)
+    }
+
+    fn write_swarm_post(
+        conn: &rusqlite::Connection,
         mut post: SwarmBoardPostRecord,
     ) -> StoreResult<SwarmBoardPostRecord> {
         if post.created_at.is_empty() {
@@ -358,7 +415,6 @@ impl Store {
         }
         let mentions_json = serde_json::to_string(&post.mentions)?;
         let attachments_json = serde_json::to_string(&post.attachments)?;
-        let conn = self.lock_conn();
         let saved = conn.execute(
             "INSERT INTO swarm_board (
                 swarm_id, from_member, mentions_json, kind, text, attachments_json, created_at
@@ -583,6 +639,36 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_initial_roster_is_atomic_and_does_not_replace_other_members() {
+        let store = Store::open_in_memory().unwrap();
+        let group = SwarmSessionRecord {
+            id: "group".into(),
+            max_turns: 12,
+            ..Default::default()
+        };
+        let member = SwarmMemberRecord {
+            id: "duplicate".into(),
+            swarm_id: "group".into(),
+            name: "alpha".into(),
+            ..Default::default()
+        };
+        let second = SwarmMemberRecord {
+            name: "beta".into(),
+            ..member.clone()
+        };
+        assert!(store
+            .insert_swarm_group(group.clone(), vec![member.clone(), second], vec![])
+            .is_err());
+        assert!(store.get_swarm("group").is_err());
+        assert!(store.list_swarm_members("group").unwrap().is_empty());
+        store
+            .insert_swarm_group(group.clone(), vec![member], vec![])
+            .unwrap();
+        assert!(store.insert_swarm_group(group, vec![], vec![]).is_err());
+        assert_eq!(store.list_swarm_members("group").unwrap()[0].name, "alpha");
+    }
 
     #[test]
     fn swarm_tables_roundtrip_board_cursor_and_tasks() {

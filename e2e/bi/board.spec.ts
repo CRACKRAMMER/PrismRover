@@ -331,10 +331,10 @@ test("external ACP loads the host-provided prover MCP with turn-bound BI tools",
       profileId: undefined,
       policy: "auto",
     });
-    await page
-      .locator(".session-row")
-      .getByText("External analyst", { exact: true })
-      .click();
+    await expect(page.locator(".workspace-split[data-side=projects]")).toHaveAttribute("data-temporary","true");
+    await page.locator(".expand-projects:visible").first().click();
+    await page.locator(".rover-drawer .session-row").getByText("External analyst",{exact:true}).click();
+    await expect(page.locator(".rover-drawer")).toHaveCount(0);
     if (!(await board.isVisible())) {
       await page
         .locator(".tool-links button")
@@ -1091,6 +1091,8 @@ test("mixed Chinese draft keeps both chart IDs, skill, local file and image in d
     await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toMatch(/请看本周.*grill-me.*weekly-check.*Customers.*Regional sales.*说明.txt.*sample.png.*末尾/);
     await editor.fill("保留之前的草稿");
     await sent.getByLabel("Edit prompt").click();
+    await expect(editor).toHaveText("保留之前的草稿");
+    await page.locator(".prompt-edit-choice").getByText("Keep draft and edit separately").click();
     await expect(chips).toHaveText(ordered);
     await expect(first).toHaveAttribute("title","Regional sales");
     expect(await first.getAttribute("data-id")).toBe(ids[0]);
@@ -1128,6 +1130,21 @@ test("professional editor borrows space without losing drafts, locked widths are
     await reopen();
     await expect.poll(size).toBe(width);
     await shot(page,"bi-wide-workspace");
+    // Editor layout can opt out of the automatic expansion, without
+    // dropping edits or affecting a phone or another device.
+    const preference=async(option:string)=>{
+      await page.keyboard.press("Control+,");
+      await page.getByTestId("settings-group-appearance").click();
+      await page.locator("#settings-read [data-selection-trigger]").filter({hasText:/Keep widths|Automatic|Keep wide/}).click();
+      await page.getByText(option,{exact:true}).last().click();
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".settings-center")).toHaveCount(0);
+      await expect(title).toHaveValue("Leave this draft here");
+    };
+    await preference("Keep widths");
+    await expect.poll(size).toBe(regular);
+    await preference("Automatic");
+    await expect.poll(size).toBe(width);
     await lock.click();
     const unlock = page.getByRole("button",{name:"Unlock workspace width",exact:true});
     await expect(unlock).toHaveAttribute("aria-pressed","true");

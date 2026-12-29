@@ -23,7 +23,11 @@ test("69 · manual schedule receipts survive retries without advancing the clock
     };
     const desk = (params: object) =>
       host.rpcCall<RpcResult<"desk.edit">>("desk.edit", params);
-    const { desk: initial } = await desk({ action: "job.save", job });
+    const target = { action: "job.review", threadId: source, scheduleMode: job.mode };
+    await expect(peer.call("desk.edit", target)).rejects.toThrow();
+    const {receiverHash} = await desk(target);
+    expect(receiverHash).toMatch(/^[a-f0-9]{64}$/);
+    const { desk: initial } = await desk({ action: "job.save", job, receiverHash });
     const run = {
       action: "job.run",
       id: job.id,
@@ -60,6 +64,10 @@ test("69 · manual schedule receipts survive retries without advancing the clock
     await expect(row).toContainText("Manual");
     api.enqueue({ kind: "sse_text", chunks: ["Second digest"] });
     await row.getByRole("button", { name: "Run now", exact: true }).click();
+    const confirm = row.getByRole("button", { name: "Confirm run" });
+    await expect(confirm).toBeVisible();
+    expect(api.requests).toHaveLength(1);
+    await confirm.click();
     await expect.poll(() => api.requests.length).toBe(2);
     await expect(row.locator("summary")).toContainText("2");
     const again = await desk(run);
@@ -81,7 +89,13 @@ test("69 · manual schedule receipts survive retries without advancing the clock
       baseUrl: api.baseUrl,
       apiKey: "dummy",
     });
+    expect((await desk(target)).receiverHash).not.toEqual(receiverHash);
+    await expect(desk({
+      action: "job.save", id: job.id, job, receiverHash,
+      expectedRevision: again.desk!.jobs[0].revision,
+    })).rejects.toThrow(/target changed/);
     await row.getByRole("button", { name: "Run now", exact: true }).click();
+    await confirm.click();
     await expect(row).toContainText("Review target");
     await expect(
       row.getByRole("button", { name: "Run now", exact: true }),
@@ -90,6 +104,13 @@ test("69 · manual schedule receipts survive retries without advancing the clock
     expect(last.history).toHaveLength(3);
     expect(last.history![0].result).toMatch(/^requires_binding/);
     expect(last.enabled).toBe(false);
+    await page.getByTestId("automations-subtab-runs").click();
+    const receipts = page.getByTestId("run-history").locator('[data-kind="job"]');
+    await expect(receipts).toHaveCount(3);
+    await expect(receipts.first()).toHaveAttribute("data-status","waiting");
+    await expect(receipts.first()).toContainText("Review target");
+    await expect(receipts.locator(".activity-status")).toHaveText(["Review target","Accepted","Accepted"]);
+    await expect(page.locator('[data-kind="job"][data-status="sent"]')).toHaveCount(2);
     expect(api.requests).toHaveLength(2);
   });
 });

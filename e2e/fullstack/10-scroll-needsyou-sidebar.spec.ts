@@ -319,7 +319,8 @@ test.describe("10 · Scroll Stability, Needs You Navigation & Sidebar Pinning/Gr
         .filter({ hasText: "zeta-repo" })
         .first();
       await zetaRow.hover();
-      await zetaRow.getByRole("button", { name: "Pin project" }).click();
+      await zetaRow.getByRole("button",{name:"Project options"}).click();
+      await page.getByRole("group",{name:"Project options"}).getByRole("button", { name: "Pin project" }).click();
 
       const repoOrderAfterPin = await page
         .locator(".side-tree .side-repo")

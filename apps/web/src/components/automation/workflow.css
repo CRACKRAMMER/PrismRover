@@ -90,8 +90,6 @@
 @container (max-width:500px) {
   .workflow-studio .flow-fields{grid-template-columns:minmax(0,1fr)}
   .workflow-studio :is(.flow-editor,.flow-template){padding:12px}
-  .workflow-studio .flow-node{grid-template-columns:minmax(0,1fr)}
-  .workflow-studio .flow-index,.workflow-studio .flow-node:before{display:none}
   .workflow-studio .flow-actions>small{width:100%}
   .workflow-studio .flow-body .flow-line>strong{font-size:12px;max-width:48%}
   .workflow-studio .flow-heading{gap:6px}

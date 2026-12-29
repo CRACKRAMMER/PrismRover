@@ -12,7 +12,7 @@
   flex: 0 1 auto;
   min-height: min-content;
 }
-.rover-root .conversation-dock .request-dock:has(.decision-body) { min-height: min(145px, 60dvh); }
+.rover-root .conversation-dock .request-dock:has(.decision-body) { min-height: min(145px, 34dvh); }
 .rover-root .conversation-dock .request-dock:has(.decision-card > header:only-child) { flex-shrink: 0; }
 .decision-card, .decision-menu {
   color: var(--text-primary);

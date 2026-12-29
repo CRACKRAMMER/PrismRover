@@ -23,3 +23,8 @@ it("preserves fillers when fillerCleanup is disabled while applying customWords"
   });
   expect(cleaned).toBe("um check Worktree");
 });
+
+it("applies the longest term once with literal replacement text", () => {
+  const customWords = { a: "bbbb", b: "cccc", "b b": "$&" };
+  expect(cleanSpeechTranscript("A b b B", { customWords })).toBe("bbbb $& cccc");
+});

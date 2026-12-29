@@ -268,3 +268,13 @@
   flex: none;
   accent-color: var(--accent-sky);
 }
+
+.orchestration .auto-schedules>p { font-size:13px; color:var(--text-muted); }
+.orchestration .auto-schedules .desk-pane { margin-top:10px; }
+.orchestration .trigger-panel .trigger-editor { padding:0; border:0; background:none; }
+.orchestration .trigger-panel .trigger-editor .design-header { margin-bottom:22px; }
+.orchestration .trigger-editor fieldset { gap:15px; }
+.orchestration .trigger-editor [role=alert] { color:var(--accent-rose); }
+.orchestration .trigger-editor .trigger-actions { margin-top:6px; justify-content:flex-end; }
+.orchestration .trigger-editor .trigger-destination { border-radius:10px; padding:10px 13px; background:var(--auto-wash); }
+.orchestration .trigger-editor .trigger-destination :where(strong,span) { overflow-wrap:anywhere; }

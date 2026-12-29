@@ -6,7 +6,6 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type KeyboardEvent,
 } from "react";
 import {
   CheckCircle2,
@@ -26,8 +25,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Server,
-  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -40,13 +37,20 @@ import type {
   McpRegistryTestResult,
 } from "@prism-rover/protocol";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
+import { useSettingsEditor } from "./useSettingsEditor";
+import { leaveSettings } from "@/store/settingsTransitions";
+import { connectedHost } from "@/store/hostStatus.logic";
+import { useLocalPlugins } from "../plugins/catalog";
+import { McpFields } from "./McpFields";
+import { SettingsRow } from "./GeneralSettings";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import {
   buildInstallSkillInput,
   buildUpsertMcpServerInput,
   filterSkills,
   formatArgsLine,
-  formatKeyValueLines,
+  filterMcp,
+  mcpFields,
   slugifyId,
   summarizeSkillDigest,
   validateMcpServerDraft,
@@ -56,7 +60,7 @@ import {
   type SkillScopeFilter,
 } from "./skillsMcpHub.logic";
 
-type HubTab = "skills" | "mcp";
+type HubTab = "skills" | "mcp" | "contributions";
 
 function ConfirmRemoval({ message, zh, cancel, confirm }: {
   message: string;
@@ -109,9 +113,8 @@ const DEFAULT_MCP_DRAFT: McpServerDraft = {
   command: "npx",
   argsLine: "",
   url: "",
-  envText: "",
-  secretEnvText: "",
-  headersText: "",
+  fields: [],
+  secrets: [],
   scope: "global",
   repoId: "",
 };
@@ -127,7 +130,11 @@ export function SkillsMcpHubPanel() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const readOnly = useWorkbenchStore((s) => s.access === "view");
   const isLocalHost = useWorkbenchStore((s) => s.canManageAgents);
-  const canMutate = isLocalHost && !readOnly;
+  const online = useWorkbenchStore(connectedHost);
+  const canMutate = isLocalHost && !readOnly && !!online;
+  const t = (a:string,b:string) => zh ? a : b;
+  const plugins = useLocalPlugins();
+  const manage = useWorkbenchStore(s=>s.openSettings);
 
   const repos = useWorkbenchStore((s) => s.repos);
   const activeRepoId = useWorkbenchStore(
@@ -148,6 +155,10 @@ export function SkillsMcpHubPanel() {
   >([]);
   const [skillQuery, setSkillQuery] = useState("");
   const [scopeFilter, setScopeFilter] = useState<SkillScopeFilter>("all");
+  const [source, setSource] = useState("");
+  const [serverQuery, setServerQuery] = useState("");
+  const [serverScope, setServerScope] = useState<SkillScopeFilter>("all");
+  const [protocol, setProtocol] = useState("");
   const [installOpen, setInstallOpen] = useState(false);
   const [skillDraft, setSkillDraft] = useState<SkillInstallDraft>(() => ({
     ...DEFAULT_SKILL_DRAFT,
@@ -195,6 +206,26 @@ export function SkillsMcpHubPanel() {
   const [previewError, setPreviewError] = useState("");
   const [removal, setRemoval] = useState<ManagedSkill | ManagedMcpServer | null>(null);
 
+  const current = () => {
+    const s = useWorkbenchStore.getState();
+    return !!activeNodeId && s.transport === transport && connectedHost(s) === activeNodeId &&
+      s.worktrees.find(w=>w.id===s.activeWorktreeId)?.repoId === activeRepoId;
+  };
+  const mayWrite = () => {
+    const s = useWorkbenchStore.getState();
+    return canMutate && current() && s.access==="control" && s.canManageAgents;
+  };
+  const discard = () => {
+    setSkillDraft({...DEFAULT_SKILL_DRAFT,repoId:activeRepoId ?? ""});
+    setInstallOpen(false); setSkillFormError("");
+    setMcpDraft({...DEFAULT_MCP_DRAFT,repoId:activeRepoId ?? ""});
+    setMcpFormOpen(false); setEditingServer(null);
+    setMcpFormError(""); setEditingSecretKeys([]); setRemoveSecretKeys([]);
+  };
+  useSettingsEditor(installOpen || mcpFormOpen,{
+    label:installOpen ? t("安装技能","Install skill") : t("MCP 服务","MCP server"),
+    busy:installingSkill||savingMcp,discard
+  });
   const closePreview = useCallback(() => {
     ++previewRequest.current;
     setPreviewSkillId(null);
@@ -215,7 +246,7 @@ export function SkillsMcpHubPanel() {
     try {
       const res = await transport.call("skill.list", {
         repoId: activeRepoId || undefined,
-        includeExternal: canMutate,
+        includeExternal: canMutate && externalOpen,
       });
       if (request !== skillRequest.current) return;
       setSkillLoadError("");
@@ -229,7 +260,7 @@ export function SkillsMcpHubPanel() {
     } finally {
       if (request === skillRequest.current) setLoadingSkills(false);
     }
-  }, [activeRepoId, canMutate, closePreview, transport]);
+  }, [activeRepoId, canMutate, closePreview, transport, externalOpen]);
 
   const refreshMcp = useCallback(async () => {
     const request = ++mcpRequest.current;
@@ -254,15 +285,15 @@ export function SkillsMcpHubPanel() {
 
   useEffect(() => {
     void refreshSkills();
-    void refreshMcp();
-    return () => {
-      ++skillRequest.current;
-      ++previewRequest.current;
-      ++mcpRequest.current;
-    };
-  }, [refreshSkills, refreshMcp, activeNodeId]);
+    return () => { ++skillRequest.current; ++previewRequest.current; };
+  }, [refreshSkills, activeNodeId]);
 
-  useEffect(() => { setRemoval(null); }, [tab, skillQuery, scopeFilter]);
+  useEffect(() => {
+    void refreshMcp();
+    return () => { ++mcpRequest.current; };
+  }, [refreshMcp, activeNodeId]);
+
+  useEffect(() => { setRemoval(null); }, [tab, skillQuery, scopeFilter, source, serverQuery, serverScope, protocol]);
 
   // Live push event sync
   useEffect(() => {
@@ -285,8 +316,12 @@ export function SkillsMcpHubPanel() {
   }, [transport, refreshSkills, refreshMcp]);
 
   const filteredSkills = useMemo(
-    () => filterSkills(skills, skillQuery, scopeFilter),
-    [skills, skillQuery, scopeFilter],
+    () => filterSkills(skills, skillQuery, scopeFilter).filter(s=>!source||s.sourceKind===source),
+    [skills, skillQuery, scopeFilter, source],
+  );
+  const visibleServers = useMemo(
+    () => filterMcp(servers,serverQuery,serverScope,protocol),
+    [servers,serverQuery,serverScope,protocol],
   );
 
   const unmanagedExternalCount = useMemo(
@@ -294,16 +329,16 @@ export function SkillsMcpHubPanel() {
     [externalCandidates],
   );
 
-  const handleTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-      e.preventDefault();
-      setTab((prev) => (prev === "skills" ? "mcp" : "skills"));
-    }
+  const navigateTab = (next:HubTab, focus=false) => {
+    if (tab===next) return;
+    leaveSettings(()=>{
+      setTab(next);
+      if (focus) document.getElementById(uid+"-tab-"+next)?.focus();
+    });
   };
 
-  // --- Skill actions ---
   const openInstallForm = () => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setSkillFormError("");
     setSkillIdTouched(false);
     setSkillDraft({
@@ -315,7 +350,7 @@ export function SkillsMcpHubPanel() {
 
   const handleInstallSkill = async (e: FormEvent) => {
     e.preventDefault();
-    if (!canMutate || installingSkill) return;
+    if (!mayWrite() || installingSkill) return;
 
     const validation = validateSkillInstallDraft(skillDraft, zh);
     if (!validation.ok) {
@@ -327,9 +362,8 @@ export function SkillsMcpHubPanel() {
     setInstallingSkill(true);
     try {
       const payload = buildInstallSkillInput(skillDraft);
-      const res = await useWorkbenchStore
-        .getState()
-        .transport.call("skill.install", { ...payload, createOnly: true });
+      const res = await transport.call("skill.install", { ...payload, createOnly: true });
+      if (!current()) return;
       showToast(
         zh
           ? `已安装 Skill: ${res.skill.name || res.skill.id}`
@@ -346,6 +380,7 @@ export function SkillsMcpHubPanel() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setSkillFormError(msg);
+      if (!current()) return;
       showToast(msg, "error");
     } finally {
       setInstallingSkill(false);
@@ -353,10 +388,10 @@ export function SkillsMcpHubPanel() {
   };
 
   const handleToggleSkill = async (skill: ManagedSkill) => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setBusySkillId(skill.id);
     try {
-      await useWorkbenchStore.getState().transport.call("skill.toggle", {
+      await transport.call("skill.toggle", {
         id: skill.id,
         enabled: !skill.enabled,
         expectedUpdatedAt: skill.updatedAt,
@@ -365,30 +400,31 @@ export function SkillsMcpHubPanel() {
       });
       await refreshSkills();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current()) showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setBusySkillId(null);
     }
   };
 
   const handleRemoveSkill = async (skill: ManagedSkill) => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setBusySkillId(skill.id);
     try {
-      await useWorkbenchStore.getState().transport.call("skill.remove", {
+      await transport.call("skill.remove", {
         id: skill.id,
         expectedUpdatedAt: skill.updatedAt,
         expectedFilesSha256: skill.filesSha256,
         scope: skill.scope,
         repoId: skill.repoId,
       });
+      if (!current()) return;
       showToast(
         zh ? `已移除 Skill: ${skill.name || skill.id}` : `Removed skill: ${skill.name || skill.id}`,
         "info",
       );
       await refreshSkills();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current()) showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setBusySkillId(null);
     }
@@ -429,16 +465,15 @@ export function SkillsMcpHubPanel() {
   };
 
   const handleImportExternal = async (candidate: ExternalSkillCandidate) => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setImportingPath(candidate.sourcePath);
     try {
-      const res = await useWorkbenchStore
-        .getState()
-        .transport.call("skill.importExternal", {
+      const res = await transport.call("skill.importExternal", {
           sourcePath: candidate.sourcePath,
           id: candidate.id || undefined,
           scope: "global",
         });
+      if (!current()) return;
       showToast(
         zh
           ? `已导入 Skill: ${res.skill.name || res.skill.id}`
@@ -447,7 +482,7 @@ export function SkillsMcpHubPanel() {
       );
       await refreshSkills();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current()) showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setImportingPath(null);
     }
@@ -455,7 +490,7 @@ export function SkillsMcpHubPanel() {
 
   // --- MCP actions ---
   const openAddMcpForm = () => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setMcpFormError("");
     if (mcpFormOpen && !editingServerId) {
       setMcpFormOpen(false);
@@ -474,7 +509,7 @@ export function SkillsMcpHubPanel() {
   };
 
   const openEditMcpForm = (srv: ManagedMcpServer) => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setMcpFormError("");
     setEditingServer(srv);
     setEditingSecretKeys(srv.secretKeys ?? []);
@@ -488,9 +523,8 @@ export function SkillsMcpHubPanel() {
       command: srv.command ?? "",
       argsLine: formatArgsLine(srv.args),
       url: srv.url ?? "",
-      envText: formatKeyValueLines(srv.env),
-      secretEnvText: "",
-      headersText: formatKeyValueLines(srv.headers),
+      fields: mcpFields(srv.transport==="stdio" ? srv.env : srv.headers),
+      secrets: [],
       scope: srv.scope,
       repoId: srv.repoId ?? activeRepoId ?? "",
     });
@@ -499,7 +533,7 @@ export function SkillsMcpHubPanel() {
 
   const handleUpsertMcp = async (e: FormEvent) => {
     e.preventDefault();
-    if (!canMutate || savingMcp || loadingMcp || mcpLoadError) return;
+    if (!mayWrite() || savingMcp || loadingMcp || mcpLoadError) return;
 
     const validation = validateMcpServerDraft(mcpDraft, zh);
     if (!validation.ok) {
@@ -520,9 +554,8 @@ export function SkillsMcpHubPanel() {
         enabled: editingServer?.enabled ?? true,
         removeSecretKeys,
       });
-      const res = await useWorkbenchStore
-        .getState()
-        .transport.call("mcp.registryUpsert", { server: payload, expectedUpdatedAt: editingServer?.updatedAt ?? null });
+      const res = await transport.call("mcp.registryUpsert", { server: payload, expectedUpdatedAt: editingServer?.updatedAt ?? null });
+      if (!current()) return;
       showToast(
         zh
           ? `已保存 MCP 服务器: ${res.server.name}`
@@ -542,6 +575,7 @@ export function SkillsMcpHubPanel() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setMcpFormError(msg);
+      if (!current()) return;
       showToast(msg, "error");
     } finally {
       setSavingMcp(false);
@@ -549,10 +583,10 @@ export function SkillsMcpHubPanel() {
   };
 
   const handleToggleMcp = async (srv: ManagedMcpServer) => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setBusyMcpId(srv.id);
     try {
-      await useWorkbenchStore.getState().transport.call("mcp.registryUpsert", {
+      await transport.call("mcp.registryUpsert", {
         expectedUpdatedAt: srv.updatedAt,
         server: {
           id: srv.id,
@@ -572,47 +606,45 @@ export function SkillsMcpHubPanel() {
       });
       await refreshMcp();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current()) showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setBusyMcpId(null);
     }
   };
 
   const handleDeleteMcp = async (srv: ManagedMcpServer) => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     setBusyMcpId(srv.id);
     try {
-      await useWorkbenchStore
-        .getState()
-        .transport.call("mcp.registryDelete", { id: srv.id, expectedUpdatedAt: srv.updatedAt });
+      await transport.call("mcp.registryDelete", { id: srv.id, expectedUpdatedAt: srv.updatedAt });
       setTestResults((prev) => {
         const next = { ...prev };
         delete next[srv.id];
         return next;
       });
+      if (!current()) return;
       showToast(
         zh ? `已删除 MCP 服务器: ${srv.name}` : `Deleted MCP server: ${srv.name}`,
         "info",
       );
       await refreshMcp();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current()) showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setBusyMcpId(null);
     }
   };
 
   const handleTestMcp = async (srv: ManagedMcpServer) => {
-    if (!canMutate) return;
+    if (!mayWrite()) return;
     const version = mcpRequest.current;
     setTestingMcpId(srv.id);
     try {
-      const res = await useWorkbenchStore
-        .getState()
-        .transport.call("mcp.registryTest", { id: srv.id, expectedUpdatedAt: srv.updatedAt });
+      const res = await transport.call("mcp.registryTest", { id: srv.id, expectedUpdatedAt: srv.updatedAt });
       if (version !== mcpRequest.current) return;
       setTestResults((prev) => ({ ...prev, [srv.id]: res }));
       if (res.ok) {
+        if (!current()) return;
         showToast(
           zh
             ? `${srv.name}: 发现 ${res.toolCount} 个工具 (${res.latencyMs}ms)`
@@ -620,6 +652,7 @@ export function SkillsMcpHubPanel() {
           "success",
         );
       } else {
+        if (!current()) return;
         showToast(
           res.error || (zh ? "MCP 连接测试失败" : "MCP test failed"),
           "error",
@@ -632,6 +665,7 @@ export function SkillsMcpHubPanel() {
         ...prev,
         [srv.id]: { ok: false, toolCount: 0, tools: [], latencyMs: 0, error: msg },
       }));
+      if (!current()) return;
       showToast(msg, "error");
     } finally {
       setTestingMcpId(null);
@@ -646,99 +680,98 @@ export function SkillsMcpHubPanel() {
   const mcpFormId = `${uid}-mcp-upsert-form`;
   const externalSectionId = `${uid}-external-skills`;
 
-  return (
-    <section
-      data-testid="skills-mcp-hub"
-      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-3 text-xs"
-    >
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="space-y-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-            <Sparkles
-              size={14}
-              aria-hidden="true"
-              className="shrink-0 text-[var(--accent-sky)]"
-            />
-            <span>
-              {zh
-                ? "统一 Skills 与 MCP 中心 (Universal Hub)"
-                : "Universal Skills & MCP Hub"}
-            </span>
-            {!canMutate && (
-              <span
-                data-testid="skills-mcp-readonly-badge"
-                className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-amber)]/40 bg-[var(--accent-amber)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-amber)]"
-              >
-                <Lock size={10} aria-hidden="true" />
-                <span>
-                  {!isLocalHost
-                    ? zh
-                      ? "配对设备只读 · 仅宿主机可变更"
-                      : "Paired Read-Only · Local Host Only"
-                    : zh
-                      ? "只读权限"
-                      : "View-Only"}
-                </span>
-              </span>
-            )}
-          </div>
-          <p className="text-[11px] text-[var(--text-muted)]">
-            {zh
-              ? "在 PrismRover 中一次安装，跨 Codex / Claude Code / ACP / API 统一共享，零污染宿主机 ~/.claude 与 ~/.codex。"
-              : "Installed once in PrismRover, shared across Codex / Claude Code / ACP / API with zero pollution of ~/.claude or ~/.codex."}
-          </p>
-        </div>
-
-        {/* Sub-tabs */}
-        <div
-          role="tablist"
-          aria-label={zh ? "Skills 与 MCP 切换" : "Skills and MCP Hub sections"}
-          onKeyDown={handleTabKeyDown}
-          className="inline-flex shrink-0 items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
-        >
-          <button
-            id={skillsTabId}
-            type="button"
-            role="tab"
-            data-testid="hub-tab-skills"
-            aria-selected={tab === "skills"}
-            aria-controls={skillsPanelId}
-            onClick={() => setTab("skills")}
-            className={`prism-focus inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              tab === "skills"
-                ? "bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xs"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Sparkles size={12} aria-hidden="true" />
-            <span>{zh ? "统一 Skills" : "Managed Skills"}</span>
-            <span className="font-mono-num rounded bg-[var(--bg-hover)] px-1 text-[10px] text-[var(--text-secondary)]">
-              {skills.length}
-            </span>
-          </button>
-          <button
-            id={mcpTabId}
-            type="button"
-            role="tab"
-            data-testid="hub-tab-mcp"
-            aria-selected={tab === "mcp"}
-            aria-controls={mcpPanelId}
-            onClick={() => setTab("mcp")}
-            className={`prism-focus inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              tab === "mcp"
-                ? "bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xs"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Server size={12} aria-hidden="true" />
-            <span>{zh ? "统一 MCP 服务器" : "Managed MCP Servers"}</span>
-            <span className="font-mono-num rounded bg-[var(--bg-hover)] px-1 text-[10px] text-[var(--text-secondary)]">
-              {servers.length}
-            </span>
-          </button>
-        </div>
+  const items = plugins.catalog?.items ?? [];
+  const tabs: [HubTab,string,number][] = [
+    ["skills",t("技能","Skills"),skills.length], ["mcp",t("MCP 服务","MCP servers"),servers.length],
+  ];
+  if (plugins.allowed) tabs.push(["contributions",t("插件命令","Plugin commands"),
+    items.reduce((n,item)=>n+item.summary.manifest.contributes.commands.length,0)]);
+  const skillPage = tab === "skills";
+  const filter = skillPage ? scopeFilter : serverScope;
+  const loading = skillPage ? loadingSkills : loadingMcp;
+  const find = skillPage ? t("搜索技能","Search skills") : t("搜索 MCP 服务","Search MCP servers");
+  const reload = skillPage ? t("刷新技能列表","Refresh skills") : t("刷新 MCP 服务","Refresh MCP servers");
+  const filters = <div className="hub-toolbar">
+    <search>
+      <div className="hub-search">
+        <Search size={15} aria-hidden/>
+        <Field type="search" data-testid={skillPage?"skill-search-input":"mcp-search-input"}
+          value={skillPage ? skillQuery : serverQuery} aria-label={find} placeholder={find}
+          onChange={e=>(skillPage?setSkillQuery:setServerQuery)(e.target.value)}
+          autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false}/>
       </div>
+      <div className="settings-segments" role="group" aria-label={t("作用域筛选","Filter by scope")}>
+        {(["all","global","repo"] as const).map((id,i)=><button type="button" key={id}
+          data-testid={(skillPage?"skill":"mcp")+"-scope-filter-"+id} aria-pressed={filter===id}
+          onClick={()=>(skillPage?setScopeFilter:setServerScope)(id)}>
+          {[t("全部","All"),t("全局","Global"),t("项目","Project")][i]}
+        </button>)}
+      </div>
+      {skillPage ? <Choice aria-label={t("技能来源","Skill source")} value={source} onChange={e=>setSource(e.target.value)}>
+        <option value="">{t("所有来源","All sources")}</option>
+        <option value="inline">{t("手动创建","Inline")}</option>
+        <option value="local">{t("本地文件","Local files")}</option>
+        <option value="git">Git</option>
+        <option value="imported">{t("已导入","Imported")}</option>
+      </Choice> : <Choice aria-label={t("连接方式","Transport")} value={protocol} onChange={e=>setProtocol(e.target.value)}>
+        <option value="">{t("连接方式","Transport")}</option>
+        <option value="http">HTTP</option><option value="stdio">stdio</option>
+      </Choice>}
+    </search>
+    <div className="hub-actions">
+      <Action type="button" className="wb-secondary" data-testid={tab+"-refresh-btn"}
+        disabled={loading} onClick={()=>void (skillPage?refreshSkills():refreshMcp())} aria-label={reload} title={reload}>
+        <RefreshCw size={15} aria-hidden className={loading?"animate-spin":undefined}/>
+      </Action>
+      <Action type="button" data-testid={skillPage?"skill-install-toggle":"mcp-add-toggle"}
+        disabled={!canMutate || savingMcp || installingSkill} className="wb-primary"
+        aria-expanded={skillPage?installOpen:mcpFormOpen} aria-controls={skillPage?installFormId:mcpFormId}
+        onClick={()=> {
+          if (installOpen || mcpFormOpen) {
+            if (editingServer) leaveSettings(openAddMcpForm);
+            else leaveSettings(discard);
+          } else if(skillPage) openInstallForm();
+          else openAddMcpForm();
+        }}>
+        <Plus size={14} aria-hidden/>
+        {skillPage?t("安装技能","Install skill"):t("添加 MCP 服务","Add MCP Server")}
+      </Action>
+    </div>
+  </div>;
+
+  return (
+    <section data-testid="skills-mcp-hub" className="tool-hub">
+      <div role="tablist" aria-label={t("技能与服务","Skills and MCP Hub sections")} className="hub-switch"
+        onKeyDown={e=>{
+          const index = tabs.findIndex(([id])=>id===tab);
+          const next = e.key==="ArrowRight" ? index+1 : e.key==="ArrowLeft" ? index-1 :
+            e.key==="Home" ? 0 : e.key==="End" ? tabs.length-1 : null;
+          if (next===null) return;
+          e.preventDefault();
+          navigateTab(tabs[(next+tabs.length)%tabs.length][0], true);
+        }}>
+        {tabs.map(([id,name,count])=><button key={id} id={uid+"-tab-"+id} type="button" role="tab"
+          data-testid={"hub-tab-"+id} aria-selected={tab===id} aria-controls={uid+"-panel-"+id}
+          tabIndex={tab===id?0:-1} onClick={()=>navigateTab(id)}>
+          {name}<small>{count}</small>
+        </button>)}
+      </div>
+      {!canMutate && <p data-testid="skills-mcp-readonly-badge" className="wb-note">
+        <Lock size={13} className="inline" aria-hidden/> {t("仅主机可管理这些配置。","Only the host can change these settings.")}
+      </p>}
+      {tab==="contributions" && plugins.allowed && <div role="tabpanel" id={uid+"-panel-contributions"} aria-labelledby={uid+"-tab-contributions"}>
+        <SettingsRow label={t("由插件提供","Provided by plugins")}
+          detail={t("命令和视图随插件授权生效。","Commands and views follow the plugin’s grants.")}>
+          <Action className="wb-secondary" onClick={()=>manage("plugins")}>{t("管理插件","Manage plugins")}</Action>
+        </SettingsRow>
+        {plugins.error && <Action onClick={plugins.refresh}>{t("加载失败，重试","Could not load · Retry")}</Action>}
+        {plugins.catalog && !tabs[2][2] && <p className="wb-note">{t("暂无插件命令。","No plugin commands yet.")}</p>}
+        {items.flatMap(item=>item.summary.manifest.contributes.commands.map(cmd=>
+          <SettingsRow key={item.summary.manifest.id+"/"+cmd.id} label={cmd.title} detail={item.summary.manifest.id}>
+            <span className="wb-note">{item.project===false?t("此项目已停用","Disabled here") :
+              item.project?t("此项目","This project"):item.global?t("全局","Global"):t("按需启用","On demand")}</span>
+          </SettingsRow>))}
+      </div>}
 
       {/* ================= SKILLS TAB ================= */}
       {tab === "skills" && (
@@ -749,94 +782,10 @@ export function SkillsMcpHubPanel() {
           data-testid="skills-tab-panel"
           className="space-y-3"
         >
-          {/* Search + Scope Filter + Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <search className="flex flex-1 flex-wrap items-center gap-2 min-w-[200px]">
-              <div className="relative flex-1 min-w-[160px]">
-                <label htmlFor={`${uid}-skill-search`} className="sr-only">
-                  {zh ? "搜索 Skills" : "Search skills"}
-                </label>
-                <Search
-                  size={12}
-                  aria-hidden="true"
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
-                />
-                <Field
-                  id={`${uid}-skill-search`}
-                  type="search"
-                  data-testid="skill-search-input"
-                  value={skillQuery}
-                  onChange={(e) => setSkillQuery(e.target.value)}
-                  placeholder={zh ? "搜索名称、ID 或描述…" : "Filter by name, id, or source…"}
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className="prism-focus w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-7 pr-2.5 text-[11.5px]"
-                />
-              </div>
-
-              <div
-                role="group"
-                aria-label={zh ? "作用域筛选" : "Filter by scope"}
-                className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
-              >
-                {(
-                  [
-                    { id: "all", label: zh ? "全部" : "All" },
-                    { id: "global", label: zh ? "全局" : "Global" },
-                    { id: "repo", label: zh ? "仓库" : "Repo" },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    data-testid={`skill-scope-filter-${opt.id}`}
-                    aria-pressed={scopeFilter === opt.id}
-                    onClick={() => setScopeFilter(opt.id)}
-                    className={`prism-focus rounded px-2 py-0.5 text-[10.5px] transition-colors ${
-                      scopeFilter === opt.id
-                        ? "bg-[var(--bg-canvas)] font-medium text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </search>
-
-            <div className="flex items-center gap-1.5">
-              <Action
-                type="button"
-                data-testid="skills-refresh-btn"
-                disabled={loadingSkills}
-                onClick={() => void refreshSkills()}
-                aria-label={zh ? "刷新 Skills 列表" : "Refresh skills"}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              >
-                {loadingSkills ? (
-                  <Loader2 size={12} aria-hidden="true" className="animate-spin" />
-                ) : (
-                  <RefreshCw size={12} aria-hidden="true" />
-                )}
-                <span>{zh ? "刷新" : "Refresh"}</span>
-              </Action>
-
-              <Action
-                type="button"
-                data-testid="skill-install-toggle"
-                disabled={!canMutate}
-                aria-expanded={installOpen}
-                aria-controls={installFormId}
-                onClick={openInstallForm}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] disabled:opacity-45"
-              >
-                <Plus size={12} aria-hidden="true" />
-                <span>{zh ? "安装 Skill" : "Install Skill"}</span>
-              </Action>
-            </div>
-          </div>
-
+          <p className="wb-note">{activeRepoId
+            ? t("同 ID 的项目技能优先。此处显示当前项目实际使用的版本。","Project skills override global skills with the same ID. The effective version is shown.")
+            : t("当前显示全局技能。打开项目可查看项目级配置。","Showing global skills. Open a project to see its overrides.")}</p>
+          {filters}
           {/* Inline Install Skill Form */}
           {installOpen && canMutate && (
             <form
@@ -1430,7 +1379,7 @@ export function SkillsMcpHubPanel() {
                 ? zh ? "暂无托管技能。" : "No managed skills yet."
                 : skills.length === 0
                 ? zh
-                  ? "暂无统一托管 Skills。点击「安装 Skill」或从宿主机目录导入。"
+                  ? "尚未安装技能。使用「安装技能」或从主机导入。"
                   : "No managed skills yet. Install one above or import from host directories below."
                 : zh
                   ? "没有匹配当前筛选条件的 Skill。"
@@ -1462,7 +1411,7 @@ export function SkillsMcpHubPanel() {
                 </span>
               </span>
               <span className="font-mono-num shrink-0 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                {unmanagedExternalCount}/{externalCandidates.length}
+                {externalOpen ? unmanagedExternalCount+"/"+externalCandidates.length : ""}
               </span>
             </button>
 
@@ -1550,44 +1499,8 @@ export function SkillsMcpHubPanel() {
           data-testid="mcp-tab-panel"
           className="space-y-3"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] text-[var(--text-muted)]">
-              {zh
-                ? "所有密钥以 0600 仅宿主机本地落盘，永不回传前端或同步至协调节点。"
-                : "Secrets stay host-local (0600), write-only, and never leave the host."}
-            </p>
-            <div className="flex items-center gap-1.5">
-              <Action
-                type="button"
-                data-testid="mcp-refresh-btn"
-                disabled={loadingMcp}
-                onClick={() => void refreshMcp()}
-                aria-label={zh ? "刷新 MCP 服务器列表" : "Refresh MCP servers"}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              >
-                {loadingMcp ? (
-                  <Loader2 size={12} aria-hidden="true" className="animate-spin" />
-                ) : (
-                  <RefreshCw size={12} aria-hidden="true" />
-                )}
-                <span>{zh ? "刷新" : "Refresh"}</span>
-              </Action>
-
-              <Action
-                type="button"
-                data-testid="mcp-add-toggle"
-                disabled={!canMutate}
-                aria-expanded={mcpFormOpen}
-                aria-controls={mcpFormId}
-                onClick={openAddMcpForm}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] disabled:opacity-45"
-              >
-                <Plus size={12} aria-hidden="true" />
-                <span>{zh ? "添加 MCP 服务器" : "Add MCP Server"}</span>
-              </Action>
-            </div>
-          </div>
-
+          <p className="wb-note">{t("服务 ID 在主机上唯一。密钥在主机上单独保存，无法读回。","Server IDs are unique on this host. Secrets are stored separately and cannot be read back.")}</p>
+          {filters}
           {/* Inline Add / Edit MCP Server Form */}
           {mcpFormOpen && canMutate && (
             <form
@@ -1649,11 +1562,12 @@ export function SkillsMcpHubPanel() {
                           value={opt.kind}
                           checked={mcpDraft.transport === opt.kind}
                           onChange={() => {
+                            if (mcpDraft.fields?.length || mcpDraft.secrets?.length) {
+                              setMcpFormError(t("请先移除已输入的变量和密钥，避免转发给另一服务。","Remove these entries before changing transport. They must not be forwarded to another service."));
+                              return;
+                            }
                             setMcpFormError("");
-                            setMcpDraft((prev) => ({
-                              ...prev,
-                              transport: opt.kind,
-                            }));
+                            setMcpDraft((prev) => ({...prev,transport:opt.kind}));
                           }}
                           className="accent-[var(--accent-sky)]"
                         />
@@ -1892,54 +1806,6 @@ export function SkillsMcpHubPanel() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div>
-                      <label htmlFor={`${uid}-mcp-env`} className={labelCls}>
-                        {zh ? "普通环境变量 (KEY=VALUE)" : "Environment (KEY=VALUE)"}
-                      </label>
-                      <TextField
-                        id={`${uid}-mcp-env`}
-                        data-testid="mcp-input-env"
-                        rows={3}
-                        value={mcpDraft.envText ?? ""}
-                        onChange={(e) => {
-                          setMcpFormError("");
-                          setMcpDraft((prev) => ({ ...prev, envText: e.target.value }));
-                        }}
-                        placeholder={"# optional\nLOG_LEVEL=info"}
-                        spellCheck={false}
-                        className={`${monoInputCls} resize-y`}
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor={`${uid}-mcp-secret-env`} className={labelCls}>
-                        <span className="inline-flex items-center gap-1">
-                          <KeyRound size={11} aria-hidden="true" className="text-[var(--accent-amber)]" />
-                          <span>
-                            {zh
-                              ? "机密环境变量（仅写入 · 0600 落盘）"
-                              : "Secret Env (write-only · 0600)"}
-                          </span>
-                        </span>
-                      </label>
-                      <TextField
-                        id={`${uid}-mcp-secret-env`}
-                        data-testid="mcp-input-secret-env"
-                        rows={3}
-                        value={mcpDraft.secretEnvText ?? ""}
-                        onChange={(e) => {
-                          setMcpFormError("");
-                          setMcpDraft((prev) => ({
-                            ...prev,
-                            secretEnvText: e.target.value,
-                          }));
-                        }}
-                        placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=ghp_..."
-                        spellCheck={false}
-                        className={`${monoInputCls} resize-y`}
-                      />
-                    </div>
-                  </div>
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -1965,60 +1831,11 @@ export function SkillsMcpHubPanel() {
                       className={monoInputCls}
                     />
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div>
-                      <label htmlFor={`${uid}-mcp-headers`} className={labelCls}>
-                        {zh ? "普通请求头 (Header=Value)" : "Headers (Header=Value)"}
-                      </label>
-                      <TextField
-                        id={`${uid}-mcp-headers`}
-                        data-testid="mcp-input-headers"
-                        rows={3}
-                        value={mcpDraft.headersText ?? ""}
-                        onChange={(e) => {
-                          setMcpFormError("");
-                          setMcpDraft((prev) => ({
-                            ...prev,
-                            headersText: e.target.value,
-                          }));
-                        }}
-                        placeholder="X-Workspace=default"
-                        spellCheck={false}
-                        className={`${monoInputCls} resize-y`}
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor={`${uid}-mcp-secret-headers`} className={labelCls}>
-                        <span className="inline-flex items-center gap-1">
-                          <KeyRound size={11} aria-hidden="true" className="text-[var(--accent-amber)]" />
-                          <span>
-                            {zh
-                              ? "机密请求头（仅写入 · 0600 落盘）"
-                              : "Secret Headers (write-only · 0600)"}
-                          </span>
-                        </span>
-                      </label>
-                      <TextField
-                        id={`${uid}-mcp-secret-headers`}
-                        data-testid="mcp-input-secret-env"
-                        rows={3}
-                        value={mcpDraft.secretEnvText ?? ""}
-                        onChange={(e) => {
-                          setMcpFormError("");
-                          setMcpDraft((prev) => ({
-                            ...prev,
-                            secretEnvText: e.target.value,
-                          }));
-                        }}
-                        placeholder="Authorization=Bearer sk-..."
-                        spellCheck={false}
-                        className={`${monoInputCls} resize-y`}
-                      />
-                    </div>
-                  </div>
                 </div>
               )}
 
+              <McpFields zh={zh} disabled={savingMcp} draft={mcpDraft}
+                change={patch=>{setMcpFormError("");setMcpDraft(d=>({...d,...patch}));}}/>
               {/* Existing secret keys when editing */}
               {editingServerId && editingSecretKeys.length > 0 && (
                 <div className="space-y-1">
@@ -2107,9 +1924,9 @@ export function SkillsMcpHubPanel() {
             <p role="alert" className="break-words rounded-lg border border-[var(--accent-rose)]/30 p-3 text-[var(--accent-rose)]">
               {zh ? "无法加载 MCP 配置，请刷新重试。" : "Could not load MCP settings. Refresh to retry."} {mcpLoadError}
             </p>
-          ) : servers.length > 0 ? (
+          ) : visibleServers.length > 0 ? (
             <ul data-testid="mcp-servers-list" className="space-y-2">
-              {servers.map((srv) => {
+              {visibleServers.map((srv) => {
                 const testRes = testResults[srv.id];
                 const isTesting = testingMcpId === srv.id;
                 const isBusy = busyMcpId === srv.id;
@@ -2236,7 +2053,7 @@ export function SkillsMcpHubPanel() {
                           aria-label={
                             zh ? `编辑 ${srv.name}` : `Edit ${srv.name}`
                           }
-                          onClick={() => openEditMcpForm(srv)}
+                          onClick={() => leaveSettings(()=>openEditMcpForm(srv))}
                           className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
                         >
                           <Pencil size={11.5} aria-hidden="true" />
@@ -2324,9 +2141,8 @@ export function SkillsMcpHubPanel() {
             </ul>
           ) : (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/40 px-3 py-4 text-center text-[11px] text-[var(--text-muted)]">
-              {zh
-                ? "暂无统一托管 MCP 服务器。点击「添加 MCP 服务器」配置 stdio 或 HTTP 服务，所有 Agent 后端将自动共享。"
-                : "No managed MCP servers yet. Add a stdio or HTTP server to share it cleanly across all agent backends."}
+              {servers.length ? t("没有匹配的 MCP 服务。","No matching MCP servers.") :
+                t("尚未添加 MCP 服务。支持 stdio 和 HTTP。","No MCP servers yet. Connect via stdio or HTTP.")}
             </div>
           )}
         </div>
