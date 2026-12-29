@@ -587,8 +587,13 @@ impl GitManager {
             .env("LC_ALL", "C")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, v) in extra_env {
-            cmd.env(k, v);
+        for &(k, v) in extra_env {
+            let value = if k == "GIT_INDEX_FILE" {
+                crate::git_path::argument(Path::new(v))?
+            } else {
+                v
+            };
+            cmd.env(k, value);
         }
 
         let output = tokio::time::timeout(
@@ -990,7 +995,7 @@ impl GitManager {
             ))?;
 
         let wt_dir = wt_base.join(format!("{slug}-{}", rand_hex(3)));
-        let wt_dir_str = wt_dir.to_string_lossy().into_owned();
+        let wt_dir_str = crate::git_path::argument(&wt_dir)?;
 
         // Check if branch already exists; if so attach it, else create `-b branch base`.
         let branch_exists = self
@@ -1007,7 +1012,7 @@ impl GitManager {
         if branch_exists {
             self.run_git(
                 Path::new(&repo.path),
-                &["worktree", "add", &wt_dir_str, &branch],
+                &["worktree", "add", wt_dir_str, &branch],
                 None,
                 &[],
                 Duration::from_secs(60),
@@ -1016,7 +1021,7 @@ impl GitManager {
         } else {
             self.run_git(
                 Path::new(&repo.path),
-                &["worktree", "add", "-b", &branch, &wt_dir_str, &base_branch],
+                &["worktree", "add", "-b", &branch, wt_dir_str, &base_branch],
                 None,
                 &[],
                 Duration::from_secs(60),
@@ -1146,6 +1151,7 @@ impl GitManager {
 
         let original_branch=self.check_removal(&wt,Path::new(&repo.path),&repo.default_branch,delete_branch,force).await?;
 
+        let remove_path = crate::git_path::argument(Path::new(&wt.path))?;
         // Stop any active file watcher before mutating/removing the worktree directory
         // (avoids leaked watcher tasks and prevents directory lock contention on Windows).
         let had_watcher = self.has_watcher(&wt.id);
@@ -1184,7 +1190,7 @@ impl GitManager {
                 args.push("--force");
             }
             args.push("--");
-            args.push(&wt.path);
+            args.push(remove_path);
             if let Err(err) = self
                 .run_git(Path::new(&repo.path), &args, None, &[], Duration::from_secs(60))
                 .await

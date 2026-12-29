@@ -22,6 +22,7 @@ fn stamp(path: &Path) -> io::Result<String> {
     if !path.is_absolute() || path.canonicalize()? != path {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    #[cfg(not(windows))]
     let meta = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {
@@ -33,10 +34,56 @@ fn stamp(path: &Path) -> io::Result<String> {
             meta.created().ok()
         ))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_directory_id(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Ok(format!("{:?}", meta.created()?))
     }
+}
+
+// Timestamps are not directory identities. Some filesystems change the
+// reported creation time when a child changes, and a replacement can have
+// the same timestamp. Pin the volume and the complete file ID. A pending
+// receipt bearing an older timestamp-only fingerprint requires re-review.
+#[cfg(windows)]
+fn windows_directory_id(path: &Path) -> io::Result<String> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    };
+    let dir = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: dir holds the handle open and info is a writable FILE_ID_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    if id == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(format!("win:{:016x}:{id:032x}", info.VolumeSerialNumber))
 }
 
 fn line(reader: impl Read) -> Option<String> {
@@ -160,5 +207,26 @@ impl GitManager {
             admin
         ]));
         Ok((revision, branch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_survives_child_changes_but_not_replacement_at_the_same_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let path = parent.join("checkout");
+        fs::create_dir(&path).unwrap();
+        let original = stamp(&path).unwrap();
+        fs::write(path.join("added"), b"changed").unwrap();
+        assert_eq!(stamp(&path).unwrap(), original);
+        fs::remove_file(path.join("added")).unwrap();
+        assert_eq!(stamp(&path).unwrap(), original);
+        fs::rename(&path, parent.join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_ne!(stamp(&path).unwrap(), original);
     }
 }

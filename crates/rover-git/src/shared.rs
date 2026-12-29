@@ -211,7 +211,12 @@ pub(super) fn detach(wt: &Path, link: &SharedDirectoryLink) -> io::Result<bool> 
     {
         let dst = dir.join(name);
         match fs::read_link(&dst) {
-            Ok(target) if target == Path::new(&link.source_path) => (),
+            // Windows can return either a verbatim or an ordinary drive
+            // path for the same link. Compare the stored targets lexically:
+            // never follow a substituted link to decide whether to delete it.
+            Ok(target)
+                if dunce::simplified(&target)
+                    == dunce::simplified(Path::new(&link.source_path)) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             _ => return Err(invalid()),
         }

@@ -12,6 +12,7 @@ mod file_commit;
 pub use file_commit::save_regular_file;
 pub mod diff_parser;
 pub mod fs;
+mod git_path;
 pub mod handoff_bundle;
 pub mod manager;
 pub mod memory;

@@ -54,7 +54,10 @@ pub(super) fn git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(path) = index {
-        cmd.env("GIT_INDEX_FILE", path);
+        cmd.env(
+            "GIT_INDEX_FILE",
+            crate::git_path::argument(path).map_err(|_| "Unsupported transfer index path.")?,
+        );
     }
     let run = async {
         let result = tokio::time::timeout(

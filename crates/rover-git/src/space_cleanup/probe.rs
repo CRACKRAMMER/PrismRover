@@ -30,7 +30,7 @@ fn git(
         .stderr(Stdio::piped());
     if let Some((object_dir, alternates)) = alternate {
         command
-            .env("GIT_OBJECT_DIRECTORY", object_dir)
+            .env("GIT_OBJECT_DIRECTORY", crate::git_path::argument(object_dir).map_err(|e| e.to_string())?)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     }
     let run = async {

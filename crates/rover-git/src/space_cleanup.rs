@@ -697,6 +697,7 @@ mod tests {
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-m", "init"]);
 
+        let repo = repo.canonicalize().unwrap();
         // Create shared node_modules on main repo
         let shared_nm = repo.join("node_modules");
         std::fs::create_dir_all(&shared_nm).unwrap();
@@ -714,6 +715,7 @@ mod tests {
                 wt_dir.to_str().unwrap(),
             ],
         );
+        let wt_dir = wt_dir.canonicalize().unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&shared_nm, wt_dir.join("node_modules")).unwrap();
         // Add non-shared artifact dir `target/`

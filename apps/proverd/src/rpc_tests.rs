@@ -197,6 +197,7 @@ fn init_git_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     for args in [
         vec!["init", "-b", "main"],
+        vec!["config", "core.autocrlf", "false"],
         vec!["config", "user.name", "Tester"],
         vec!["config", "user.email", "test@example.com"],
     ] {
@@ -2032,15 +2033,11 @@ async fn p0_13_checkout_guard_fails_closed_on_missing_target_blocked_thread_and_
     // 5) Store failure on `list_threads` MUST fail closed (never silently fallback to empty!)
     let broken_db = d._dir.path().join("broken_threads.db");
     let broken_store = Store::open(broken_db.to_str().unwrap()).unwrap();
-    let drop_st = Command::new("python3")
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE threads'); c.commit(); c.close()",
-            broken_db.to_str().unwrap(),
-        ])
-        .status()
+    // Exercise a real store failure even on hosts with no external Python.
+    rusqlite::Connection::open(&broken_db)
+        .unwrap()
+        .execute_batch("DROP TABLE threads")
         .unwrap();
-    assert!(drop_st.success(), "failed to drop threads table in temp db");
     let store_err_res = crate::rpc::assert_checkout_idle_for_worktree(
         &d.handles.git,
         &broken_store,
@@ -2064,15 +2061,10 @@ async fn p0_13_checkout_guard_fails_closed_on_missing_target_blocked_thread_and_
         Product::embedded_prism_rover(),
         None,
     );
-    let drop_wt = Command::new("python3")
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE worktrees'); c.commit(); c.close()",
-            broken_wt_db.to_str().unwrap(),
-        ])
-        .status()
+    rusqlite::Connection::open(&broken_wt_db)
+        .unwrap()
+        .execute_batch("DROP TABLE worktrees")
         .unwrap();
-    assert!(drop_wt.success(), "failed to drop worktrees table in temp db");
     let wt_store_err_res = crate::rpc::assert_checkout_idle_for_worktree(
         &broken_git,
         &d.server.store,
@@ -4258,7 +4250,8 @@ async fn paired_catalog_keeps_models_but_never_exposes_host_configuration() {
         ("provider.upsertProfile", json!({"name":"Local relay","protocol":"openai_compat",
             "baseUrl":"https://host-private.invalid/v1","model":"model-A", "apiKey":"offline-test-marker-9912"})),
         ("provider.upsertInstance", json!({"id":"test_cli","name":"Test instance","driver":"codex",
-            "configHome":"/host-private/config","binaryOverride":"/host-private/codex",
+            "configHome":d._dir.path().join("host-private/config"),
+            "binaryOverride":d._dir.path().join("host-private/codex"),
             "env":{"TEST_FLAG":"host-private"},"customModels":["model-B"]})),
         ("agent.saveProvider", json!({"id":"test_agent","label":"Test agent","protocol":"acp",
             "command":"host-private-cli","args":["host-private"],"models":["model-C"]})),

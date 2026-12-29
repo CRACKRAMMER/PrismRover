@@ -383,6 +383,8 @@ async fn restore_recognizes_prepared_batch_after_crash_and_never_replays_it() {
     let open = manager(dir.path());
     let state = open.inspect_delivery("partial").await.unwrap().unwrap();
     assert_eq!(state.receipt.status, "prepared");
+    assert_eq!(state.blocked, None);
+    assert!(state.conflicts.is_empty());
     assert_eq!(state.original, ["second.txt"]);
     assert_eq!(state.written, ["first.txt"]);
     let guard = open.try_acquire_checkout_lease(&wt.id, "recover").unwrap();

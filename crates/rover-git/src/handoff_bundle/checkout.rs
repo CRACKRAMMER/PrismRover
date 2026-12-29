@@ -29,6 +29,9 @@ impl Drop for TransferCheckout {
         }
         let tree = &self.worktree;
         let path = Path::new(&tree.path);
+        let Ok(destination) = crate::git_path::argument(path) else {
+            return;
+        };
         let reference = format!("refs/heads/{}", tree.branch);
         // Roll back only our own unpublished registration at the exact
         // original commit. Never prune or reset any other worktree.
@@ -37,7 +40,7 @@ impl Drop for TransferCheckout {
             && read(path, &["symbolic-ref", "HEAD"]).is_ok_and(|s| s.trim_end() == reference)
             && read(
                 &self.root,
-                &["worktree", "remove", "--force", "--", &tree.path],
+                &["worktree", "remove", "--force", "--", destination],
             )
             .is_ok()
         {
@@ -116,7 +119,7 @@ pub(super) fn stage(
             "-b",
             &tree.branch,
             "--",
-            &tree.path,
+            crate::git_path::argument(dir.path()).map_err(|_| "Unsupported transfer destination.")?,
             &tree.base_branch,
         ],
     )?;

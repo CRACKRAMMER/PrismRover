@@ -1076,6 +1076,14 @@ mod tests {
             "writes inside ignored target/ must not emit fs.changed"
         );
 
+        // Mix short and odd-length names in one burst before the sentinel.
+        // A watcher that exits while decoding packed Windows file notices
+        // cannot deliver the subsequent debounced main.rs change.
+        for name in ["a", "b12", "中文文件名", "temp-file.tmp"] {
+            let path = folder.join("src").join(name);
+            std::fs::write(&path, "notification").unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
         // Writes inside `src/` must trigger debounced `fs.changed`.
         std::fs::write(folder.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
         let mut saw_src = false;

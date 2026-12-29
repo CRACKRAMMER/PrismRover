@@ -10,7 +10,7 @@ fn stage_transfer(root: &Path, bundle: &PeerHandoffGitBundle) -> Result<Transfer
     };
     checkout::stage(
         &worktree,
-        root.parent().unwrap(),
+        &root.parent().unwrap().canonicalize().unwrap(),
         bundle,
         &local_rules(root)?,
     )
@@ -36,6 +36,7 @@ fn exports_and_applies_patches_and_blocks_lfsconfig_and_traversal() {
     let dst = dir.path().join("dst");
     std::fs::create_dir_all(&src).unwrap();
     run_git(&src, &["init", "-b", "main"]);
+    run_git(&src, &["config", "core.autocrlf", "false"]);
     std::fs::write(src.join("a.txt"), "line1\n").unwrap();
     std::fs::write(src.join("b.txt"), "base\n").unwrap();
     run_git(&src, &["add", "."]);
@@ -43,7 +44,7 @@ fn exports_and_applies_patches_and_blocks_lfsconfig_and_traversal() {
 
     run_git(
         dir.path(),
-        &["clone", src.to_str().unwrap(), dst.to_str().unwrap()],
+        &["clone", "-c", "core.autocrlf=false", src.to_str().unwrap(), dst.to_str().unwrap()],
     );
 
     // Make staged change, unstaged change, valid untracked file, AND forbidden .lfsconfig
@@ -116,6 +117,7 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dst = dir.path().join("destination");
     std::fs::create_dir_all(&src).unwrap();
     run_git(&src, &["init", "-b", "main"]);
+    run_git(&src, &["config", "core.autocrlf", "false"]);
     std::fs::write(src.join("tracked"), "baseline\n").unwrap();
     std::fs::write(
         src.join("prover.yaml"),
@@ -126,7 +128,7 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     run_git(&src, &["commit", "-m", "initial"]);
     run_git(
         dir.path(),
-        &["clone", src.to_str().unwrap(), dst.to_str().unwrap()],
+        &["clone", "-c", "core.autocrlf=false", src.to_str().unwrap(), dst.to_str().unwrap()],
     );
     (dir, src, dst)
 }

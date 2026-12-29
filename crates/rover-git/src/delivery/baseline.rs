@@ -425,7 +425,7 @@ impl GitManager {
                     "--no-checkout",
                     "-b",
                     branch,
-                    location,
+                    crate::git_path::argument(&root)?,
                     &b.head,
                 ],
             )

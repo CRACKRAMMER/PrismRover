@@ -38,7 +38,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = "0.3"
 hex = "0.4"
 if-addrs = "0.13"
-notify = "7"
+notify = "8.2"
 portable-pty = "0.9"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["ring"] }

@@ -95,6 +95,7 @@ async fn hidden_checkpoints_never_pollute_git_log_exclude_shared_dirs_and_preser
     std::fs::create_dir_all(repo_dir.join("node_modules/heavy")).unwrap();
     std::fs::create_dir_all(repo_dir.join(".cache/build")).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(
         repo_dir.join("prover.yaml"),
         "worktree:\n  sharedDirectories:\n    - node_modules\n    - .cache\n",
@@ -335,6 +336,7 @@ fn space_cleanup_fail_closed_blocks_dirty_untracked_active_holds_and_allows_expl
         &repo,
         &["worktree", "add", "-b", "feat/dirty", wt_dir.to_str().unwrap()],
     );
+    let wt_dir = wt_dir.canonicalize().unwrap();
     // Add dirty tracked change + untracked file
     std::fs::write(wt_dir.join("base.txt"), "dirty edit\n").unwrap();
     std::fs::write(wt_dir.join("untracked.tmp"), "new\n").unwrap();
@@ -670,6 +672,7 @@ async fn p0_06_rollback_preview_backup_failure_preserves_real_index_untracked_an
     let repo_dir = tmp.path().join("repo-p006");
     std::fs::create_dir_all(repo_dir.join("node_modules/pkg")).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(
         repo_dir.join("prover.yaml"),
         "worktree:\n  sharedDirectories:\n    - node_modules\n",

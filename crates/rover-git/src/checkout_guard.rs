@@ -17,6 +17,14 @@ pub struct CheckoutBusyThread {
 /// Returns true for UNC / SMB network paths where `canonicalize` may stall on
 /// OS authentication or offline shares (Windows/macOS).
 pub fn is_network_path(raw: &str) -> bool {
+    // A local canonical drive path has the verbatim prefix too. It must
+    // still pass the ordinary existence, alias and checkout checks.
+    #[cfg(windows)]
+    if matches!(Path::new(raw).components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+    {
+        return false;
+    }
     raw.starts_with("\\\\") || raw.starts_with("//")
 }
 
@@ -154,5 +162,15 @@ mod tests {
         assert!(is_network_path(r"\\fileserver\repo"));
         assert!(is_network_path("//fileserver/repo"));
         assert!(!is_network_path("/home/user/repo"));
+        #[cfg(windows)]
+        {
+            assert!(!is_network_path(r"\\?\C:\repo"));
+            assert!(is_network_path(r"\\?\UNC\fileserver\repo"));
+            let tmp = tempfile::tempdir().unwrap();
+            let missing = tmp.path().canonicalize().unwrap().join("gone");
+            assert!(crate::manager::resolve_checkout_canonical_path(
+                missing.to_str().unwrap(), true
+            ).is_err());
+        }
     }
 }
