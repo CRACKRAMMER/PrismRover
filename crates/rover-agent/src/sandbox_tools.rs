@@ -1,14 +1,20 @@
 //! 5 atomic worktree-confined sandbox tools (`read_file`, `edit_file`, `list_dir`,
 //! `grep_search`, `run_shell`) + `!grill-me` structured question parser.
 
-use rover_crypto::atomic;
-use rover_protocol::{QuestionItem, QuestionOption};
+mod files;
+pub(crate) use files::Edit;
+pub(crate) mod questions;
+pub use questions::parse_grill_me_questions;
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 pub fn sandbox_tool_definitions() -> Vec<Value> {
-    vec![
+    api_tool_definitions(false)
+}
+
+pub(crate) fn api_tool_definitions(active_swarm: bool) -> Vec<Value> {
+    let mut tools = vec![
         json!({
             "type": "function",
             "function": {
@@ -85,192 +91,110 @@ pub fn sandbox_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "browser_use",
-                "description": "Inspect or drive PrismRover's live built-in right-pane browser with an independent virtual cursor. Read-only ops (inspect, visual_snapshot, console_logs, assert, list_tabs) work immediately whenever a browser tab is open; interactive ops (click, fill, press_key, select, hover, scroll, navigate, back, forward, reload, set_viewport, wait_for, design_pick) require user approval or the browser toolbar's Agent Control toggle.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["op"],
-                    "properties": {
-                        "op": { "type": "string" },
-                        "target": { "type": "string" },
-                        "text": { "type": "string" },
-                        "key": { "type": "string" },
-                        "url": { "type": "string" },
-                        "selector": { "type": "string" },
-                        "x": { "type": "number" },
-                        "y": { "type": "number" },
-                        "width": { "type": "integer" },
-                        "height": { "type": "integer" },
-                        "button": { "type": "string" },
-                        "clickCount": { "type": "integer" },
-                        "deltaY": { "type": "number" },
-                        "timeoutMs": { "type": "integer" }
-                    }
+    ];
+    // Map the same audited schemas used by prover mcp. CLI-only tools stay
+    // private until the API runner has a handler for them.
+    let mut shared = crate::mcp_server::built_in_mcp_tools();
+    if active_swarm {
+        shared.extend(crate::mcp_server::swarm_mcp_tool_definitions());
+    }
+    for tool in shared {
+        let Some(name) = tool["name"].as_str() else { continue };
+        if is_rover_meta_tool(name) || matches!(name, "ask_user_question" | "browser_read" | "browser_use" | "computer_use") {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": tool["description"],
+                    "parameters": tool["inputSchema"],
                 }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "computer_use",
-                "description": "On-demand approval-gated desktop automation (Isolated Virtual Display or Background A11y window; requires Computer Use enabled in Settings). Supports inspect, visual_snapshot, move, click, fill, press_key, scroll, and assert.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["op"],
-                    "properties": {
-                        "op": { "type": "string" },
-                        "target": { "type": "string" },
-                        "text": { "type": "string" },
-                        "key": { "type": "string" },
-                        "x": { "type": "number" },
-                        "y": { "type": "number" },
-                        "button": { "type": "string" },
-                        "clickCount": { "type": "integer" },
-                        "deltaY": { "type": "number" }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "rover_workbench_overview",
-                "description": "Read-only: inspect all registered repositories, worktrees, active/blocked threads, pending approvals, saved bots, schedules, and memory counts across the entire PrismRover workbench.",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "rover_list_context",
-                "description": "Read-only: list unified context across PrismRover including global personal memories, cross-repo .prover/memory/ entries, discovered AGENTS.md/CLAUDE.md/prover.yaml files, skills, and MCP tools.",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "rover_search_threads",
-                "description": "Read-only: search threads across all repositories by keyword or status (working, blocked, idle, error).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" },
-                        "status": { "type": "string" }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "rover_save_memory",
-                "description": "Write (approval-gated): save or update a persistent global personal memory in Rover's unified context hub.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["title", "content"],
-                    "properties": {
-                        "id": { "type": "string" },
-                        "title": { "type": "string" },
-                        "category": { "type": "string", "description": "preference | workflow | fact | daily" },
-                        "content": { "type": "string" },
-                        "pinned": { "type": "boolean" }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "rover_create_schedule",
-                "description": "Write (approval-gated): create a recurring cron automation trigger (5-field cron expression) to run a prompt automatically.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["name", "spec", "prompt"],
-                    "properties": {
-                        "name": { "type": "string" },
-                        "spec": { "type": "string", "description": "5-field cron expression, e.g. '0 9 * * 1-5'" },
-                        "prompt": { "type": "string" },
-                        "repoId": { "type": "string" },
-                        "provider": { "type": "string" }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "rover_upsert_bot",
-                "description": "Write (approval-gated): create or update a reusable PrismRover Bot with custom system prompt, provider/model, policy, and optional schedule.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["name", "systemPrompt"],
-                    "properties": {
-                        "id": { "type": "string" },
-                        "name": { "type": "string" },
-                        "description": { "type": "string" },
-                        "icon": { "type": "string" },
-                        "systemPrompt": { "type": "string" },
-                        "repoId": { "type": "string" },
-                        "provider": { "type": "string" },
-                        "model": { "type": "string" },
-                        "policy": { "type": "string" },
-                        "scheduleEvery": { "type": "string" }
-                    }
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "rover_dispatch_worker",
-                "description": "Write (approval-gated): dispatch a worker thread (optionally in a fresh isolated worktree) in a specific repository and send an initial prompt.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["repoId", "prompt"],
-                    "properties": {
-                        "repoId": { "type": "string" },
-                        "name": { "type": "string" },
-                        "prompt": { "type": "string" },
-                        "provider": { "type": "string" },
-                        "model": { "type": "string" },
-                        "worktreeId": { "type": "string" }
-                    }
-                }
-            }
-        }),
-    ]
+            }));
+        }
+    }
+    tools
+}
+
+/// Positive list shared by native API turns and the host-injected MCP server.
+/// New tools start out unavailable to planning, interview and consult turns.
+pub fn read_only_tool(name: &str) -> bool {
+    matches!(name, "read_file" | "grep_search" | "list_dir" | "read_repo_memory" | "read_diff_comments"
+        | "browser_read" | "ask_user_question" | "rover_workbench_overview"
+        | "rover_list_context" | "rover_search_threads" | "rover_skill_list"
+        | "rover_skill_read" | "rover_mcp_list" | "agent_list_available"
+        | "agent_status" | "agent_wait" | "swarm_board_read" | "swarm_task_list")
+}
+
+pub fn is_host_automation_tool(name: &str) -> bool {
+    matches!(name,"rover_create_schedule" | "rover_upsert_bot")
 }
 
 pub fn is_rover_meta_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "rover_workbench_overview"
-            | "rover_list_context"
-            | "rover_search_threads"
-            | "rover_save_memory"
-            | "rover_create_schedule"
-            | "rover_upsert_bot"
-            | "rover_dispatch_worker"
-    )
+    name.starts_with("mcp__")
+        || matches!(
+            name,
+            "read_repo_memory"
+                | "read_diff_comments"
+                | "create_checkpoint"
+                | "open_preview"
+                | "rover_workbench_overview"
+                | "rover_list_context"
+                | "rover_search_threads"
+                | "rover_save_memory"
+                | "rover_create_schedule"
+                | "rover_upsert_bot"
+                | "rover_dispatch_worker"
+                | "rover_skill_list"
+                | "rover_skill_read"
+                | "rover_skill_install"
+                | "rover_skill_remove"
+                | "rover_mcp_list"
+                | "rover_mcp_install"
+                | "rover_mcp_remove"
+                | "rover_mcp_call"
+                | "agent_list_available"
+                | "agent_invoke"
+                | "agent_send_message"
+                | "agent_wait"
+                | "agent_status"
+                | "agent_cancel"
+                | "swarm_board_read"
+                | "swarm_board_post"
+                | "swarm_task_list"
+                | "swarm_task_claim"
+                | "swarm_task_update"
+                | "swarm_spawn_member"
+                | "swarm_request_merge"
+        )
 }
 
 pub fn is_rover_write_tool(name: &str) -> bool {
     matches!(
         name,
         "rover_save_memory"
+            | "open_preview"
+            | "create_checkpoint"
             | "rover_create_schedule"
             | "rover_upsert_bot"
             | "rover_dispatch_worker"
+            | "rover_skill_install"
+            | "rover_skill_remove"
+            | "rover_mcp_install"
+            | "rover_mcp_remove"
     )
 }
 
-fn resolve_confined(root: &Path, rel: &str, allow_missing: bool) -> Result<PathBuf, String> {
+fn path_enters_git_dir(canonical_root: &Path, target: &Path) -> bool {
+    target.strip_prefix(canonical_root).ok().is_some_and(|rel| {
+        rel.components().any(|c| match c {
+            Component::Normal(s) => s.eq_ignore_ascii_case(".git"),
+            _ => false,
+        })
+    })
+}
+
+fn resolve_confined(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let canonical_root = std::fs::canonicalize(root).map_err(|e| format!("worktree root: {e}"))?;
-    let trimmed = rel.trim().replace('\\', "/");
+    let trimmed = rel.replace('\\', "/");
     if trimmed.is_empty() || trimmed == "." {
         return Ok(canonical_root);
     }
@@ -292,25 +216,18 @@ fn resolve_confined(root: &Path, rel: &str, allow_missing: bool) -> Result<PathB
         }
     }
     let full = canonical_root.join(&clean);
-    if full.exists() {
-        let real = std::fs::canonicalize(&full).map_err(|e| e.to_string())?;
+    if std::fs::symlink_metadata(&full).is_ok() {
+        let real = std::fs::canonicalize(&full)
+            .map_err(|_| format!("refusing to access dangling symlink: {rel:?}"))?;
         if !real.starts_with(&canonical_root) {
             return Err(format!("symlink escapes worktree: {rel:?}"));
         }
+        if path_enters_git_dir(&canonical_root, &real) {
+            return Err(".git internals are forbidden".into());
+        }
         return Ok(real);
     }
-    if !allow_missing {
-        return Err(format!("not found: {rel}"));
-    }
-    let mut anc = full.parent().unwrap_or(&canonical_root);
-    while !anc.exists() {
-        anc = anc.parent().unwrap_or(&canonical_root);
-    }
-    let real_anc = std::fs::canonicalize(anc).map_err(|e| e.to_string())?;
-    if !real_anc.starts_with(&canonical_root) {
-        return Err(format!("target escapes worktree: {rel:?}"));
-    }
-    Ok(full)
+    Err(format!("not found: {rel}"))
 }
 
 pub async fn execute_sandbox_tool(
@@ -319,113 +236,8 @@ pub async fn execute_sandbox_tool(
     args: &Value,
 ) -> Result<String, String> {
     match name {
-        "read_file" => {
-            let rel = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "path is required".to_string())?;
-            let full = resolve_confined(worktree_root, rel, false)?;
-            let raw = std::fs::read_to_string(&full).map_err(|e| format!("read {rel}: {e}"))?;
-            let start = args.get("startLine").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-            let end = args.get("endLine").and_then(Value::as_u64).map(|v| v as usize);
-            let lines: Vec<&str> = raw.lines().collect();
-            let lo = (start - 1).min(lines.len());
-            let hi = end.unwrap_or(lines.len()).min(lines.len());
-            let slice = &lines[lo..hi.max(lo)];
-            let mut out = String::new();
-            for (idx, line) in slice.iter().enumerate() {
-                out.push_str(&format!("{}: {}\n", lo + idx + 1, line));
-                if out.len() > 32 * 1024 {
-                    out.push_str("...[truncated]\n");
-                    break;
-                }
-            }
-            Ok(out)
-        }
-        "edit_file" => {
-            let rel = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "path is required".to_string())?;
-            let full = resolve_confined(worktree_root, rel, true)?;
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            if let Some(content) = args.get("content").and_then(Value::as_str) {
-                atomic::replace(&full, content.as_bytes()).map_err(|e| e.to_string())?;
-                return Ok(format!("wrote {} bytes to {rel}", content.len()));
-            }
-            let old_text = args
-                .get("oldText")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "oldText or content is required".to_string())?;
-            let new_text = args.get("newText").and_then(Value::as_str).unwrap_or("");
-            let existing = std::fs::read_to_string(&full).map_err(|e| e.to_string())?;
-            if !existing.contains(old_text) {
-                return Err(format!("oldText not found in {rel}"));
-            }
-            let updated = existing.replacen(old_text, new_text, 1);
-            atomic::replace(&full, updated.as_bytes()).map_err(|e| e.to_string())?;
-            Ok(format!("edited {rel}"))
-        }
-        "list_dir" => {
-            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let full = resolve_confined(worktree_root, rel, false)?;
-            let mut entries = Vec::new();
-            for dent in std::fs::read_dir(&full).map_err(|e| e.to_string())? {
-                let Ok(dent) = dent else { continue };
-                let name = dent.file_name().to_string_lossy().into_owned();
-                if name == ".git" {
-                    continue;
-                }
-                let is_dir = dent.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                entries.push(if is_dir { format!("{name}/") } else { name });
-            }
-            entries.sort();
-            Ok(entries.join("\n"))
-        }
-        "grep_search" => {
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "query is required".to_string())?;
-            let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let full = resolve_confined(worktree_root, rel, false)?;
-            let re = match regex::Regex::new(query) {
-                Ok(re) => re,
-                Err(_) => regex::Regex::new(&regex::escape(query))
-                    .map_err(|e| format!("invalid search pattern: {e}"))?,
-            };
-            let mut hits = Vec::new();
-            let mut stack = vec![full];
-            while let Some(dir) = stack.pop() {
-                if dir.is_file() {
-                    scan_file_matches(worktree_root, &dir, &re, &mut hits);
-                    continue;
-                }
-                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-                for dent in rd.flatten() {
-                    let name = dent.file_name().to_string_lossy().into_owned();
-                    if matches!(name.as_str(), ".git" | "node_modules" | "target") {
-                        continue;
-                    }
-                    let p = dent.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else {
-                        scan_file_matches(worktree_root, &p, &re, &mut hits);
-                        if hits.len() >= 100 {
-                            return Ok(hits.join("\n"));
-                        }
-                    }
-                }
-            }
-            Ok(if hits.is_empty() {
-                "no matches".to_string()
-            } else {
-                hits.join("\n")
-            })
-        }
+        "read_file" | "list_dir" | "grep_search" => files::inspect(worktree_root,name,args).await,
+        "edit_file" => Edit::prepare(worktree_root,args)?.publish(),
         "run_shell" => {
             let command = args
                 .get("command")
@@ -439,157 +251,38 @@ pub async fn execute_sandbox_tool(
             let (stdout, stderr, status) = rover_git::shell::run(
                 worktree_root, command, Duration::from_secs(timeout_sec), rover_git::shell::Capture::Head,
             ).await.map_err(|e| e.to_string())?;
-            let code = status.code().unwrap_or(-1);
-            let mut text = String::from_utf8_lossy(&stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&stderr);
-            if !stderr.is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&stderr);
-            }
-            if text.len() > 24 * 1024 {
-                let mut cut = 24 * 1024;
-                while !text.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                text.truncate(cut);
-                text.push_str("\n...[truncated]");
-            }
-            Ok(format!("exit_code={code}\n{text}"))
+            render_shell_output((stdout, stderr, status))
         }
         other => Err(format!("unknown sandbox tool: {other}")),
     }
 }
 
-fn scan_file_matches(root: &Path, file: &Path, re: &regex::Regex, hits: &mut Vec<String>) {
-    let Ok(meta) = std::fs::metadata(file) else {
-        return;
-    };
-    if meta.len() > 2 * 1024 * 1024 {
-        return;
-    }
-    let Ok(raw) = std::fs::read_to_string(file) else {
-        return;
-    };
-    let rel = file
-        .strip_prefix(root)
-        .unwrap_or(file)
-        .to_string_lossy()
-        .replace('\\', "/");
-    for (i, line) in raw.lines().enumerate() {
-        if re.is_match(line) {
-            hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
-            if hits.len() >= 100 {
-                return;
-            }
+pub(crate) fn render_shell_output(
+    (stdout, stderr, status): rover_git::shell::ShellOutput,
+) -> Result<String, String> {
+    let code = status.code().unwrap_or(-1);
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr);
+    if !stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
         }
+        text.push_str(&stderr);
     }
-}
-
-/// Extracts structured `!grill-me` / `prover-question(s)` fenced JSON question items from assistant text.
-pub fn parse_grill_me_questions(text: &str) -> Vec<QuestionItem> {
-    for fence in [
-        "```prover-questions",
-        "```prover-question",
-        "```grill-me-questions",
-        "```questions",
-    ] {
-        if let Some(start) = text.find(fence) {
-            let rest = &text[start + fence.len()..];
-            let body = rest.trim_start_matches(['\r', '\n']);
-            if let Some(end) = body.find("```") {
-                let json_str = body[..end].trim();
-                if let Ok(val) = serde_json::from_str::<Value>(json_str) {
-                    let single_slice;
-                    let arr: Option<&[Value]> = if let Some(a) = val.as_array() {
-                        Some(a.as_slice())
-                    } else if let Some(a) = val.get("questions").and_then(Value::as_array) {
-                        Some(a.as_slice())
-                    } else if val.is_object()
-                        && (val.get("prompt").is_some() || val.get("question").is_some())
-                    {
-                        single_slice = [val.clone()];
-                        Some(&single_slice)
-                    } else {
-                        None
-                    };
-                    if let Some(items) = arr {
-                        let parsed: Vec<QuestionItem> = items
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, q)| {
-                                let prompt = q.get("prompt").or_else(|| q.get("question")).and_then(Value::as_str)?;
-                                let opts: Vec<QuestionOption> = q
-                                    .get("options")
-                                    .and_then(Value::as_array)
-                                    .map(|oa| {
-                                        oa.iter()
-                                            .enumerate()
-                                            .filter_map(|(oi, o)| {
-                                                if let Some(s) = o.as_str() {
-                                                    return Some(QuestionOption {
-                                                        id: format!("opt_{oi}"),
-                                                        label: s.to_string(),
-                                                        description: String::new(),
-                                                        recommended: oi == 0,
-                                                    });
-                                                }
-                                                let label = o.get("label")?.as_str()?.to_string();
-                                                Some(QuestionOption {
-                                                    id: o
-                                                        .get("id")
-                                                        .and_then(Value::as_str)
-                                                        .map(str::to_string)
-                                                        .unwrap_or_else(|| format!("opt_{oi}")),
-                                                    label,
-                                                    description: o
-                                                        .get("description")
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or_default()
-                                                        .to_string(),
-                                                    recommended: o
-                                                        .get("recommended")
-                                                        .and_then(Value::as_bool)
-                                                        .unwrap_or(false),
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                Some(QuestionItem {
-                                    id: q
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| format!("q_{idx}")),
-                                    prompt: prompt.to_string(),
-                                    context: q
-                                        .get("context")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    multi_select: q
-                                        .get("multiSelect")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
-                                    options: opts,
-                                    allow_custom: q
-                                        .get("allowCustom")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(true),
-                                })
-                            })
-                            .collect();
-                        if !parsed.is_empty() {
-                            return parsed;
-                        }
-                    }
-                }
-            }
+    if text.len() > 24 * 1024 {
+        let mut cut = 24 * 1024;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
         }
+        text.truncate(cut);
+        text.push_str("\n...[truncated]");
     }
-    Vec::new()
+    let output = format!("exit_code={code}\n{text}");
+    if status.success() {
+        Ok(output)
+    } else {
+        Err(output)
+    }
 }
 
 /// Extracts optional ` ```prover-memory ` fenced JSON memory entries emitted by Rover.
@@ -648,6 +341,36 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn failing_shell_reports_failure_and_preserves_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = execute_sandbox_tool(
+            dir.path(),
+            "run_shell",
+            &serde_json::json!({"command":"printf explanation >&2; exit 42"}),
+        ).await.unwrap_err();
+        assert_eq!(err, "exit_code=42\nexplanation");
+    }
+
+    #[test]
+    fn pending_edits_preserve_newer_files_and_detect_ambiguous_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let dst = root.join("文件 1.txt");
+        let create = Edit::prepare(&root, &serde_json::json!({"path":"文件 1.txt", "content":"new"})).unwrap();
+        std::fs::write(&dst, "AAAA").unwrap();
+        assert!(create.publish().is_err());
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "AAAA");
+        let pattern = serde_json::json!({"path":"文件 1.txt", "oldText":"AAA", "newText":"x"});
+        assert!(Edit::prepare(&root, &pattern).is_err(), "overlapping matches");
+        std::fs::write(&dst, "AABAAA").unwrap();
+        let update = Edit::prepare(&root, &pattern).unwrap();
+        std::fs::write(&dst, "newer").unwrap();
+        assert!(update.publish().unwrap_err().contains("revision conflict"));
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "newer");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shell_bounds_output_and_stops_descendants() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_owned();
@@ -701,5 +424,112 @@ mod tests {
         assert!(is_rover_write_tool("rover_save_memory"));
         assert!(is_rover_write_tool("rover_dispatch_worker"));
         assert!(!is_rover_meta_tool("read_file"));
+        assert!(read_only_tool("read_diff_comments"));
+        assert!(is_rover_meta_tool("read_diff_comments"));
+        for tool in ["create_checkpoint","open_preview"] {
+            assert!(!read_only_tool(tool));
+            assert!(is_rover_meta_tool(tool));
+            assert!(is_rover_write_tool(tool));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_search_skips_symlinks_escaping_worktree() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "TOP_SECRET_NEEDLE_123\n").unwrap();
+
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(worktree.path().join("inside.txt"), "INSIDE_MATCH_OK\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), worktree.path().join("link_dir")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, worktree.path().join("link_file.txt")).unwrap();
+
+        let secret_out = execute_sandbox_tool(
+            worktree.path(),
+            "grep_search",
+            &json!({ "query": "TOP_SECRET_NEEDLE_123" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret_out, "no matches");
+
+        let direct_err = execute_sandbox_tool(
+            worktree.path(),
+            "grep_search",
+            &json!({ "query": "TOP_SECRET_NEEDLE_123", "path": "link_dir" }),
+        )
+        .await;
+        assert!(direct_err.is_err());
+
+        let inside_out = execute_sandbox_tool(
+            worktree.path(),
+            "grep_search",
+            &json!({ "query": "INSIDE_MATCH_OK" }),
+        )
+        .await
+        .unwrap();
+        assert!(inside_out.contains("inside.txt:1: INSIDE_MATCH_OK"));
+    }
+
+    #[tokio::test]
+    async fn read_and_search_bound_a_single_long_line_with_utf8() {
+        let worktree=tempfile::tempdir().unwrap();
+        let root=worktree.path();
+        std::fs::write(root.join("large"),"测试".repeat(42000)).unwrap();
+        for tool in ["read_file","grep_search"] {
+            let response=execute_sandbox_tool(root,tool,&json!({"path":"large","query":"测试"})).await.unwrap();
+            assert!(response.len()<=33*1024);
+            assert!(response.contains("[truncated]"));
+        }
+        let large=std::fs::File::create(root.join("sparse")).unwrap();
+        large.set_len(12*1024*1024).unwrap();
+        assert!(execute_sandbox_tool(root,"read_file",&json!({"path":"sparse"})).await.is_err());
+        assert!(execute_sandbox_tool(root,"edit_file",&json!({"path":"sparse","oldText":"old","newText":"new"})).await.is_err());
+        std::fs::write(root.join("multi"),"one\ntwo\nthree\n").unwrap();
+        assert_eq!(execute_sandbox_tool(root,"read_file",&json!({"path":"multi","startLine":2,"endLine":2})).await.unwrap(),"2: two\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_file_rejects_symlinked_parent_escaping_worktree() {
+        let outside = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), worktree.path().join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("nonexistent_dir"),
+            worktree.path().join("dangling_dir"),
+        )
+        .unwrap();
+
+        let err1 = execute_sandbox_tool(
+            worktree.path(),
+            "edit_file",
+            &json!({ "path": "escape_dir/sub/pwn.txt", "content": "pwned" }),
+        )
+        .await;
+        assert!(err1.is_err(), "expected symlink parent write to be rejected");
+        assert!(!outside.path().join("sub").exists());
+
+        let err2 = execute_sandbox_tool(
+            worktree.path(),
+            "edit_file",
+            &json!({ "path": "dangling_dir/sub/pwn.txt", "content": "pwned" }),
+        )
+        .await;
+        assert!(err2.is_err(), "expected dangling symlink parent write to be rejected");
+        assert!(!outside.path().join("nonexistent_dir").exists());
+
+        let ok = execute_sandbox_tool(
+            worktree.path(),
+            "edit_file",
+            &json!({ "path": "nested/ok.txt", "content": "safe" }),
+        )
+        .await;
+        assert!(ok.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("nested/ok.txt")).unwrap(),
+            "safe"
+        );
     }
 }

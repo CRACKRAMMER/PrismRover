@@ -70,7 +70,7 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
         authToken: daemon.token,
         locale: "en",
       });
-      await page.goto(`${web.url}/?token=${encodeURIComponent(daemon.token)}`);
+      await page.goto(web.url);
       await page.getByText("Workbench Session", { exact: true }).first().click();
 
       const box = page.locator(".prompt-box [role=textbox]");
@@ -122,7 +122,7 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       // 3. Inline @ file reference + Shift+Tab Plan mode badge
       fakeLlm.enqueue({
         kind: "sse_text",
-        chunks: ["FILE_REF_ACK"],
+        chunks: ["FILE_REF_ACK\n\n1. Inspect the referenced file.\n2. Check its exported types."],
       });
       await box.fill("");
       await box.click();
@@ -135,7 +135,13 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       await box.press("Shift+Tab");
       await expect(page.locator(".planning-badge")).toBeVisible();
       await box.press("Enter");
-      await expect(page.getByText("FILE_REF_ACK")).toBeVisible();
+      await expect(
+        page.locator(".chat-reply", { hasText: "FILE_REF_ACK" }).first(),
+      ).toBeVisible();
+      await expect(page.getByTestId("plan-document-view")).toBeVisible();
+      await expect(page.getByTestId("plan-document-view")).toContainText("Check its exported types.");
+      // Close the auto-opened Plan tab so the top-bar Browser shortcut is visible again
+      await page.locator(".document-tabs [aria-current=true] button").last().click();
       expect(JSON.stringify(fakeLlm.requests.at(-1)?.body ?? {})).toContain("src/app.ts");
 
       // 4. Verify top-bar declutter & `/btw` floating quick-ask card (no sidebar wizard clutter)
@@ -154,28 +160,28 @@ test.describe("06 · Rich Composer, Browser/Computer Use v2 Dock & Responsive Wo
       await page.keyboard.press("Escape");
       await expect(btwCard).toBeHidden();
 
-      // 5. Unified right-pane Browser tab (local loopback preview + Agent Read/Control toggle)
+      // 5. Unified right-pane Browser tab (local loopback preview stays private without an engine)
       await daemon.rpcCall("port.forward", {
         worktreeId: mainWt.id,
         remotePort: devPort,
         label: "E2E Dev Preview",
       });
       await page.getByRole("button", { name: "Browser", exact: true }).first().click();
-      await expect(
-        page.getByRole("button", { name: /Agent Read|Agent Control/i }),
-      ).toBeVisible();
+      await expect(page.getByText(/Pages are private by default/)).toBeVisible();
       const addr = page.getByLabel("Browser address");
       await addr.fill(`http://127.0.0.1:${devPort}`);
       await addr.press("Enter");
       const devFrame = page.frameLocator(".web-page iframe");
       await expect(devFrame.getByText("Forwarded Dev App")).toBeVisible();
+      await expect(page.locator(".browser-footer")).toContainText("Local iframe preview");
+      await expect(page.getByRole("button",{name:"Page sharing"})).toHaveCount(0);
       await devFrame.getByLabel("State Probe").fill("Alive");
       await expect(devFrame.getByLabel("State Probe")).toHaveValue("Alive");
 
-      // 5b. Slim 44px App Rail, double-click inline rename (thread.rename), closed-tab undo (Ctrl+Shift+T), and medium Sheet overlay
+      // 5b. 4-zone App Rail, pinned Rover entry, double-click inline rename (thread.rename), closed-tab undo (Ctrl+Shift+T), and medium Sheet overlay
       const appRail = page.getByRole("navigation", { name: "Application rail" });
       await expect(appRail).toBeVisible();
-      await expect(appRail.getByRole("button", { name: "Rover", exact: true })).toBeVisible();
+      await expect(appRail.getByTestId("nav-rover")).toBeVisible();
       await expect(appRail.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
 
       const headerTitle = page.locator("header.thread-head h2");

@@ -1,46 +1,142 @@
+import {connectedHost} from "@/store/hostStatus.logic";
+import { useWindowShortcutSetup } from "./shortcuts/windowShortcut";
+import { useKeys } from "@/components/modals/Shortcuts";
+import {installWorkbenchKeys} from "./shortcuts/workbench";
+import { Suspense, lazy, useEffect, useState, useLayoutEffect, useRef } from "react";
+import { Menu, Settings, X } from "lucide-react";
 import { FolderManager } from "@/components/modals/Folders";
-import { brandName } from "@/platform/workspaces";
-import {Outlet,ExtensionEvents} from "@/platform/Outlet";
-import { allowed,activeGit } from "@/platform/workspaces";
+import { brandName, allowed, activeGit } from "@/platform/workspaces";
+import { Outlet, ExtensionEvents } from "@/platform/Outlet";
 import { scopeOf, useDocuments } from "./store/documents";
 import { QuitController } from "./components/modals/QuitDialog";
 import { AutomationPanel } from "./components/Automation";
+import { useCenterStage } from "./components/layout/useCenterStage";
 import { WorkspaceSplit } from "@/components/layout/WorkspaceSplit";
 import { Action } from "@/components/ui/Controls";
-import { useEffect, useState, useLayoutEffect, useRef } from "react";
-import { Menu, Settings, X } from "lucide-react";
-import { AppRail } from "@/components/layout/AppRail";
+import { useV2Store } from "@/store/useV2Store";
+import { PendingRefresh } from "@/components/layout/PendingRefresh";
 import { SidebarContent } from "@/components/layout/Sidebar";
+import { ThreadControlBar } from "@/components/canvas/ThreadControlBar";
 import { MainCanvas } from "@/components/canvas/MainCanvas";
-import { RoverWorkspace } from "@/components/workspaces/RoverWorkspace";
-import { BotsWorkspace } from "@/components/workspaces/BotsWorkspace";
-import { AutomationsWorkspace } from "@/components/workspaces/AutomationsWorkspace";
-import { OnboardingView } from "@/components/onboarding/OnboardingView";
 import { DocumentStage } from "@/components/documents/DocumentStage";
 import { InspectorPane } from "@/components/inspector/InspectorPane";
-import { DiffReviewer } from "@/components/inspector/DiffReviewer";
-import { FileBrowserEditor } from "@/components/inspector/FileBrowserEditor";
-import { PortPreviewPanel } from "@/components/inspector/PortPreviewPanel";
-import { PtyPanel } from "@/components/inspector/PtyPanel";
 import { MobileApprovalBanner } from "@/components/mobile/MobileApprovalBanner";
 import { MobileDrawer } from "@/components/mobile/MobileDrawer";
+import { MobileCharts, useDeviceCharts } from "@/components/mobile/MobileCharts";
 import { MobileBottomTabs } from "@/components/mobile/MobileBottomTabs";
-import { AddNodeModal } from "@/components/modals/AddNodeModal";
-import { NewWorktreeModal } from "@/components/modals/NewWorktreeModal";
-import { HandoffModal } from "@/components/modals/HandoffModal";
-import { CommandPaletteModal } from "@/components/modals/CommandPaletteModal";
-import { NodeManagerModal } from "@/components/modals/NodeManagerModal";
-import { SettingsManagementModal } from "@/components/modals/SettingsManagementModal";
-import { NetworkDiagnosticsModal } from "@/components/modals/NetworkDiagnosticsModal";
+import { GlobalNeedsYouPopup } from "@/components/canvas/GlobalNeedsYouPopup";
 import { PrismLogo } from "@/components/ui/PrismLogo";
 import { useResolvedTheme } from "@/theme/useTheme";
 import { platform } from "@/platform";
+import {openWorkflow,useWorkflowSync,useWorkflowRequests} from "@/components/automation/workflowInbox";
+import {useInbox,useNeedsYou} from "@/components/canvas/useNeedsYou";
+import {navigateTarget,openLocal,openNotice} from "@/components/canvas/decisionNavigation";
 import { listenForPush } from "@/transport/push";
 import {
   initialTransport,
   useT,
   useWorkbenchStore,
 } from "@/store/useWorkbenchStore";
+
+// Lazy-loaded secondary workspaces & heavy panels (keeps initial entry chunk lean)
+const LazyRoverWorkspace = lazy(() =>
+  import("@/components/workspaces/RoverWorkspace").then((m) => ({
+    default: m.RoverWorkspace,
+  })),
+);
+const LazyAutomationsWorkspace = lazy(() =>
+  import("@/components/workspaces/AutomationsWorkspace").then((m) => ({
+    default: m.AutomationsWorkspace,
+  })),
+);
+const LazySwarmView = lazy(() =>
+  import("@/components/workspaces/SwarmView").then((m) => ({
+    default: m.SwarmView,
+  })),
+);
+const LazyUsageWorkspace = lazy(() =>
+  import("@/components/workspaces/UsageWorkspace").then((m) => ({
+    default: m.UsageWorkspace,
+  })),
+);
+const LazyOnboardingView = lazy(() =>
+  import("@/components/onboarding/OnboardingView").then((m) => ({
+    default: m.OnboardingView,
+  })),
+);
+
+// Lazy-loaded mobile panels
+const LazyDiffReviewer = lazy(() =>
+  import("@/components/inspector/DiffReviewer").then((m) => ({
+    default: m.DiffReviewer,
+  })),
+);
+const LazyFileBrowserEditor = lazy(() =>
+  import("@/components/inspector/FileBrowserEditor").then((m) => ({
+    default: m.FileBrowserEditor,
+  })),
+);
+const LazyPortPreviewPanel = lazy(() =>
+  import("@/components/inspector/PortPreviewPanel").then((m) => ({
+    default: m.PortPreviewPanel,
+  })),
+);
+const LazyPtyPanel = lazy(() =>
+  import("@/components/inspector/PtyPanel").then((m) => ({
+    default: m.PtyPanel,
+  })),
+);
+
+// Lazy-loaded modals (mounted on demand to avoid initial bundle bloat & closed-modal hook churn)
+const LazyAddNodeModal = lazy(() =>
+  import("@/components/modals/AddNodeModal").then((m) => ({
+    default: m.AddNodeModal,
+  })),
+);
+const LazyAdoptCliSessionModal = lazy(() =>
+  import("@/components/modals/AdoptCliSessionModal").then((m) => ({
+    default: m.AdoptCliSessionModal,
+  })),
+);
+const LazyNewWorktreeModal = lazy(() =>
+  import("@/components/modals/NewWorktreeModal").then((m) => ({
+    default: m.NewWorktreeModal,
+  })),
+);
+const LazyHandoffModal = lazy(() =>
+  import("@/components/modals/HandoffModal").then((m) => ({
+    default: m.HandoffModal,
+  })),
+);
+const LazyNavigator = lazy(() => import("@/components/modals/ProjectNavigator"));
+const LazyCommandPaletteModal = lazy(() =>
+  import("@/components/modals/CommandPaletteModal").then((m) => ({
+    default: m.CommandPaletteModal,
+  })),
+);
+const LazyNodeManagerModal = lazy(() =>
+  import("@/components/modals/NodeManagerModal").then((m) => ({
+    default: m.NodeManagerModal,
+  })),
+);
+const LazySettingsManagementModal = lazy(() =>
+  import("@/components/modals/SettingsManagementModal").then((m) => ({
+    default: m.SettingsManagementModal,
+  })),
+);
+const LazyNetworkDiagnosticsModal = lazy(() =>
+  import("@/components/modals/NetworkDiagnosticsModal").then((m) => ({
+    default: m.NetworkDiagnosticsModal,
+  })),
+);
+
+function WorkspaceFallback() {
+  return (
+    <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--text-muted)]">
+      …
+    </div>
+  );
+}
 
 function useIsMobile() {
   const [mobile, setMobile] = useState(() =>
@@ -75,22 +171,33 @@ function useIsMediumSheet() {
 }
 
 function useDesktopTray() {
+  const entries=useNeedsYou();
+  const {remote,unseen,count:conversations}=useInbox(entries);
+  const count=conversations+useWorkflowRequests().total;
+  const currentInbox=useRef({entries,remote,unseen});
+  useEffect(()=>{currentInbox.current={entries,remote,unseen};},[entries,remote,unseen]);
+  useEffect(()=>{
+    const onNotice=(event:Event)=>openNotice((event as CustomEvent<string>).detail);
+    window.addEventListener("prismrover-notice-tap",onNotice);
+    const off=platform.native.listenNotice?.(openNotice).catch(()=>undefined);
+    return ()=>{
+      window.removeEventListener("prismrover-notice-tap",onNotice);
+      void off?.then(remove=>remove?.()).catch(()=>{});
+    }
+  },[]);
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const online = useWorkbenchStore((s) =>
     s.nodes.some((n) => n.id === s.activeNodeId && n.status === "online"),
   );
-  const running = useWorkbenchStore(
-    (s) => s.threads.filter((t) => t.status === "working").length,
-  );
-  const count = useWorkbenchStore(
-    (s) =>
-      [...s.permissions, ...s.questions].filter((p) => p.status === "pending")
-        .length,
-  );
+  const running = useWorkbenchStore((s) => {
+    let n = 0;
+    for (const t of s.threads) if (t.status === "working") n += 1;
+    return n;
+  });
   useEffect(() => {
     if (!platform.isMobileOS && platform.native.listenTray)
-      void platform.updateTray({ count, running, zh, online });
-  }, [count, running, zh, online]);
+      void platform.updateTray({ count,running,zh,online });
+  }, [count,running,zh,online]);
   useEffect(() => {
     if (platform.isMobileOS) return;
     const unsubscribe = platform.native.listenTray?.((action) => {
@@ -100,29 +207,60 @@ function useDesktopTray() {
         action === "host" ||
         action === "settings"
       ) {
-        s.openSettings(action === "settings" ? "general" : action);
+        if (action === "schedules") {
+          s.setAutomationsTab("triggers");
+          s.setWorkspaceView("automations");
+        } else {
+          s.openSettings(action === "settings" ? "general" : action);
+        }
         return;
       }
-      const ids =
-        action === "pending"
-          ? [...s.permissions, ...s.questions]
-              .filter((p) => p.status === "pending")
-              .map((p) => p.threadId)
-          : s.threads.filter((t) => t.status === "working").map((t) => t.id);
+      if(action==="pending"){
+        const {entries,remote,unseen}=currentInbox.current;
+        const next=entries.find(e=>unseen.has(e.key))??remote.find(e=>!e.seen)??entries[0]??remote[0];
+        if(next&&"owner" in next)void openLocal(next.owner,next.key);
+        else if(next)void navigateTarget(next);
+        else openWorkflow();
+        return;
+      }
+      const ids = s.threads.filter((t) => t.status === "working").map((t) => t.id);
       const target = ids.find((id) => id !== s.activeThreadId) ?? ids[0];
       if (target) {
         s.setModal("settingsOpen", false);
         void s.selectThread(target);
       }
-    });
+    }).catch(() => undefined);
     return () => {
-      void unsubscribe?.then((off) => off());
+      void unsubscribe?.then((off) => off?.());
     };
   }, []);
 }
 
+// The drawer unmounts when closed. Keep host-owned automation state
+// live across layout changes and resync after a dropped connection.
+function useAutomationSync() {
+  const node = useWorkbenchStore((s) => s.activeNodeId);
+  const transport = useWorkbenchStore((s) => s.transport);
+  const connected = !!useWorkbenchStore(connectedHost);
+  useEffect(() => {
+    if (!node || !connected) return;
+    const { refreshBots, refreshAutomationTriggers } = useV2Store.getState();
+    const off = transport.on("automation.changed", ({ scope }, meta) => {
+      if (meta.nodeId !== node || useWorkbenchStore.getState().transport !== transport) return;
+      if (scope === "bot") void refreshBots();
+      if (scope === "trigger" || scope === "bot") void refreshAutomationTriggers();
+    });
+    void refreshBots();
+    void refreshAutomationTriggers();
+    return off;
+  }, [connected, node, transport]);
+}
+
 export function App() {
+  useWindowShortcutSetup(useKeys(s=>s.upload));
   useDesktopTray();
+  useAutomationSync();
+  useWorkflowSync();
   const t = useT();
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const zh = useWorkbenchStore((s) => s.locale === "zh");
@@ -130,32 +268,57 @@ export function App() {
   const booting = useWorkbenchStore((s) => s.booting);
   const started = useRef(false);
   const themePreference = useWorkbenchStore((s) => s.themePreference);
-  const setSidebarCollapsed = useWorkbenchStore((s) => s.setSidebarCollapsed);
+  const setThemePreference = useWorkbenchStore((s) => s.setThemePreference);
   const setMobileDrawerOpen = useWorkbenchStore((s) => s.setMobileDrawerOpen);
-  const setModal = useWorkbenchStore((s) => s.setModal);
   const openSettings = useWorkbenchStore((s) => s.openSettings);
   const mobileTab = useWorkbenchStore((s) => s.mobileTab);
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
   const host = useWorkbenchStore((s) => s.activeNodeId);
   const inspectorTab = useWorkbenchStore((s) => s.inspectorTab);
   const inspectorOpen = useWorkbenchStore((s) => s.inspectorOpen);
   const repos = useWorkbenchStore((s) => s.repos);
   const threads = useWorkbenchStore((s) => s.threads);
   const workspaceView = useWorkbenchStore((s) => s.workspaceView);
+  const roverOpen = useWorkbenchStore((s) => s.roverOpen);
   const onboardingDismissed = useWorkbenchStore((s) => s.onboardingDismissed);
   const toast = useWorkbenchStore((s) => s.toast);
   const clearToast = useWorkbenchStore((s) => s.clearToast);
 
-  // Syncs light/dark/system preference with <meta name="color-scheme">, data-theme, and OS media events.
-  useResolvedTheme(themePreference);
+  // Modal open flags (defer chunk loading & mount until first needed)
+  const addNodeOpen = useWorkbenchStore((s) => s.addNodeOpen);
+  const nav = useWorkbenchStore((s) => s.navigatorRequest);
+  const adoptOpen = useWorkbenchStore((s) => s.adoptOpen);
+  const newWorktreeOpen = useWorkbenchStore((s) => s.newWorktreeOpen);
+  const handoffOpen = useWorkbenchStore((s) => s.handoffOpen);
+  const cmdKOpen = useWorkbenchStore((s) => s.cmdKOpen);
+  const nodeManagerOpen = useWorkbenchStore((s) => s.nodeManagerOpen);
+  const settingsOpen = useWorkbenchStore((s) => s.settingsOpen);
+  const diagnosticsOpen = useWorkbenchStore((s) => s.diagnosticsOpen);
+
+  // Keep CommandPalette mounted once opened so its nested Vault/Cleanup dialogs remain intact when cmdK closes.
+  const [cmdKEverOpened, setCmdKEverOpened] = useState(false);
+  useEffect(() => {
+    if (cmdKOpen) setCmdKEverOpened(true);
+  }, [cmdKOpen]);
+
+  // Syncs light/dark/system preference with <meta name="color-scheme">, data-theme, OS media events, and cross-tab storage.
+  useResolvedTheme(themePreference, setThemePreference);
 
   const isMobile = useIsMobile();
   const isMediumSheet = useIsMediumSheet();
-  const hasPorts = useWorkbenchStore(s=>s.portForwards.some(p=>p.status!=="closed" && (!p.worktreeId || p.worktreeId===s.activeWorktreeId)));
-  const git=useWorkbenchStore(activeGit);
+  const hasPorts = useWorkbenchStore((s) =>
+    s.portForwards.some(
+      (p) =>
+        p.status !== "closed" &&
+        (!p.worktreeId || p.worktreeId === s.activeWorktreeId),
+    ),
+  );
+  const git = useWorkbenchStore(activeGit);
+  const charts = useDeviceCharts(isMobile && mobileTab === "diff");
   const [requestedTool, setMobileDiffSub] = useState<
-    "diff" | "files" | "ports"
+    "diff" | "files" | "ports" | "charts"
   >("diff");
-  const mobileDiffSub=allowed(requestedTool,git)?requestedTool:"files";
+  const mobileDiffSub = allowed(requestedTool, git) ? requestedTool : "files";
 
   useEffect(() => {
     if (started.current) return;
@@ -172,109 +335,30 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const warn = () =>
-      useWorkbenchStore
-        .getState()
-        .showToast(
-          useWorkbenchStore.getState().locale === "zh"
-            ? "本地存储空间不足，草稿仅保留在内存中"
-            : "Storage unavailable. Drafts are only in memory.",
-          "error",
-        );
-    window.addEventListener("rover-storage-full", warn);
-    const onKey = (e: KeyboardEvent) => {
-      if (
-        e.isComposing ||
-        e.defaultPrevented ||
-        document.querySelector("dialog[open]")
-      )
-        return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setModal("cmdKOpen", true);
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        const s = useWorkbenchStore.getState();
-        if (
-          window.innerWidth < 768 ||
-          (s.inspectorOpen && window.innerWidth < 1050)
-        )
-          s.setMobileDrawerOpen(!s.mobileDrawerOpen);
-        else setSidebarCollapsed(!s.sidebarCollapsed);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
-        e.preventDefault();
-        openSettings("general");
-      } else if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        e.key >= "1" &&
-        e.key <= "9"
-      ) {
-        const index = Number(e.key) - 1;
-        const s = useWorkbenchStore.getState();
-        const ordered: typeof s.threads = [];
-        for (const repo of s.repos) {
-          const wtIds = new Set(
-            s.worktrees.filter((w) => w.repoId === repo.id).map((w) => w.id),
-          );
-          for (const th of s.threads) {
-            if (
-              th.id !== "rover_main" &&
-              !th.sideChatParentId &&
-              wtIds.has(th.worktreeId)
-            ) {
-              ordered.push(th);
-            }
-          }
-        }
-        const target = ordered[index];
-        if (target) {
-          e.preventDefault();
-          if (s.workspaceView === "chat" && s.activeThreadId === target.id) {
-            window.dispatchEvent(new Event("rover-focus-composer"));
-          } else {
-            void s.selectThread(target.id);
-          }
-        }
-      } else if (
-        (e.metaKey || e.ctrlKey) &&
-        e.shiftKey &&
-        !e.altKey &&
-        e.key.toLowerCase() === "t"
-      ) {
-        if (useWorkbenchStore.getState().reopenLastClosedTab()) {
-          e.preventDefault();
-        }
-      } else if (
-        e.key === "Escape" &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        window.innerWidth >= 768 &&
-        window.innerWidth < 1050 &&
-        useWorkbenchStore.getState().inspectorOpen
-      ) {
-        e.preventDefault();
-        useWorkbenchStore.getState().setInspectorOpen(false);
-      } else if (
-        (e.metaKey || e.ctrlKey) &&
-        (e.key === "`" || e.key.toLowerCase() === "j")
-      ) {
-        e.preventDefault();
-        if (window.innerWidth < 768) {
-          useWorkbenchStore.getState().setMobileTab("pty");
-        } else {
-          useWorkbenchStore.getState().toggleInspectorTab("pty");
-        }
-      }
+    const lastWarning = new Map<string, number>();
+    const warn = (event: Event) => {
+      const last = lastWarning.get(event.type);
+      const now = performance.now();
+      if (last !== undefined && now - last < 15_000) return;
+      lastWarning.set(event.type, now);
+      const { locale, showToast } = useWorkbenchStore.getState();
+      const zh = locale === "zh";
+      showToast(
+        event.type === "rover-storage-full"
+          ? zh ? "本地存储不可用，请在关闭前备份草稿" : "Storage unavailable. Copy your draft before closing."
+          : zh ? "设置仅本次生效，本地存储不可用" : "Storage unavailable. Setting applies to this window only.",
+        "error",
+      );
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("rover-storage-full", warn);
+    window.addEventListener("rover-preference-failed", warn);
+    const cleanup = installWorkbenchKeys();
     return () => {
       window.removeEventListener("rover-storage-full", warn);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("rover-preference-failed", warn);
+      cleanup();
     };
-  }, [setModal, setSidebarCollapsed, openSettings]);
+  }, []);
 
   const wasMobile = useRef(isMobile);
   useLayoutEffect(() => {
@@ -310,6 +394,9 @@ export function App() {
     (s) => s.ptySessions.length > 0 || s.portForwards.length > 0,
   );
   const worktree = useWorkbenchStore((s) => s.activeWorktreeId);
+  const mobileThread = isMobile && threads.find(th => th.id === activeThreadId);
+  const mobileTitle = mobileThread && mobileThread.title;
+  const mobileProject = mobileThread && repos.find(repo => repo.id === mobileThread.repoId)?.name;
   const isLocalHost = useWorkbenchStore(
     (s) =>
       !s.activeNodeId ||
@@ -318,22 +405,33 @@ export function App() {
   );
   const showOnboarding =
     workspaceView === "chat" &&
+    !roverOpen &&
     (!onboardingDismissed ||
       (!hasSessions &&
         !repos.length &&
         !threads.some((th) => th.id !== "rover_main") &&
         isLocalHost));
 
-  const centerStage =
-    workspaceView === "rover" ? (
-      <RoverWorkspace key={`rover:${host}`} />
-    ) : workspaceView === "bots" ? (
-      <BotsWorkspace key={`bots:${host}`} />
-    ) : workspaceView === "automations" ? (
-      <AutomationsWorkspace key={`auto:${host}`} />
+  const {slot:centerStage,surface}=useCenterStage(
+    workspaceView === "automations" ? (
+      <Suspense fallback={<WorkspaceFallback />}>
+        <LazyAutomationsWorkspace key={`auto:${host}`} />
+      </Suspense>
+    ) : workspaceView === "swarm" ? (
+      <Suspense fallback={<WorkspaceFallback />}>
+        <LazySwarmView key={`swarm:${host}`} />
+      </Suspense>
+    ) : workspaceView === "usage" ? (
+      <Suspense fallback={<WorkspaceFallback />}>
+        <LazyUsageWorkspace key={`usage:${host}`} />
+      </Suspense>
+    ) : roverOpen ? (
+      <Suspense fallback={<WorkspaceFallback />}>
+        <LazyRoverWorkspace key={`rover:${host}`} />
+      </Suspense>
     ) : (
-      <MainCanvas key={host} />
-    );
+      <MainCanvas key={host} compact={isMobile} />
+    ));
 
   return (
     <div
@@ -347,6 +445,7 @@ export function App() {
       }
       className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
     >
+      {surface}
       <AutomationPanel />
       {viewOnly && !isMobile && (
         <div
@@ -357,6 +456,7 @@ export function App() {
         </div>
       )}
       <QuitController />
+      <PendingRefresh key={host} />
       {booting &&
       platform.kind === "tauri" &&
       !platform.isMobileOS &&
@@ -380,15 +480,23 @@ export function App() {
             >
               <Menu className="h-4 w-4" />
             </Action>
-            <div className="flex items-center gap-1.5">
-              <PrismLogo size={23} />
-              <span className="text-[13px] font-semibold tracking-tight">
-                {brandName}
-              </span>
-              {viewOnly && (
-                <span className="text-xs">{zh ? "· 只读" : "· Read only"}</span>
-              )}
-            </div>
+            {mobileThread && mobileTab === "chat" && !roverOpen && workspaceView === "chat" ? (
+              <ThreadControlBar key={JSON.stringify([host, mobileThread.id])} compact thread={mobileThread} />
+            ) : (
+              <div className="flex min-w-0 flex-1 items-center justify-center gap-1.5 px-2">
+                {mobileTitle && !roverOpen && workspaceView === "chat" ? (
+                  <div className="min-w-0 text-center leading-tight">
+                    <div className="truncate text-[13px] font-semibold">{mobileTitle}</div>
+                    {mobileProject && <div className="truncate text-[11px] text-[var(--text-muted)]">{mobileProject}</div>}
+                  </div>
+                ) : (
+                  <><PrismLogo size={21} /><span className="truncate text-[13px] font-semibold">{brandName}</span></>
+                )}
+                {viewOnly && (
+                  <span className="shrink-0 text-xs">{zh ? "· 只读" : "· Read only"}</span>
+                )}
+              </div>
+            )}
             <Action
               type="button"
               onClick={() => openSettings("general")}
@@ -402,7 +510,9 @@ export function App() {
           <MobileApprovalBanner />
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {showOnboarding ? (
-              <OnboardingView />
+              <Suspense fallback={<WorkspaceFallback />}>
+                <LazyOnboardingView />
+              </Suspense>
             ) : (
               <>
                 {mobileTab === "chat" && (
@@ -410,42 +520,59 @@ export function App() {
                 )}
                 {mobileTab === "diff" && (
                   <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                    <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 text-[11.5px]">
+                    <div className="flex shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 text-[11.5px]">
                       {(
                         [
                           ["diff", t("inspector.diff")],
                           ["files", t("inspector.files")],
                           ["ports", t("inspector.ports")],
+                          ["charts", zh ? "看板" : "Boards"],
                         ] as const
-                      ).filter(([id])=>allowed(id,git)).filter(([id])=>id!=="ports" || hasPorts || mobileDiffSub==="ports").map(([id, label]) => (
-                        <Action
-                          key={id}
-                          type="button"
-                          onClick={() => setMobileDiffSub(id)}
-                          className={`rounded-lg px-2.5 py-1 font-medium ${
-                            mobileDiffSub === id
-                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                              : "text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {label}
-                        </Action>
-                      ))}
+                      )
+                        .filter(([id]) => allowed(id, git))
+                        .filter(
+                          ([id]) =>
+                            (id !== "ports" || hasPorts || mobileDiffSub === "ports") &&
+                            (id !== "charts" || charts.view?.items.length || mobileDiffSub === "charts"),
+                        )
+                        .map(([id, label]) => (
+                          <Action
+                            key={id}
+                            type="button"
+                            onClick={() => setMobileDiffSub(id)}
+                            className={`shrink-0 min-h-9 rounded-lg px-2.5 py-1 font-medium ${
+                              mobileDiffSub === id
+                                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                                : "text-[var(--text-muted)]"
+                            }`}
+                          >
+                            {label}
+                          </Action>
+                        ))}
                     </div>
                     <div className="min-h-0 flex-1 overflow-hidden">
-                      {mobileDiffSub === "diff" && (
-                        <DiffReviewer key={JSON.stringify([host, worktree])} />
-                      )}
-                      {mobileDiffSub === "files" && (
-                        <FileBrowserEditor
-                          key={JSON.stringify([host, worktree])}
-                        />
-                      )}
-                      {mobileDiffSub === "ports" && <PortPreviewPanel />}
+                      <Suspense fallback={<WorkspaceFallback />}>
+                        {mobileDiffSub === "diff" && (
+                          <LazyDiffReviewer
+                            key={JSON.stringify([host, worktree])}
+                          />
+                        )}
+                        {mobileDiffSub === "files" && (
+                          <LazyFileBrowserEditor
+                            key={JSON.stringify([host, worktree])}
+                          />
+                        )}
+                        {mobileDiffSub === "ports" && <LazyPortPreviewPanel />}
+                        {mobileDiffSub === "charts" && <MobileCharts key={charts.view?.snapshotId ?? "list"} model={charts} />}
+                      </Suspense>
                     </div>
                   </div>
                 )}
-                {mobileTab === "pty" && <PtyPanel key={host} showVirtualKeys />}
+                {mobileTab === "pty" && (
+                  <Suspense fallback={<WorkspaceFallback />}>
+                    <LazyPtyPanel key={host} showVirtualKeys />
+                  </Suspense>
+                )}
               </>
             )}
           </div>
@@ -457,14 +584,15 @@ export function App() {
           className="desktop-layout flex min-h-0 flex-1 overflow-hidden"
           data-tools={inspectorOpen || undefined}
         >
-          <AppRail />
           <MobileDrawer />
           <WorkspaceSplit sidebar>
             <div className="rover-side h-full w-full">
               <SidebarContent />
             </div>
             {showOnboarding ? (
-              <OnboardingView />
+              <Suspense fallback={<WorkspaceFallback />}>
+                <LazyOnboardingView />
+              </Suspense>
             ) : (
               <WorkspaceSplit sheet={isMediumSheet}>
                 {centerStage}
@@ -475,22 +603,36 @@ export function App() {
         </div>
       )}
 
-      {/* Native <dialog> Modals */}
-      <AddNodeModal />
-      <NewWorktreeModal key={host} />
+      {/* Conditionally-Mounted Lazy Modals */}
+      <Suspense fallback={null}>
+        {addNodeOpen && <LazyAddNodeModal />}
+        {nav && <LazyNavigator key={host} request={nav} />}
+        {adoptOpen && (
+          <LazyAdoptCliSessionModal
+            key={host}
+            open
+            onClose={() => useWorkbenchStore.getState().setModal("adoptOpen", false)}
+          />
+        )}
+        {newWorktreeOpen && <LazyNewWorktreeModal key={host} />}
+        {handoffOpen && <LazyHandoffModal />}
+        {(cmdKOpen || cmdKEverOpened) && <LazyCommandPaletteModal />}
+        {nodeManagerOpen && <LazyNodeManagerModal />}
+        {settingsOpen && <LazySettingsManagementModal key={host} />}
+        {diagnosticsOpen && <LazyNetworkDiagnosticsModal />}
+      </Suspense>
       <FolderManager />
-      <HandoffModal />
-      <ExtensionEvents/><Outlet at="status"/>
-      <CommandPaletteModal />
-      <NodeManagerModal />
-      <SettingsManagementModal />
-      <NetworkDiagnosticsModal />
+      <ExtensionEvents />
+      <Outlet at="status" />
+      <GlobalNeedsYouPopup isMobile={isMobile} />
 
       {/* Crisp Status Toast */}
       {toast && (
         <div
           role="status"
-          className={`fixed right-4 bottom-16 z-50 flex max-w-sm items-center gap-2 rounded-xl border px-3.5 py-2 text-[12px] shadow-lg md:bottom-4 ${
+          data-testid="workbench-toast"
+          style={{top: "calc(env(safe-area-inset-top, 0px) + 52px)"}}
+          className={`fixed left-1/2 -translate-x-1/2 z-50 flex max-w-[min(26rem,92vw)] items-center gap-2 rounded-xl border px-3.5 py-2 text-[12px] shadow-lg ${
             toast.kind === "error"
               ? "border-[var(--accent-rose)]/45 bg-[var(--bg-surface)] text-[var(--accent-rose)]"
               : toast.kind === "success"
@@ -498,9 +640,10 @@ export function App() {
                 : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
           }`}
         >
-          <span className="truncate">{toast.text}</span>
+          <span className="line-clamp-3 break-words" title={toast.text}>{toast.text}</span>
           <Action
             type="button"
+            aria-label={zh ? "关闭提示" : "Dismiss notification"}
             onClick={clearToast}
             className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >

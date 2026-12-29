@@ -7,7 +7,9 @@ python3 scripts/platform.py pack /tmp/rover-platform-1.5.0.zip
 (cd /tmp && sha256sum -c rover-platform-1.5.0.sha256)
 ```
 
-在干净的 Git 检出内执行。pack 使用白名单目录里的已追踪工作树文件，按文件名排序，固定 ZIP 时间、系统与权限。归档包含工作台、公开 TypeScript 类型源码、协议、平台服务源码、原生构建模板、示例、锁文件和带许可证的 PrismDesign 1.1.0 原始包。归档排除工作记录、未追踪文件和本机安装包。原生服务按目标平台从锁定源码构建，随安装包交付，不在通用 SDK 中捆绑当前机器的二进制。
+在干净的 Git 检出内执行。CI 通过 `python3 scripts/smoke-platform.py` 离线生成两份归档并比较内容，再在解压后的目录内验证原生构建入口与 Rust 清单。新增打包文件必须登记到归档白名单并由 Git 跟踪。
+
+pack 使用白名单目录里的已追踪工作树文件，按文件名排序，固定 ZIP 时间、系统与权限。归档包含工作台、公开 TypeScript 类型源码、协议、平台服务源码、原生构建模板、示例、锁文件和带许可证的 PrismDesign 1.1.0 原始包。归档排除工作记录、未追踪文件和本机安装包。原生服务按目标平台从锁定源码构建，随安装包交付，不在通用 SDK 中捆绑当前机器的二进制。
 
 消费方锁定仓库地址、完整 Git 提交、SDK 版本与 SHA-256。BI 构建器可以直接读取已校验归档，或首次拉取固定提交重新生成并按提交缓存。无需跟踪上游 main 或维护相邻源码。修改锁文件等同于信任新构建代码，必须审查仓库、提交和工具声明。
 
@@ -19,7 +21,7 @@ python3 scripts/platform.py pack /tmp/rover-platform-1.5.0.zip
 
 ## 角色与 Agent
 
-产品可通过 defaultRole 开启角色模式。agents 定义角色的说明、技能、上下文、工具清单和只读属性。thread.create 的 roleId 与 provider 分开持久化，thread.handoff 仅在提供 toRoleId 时改变角色。切换角色恢复自动审批，清空会话临时授权。持久只读授权按会话、角色、助手、工具和服务版本隔离。旧专业会话保留 API 配置并迁移角色。没有启用角色的产品沿用原有 Agent 入口。
+产品可通过 defaultRole 开启角色模式。agents 定义角色的说明、技能、上下文、工具清单和只读属性。thread.create 的 roleId 与 provider 分开持久化，thread.handoff 仅在提供 toRoleId 时改变角色。切换角色恢复自动审批，清空会话临时授权。符合条件的只读授权仅在当前会话的相同调用范围内复用，可随时撤销，见[权限约束](permission-model.md)。旧专业会话保留 API 配置并迁移角色。没有启用角色的产品沿用原有 Agent 入口。
 
 agent.listProviders 中的 roleAccess 表示产品工具适配能力。isolated 使用角色工具清单，full 仅允许已开启完全访问的可写角色选择，unsupported 不可选择。主机在创建、切换和启动时重新检查。第三方 ACP 程序可能有自己的工具或网络权限，不能用于只读角色。工具授权不构成操作系统级沙箱。
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Bot,
@@ -6,34 +6,31 @@ import {
   Compass,
   FileCode2,
   FolderGit2,
-  Layers,
   Pin,
   Plus,
   RefreshCw,
   Save,
-  ShieldCheck,
   Sparkles,
   Trash2,
-  Wrench,
 } from "lucide-react";
 import { Checkbox, Tag } from "@crackrammer/prism-design-react";
 import type { GlobalMemoryEntry } from "@prism-rover/protocol";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
 import { ExpandSidebar, ResumePanel } from "@/components/canvas/WorkspaceStart";
 import { EventTimeline } from "@/components/canvas/EventTimeline";
+import { isEmptyTimelineState } from "@/components/canvas/eventTimeline.logic";
 import { BottomInteractionDock } from "@/components/canvas/BottomInteractionDock";
+import { BtwQuickAskCard } from "@/components/canvas/BtwQuickAskCard";
+import "./rover.css";
+import { ToolInventory } from "./ToolInventory";
+import { toolInventory } from "./toolInventory.logic";
+import { RoverStart } from "./RoverStart";
+import { NeedsYouIndicator } from "../canvas/GlobalNeedsYouPopup";
 import { Composer } from "@/components/canvas/Composer";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { useV2Store } from "@/store/useV2Store";
 
 type RoverTab = "chat" | "context";
-
-const ROVER_WRITE_TOOLS = new Set([
-  "rover_save_memory",
-  "rover_create_schedule",
-  "rover_upsert_bot",
-  "rover_dispatch_worker",
-]);
 
 export function RoverWorkspace() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
@@ -44,27 +41,33 @@ export function RoverWorkspace() {
   const setWorkspaceView = useWorkbenchStore((s) => s.setWorkspaceView);
   const selectWorktree = useWorkbenchStore((s) => s.selectWorktree);
   const openFileInEditor = useWorkbenchStore((s) => s.openFileInEditor);
-  const sendPrompt = useWorkbenchStore((s) => s.sendPrompt);
+  const [starting, setStarting] = useState(false);
+  const startSide = useRef<((q:string)=>Promise<boolean | undefined>) | null>(null);
 
+  const skillsRevision = useWorkbenchStore(s=>s.skillsRevision);
   const overview = useV2Store((s) => s.roverOverview);
   const contextHub = useV2Store((s) => s.contextHub);
   const loadingHub = useV2Store((s) => !!s.loading.contextHub);
   const refreshRoverOverview = useV2Store((s) => s.refreshRoverOverview);
   const refreshContextHub = useV2Store((s) => s.refreshContextHub);
-  const ensureRoverThread = useV2Store((s) => s.ensureRoverThread);
   const upsertGlobalMemory = useV2Store((s) => s.upsertGlobalMemory);
   const deleteGlobalMemory = useV2Store((s) => s.deleteGlobalMemory);
 
-  const [tab, setTab] = useState<RoverTab>("chat");
+  const tab = useWorkbenchStore(s => s.roverTab);
+  const failed = useV2Store(s => s.contextHubFailed);
+  const setTab = (roverTab:RoverTab) => useWorkbenchStore.setState({roverTab});
   const [catFilter, setCatFilter] = useState<string>("all");
-  const [skillQuery, setSkillQuery] = useState("");
   const [editingMem, setEditingMem] = useState<Partial<GlobalMemoryEntry> | null>(
     null,
   );
   const [memTitle, setMemTitle] = useState("");
   const [memCat, setMemCat] = useState("preference");
   const [memContent, setMemContent] = useState("");
-  const [memPinned, setMemPinned] = useState(true);
+  const [memPinned, setMemPinned] = useState(false);
+  const [saving, saveBusy] = useState(false);
+  const [deleting, confirmDelete] = useState<GlobalMemoryEntry>();
+  const editedElsewhere = editingMem?.id && contextHub &&
+    !contextHub.globalMemories.some(m=>m.id===editingMem.id && m.updatedAt===editingMem.updatedAt);
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
 
   const roverThread = threads.find((t) => t.id === "rover_main");
@@ -72,27 +75,38 @@ export function RoverWorkspace() {
 
   useEffect(() => {
     void refreshRoverOverview();
-    void refreshContextHub();
-    void ensureRoverThread();
-  }, [refreshRoverOverview, refreshContextHub, ensureRoverThread]);
+  }, [refreshRoverOverview]);
 
   useEffect(() => {
-    if (tab === "chat" && roverThread) {
-      if (useWorkbenchStore.getState().activeThreadId !== roverThread.id) {
-        useWorkbenchStore.setState({ activeThreadId: roverThread.id });
-      }
+    if (tab === "context") void refreshContextHub();
+  }, [tab, refreshContextHub, skillsRevision]);
+
+  useEffect(() => {
+    if (!roverThread || starting) return;
+    const s = useWorkbenchStore.getState();
+    if (s.roverOpen && s.activeThreadId !== roverThread.id) {
+      useWorkbenchStore.setState({activeThreadId:roverThread.id});
+      void s.loadThread(roverThread.id);
     }
-  }, [tab, roverThread]);
+  }, [roverThread?.id,starting]);
+
+  useEffect(()=>{
+    const focus=()=>setTab("chat");
+    window.addEventListener("rover-show-decision",focus);
+    return ()=>window.removeEventListener("rover-show-decision",focus);
+  },[]);
 
   const startNewMemory = () => {
     setEditingMem({});
     setMemTitle("");
     setMemCat("preference");
     setMemContent("");
-    setMemPinned(true);
+    setMemPinned(false);
+    confirmDelete(undefined);
   };
 
   const editExistingMemory = (m: GlobalMemoryEntry) => {
+    confirmDelete(undefined);
     setEditingMem(m);
     setMemTitle(m.title);
     setMemCat(m.category || "preference");
@@ -100,37 +114,59 @@ export function RoverWorkspace() {
     setMemPinned(m.pinned);
   };
 
-  const handleSaveMemory = async () => {
-    if (!memTitle.trim() || !memContent.trim()) return;
-    const saved = await upsertGlobalMemory({
-      id: editingMem?.id,
-      title: memTitle.trim(),
-      category: memCat,
-      content: memContent.trim(),
-      pinned: memPinned,
-      source: editingMem?.source || "user",
-    });
-    if (saved) setEditingMem(null);
+  const handleSaveMemory = async (copy = false) => {
+    if (viewOnly || saving || !editingMem || !memTitle.trim() || !memContent.trim()) return;
+    const entry = {
+      title:memTitle.trim(), category:memCat, content:memContent.trim(),
+      pinned:copy ? false : memPinned,
+    };
+    saveBusy(true);
+    try {
+      const saved = await upsertGlobalMemory(!copy && editingMem.id && editingMem.updatedAt
+        ? {...entry,id:editingMem.id,expectedUpdatedAt:editingMem.updatedAt} : entry);
+      if (saved) setEditingMem(null);
+    } finally {
+      saveBusy(false);
+    }
   };
 
   const togglePin = async (m: GlobalMemoryEntry) => {
-    await upsertGlobalMemory({ ...m, pinned: !m.pinned });
+    if(saving || viewOnly)return;
+    saveBusy(true);
+    try {
+      await upsertGlobalMemory({
+        id:m.id, expectedUpdatedAt:m.updatedAt, title:m.title, category:m.category,
+        content:m.content, pinned:!m.pinned,
+      });
+    } finally { saveBusy(false); }
   };
 
-  const openDiscoveredFile = async (repoId: string, relPath: string) => {
-    const wt =
-      worktrees.find((w) => w.repoId === repoId && w.isMain) ??
-      worktrees.find((w) => w.repoId === repoId);
-    if (!wt) return;
-    await selectWorktree(wt.id);
-    openFileInEditor(relPath);
+  const removeMemory = async (m: GlobalMemoryEntry) => {
+    if(saving || viewOnly)return;
+    saveBusy(true);
+    try { await deleteGlobalMemory(m); }
+    finally { saveBusy(false); confirmDelete(undefined); }
   };
 
-  const sendStarterPrompt = async (prompt: string) => {
-    const th = roverThread ?? (await ensureRoverThread());
-    if (!th) return;
-    useWorkbenchStore.setState({ activeThreadId: th.id });
-    await sendPrompt(prompt, "execute");
+  const openDiscoveredFile = (repoId: string, relPath: string) => {
+    // Discovery reads the main checkout only. Never substitute another
+    // branch or resolve the target again after an asynchronous Git refresh.
+    const wt = worktrees.find(w => w.repoId === repoId && w.isMain);
+    const state=useWorkbenchStore.getState();
+    if (!wt) {
+      state.showToast(zh ? "项目目录不可用。" : "Project directory unavailable.", "info");
+      return;
+    }
+    void selectWorktree(wt.id);
+    const current=useWorkbenchStore.getState();
+    if(current.activeWorktreeId===wt.id && current.transport===state.transport && !current.roverOpen)
+      openFileInEditor(relPath);
+  };
+
+  const insertSuggestion = (text: string) => {
+    window.dispatchEvent(new CustomEvent("rover-compose", {
+      cancelable:true, detail:{threadId:roverThread?.id,text},
+    }));
   };
 
   const filteredGlobalMemories = useMemo(() => {
@@ -139,21 +175,16 @@ export function RoverWorkspace() {
     return list.filter((m) => m.category === catFilter);
   }, [contextHub?.globalMemories, catFilter]);
 
-  const filteredSkills = useMemo(() => {
-    const list = contextHub?.skills ?? [];
-    const q = skillQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (s) =>
-        s.name.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q) ||
-        s.provider.toLowerCase().includes(q),
-    );
-  }, [contextHub?.skills, skillQuery]);
+  const inventory = useMemo(() => toolInventory(contextHub,zh), [contextHub,zh]);
+  const skillCount=inventory.filter(s=>s.mode==="skill").length;
 
+  const missingSources = contextHub?.unavailableMemories ?? [];
+  const memoryCount = contextHub && !missingSources.length
+    ? contextHub.globalMemories.length + contextHub.repoMemories.length
+    : null;
   const totalContextItems =
     (contextHub?.globalMemories.length ?? 0) +
-    (contextHub?.repoMemories.length ?? 0) +
+    (contextHub?.repoMemories.filter(m => !m.revision).length ?? 0) +
     (contextHub?.discoveredFiles.length ?? 0);
 
   const starterPrompts = zh
@@ -171,30 +202,45 @@ export function RoverWorkspace() {
       ];
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <main className="rover-hub chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Unified Header Bar */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-5">
+      <header className="hub-head flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
           <ExpandSidebar />
-          <Sparkles className="h-4 w-4 shrink-0 text-[var(--accent-sky)]" />
-          <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <h2 className="shrink-0 text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
             Rover
           </h2>
-          <span className="hidden text-[11.5px] text-[var(--text-muted)] md:inline">
-            {zh ? "跨项目总控与统一上下文大脑" : "Chief-of-Staff & Unified Context Brain"}
+          <span className="hidden min-w-0 truncate text-[11.5px] text-[var(--text-muted)] xl:inline">
+            {zh ? "跨项目工作台" : "Across projects"}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="hub-switches flex shrink-0 items-center gap-1.5">
+          <NeedsYouIndicator threadId={roverThread?.id} />
           <div
             role="tablist"
-            aria-label="Rover views"
+            aria-label={zh ? "Rover 视图" : "Rover views"}
+            onKeyDown={event => {
+              if(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+              const key=event.key;
+              if(!["ArrowLeft","ArrowRight","Home","End"].includes(key))return;
+              event.preventDefault();
+              event.stopPropagation();
+              const tabs=event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+              const index=key==="Home"?0:key==="End"?1:tab==="chat"?1:0;
+              tabs[index]?.focus();
+              setTab(index===0?"chat":"context");
+            }}
             className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-0.5 text-[11.5px]"
           >
             <Action
               type="button"
               role="tab"
               aria-selected={tab === "chat"}
+              id="rover-view-chat"
+              aria-controls="rover-view-panel"
+              tabIndex={tab === "chat" ? 0 : -1}
               onClick={() => setTab("chat")}
               className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
                 tab === "chat"
@@ -202,23 +248,23 @@ export function RoverWorkspace() {
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {zh ? "与 Rover 对话" : "Chat"}
+              {zh ? "对话" : "Chat"}
             </Action>
             <Action
               type="button"
               role="tab"
               aria-selected={tab === "context"}
-              onClick={() => {
-                setTab("context");
-                void refreshContextHub();
-              }}
+              id="rover-view-context"
+              aria-controls="rover-view-panel"
+              tabIndex={tab === "context" ? 0 : -1}
+              onClick={() => setTab("context")}
               className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
                 tab === "context"
                   ? "bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xs"
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <span>{zh ? "统一上下文中心" : "Context Hub"}</span>
+              <span>{zh ? "上下文" : "Context Hub"}</span>
               {totalContextItems > 0 && (
                 <span className="font-mono-num text-[10.5px] text-[var(--accent-sky)]">
                   {totalContextItems}
@@ -228,10 +274,11 @@ export function RoverWorkspace() {
           </div>
           <Action
             type="button"
-            title={zh ? "刷新工作台总览与上下文" : "Refresh overview & context"}
+            title={tab==="context" ? (zh ? "刷新工作台总览与上下文" : "Refresh overview & context") : (zh ? "刷新工作台总览" : "Refresh overview")}
+            disabled={tab==="context" && loadingHub}
             onClick={() => {
               void refreshRoverOverview();
-              void refreshContextHub();
+              if(tab==="context")void refreshContextHub();
             }}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
@@ -242,11 +289,11 @@ export function RoverWorkspace() {
       </header>
 
       {/* Live Workbench Context Strip */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 px-3 py-1.5 text-[11px] sm:px-5">
+      <div className="hub-counts flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 px-3 py-1.5 text-[11px] sm:px-5">
         <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]">
           <FolderGit2 className="h-3 w-3 text-[var(--accent-sky)]" />
           <span className="font-mono-num">
-            {overview?.repoCount ?? 0} {zh ? "项目" : "repos"}
+            {overview?.repoCount ?? 0} {zh ? "项目" : overview?.repoCount === 1 ? "repo" : "repos"}
           </span>
         </span>
         <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]">
@@ -265,10 +312,11 @@ export function RoverWorkspace() {
         >
           <BookOpen className="h-3 w-3 text-[var(--accent-violet)]" />
           <span className="font-mono-num">
-            {(overview?.globalMemoryCount ?? 0) + (overview?.repoMemoryCount ?? 0)}{" "}
-            {zh ? "记忆" : "memories"}
+            {memoryCount === null
+              ? (zh ? "记忆" : "Memory")
+              : zh ? memoryCount + " 条记忆" : memoryCount + (memoryCount === 1 ? " memory" : " memories")}
           </span>
-          {!!contextHub?.estimatedPinnedTokens && (
+          {!missingSources.length && !!contextHub?.estimatedPinnedTokens && (
             <span className="font-mono-num text-[var(--text-muted)]">
               (~{contextHub.estimatedPinnedTokens} tok)
             </span>
@@ -298,34 +346,34 @@ export function RoverWorkspace() {
 
       {/* Sub-tab 1: Chief-of-Staff Chat */}
       {tab === "chat" ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {roverThread && roverEvents.length > 0 ? (
+        <div id="rover-view-panel" role="tabpanel" aria-labelledby="rover-view-chat" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {roverThread && !isEmptyTimelineState(roverThread, roverEvents) ? (
             <EventTimeline key={roverThread.id} thread={roverThread} />
           ) : (
-            <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-8">
-              <div className="w-full max-w-2xl space-y-5 text-center">
+            <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-5 py-6">
+              <div className="hub-intro my-auto w-full space-y-5 text-center">
                 <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--accent-sky)]/30 bg-[var(--accent-sky)]/10 text-[var(--accent-sky)]">
                   <Sparkles className="h-5 w-5" />
                 </div>
                 <div className="space-y-1.5">
                   <h3 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
                     {zh
-                      ? "你好，我是 Rover —— 你的跨项目总控大脑"
-                      : "Hi, I'm Rover — your cross-project Chief-of-Staff"}
+                      ? "跨项目工作，从这里开始"
+                      : "Work across projects with Rover"}
                   </h3>
                   <p className="mx-auto max-w-xl text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
                     {zh
-                      ? "我统一感知所有仓库、线程、个人记忆、AGENTS.md 约定、Bots 与定时任务。读取和汇总随时执行；保存记忆、建定时或派发任务将统一走底部权限确认。"
-                      : "I maintain unified visibility across all repositories, threads, personal memories, AGENTS.md rules, Bots, and schedules. Reads run freely; writes route through your approval dock."}
+                      ? "询问项目进度、查阅约定或整理记忆。选择下方示例可以先编辑，再发送。"
+                      : "Check progress, look up project conventions or organize memories. Choose a suggestion to edit before sending."}
                   </p>
                 </div>
-                <div className="grid grid-cols-1 gap-2 text-left sm:grid-cols-2">
+                <div className="hub-suggestions">
                   {starterPrompts.map((p) => (
                     <Action
                       key={p}
                       type="button"
-                      disabled={viewOnly}
-                      onClick={() => void sendStarterPrompt(p)}
+                      disabled={viewOnly || starting}
+                      onClick={() => insertSuggestion(p)}
                       className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-left text-[12px] leading-snug text-[var(--text-primary)] transition-colors hover:border-[var(--accent-sky)]/40 hover:bg-[var(--bg-hover)] disabled:opacity-40"
                     >
                       {p}
@@ -336,17 +384,44 @@ export function RoverWorkspace() {
             </div>
           )}
 
-          {roverThread && (
+          {(roverThread || !viewOnly) && (
             <div className="conversation-dock">
-              <BottomInteractionDock key={roverThread.id} thread={roverThread} />
-              <Composer key={roverThread.id + ":composer"} thread={roverThread} />
+              {roverThread && !starting && <BottomInteractionDock key={roverThread.id} thread={roverThread} />}
+              <BtwQuickAskCard key="rover_main:btw"
+                thread={roverThread ?? {id:"rover_main",worktreeId:"wt_rover_main"}}
+                starting={starting}
+                onFirstAsk={roverThread ? undefined : q=>startSide.current?.(q)} />
+              {roverThread && !starting ? (
+                <Composer key={roverThread.id + ":composer"} thread={roverThread} />
+              ) : !viewOnly && (
+                <div className="compose-wrap relative px-3.5 pb-3 pt-1 sm:px-6">
+                  <div className="mx-auto max-w-[760px]">
+                    <RoverStart sending={starting} setSending={setStarting} startSide={startSide} />
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
       ) : (
         /* Sub-tab 2: Unified Context Hub */
-        <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+        <div id="rover-view-panel" role="tabpanel" aria-labelledby="rover-view-context"
+          aria-busy={loadingHub} className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
           <div className="mx-auto max-w-4xl space-y-6">
+            {failed && <div role="alert" className="hub-load-alert">
+              <span>{contextHub
+                ? zh ? "上下文刷新失败，仍显示上次加载的内容。" : "Refresh failed. Showing the last loaded context."
+                : zh ? "上下文加载失败，请检查主机连接。" : "Could not load context. Check the host connection."}</span>
+              <Action type="button" disabled={loadingHub} onClick={()=>void refreshContextHub()}>{zh?"重试":"Retry"}</Action>
+            </div>}
+            {!failed && missingSources.length > 0 && <div role="alert" className="hub-load-alert">
+              <span>{zh ? "以下项目的记忆暂时无法读取，请检查目录和文件 " : "Could not load memory from "}
+                {missingSources.join(zh ? "、" : ", ")}
+              </span>
+              <Action type="button" disabled={loadingHub} onClick={()=>void refreshContextHub()}>{zh?"重试":"Retry"}</Action>
+            </div>}
+            {!contextHub && !failed && <p className="py-6 text-center text-sm text-[var(--text-muted)]" role="status">{zh?"正在加载上下文…":"Loading context…"}</p>}
+            {contextHub && <>
             {/* Summary Metrics */}
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
@@ -365,21 +440,26 @@ export function RoverWorkspace() {
                   {contextHub?.discoveredFiles.length ?? 0}
                 </div>
               </div>
+              <button type="button" className="hub-inventory-jump rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-left"
+                disabled={!contextHub} aria-label={zh?"浏览技能与工具":"Browse skills and tools"}
+                onClick={()=>{
+                  const search=document.querySelector<HTMLInputElement>("#rover-tools input");
+                  search?.closest("section")?.scrollIntoView({block:"start"});
+                  search?.focus({preventScroll:true});
+                }}>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {zh ? "已发现技能 · 工具目录" : "Skills · Tool catalog"}
+                </span>
+                <span className="font-mono-num mt-1 block text-[18px] font-semibold text-[var(--text-primary)]">
+                  {contextHub ? skillCount+" · "+(inventory.length-skillCount):"–"}
+                </span>
+              </button>
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
                 <div className="text-[11px] text-[var(--text-muted)]">
-                  {zh ? "已加载 Skills / MCP" : "Skills & MCP Tools"}
-                </div>
-                <div className="font-mono-num mt-1 text-[18px] font-semibold text-[var(--text-primary)]">
-                  {(contextHub?.skills.length ?? 0) +
-                    (contextHub?.mcpTools.length ?? 0)}
-                </div>
-              </div>
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-                <div className="text-[11px] text-[var(--text-muted)]">
-                  {zh ? "置顶自动注入预算" : "Pinned Injection"}
+                  {zh ? "置顶记忆总量" : "Pinned memory size"}
                 </div>
                 <div className="font-mono-num mt-1 text-[18px] font-semibold text-[var(--accent-sky)]">
-                  ~{contextHub?.estimatedPinnedTokens ?? 0} tok
+                  {missingSources.length > 0 ? "–" : "~" + contextHub.estimatedPinnedTokens + " tok"}
                 </div>
               </div>
             </div>
@@ -390,7 +470,7 @@ export function RoverWorkspace() {
                 <div className="flex items-center gap-2">
                   <BookOpen className="h-4 w-4 text-[var(--accent-violet)]" />
                   <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                    {zh ? "全局个人记忆（跨所有项目自动生效）" : "Global Personal Memory (Across All Repos)"}
+                    {zh ? "全局个人记忆（置顶后可跨项目使用）" : "Personal memory · pin to use across projects"}
                   </h3>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -409,6 +489,7 @@ export function RoverWorkspace() {
                   {!viewOnly && (
                     <Action
                       type="button"
+                      disabled={!!editingMem || saving}
                       onClick={startNewMemory}
                       className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)]"
                     >
@@ -419,8 +500,8 @@ export function RoverWorkspace() {
                 </div>
               </div>
 
-              {editingMem && (
-                <div className="space-y-2.5 rounded-xl border border-[var(--accent-sky)]/45 bg-[var(--bg-surface)] p-3.5">
+              {editingMem && !viewOnly && (
+                <fieldset disabled={saving} className="min-w-0 space-y-2.5 rounded-xl border border-[var(--accent-sky)]/45 bg-[var(--bg-surface)] p-3.5">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                     <Field
                       value={memTitle}
@@ -452,13 +533,14 @@ export function RoverWorkspace() {
                     <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                       <Checkbox
                         wrapLabel={false}
-                        checked={memPinned}
+                        checked={!editedElsewhere && memPinned}
+                        disabled={saving || !!editedElsewhere}
                         onChange={(e) => setMemPinned(e.target.checked)}
                       />
                       <span>
                         {zh
-                          ? "置顶并自动注入所有项目线程（同时镜像为本地 Markdown 文件）"
-                          : "Pin & auto-inject across all project threads (mirrored as Markdown)"}
+                          ? "跨项目置顶，每次最多带入 6 条全局记忆"
+                          : "Pin across projects. Up to 6 pinned global memories per request."}
                       </span>
                     </label>
                     <div className="flex items-center gap-1.5">
@@ -467,16 +549,24 @@ export function RoverWorkspace() {
                       </Action>
                       <Action
                         type="button"
-                        disabled={!memTitle.trim() || !memContent.trim()}
-                        onClick={() => void handleSaveMemory()}
+                        disabled={saving || !memTitle.trim() || !memContent.trim()}
+                        onClick={() => void handleSaveMemory(!!editedElsewhere)}
                         className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] disabled:opacity-40"
                       >
                         <Save className="h-3.5 w-3.5" />
-                        <span>{zh ? "保存记忆" : "Save"}</span>
+                        <span>{editedElsewhere
+                          ? (zh ? "另存为新记忆" : "Save as a new memory")
+                          : (zh ? "保存记忆" : "Save")}</span>
                       </Action>
                     </div>
                   </div>
-                </div>
+                  {editedElsewhere && (
+                    <p role="status" className="text-xs text-[var(--text-secondary)]">
+                      {zh ? "原记忆已更改或删除。可另存为新记忆，默认不置顶。"
+                        : "Original changed or deleted. Save a separate copy without pinning it."}
+                    </p>
+                  )}
+                </fieldset>
               )}
 
               <div className="space-y-2">
@@ -488,6 +578,7 @@ export function RoverWorkspace() {
                     <div className="flex items-start justify-between gap-2">
                       <Action
                         type="button"
+                        disabled={viewOnly || saving || !!editingMem}
                         onClick={() => !viewOnly && editExistingMemory(m)}
                         className="min-w-0 flex-1 text-left"
                       >
@@ -509,9 +600,9 @@ export function RoverWorkspace() {
                           {m.content}
                         </p>
                       </Action>
-                      {!viewOnly && (
+                      {!viewOnly && !editingMem && (
                         <div className="flex shrink-0 items-center gap-1">
-                          <Action
+                          <Action disabled={saving}
                             type="button"
                             title={m.pinned ? (zh ? "取消置顶" : "Unpin") : (zh ? "置顶自动注入" : "Pin")}
                             onClick={() => void togglePin(m)}
@@ -526,7 +617,8 @@ export function RoverWorkspace() {
                           <Action
                             type="button"
                             title={zh ? "删除记忆" : "Delete memory"}
-                            onClick={() => void deleteGlobalMemory(m.id)}
+                            disabled={saving}
+                            onClick={() => confirmDelete(m)}
                             className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-rose)]"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -534,6 +626,15 @@ export function RoverWorkspace() {
                         </div>
                       )}
                     </div>
+                    {!viewOnly && deleting?.id===m.id && deleting.updatedAt===m.updatedAt && (
+                      <div className="mt-2 flex flex-wrap items-center justify-end gap-2 text-xs">
+                        <span>{zh ? "删除此记忆及其本地副本？" : "Delete this memory and its local copy?"}</span>
+                        <Action disabled={saving} onClick={()=>confirmDelete(undefined)}>{zh ? "取消" : "Cancel"}</Action>
+                        <Action disabled={saving} onClick={()=>void removeMemory(m)} className="text-[var(--accent-rose)]">
+                          {zh ? "确认删除" : "Confirm deletion"}
+                        </Action>
+                      </div>
+                    )}
                   </div>
                 ))}
                 {filteredGlobalMemories.length === 0 && !editingMem && (
@@ -575,7 +676,8 @@ export function RoverWorkspace() {
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <Action
                             type="button"
-                            onClick={() => setExpandedFile(isOpen ? null : key)}
+                            aria-expanded={f.preview ? isOpen : undefined}
+                            onClick={() => f.preview ? setExpandedFile(isOpen ? null : key) : openDiscoveredFile(f.repoId,f.path)}
                             className="flex min-w-0 flex-1 items-center gap-2 text-left"
                           >
                             <Tag color="default">{f.repoName}</Tag>
@@ -606,79 +708,9 @@ export function RoverWorkspace() {
               )}
             </section>
 
-            {/* Section 3: Skills & MCP Tools Inventory */}
-            <section className="space-y-3 pb-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-[var(--accent-sky)]" />
-                  <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                    {zh ? "已挂载 Skills 与 MCP / Rover 元工具目录" : "Installed Skills & MCP / Rover Meta-Tools"}
-                  </h3>
-                </div>
-                <Field
-                  type="search"
-                  value={skillQuery}
-                  onChange={(e) => setSkillQuery(e.target.value)}
-                  placeholder={zh ? "筛选 Skill…" : "Filter skills…"}
-                  className="w-44 text-[11.5px]"
-                />
-              </div>
-
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-3">
-                <div>
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-muted)]">
-                    <Wrench className="h-3.5 w-3.5" />
-                    <span>
-                      {zh
-                        ? "PrismRover 反向 MCP 与 Rover 元工具（写操作受统一权限护栏管控）"
-                        : "PrismRover Reverse MCP & Rover Meta-Tools (writes approval-gated)"}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(contextHub?.mcpTools ?? []).map((tool) => {
-                      const isWrite = ROVER_WRITE_TOOLS.has(tool);
-                      return (
-                        <Tag
-                          key={tool}
-                          color={isWrite ? "warning" : "primary"}
-                        >
-                          <span className="font-mono-num inline-flex items-center gap-1">
-                            {isWrite && <ShieldCheck className="h-3 w-3" />}
-                            {tool}
-                          </span>
-                        </Tag>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {filteredSkills.length > 0 && (
-                  <div className="border-t border-[var(--border-subtle)] pt-2.5">
-                    <div className="mb-1.5 text-[11px] font-semibold text-[var(--text-muted)]">
-                      {zh ? "已发现的 Agent Slash Skills" : "Discovered Agent Slash Skills"} ({filteredSkills.length})
-                    </div>
-                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                      {filteredSkills.slice(0, 24).map((sk) => (
-                        <div
-                          key={`${sk.provider}:${sk.name}`}
-                          className="flex items-start justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px]"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-mono-num truncate font-medium text-[var(--text-primary)]">
-                              {sk.name}
-                            </div>
-                            <div className="truncate text-[10.5px] text-[var(--text-muted)]">
-                              {sk.description}
-                            </div>
-                          </div>
-                          <Tag color="default">{sk.provider}</Tag>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </section>
+            <ToolInventory items={inventory} partial={contextHub.skillInventoryPartial}
+              legacy={!contextHub.toolCatalog} zh={zh}/>
+            </> }
           </div>
         </div>
       )}

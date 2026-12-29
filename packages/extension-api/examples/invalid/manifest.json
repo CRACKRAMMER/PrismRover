@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 1,
+  "id": "fixture.native",
+  "publisher": "fixture",
+  "version": "1.0.0",
+  "engines": {
+    "rover": "^1.5.0"
+  },
+  "surfaces": [
+    "desktop"
+  ],
+  "activationEvents": [],
+  "requires": [],
+  "permissions": [],
+  "contributes": {
+    "commands": [],
+    "views": []
+  },
+  "assets": [],
+  "services": [
+    {
+      "id": "fixture.service"
+    }
+  ],
+  "dataSchema": 1
+}

@@ -1,0 +1,108 @@
+.session-graph {
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 10px;
+  gap: 8px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.session-graph header,
+.graph-heading,
+.session-graph button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.session-graph header {
+  padding-inline-start: 8px;
+}
+.session-graph small,
+.session-graph p {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+.session-graph p {
+  padding: 8px;
+}
+.session-graph header button {
+  margin-inline-start: auto;
+  padding: 7px;
+}
+.session-graph-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.session-graph-list .graph-branch + .graph-branch {
+  margin-top: 3px;
+}
+.session-graph button {
+  border-radius: 8px;
+  text-align: start;
+}
+.session-graph button:hover {
+  background: var(--bg-hover);
+}
+.graph-heading {
+  border-radius: 9px;
+  gap: 2px;
+}
+.graph-heading[data-current="true"] {
+  background: color-mix(in srgb, var(--accent-sky) 9%, var(--bg-surface));
+  color: var(--accent-sky);
+}
+.graph-heading svg {
+  flex: none;
+}
+.graph-heading .graph-open {
+  justify-content: flex-start;
+  padding: 8px;
+  flex: 1 1 0;
+}
+.graph-open span {
+  min-width: 0;
+}
+.graph-open strong,
+.graph-open small {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.graph-open strong {
+  font-weight: 500;
+  line-height: 1.5;
+}
+.graph-heading[data-current="true"] strong {
+  font-weight: 600;
+}
+.graph-changes {
+  padding: 8px 6px;
+  flex: none;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.graph-turns {
+  margin: 3px 6px 5px 16px;
+  padding-left: 4px;
+  border-left: 1px solid var(--border-normal);
+}
+.graph-turns button {
+  width: 100%;
+  padding: 7px 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.graph-turns button span:first-child {
+  margin-inline-end: auto;
+}
+.graph-more {
+  padding: 8px;
+  margin: 4px auto;
+  color: var(--accent-sky);
+}

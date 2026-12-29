@@ -1,3 +1,4 @@
+import { mergeThreadMark } from "./threadSnapshot.logic";
 import type { Checkpoint, Desk, Thread, ThreadEvent } from "@prism-rover/protocol";
 
 export interface ThreadEventSlice {
@@ -30,6 +31,33 @@ export function applyAssistantDelta(
   };
 }
 
+function bubbleThreadByUpdatedAt(threads: Thread[], tid: string): Thread[] {
+  const idx = threads.findIndex((t) => t.id === tid);
+  if (idx <= 0) return threads;
+  const target = threads[idx];
+  const ts = target.updatedAt ?? "";
+  if (!ts) return threads;
+  let dest = idx;
+  while (dest > 0 && (threads[dest - 1].updatedAt ?? "") < ts) {
+    dest -= 1;
+  }
+  if (dest === idx) return threads;
+  const next = [...threads];
+  next.splice(idx, 1);
+  next.splice(dest, 0, target);
+  return next;
+}
+
+export function supersededStatus(event: ThreadEvent, threads: Thread[]) {
+  if (event.kind !== "status_changed") return false;
+  const pushed = event.payload.thread;
+  if (pushed && pushed.id !== event.threadId) return true;
+  const current = threads.find(t => t.id === event.threadId);
+  if (!current) return false;
+  return (pushed?.turnCount ?? event.turn) < current.turnCount ||
+    !!pushed && (pushed.stateVersion ?? 0) < (current.stateVersion ?? 0);
+}
+
 export function applyThreadEvent(
   s: ThreadEventSlice,
   event: ThreadEvent,
@@ -38,6 +66,7 @@ export function applyThreadEvent(
   "threadEvents" | "threads" | "checkpoints" | "stalledThreads" | "streamingDeltas"
 > | null {
   const tid = event.threadId;
+  if (supersededStatus(event, s.threads)) return null;
   const prev = s.threadEvents[tid] ?? [];
   if (prev.some((e) => e.id === event.id)) {
     return null;
@@ -48,53 +77,80 @@ export function applyThreadEvent(
   let nextCheckpoints = s.checkpoints;
 
   if (event.kind === "user_message") {
-    nextThreads = s.threads.map((t) =>
-      t.id === tid ? { ...t, turnCount: Math.max(t.turnCount, event.turn) } : t,
+    nextThreads = bubbleThreadByUpdatedAt(
+      s.threads.map((t) =>
+        t.id === tid
+          ? {
+              ...t,
+              turnCount: Math.max(t.turnCount, event.turn),
+              updatedAt: event.timestamp || t.updatedAt,
+            }
+          : t,
+      ),
+      tid,
     );
   } else if (event.kind === "status_changed") {
-    const pushed = (event.payload as { thread?: Thread }).thread;
-    nextThreads = s.threads.map((t) =>
-      t.id === tid
-        ? {
-            ...t,
-            ...(pushed
-              ? {
-                  ...pushed,
-                  title:
-                    pushed.title && pushed.title !== t.title
-                      ? pushed.title
-                      : s.desk?.sessions[t.id]?.title || pushed.title || t.title,
-                }
-              : {}),
-            status: event.payload.current,
-            updatedAt: event.timestamp,
-          }
-        : t,
+    const pushed = event.payload.thread;
+    nextThreads = bubbleThreadByUpdatedAt(
+      s.threads.map((t) =>
+        t.id === tid
+          ? {
+              // Serde omits cleared role, profile, instance and effort fields.
+              // Only legacy status-only notices carry the previous metadata.
+              ...mergeThreadMark(pushed ?? t, t),
+              title: pushed?.title || t.title,
+              status: event.payload.current,
+              updatedAt: event.timestamp || t.updatedAt,
+            }
+          : t,
+      ),
+      tid,
     );
   } else if (event.kind === "assistant_message") {
-    nextThreads = s.threads.map((t) =>
-      t.id === tid
-        ? {
-            ...t,
-            inputTokens: t.inputTokens + (event.payload.inputTokens ?? 0),
-            outputTokens: t.outputTokens + (event.payload.outputTokens ?? 0),
-            updatedAt: event.timestamp,
-          }
-        : t,
+    const turnCached = event.payload.cachedInputTokens;
+    const turnCost =
+      event.payload.estimatedCostUsd ?? event.payload.estimatedCostUSD;
+    nextThreads = bubbleThreadByUpdatedAt(
+      s.threads.map((t) =>
+        t.id === tid
+          ? {
+              ...t,
+              inputTokens: t.inputTokens + (event.payload.inputTokens ?? 0),
+              outputTokens: t.outputTokens + (event.payload.outputTokens ?? 0),
+              ...(turnCached != null || t.cachedInputTokens != null
+                ? {
+                    cachedInputTokens:
+                      (t.cachedInputTokens ?? 0) + (turnCached ?? 0),
+                  }
+                : {}),
+              ...(turnCost != null || t.estimatedCostUsd != null
+                ? {
+                    estimatedCostUsd:
+                      (t.estimatedCostUsd ?? 0) + (turnCost ?? 0),
+                  }
+                : {}),
+              updatedAt: event.timestamp || t.updatedAt,
+            }
+          : t,
+      ),
+      tid,
     );
   } else if (event.kind === "handoff") {
-    nextThreads = s.threads.map((t) =>
-      t.id === tid
-        ? {
-            ...t,
-            provider: event.payload.toProvider,
-            model: event.payload.toModel ?? "",
-            profileId: event.payload.toProfileId,
-            reasoningEffort: event.payload.toReasoningEffort,
-            status: "idle",
-            updatedAt: event.timestamp,
-          }
-        : t,
+    nextThreads = bubbleThreadByUpdatedAt(
+      s.threads.map((t) =>
+        t.id === tid
+          ? {
+              ...t,
+              provider: event.payload.toProvider,
+              model: event.payload.toModel ?? "",
+              profileId: event.payload.toProfileId,
+              reasoningEffort: event.payload.toReasoningEffort,
+              status: "idle",
+              updatedAt: event.timestamp || t.updatedAt,
+            }
+          : t,
+      ),
+      tid,
     );
   } else if (event.kind === "checkpoint") {
     const prevCps = s.checkpoints[tid] ?? [];
@@ -132,6 +188,28 @@ export function applyThreadEvent(
   };
 }
 
+export function resolveThreadTitle(thread: Thread, desk?: Desk): string {
+  const deskTitle = desk?.sessions[thread.id]?.title;
+  // Authoritative Zone 1 ES threads (stateVersion > 0 or titleLocked) own their title;
+  // legacy pre-v14 threads fall back to desk session title when present.
+  const useDeskTitle =
+    Boolean(deskTitle) &&
+    !thread.titleLocked &&
+    !(thread.stateVersion && thread.stateVersion > 0);
+  return useDeskTitle && deskTitle ? deskTitle : thread.title;
+}
+
+// A session disappearing during a refresh must never re-target the composer
+// to its neighbour, including when the current selection is a workspace draft.
+export function afterDeskRefresh(active:string|null, visible:readonly Thread[]):string|null {
+  return active && visible.some(t=>t.id===active) ? active : null;
+}
+
+export function sessionVersion(thread: Thread, desk?: Desk) {
+  const revision=desk?.sessions[thread.id]?.version;
+  return revision===undefined ? undefined : Math.max(revision,thread.stateVersion??0);
+}
+
 export function partitionSessions(all: Thread[], desk?: Desk): {
   threads: Thread[];
   hiddenThreads: Thread[];
@@ -140,9 +218,14 @@ export function partitionSessions(all: Thread[], desk?: Desk): {
   const hiddenThreads: Thread[] = [];
   for (const th of all) {
     const info = desk?.sessions[th.id];
-    const target =
-      info?.state === "archived" || info?.state === "trash" ? hiddenThreads : threads;
-    target.push(info?.title ? { ...th, title: info.title } : th);
+    const isHidden =
+      th.lifecycle === "archived" ||
+      th.lifecycle === "trashed" ||
+      info?.state === "archived" ||
+      info?.state === "trash";
+    const target = isHidden ? hiddenThreads : threads;
+    const title = resolveThreadTitle(th, desk);
+    target.push(title !== th.title ? { ...th, title } : th);
   }
   return { threads, hiddenThreads };
 }

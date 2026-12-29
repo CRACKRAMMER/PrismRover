@@ -9,7 +9,7 @@ fn session_storage_does_not_persist_without_consent() {
             if locked {
                 use std::os::unix::fs::PermissionsExt;
                 let tool = dir.path().join("secret-tool");
-                std::fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
+                std::fs::write(&tool, "#!/bin/sh\n: > \"$HOME/unexpected-helper\"\nexit 1\n").unwrap();
                 std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
             }
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -22,6 +22,7 @@ fn session_storage_does_not_persist_without_consent() {
                 .status()
                 .unwrap();
             assert!(status.success());
+            assert!(!dir.path().join("unexpected-helper").exists(), "credential helper must not be chosen from a private PATH");
         }
         return;
     }

@@ -1,6 +1,7 @@
 import {
   Component,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -9,7 +10,7 @@ import {
 import type { Editor, Location, State } from "@prism-rover/extension-api";
 import { host, frame, workbench, runCommand } from "./runtime";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
-import { fileDrafts, useDocuments, type DocumentTab } from "@/store/documents";
+import { fileDrafts, scopeOf, useDocuments, type DocumentTab } from "@/store/documents";
 
 class Boundary extends Component<{ children: ReactNode; id: string }> {
   state = { failed: false };
@@ -41,6 +42,7 @@ export function Outlet({
       s.activeNodeId,
       s.activeWorktreeId,
       s.activeThreadId,
+      s.threads.find(t=>t.id===s.activeThreadId)?.roleId,
       s.locale,
       s.access,
     ]),
@@ -49,7 +51,10 @@ export function Outlet({
   store((s) => s.worktrees.find((w) => w.id === s.activeWorktreeId));
   const f = frame();
   if (editor) f.path = editor.path;
-  const views = host.contributions(at, f);
+  const views = host.contributions(at, f).filter(v =>
+    at !== "reference" || (typeof event === "object" && event && "key" in event &&
+      typeof event.key === "string" && event.key.startsWith(host.owner(v.id) + ".")));
+
   if (!views.length) return children ?? null;
   return (
     <>
@@ -79,7 +84,9 @@ export function ExtensionEvents() {
       if (
         e.defaultPrevented ||
         e.repeat ||
-        e.isComposing ||
+        e.isComposing || e.keyCode === 229 || e.getModifierState?.("AltGraph") ||
+        document.querySelector("dialog[open],[aria-modal=true],.composer-options,.runtime-menu,[role=menu]") ||
+        (e.target instanceof Element && e.target.closest("input,textarea,[contenteditable=true],[role=textbox],select,.xterm,[data-pty-panel],[data-browser-preview],.cm-editor,.monaco-editor")) ||
         !(e.ctrlKey || e.metaKey)
       )
         return;
@@ -109,7 +116,12 @@ export function ExtensionDocument({
   const [menu, show] = useState(false);
   const [ready, set] = useState(false);
   const saveHandler = useRef<Parameters<Editor["onSave"]>[0]>(undefined);
-  const changes = useRef(new Set<() => void>());
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const changes = useRef(new Set<Parameters<Editor["onChange"]>[0]>());
   const patch = useDocuments((s) => s.patch);
   const transport = store((s) => s.transport);
   useEffect(() => {
@@ -129,21 +141,37 @@ export function ExtensionDocument({
       )
         notify();
     });
+    const offDraft = transport.on("extension.documentChanged", (data, meta) => {
+      if (tab.scope !== JSON.stringify([meta.nodeId, data.worktreeId]) || data.path !== tab.path)
+        return;
+      const { documentId, targetId, revision } = data;
+      changes.current.forEach(f => f({ documentId, targetId, revision }));
+    });
     return () => {
+      offDraft();
       bc?.close();
       unsub();
     };
   }, [tab.id, tab.local, tab.path, tab.scope, transport]);
-  const draft = fileDrafts.get(tab.id)?.extension;
+  // Each callback holds the exact draft it read. Late callbacks can never
+  // erase newer edits, including edits from another window.
+  let expected = store.getState().access === "control" ? fileDrafts.get(tab.id) : undefined;
+  const draft = expected?.extension;
+  const canChange = () => mounted.current && fileDrafts.get(tab.id) === expected &&
+    scopeOf(store.getState()) === tab.scope && store.getState().access === "control" &&
+    store.getState().transport === transport && useDocuments.getState().tabs.some(t => t.id === tab.id);
   const editor: Editor = {
     path: tab.path,
+    refreshRequest: tab.refreshRequest,
     draft,
     dirty: !!draft,
     saving: !!tab.saving,
     change(value?: State) {
+      if (!canChange()) throw Error("Document changed. Reopen to compare drafts.");
       if (value)
         fileDrafts.set(tab.id, { content: "", original: "", extension: value });
       else fileDrafts.delete(tab.id);
+      expected = fileDrafts.get(tab.id);
       patch(tab.id, { dirty: !!value });
     },
     onSave(fn) {
@@ -161,7 +189,7 @@ export function ExtensionDocument({
     async save(as) {
       if (
         !saveHandler.current ||
-        store.getState().access !== "control" ||
+        !canChange() ||
         useDocuments.getState().tabs.find((t) => t.id === tab.id)?.saving
       )
         return;
@@ -169,7 +197,7 @@ export function ExtensionDocument({
       try {
         const before = fileDrafts.get(tab.id);
         await saveHandler.current(as);
-        if (fileDrafts.get(tab.id) === before) editor.change();
+        if (!as && canChange() && fileDrafts.get(tab.id) === before) editor.change();
         if (typeof BroadcastChannel !== "undefined") {
           const bc = new BroadcastChannel("document:" + tab.id);
           bc.postMessage("changed");
@@ -190,6 +218,9 @@ export function ExtensionDocument({
     if (draft && !tab.dirty) patch(tab.id, { dirty: true });
     const save = (e: KeyboardEvent) => {
       if (
+        !e.defaultPrevented && !e.isComposing && !e.repeat && e.keyCode !== 229 && !e.shiftKey && !e.altKey &&
+        !document.querySelector("dialog[open],[aria-modal=true],.runtime-menu,[role=menu]") &&
+        e.target instanceof Element && e.target.closest("[data-extension-doc]")?.getAttribute("data-extension-doc") === tab.id &&
         useDocuments.getState().active === tab.id &&
         (e.metaKey || e.ctrlKey) &&
         e.key.toLowerCase() === "s"
@@ -206,6 +237,7 @@ export function ExtensionDocument({
   if (!custom) return children;
   return (
     <div
+      data-extension-doc={tab.id}
       className="relative flex h-full min-h-0 flex-col"
       onContextMenu={(e) => {
         if (host.contributions("contextMenu", frame()).length) {

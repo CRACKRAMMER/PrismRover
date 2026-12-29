@@ -39,6 +39,7 @@ export function EnvironmentDoctorPanel({ close }: { close: () => void }) {
   const [crumbs, setCrumbs] = useState<BreadcrumbEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const canAdopt = useWorkbenchStore((s) => s.canManageAgents && s.access==="control");
   const [adoptOpen, setAdoptOpen] = useState(false);
 
   const runProbe = useCallback(
@@ -94,7 +95,7 @@ export function EnvironmentDoctorPanel({ close }: { close: () => void }) {
           "info",
         );
       } else {
-        useTerminalDrawer.getState().openAndRunCommand(fix.command);
+        useTerminalDrawer.getState().openAndRunCommand(fix.command,useWorkbenchStore.getState());
       }
     }
   };
@@ -156,14 +157,14 @@ export function EnvironmentDoctorPanel({ close }: { close: () => void }) {
               )}
             </div>
           )}
-          <Action
+          {canAdopt && <Action
             type="button"
             className={btnCls}
             onClick={() => setAdoptOpen(true)}
           >
             <Download size={13} />
             <span>{zh ? "导入本机 CLI 会话" : "Adopt CLI session"}</span>
-          </Action>
+          </Action>}
           <Action
             type="button"
             className={btnCls}

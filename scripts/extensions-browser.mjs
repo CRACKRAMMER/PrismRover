@@ -159,7 +159,7 @@ try {
       if (window.top !== window) return;
       localStorage.setItem("prismrover.locale", "en");
       localStorage.setItem("prismrover.secure.live_primary_url", localHttpUrl);
-      localStorage.setItem("prismrover.secure.token.primary", authToken);
+      localStorage.setItem("prismrover.secure.token.primary", JSON.stringify({ url: localHttpUrl, token: authToken }));
     }, runtime);
     try {
       await page.goto(

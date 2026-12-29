@@ -11,12 +11,14 @@ name = "proverd"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 notify.workspace = true
 rand.workspace = true
+ring.workspace = true
 rover-agent.workspace = true
 rover-crypto.workspace = true
 rover-git.workspace = true
@@ -34,3 +36,10 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
 webrtc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

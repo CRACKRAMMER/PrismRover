@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import "./styles/index.css";
 import { AppearanceRoot } from "@/theme/AppearanceRoot";
 import { App } from "./App";
+import { connectPush } from "./platform/androidPush.logic";
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -65,10 +66,19 @@ if (typeof window !== "undefined") {
 const presentation = new URLSearchParams(location.search).get("presentation");
 if (presentation && /^[a-f0-9-]{36}$/.test(presentation)) {
   void import("./platform/presentation").then(({mount})=>mount(presentation));
-} else createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <RootErrorBoundary>
-      <AppearanceRoot><App /></AppearanceRoot>
-    </RootErrorBoundary>
-  </StrictMode>,
-);
+} else {
+  if (window.PrismPush && window === window.top) {
+    window.AndroidPush = connectPush(window.PrismPush, (sync) => {
+      window.dispatchEvent(new Event("prismrover-push-state"));
+      if (sync) window.dispatchEvent(new Event("prismrover-push-sync"));
+    });
+    window.AndroidPush.refreshState();
+  }
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <RootErrorBoundary>
+        <AppearanceRoot><App /></AppearanceRoot>
+      </RootErrorBoundary>
+    </StrictMode>,
+  );
+}

@@ -10,14 +10,34 @@ import {
 import { Action, TextField } from "@/components/ui/Controls";
 import { ProviderBadge, ThreadStatusDot } from "@/components/ui/Badges";
 import { Reply } from "@/components/canvas/ChatParts";
+import {
+  FOLLOW_REARM_THRESHOLD,
+  evaluateTimelineScroll,
+} from "@/components/canvas/eventTimeline.logic";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 
+import {useBtwQuickAsk,sendSidePrompt} from "@/store/btwQuickAsk";
+import {isSideOf,sameDestination,sideScope} from "@/store/sideChat.logic";
+
+const sideDrafts=new Map<string,string>();
+
 export function SideChatPanel() {
+  const host=useWorkbenchStore(s=>s.activeNodeId);
+  const parent=useWorkbenchStore(s=>s.activeThreadId);
+  return <ScopedPanel key={sideScope(host,parent)}/>;
+}
+
+function ScopedPanel() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const transport = useWorkbenchStore((s) => s.transport);
   const threads = useWorkbenchStore((s) => s.threads);
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
+  const host=useWorkbenchStore(s=>s.activeNodeId);
+  const scope=sideScope(host,activeThreadId);
+  const selectedSideId=useBtwQuickAsk(s=>s.pinned?.scope===scope?s.pinned.sideId:null);
+  const setSelectedSideId=useBtwQuickAsk(s=>s.selectPinned);
+  const sessions=useWorkbenchStore(s=>s.desk?.sessions);
   const threadEvents = useWorkbenchStore((s) => s.threadEvents);
   const streamingDeltas = useWorkbenchStore((s) => s.streamingDeltas);
   const forkThread = useWorkbenchStore((s) => s.forkThread);
@@ -30,39 +50,87 @@ export function SideChatPanel() {
   const sideChats = useMemo(
     () =>
       activeThreadId
-        ? threads.filter((t) => t.sideChatParentId === activeThreadId)
+        ? threads.filter(t=>isSideOf(t,parentThread)&&!sessions?.[t.id]?.state)
         : [],
-    [threads, activeThreadId],
+    [threads, activeThreadId,parentThread,sessions],
   );
 
-  const [selectedSideId, setSelectedSideId] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const [,refreshDraft]=useState(0);
+  const live=useRef(true);
+  useEffect(()=>{live.current=true;return ()=>{live.current=false};},[]);
   const [creating, setCreating] = useState(false);
   const [sending, setSending] = useState(false);
   const [promoting, setPromoting] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickyRef = useRef(true);
+  const programmaticRef = useRef(false);
+  const lastProgrammaticTopRef = useRef(0);
+  const upwardGuardRef = useRef(false);
+  const lastTouchYRef = useRef<number | null>(null);
+  const prevScrollRef = useRef<{
+    scrollTop: number;
+    scrollHeight: number;
+    clientHeight: number;
+  } | null>(null);
 
   const activeSide =
     sideChats.find((t) => t.id === selectedSideId) ?? sideChats[0] ?? null;
 
+  const key=sideScope(host,activeThreadId,activeSide?.id);
+  const draft=sideDrafts.get(key)??"";
+  const setDraft=(text:string)=>{
+    if(text)sideDrafts.set(key,text);
+    else sideDrafts.delete(key);
+    refreshDraft(v=>v+1);
+  };
+  const busy=creating||sending||promoting;
+  const pending=useWorkbenchStore(s=>!!activeSide&&(
+    s.permissions.some(p=>p.status==="pending"&&p.threadId===activeSide.id)||
+    s.questions.some(q=>q.status==="pending"&&q.threadId===activeSide.id)));
+  const running=activeSide?.status==="working"||pending;
+  const current=()=>live.current&&!!activeThreadId&&sameDestination(
+    {activeNodeId:host,activeThreadId,transport},useWorkbenchStore.getState(),activeThreadId);
+  useEffect(()=>{
+    if(activeSide && activeSide.id!==selectedSideId && !creating && !sending)setSelectedSideId(activeSide.id);
+  },[activeSide?.id,selectedSideId,creating,sending,setSelectedSideId]);
   useEffect(() => {
     if (activeSide && !threadEvents[activeSide.id]) {
       void loadThread(activeSide.id);
     }
   }, [activeSide?.id, threadEvents, loadThread]);
 
-  const events = activeSide ? (threadEvents[activeSide.id] ?? []) : [];
+  const events = activeSide ? (threadEvents[activeSide.id] ?? []).filter(ev=>ev.turn>(activeSide.forkedTurn??0)) : [];
   const liveDelta = activeSide
     ? Object.values(streamingDeltas[activeSide.id] ?? {}).join("")
     : "";
 
   useEffect(() => {
+    stickyRef.current = true;
+    upwardGuardRef.current = false;
+    programmaticRef.current = false;
+    prevScrollRef.current = null;
+  }, [activeSide?.id]);
+
+  useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el || !stickyRef.current) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - targetTop) <= 0.5) return;
+    programmaticRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    lastProgrammaticTopRef.current = el.scrollTop;
+    prevScrollRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+    requestAnimationFrame(() => {
+      programmaticRef.current = false;
+    });
   }, [events.length, liveDelta]);
 
   const handleCreateSideChat = async () => {
-    if (!parentThread || creating || viewOnly) return;
+    if (!parentThread || busy || viewOnly || !current()) return;
     setCreating(true);
     try {
       const child = await forkThread(parentThread.id, undefined, {
@@ -71,7 +139,7 @@ export function SideChatPanel() {
           ? `侧栏快问 · ${parentThread.title}`
           : `Side Chat · ${parentThread.title}`,
       });
-      if (child) {
+      if (child && current()) {
         setSelectedSideId(child.id);
         await loadThread(child.id);
       }
@@ -82,41 +150,47 @@ export function SideChatPanel() {
 
   const handleSend = async () => {
     const text = draft.trim();
-    if (!text || !parentThread || sending || viewOnly) return;
+    if (!text || !parentThread || busy || viewOnly || running || !current()) return;
     setSending(true);
+    let sentKey=key;
+    const failed=()=>{if(current())showToast(zh?"未确认发送，请核对侧聊后重试":"Send not confirmed. Check the side chat before retrying.","error");};
     try {
       let target = activeSide;
       if (!target) {
         const created = await forkThread(parentThread.id, undefined, {
-          sideChat: true,
-          title: zh
-            ? `侧栏快问 · ${text.slice(0, 28)}`
-            : `Side Chat · ${text.slice(0, 28)}`,
+          sideChat:true, title:(zh?"侧栏快问 · ":"Side Chat · ")+text.slice(0,28)
         });
-        if (!created) return;
-        target = created;
+        if(!created||!current())return;
+        target=created;
+        sentKey=sideScope(host,activeThreadId,target.id);
+        if(sideDrafts.get(key)!==draft||sideDrafts.has(sentKey))return;
+        sideDrafts.set(sentKey,draft);
+        sideDrafts.delete(key);
         setSelectedSideId(created.id);
       }
-      setDraft("");
-      await transport.call("thread.prompt", {
-        threadId: target.id,
-        text,
-        mode: "execute",
-      });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+      if(!await sendSidePrompt(useWorkbenchStore.getState(),parentThread.id,target,text)){
+        failed();
+        return;
+      }
+      if(sideDrafts.get(sentKey)===draft)sideDrafts.delete(sentKey);
+      refreshDraft(n=>n+1);
+    } catch {
+      failed();
     } finally {
       setSending(false);
     }
   };
 
   const handlePromote = async () => {
-    if (!activeSide || promoting || viewOnly) return;
+    if (!activeSide || busy || viewOnly || !current()) return;
     setPromoting(true);
     try {
       await transport.call("thread.promote", { threadId: activeSide.id });
+      if(!current())return;
       await refreshAll();
+      if(!current())return;
       await selectThread(activeSide.id);
+      if(useWorkbenchStore.getState().activeNodeId!==host)return;
       showToast(
         zh ? "已提升为主线程" : "Promoted Side Chat to main thread",
         "success",
@@ -129,11 +203,11 @@ export function SideChatPanel() {
   };
 
   const handleStop = async () => {
-    if (!activeSide) return;
+    if (!activeSide || viewOnly || !current()) return;
     try {
       await transport.call("thread.cancel", { threadId: activeSide.id });
     } catch {
-      /* ignore */
+      if(current())showToast(zh?"停止未确认":"Stop not confirmed","error");
     }
   };
 
@@ -151,7 +225,7 @@ export function SideChatPanel() {
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-xs">
+    <div data-testid="sidechat" className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-xs">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -165,7 +239,7 @@ export function SideChatPanel() {
           {activeSide && !viewOnly && (
             <Action
               type="button"
-              disabled={promoting}
+              disabled={busy||!!draft}
               onClick={() => void handlePromote()}
               title={zh ? "提升为独立主线程" : "Promote to main thread"}
               className="prism-focus inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -177,7 +251,7 @@ export function SideChatPanel() {
           {!viewOnly && (
             <Action
               type="button"
-              disabled={creating}
+              disabled={busy}
               onClick={() => void handleCreateSideChat()}
               title={zh ? "基于主线程新建侧栏快问" : "Fork new side chat"}
               className="prism-focus inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -196,6 +270,9 @@ export function SideChatPanel() {
             <Action
               key={sc.id}
               type="button"
+              disabled={busy}
+              aria-pressed={sc.id===activeSide?.id}
+              title={sc.title}
               onClick={() => setSelectedSideId(sc.id)}
               className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] ${
                 sc.id === activeSide?.id
@@ -210,8 +287,63 @@ export function SideChatPanel() {
       )}
 
       {/* Message Stream */}
-      <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto px-3 py-3">
-        {!activeSide ? (
+      <div
+        ref={scrollRef}
+        onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey || e.shiftKey || e.deltaY === 0) return;
+          if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+          if (e.deltaY < 0) {
+            stickyRef.current = false;
+            upwardGuardRef.current = true;
+          } else {
+            upwardGuardRef.current = false;
+          }
+        }}
+        onTouchStart={(e) => {
+          lastTouchYRef.current = e.touches[0]?.clientY ?? null;
+        }}
+        onTouchMove={(e) => {
+          const y = e.touches[0]?.clientY;
+          if (y !== undefined && lastTouchYRef.current !== null) {
+            if (y - lastTouchYRef.current > 1) {
+              stickyRef.current = false;
+              upwardGuardRef.current = true;
+            } else if (y - lastTouchYRef.current < -2) {
+              upwardGuardRef.current = false;
+            }
+          }
+          if (y !== undefined) lastTouchYRef.current = y;
+        }}
+        onTouchEnd={() => {
+          lastTouchYRef.current = null;
+        }}
+        onScroll={({ currentTarget: el }) => {
+          const prev = prevScrollRef.current;
+          const outcome = evaluateTimelineScroll({
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            scrollTop: el.scrollTop,
+            programmaticScroll: programmaticRef.current,
+            lastProgrammaticTop: lastProgrammaticTopRef.current,
+            prevScrollTop: prev?.scrollTop,
+            prevScrollHeight: prev?.scrollHeight,
+            prevClientHeight: prev?.clientHeight,
+            currentlyFollowing: stickyRef.current,
+            detachGuardActive: upwardGuardRef.current,
+          });
+          prevScrollRef.current = {
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          };
+          const dist = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+          if (dist > FOLLOW_REARM_THRESHOLD) upwardGuardRef.current = false;
+          programmaticRef.current = outcome.nextProgrammaticScroll;
+          if (!outcome.ignored) stickyRef.current = outcome.nextFollowing;
+        }}
+        className="sidechat-scroll flex-1 space-y-3 overflow-y-auto px-3 py-3"
+      >
+        {!activeSide || (!events.length&&!liveDelta&&activeSide.status!=="working") ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/40 p-4 text-center text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
             <p className="font-medium text-[var(--text-primary)]">
               {zh ? "不污染主对话上下文的临时旁白" : "Lightweight branched Q&A"}
@@ -267,8 +399,8 @@ export function SideChatPanel() {
                 return null;
               })}
             {liveDelta && (
-              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] whitespace-pre-wrap text-[var(--text-primary)]">
-                {liveDelta}
+              <div className="rounded-lg px-3 py-2 text-[12px] text-[var(--text-primary)]">
+                <Reply text={liveDelta} worktreeId={activeSide.worktreeId}/>
               </div>
             )}
           </>
@@ -282,7 +414,7 @@ export function SideChatPanel() {
             <TextField
               rows={2}
               value={draft}
-              disabled={sending}
+              disabled={busy}
               placeholder={
                 zh
                   ? "针对当前主会话快速提问（Enter 发送，Shift+Enter 换行）…"
@@ -302,7 +434,7 @@ export function SideChatPanel() {
               }}
               className="prism-focus flex-1 resize-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)]"
             />
-            {activeSide?.status === "working" ? (
+            {running ? (
               <Action
                 type="button"
                 onClick={() => void handleStop()}
@@ -314,7 +446,7 @@ export function SideChatPanel() {
             ) : (
               <Action
                 type="button"
-                disabled={sending || !draft.trim()}
+                disabled={busy || !draft.trim()}
                 onClick={() => void handleSend()}
                 title={zh ? "发送" : "Send"}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] disabled:opacity-40"

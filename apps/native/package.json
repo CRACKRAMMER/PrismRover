@@ -7,6 +7,8 @@
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "node sidecars.mjs && tauri build --config src-tauri/desktop.conf.json",
+    "build:bi": "node sidecars.mjs --bi && tauri build --config src-tauri/desktop-bi.conf.json",
+    "verify:bi": "node verify-bi.mjs",
     "android:init": "tauri android init",
     "preandroid:dev": "node android/prepare.mjs",
     "preandroid:build": "node android/prepare.mjs",

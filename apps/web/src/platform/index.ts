@@ -6,20 +6,26 @@
  * and compiles cleanly with zero external native JS dependencies.
  */
 
+import type { AndroidPushPort, PendingWake } from "./androidPush.logic";
+
 type TauriInvoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
 interface TauriInternals {
   invoke: TauriInvoke;
   transformCallback?: (callback: (event: unknown) => void, once?: boolean) => number;
+  unregisterCallback?: (id:number) => void;
   metadata?: { currentWindow?: { label?: string } };
 }
 
 export interface AndroidPushBridge {
+  refreshState(): void;
+  isReady(): boolean;
+  isRegistered(): boolean;
   getEndpoint(): string;
   getDistributor(): string;
-  registerUnifiedPush(distributorPkg: string): void;
+  registerUnifiedPush(distributorPkg: string): boolean;
   unregisterUnifiedPush(): void;
-  pendingWakeups(): string;
+  pendingWakeups(): PendingWake[];
   acknowledgeWakeup(deviceId: string, id: string): void;
   isKeepAliveEnabled(): boolean;
   setKeepAlive(enabled: boolean): void;
@@ -30,6 +36,7 @@ export interface AndroidPushBridge {
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternals;
+    PrismPush?: AndroidPushPort;
     AndroidPush?: AndroidPushBridge;
   }
 }
@@ -86,10 +93,7 @@ export interface SshBootstrapRequest {
   passphrase?: string;
   password?: string;
   expectedHostKeySha256?: string;
-  trustOnFirstUse?: boolean;
   remotePort?: number;
-  coordUrl?: string;
-  installUrl?: string;
 }
 
 export interface SshBootstrapResult {
@@ -100,9 +104,11 @@ export interface SshBootstrapResult {
   proverdPath: string;
   proverdVersion: string;
   started: boolean;
-  remoteWsUrl?: string;
-  dtlsFingerprint?: string;
-  authToken?: string;
+  gatewayId: string;
+  deviceId: string;
+  expectedHost: string;
+  access: "pending" | "view" | "control";
+  dtlsFingerprint: string;
   logs: string[];
 }
 
@@ -110,8 +116,11 @@ export interface NativeConnectParams {
   rtc?: {coordUrl:string; hostId:string; clientId:string; stun:string[]};
   nodeId: string;
   wsUrl: string;
+  sshGateway?: string;
   authToken?: string;
   pinnedFingerprint?: string;
+  expectedHost?: string;
+  previousFingerprint?: string;
   linkKind?: string;
 }
 
@@ -132,6 +141,7 @@ export interface LocalRepoCandidate {
 
 export interface LocalDaemonStatus {
   binaryFound: boolean;
+  managedInstance?: string;
   binaryPath?: string;
   running: boolean;
   remoteEnabled: boolean;
@@ -170,7 +180,7 @@ export interface PlatformBridge {
     writeText(text: string): Promise<void>;
     readText(): Promise<string>;
   };
-  notify(title: string, body: string): Promise<boolean>;
+  notify(question: boolean, zh: boolean, route: string): Promise<boolean>;
   updateTray(status: {count:number;running:number;zh:boolean;online:boolean}): Promise<void>;
   secureStore: {
     status?():Promise<NativeStatus>;
@@ -181,16 +191,19 @@ export interface PlatformBridge {
   };
   openExternal(url: string): Promise<void>;
   native: {
+    setWindowShortcut?(binding:string):Promise<void>;
+    listenWindowShortcutLoss?(handler:()=>void):Promise<()=>void>;
     saveDownload?(name:string,content:string):Promise<boolean>;
     browseWindow?(url:string):Promise<void>;
     probeLocalEnv(): Promise<LocalEnvReport>;
     stageEngineUpgrade?(nodeId:string):Promise<void>;
     localEngineStatus(): Promise<LocalDaemonStatus>;
     localEngineStart(remoteEnabled: boolean, coordUrl?: string): Promise<LocalDaemonStatus>;
+    forceStopLocalEngine?(instance:string): Promise<void>;
     pickLocalFolder(): Promise<string | null>;
     getDeviceIdentity(): Promise<DeviceIdentitySummary | null>;
     rotateDtlsCert(): Promise<DeviceIdentitySummary | null>;
-    pinHostFingerprint(hostId: string, fingerprint: string): Promise<string | null>;
+    pinHostFingerprint(hostId: string, fingerprint: string, expectedHost?: string, previousFingerprint?: string): Promise<string | null>;
     listPinnedHosts(): Promise<Record<string, string>>;
     connectNode(params: NativeConnectParams): Promise<void>;
     disconnectNode(nodeId: string): Promise<void>;
@@ -208,6 +221,8 @@ export interface PlatformBridge {
     sshParseConfig(): Promise<ParsedSshHost[]>;
     sshProbeHost(hostname: string, port: number): Promise<SshProbeResult>;
     sshBootstrapHost(request: SshBootstrapRequest): Promise<SshBootstrapResult>;
+    closeSshGateway(gatewayId: string): Promise<void>;
+    listenNotice?(handler:(route:string)=>void):Promise<()=>void>;
     listenTray?(handler: (action:string)=>void): Promise<() => void>;
     listenQuit?(handler: () => void): Promise<() => void>;
     exit?(): Promise<void>;
@@ -238,13 +253,18 @@ const webClipboard = {
   },
 };
 
-async function webNotify(title: string, body: string): Promise<boolean> {
-  if (!("Notification" in window)) return false;
-  let perm = Notification.permission;
-  if (perm === "default") perm = await Notification.requestPermission();
-  if (perm !== "granted") return false;
-  new Notification(title, { body, icon: "/icon.svg", tag: "prismrover" });
-  return true;
+async function webNotify(question:boolean,zh:boolean,route:string):Promise<boolean>{
+  if (!("Notification" in window)||Notification.permission!=="granted"||!/^[a-f0-9]{32}$/.test(route)) return false;
+  const body=question?(zh?"有一个问题等待回答":"A question needs your input"):(zh?"有一项操作等待审批":"An action needs approval");
+  try{
+    const notification=new Notification("PrismRover",{body,icon:"/icon.svg",tag:route});
+    notification.onclick=()=>{
+      window.focus();
+      window.dispatchEvent(new CustomEvent("prismrover-notice-tap",{detail:route}));
+      notification.close();
+    };
+    return true;
+  } catch{return false;}
 }
 
 const webSecureStore = {
@@ -367,6 +387,7 @@ function createDevNativeFallback(): PlatformBridge["native"] {
       rttMs: 0,
       error: "Direct TCP SSH probe runs inside the Tauri v2 native shell",
     }),
+    closeSshGateway: async () => {},
     sshBootstrapHost: async () => {
       throw new Error("Bare-metal russh SSH bootstrap runs inside the Tauri v2 native shell");
     },
@@ -379,12 +400,35 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
   const tryInvoke = async <T,>(cmd: string, args: Record<string, unknown> | undefined, fallback: () => Promise<T>): Promise<T> => {
     try {
       return (await invoke(cmd, args)) as T;
-    } catch (err) {
-      console.warn(`[platform] tauri command ${cmd} unavailable, using fallback`, err);
+    } catch {
       return fallback();
     }
   };
   const devFallback = createDevNativeFallback();
+  // Raw Tauri IPC has two registrations. Removing the native event alone
+  // keeps the JS callback (and the old transport) reachable after reconnect.
+  const listen = async (event:string, handler:(payload:unknown)=>void) => {
+    if (!internals.transformCallback) return () => {};
+    let live = true;
+    const callback = internals.transformCallback((raw) => {
+      if (live) handler((raw as {payload?:unknown})?.payload);
+    });
+    const release = () => {
+      live = false;
+      internals.unregisterCallback?.(callback);
+    };
+    try {
+      const eventId = await invoke("plugin:event|listen", {event, target:{kind:"Any"}, handler:callback});
+      return () => {
+        if (!live) return;
+        release();
+        void invoke("plugin:event|unlisten", {event,eventId}).catch(() => {});
+      };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  };
 
   return {
     kind: "tauri",
@@ -396,12 +440,12 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
           typeof v === "string" ? v : String(v ?? ""),
         ),
     },
-    notify: async (title, body) => {
+    notify: async (question, zh, route) => {
       try {
-        await invoke("prover_send_approval_notification", { title, body });
+        await invoke("prover_send_approval_notification", { question, zh, route });
         return true;
       } catch {
-        return webNotify(title, body);
+        return webNotify(question, zh, route);
       }
     },
     updateTray: async (status) => {
@@ -420,6 +464,7 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
     },
     openExternal: (url) => tryInvoke<void>("plugin:opener|open_url", { url }, () => webOpenExternal(url)),
     native: {
+      setWindowShortcut:(binding)=>invoke("prover_set_window_shortcut",{binding}) as Promise<void>,
       saveDownload:(name,content)=>invoke("save_download",{name,content}) as Promise<boolean>,
       browseWindow:(url)=>invoke("browse_window",{url}) as Promise<void>,
       probeLocalEnv: () =>
@@ -432,18 +477,17 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
           remoteEnabled,
           coordUrl: coordUrl ?? null,
         }) as Promise<LocalDaemonStatus>,
+      forceStopLocalEngine: async (instance) => {
+        await invoke("prover_local_engine_force_stop", { instance });
+      },
       pickLocalFolder: () =>
         tryInvoke<string | null>("prover_pick_local_folder", undefined, () => devFallback.pickLocalFolder()),
-      getDeviceIdentity: () =>
-        tryInvoke<DeviceIdentitySummary | null>("prover_device_identity", undefined, () => devFallback.getDeviceIdentity()),
-      rotateDtlsCert: () =>
-        tryInvoke<DeviceIdentitySummary | null>("prover_rotate_dtls_cert", undefined, () => devFallback.rotateDtlsCert()),
-      pinHostFingerprint: (hostId, fingerprint) =>
-        tryInvoke<string | null>("prover_pin_host_fingerprint", { hostId, fingerprint }, () =>
-          devFallback.pinHostFingerprint(hostId, fingerprint),
-        ),
-      listPinnedHosts: () =>
-        tryInvoke<Record<string, string>>("prover_list_pinned_hosts", undefined, () => devFallback.listPinnedHosts()),
+      // Never substitute mock keys or browser storage when the OS refuses a vault operation.
+      getDeviceIdentity: () => invoke("prover_device_identity") as Promise<DeviceIdentitySummary>,
+      rotateDtlsCert: () => invoke("prover_rotate_dtls_cert") as Promise<DeviceIdentitySummary>,
+      pinHostFingerprint: (hostId, fingerprint, expectedHost, previousFingerprint) =>
+        invoke("prover_pin_host_fingerprint", { hostId, fingerprint, expectedHost, previousFingerprint }) as Promise<string>,
+      listPinnedHosts: () => invoke("prover_list_pinned_hosts") as Promise<Record<string, string>>,
       connectNode: async (params) => {
         await invoke("prover_connect_node", { params });
       },
@@ -473,48 +517,25 @@ function createTauriBridge(internals: TauriInternals): PlatformBridge {
         invoke("prover_diagnose_network", { stunAddr: stunAddr ?? null }) as Promise<NetworkDiagnosis>,
       sshParseConfig: () => invoke("prover_ssh_parse_config") as Promise<ParsedSshHost[]>,
       sshProbeHost: (hostname, port) => invoke("prover_ssh_probe_host", { hostname, port }) as Promise<SshProbeResult>,
+      closeSshGateway: (gatewayId) => invoke("prover_ssh_close_gateway",{gatewayId}) as Promise<void>,
       sshBootstrapHost: (request) =>
         invoke("prover_ssh_bootstrap_host", { request }) as Promise<SshBootstrapResult>,
       exit: async () => { await invoke("prover_exit"); },
-      listenTray: async (handler) => {
-        if (!internals.transformCallback) return () => {};
-        const event = "prover://tray-action";
-        const cb = internals.transformCallback((event)=>handler((event as {payload:string}).payload));
-        const eventId = await invoke("plugin:event|listen", { event, target: { kind: "Any" }, handler: cb });
-        return () => { void invoke("plugin:event|unlisten", { event, eventId }); };
-      },
-      listenQuit: async (handler) => {
-        if (!internals.transformCallback) return () => {};
-        const event = "prover://request-quit";
-        const cb = internals.transformCallback(handler);
-        const eventId = await invoke("plugin:event|listen", { event, target: { kind: "Any" }, handler: cb });
-        return () => { void invoke("plugin:event|unlisten", { event, eventId }); };
-      },
-      listenDisconnect: async (handler) => {
-        if (!internals.transformCallback) return () => {};
-        const event = "prover://node-disconnected";
-        const cb = internals.transformCallback((raw) => {
-          const id = (raw as {payload?: {nodeId?: string}}).payload?.nodeId;
-          if (id) handler(id);
-        });
-        const eventId = await invoke("plugin:event|listen", { event, target: { kind: "Any" }, handler: cb });
-        return () => { void invoke("plugin:event|unlisten", { event, eventId }); };
-      },
-      listenRpcEvents: async (handler) => {
-        if (!internals.transformCallback) return () => {};
-        const cbId = internals.transformCallback((raw: unknown) => {
-          const ev = raw as { payload?: NativeRpcEventEnvelope };
-          if (ev?.payload) handler(ev.payload);
-        });
-        const eventId = (await invoke("plugin:event|listen", {
-          event: "prover://rpc-event",
-          target: { kind: "Any" },
-          handler: cbId,
-        })) as number;
-        return () => {
-          void invoke("plugin:event|unlisten", { event: "prover://rpc-event", eventId });
-        };
-      },
+      listenWindowShortcutLoss: (handler) => listen("prover://window-shortcut-lost", handler),
+      listenNotice: (handler) => listen("prover://notice-tap", (key) => {
+        if (typeof key === "string" && key) handler(key);
+      }),
+      listenTray: (handler) => listen("prover://tray-action", (action) => {
+        if (typeof action === "string") handler(action);
+      }),
+      listenQuit: (handler) => listen("prover://request-quit", handler),
+      listenDisconnect: (handler) => listen("prover://node-disconnected", (payload) => {
+        const id = (payload as {nodeId?:string})?.nodeId;
+        if (id) handler(id);
+      }),
+      listenRpcEvents: (handler) => listen("prover://rpc-event", (payload) => {
+        if (payload) handler(payload as NativeRpcEventEnvelope);
+      }),
     },
   };
 }

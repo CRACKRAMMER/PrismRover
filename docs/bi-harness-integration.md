@@ -1,5 +1,7 @@
 # BI Harness 集成与平台验收
 
+> 本文保留早期独立产品的历史记录。当前以 [PrismRover 插件开发指南](extension-development.md) 和 [BI 官方服务验收](prismrover-implementation/review/bi-release.md) 为准。
+
 ## 2026-12-21 · Platform 1.1 与 BI Harness 0.4
 
 工作台已接入专业编辑器和只读展示窗口，原有的快速查看仍可使用。通过 Chromium、实际主机与 Rust 服务验证了两层 SQL 视图、聚合查询、画布信息修改、撤销重做、新增组件与属性面板、保存、HTML 导出和独立窗口。独立服务还验证了完整草稿放弃、历史消息读取与离线 WASM 输出。使用临时目录运行本地 Qwen3 4B Instruct，模型实际调用结构、查询、创建和修改工具。三行订单的合计为 16，审批后修改的标题保存并重开成功。

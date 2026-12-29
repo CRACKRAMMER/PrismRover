@@ -12,8 +12,12 @@
 use crate::config::load_project_config;
 use rover_protocol::Worktree;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+mod probe;
+mod scan;
+use sha2::Digest;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 
 const ARTIFACT_DIR_NAMES: &[&str] = &[
@@ -61,6 +65,7 @@ pub struct WorktreeSpaceEntry {
     pub total_bytes: u64,
     pub artifact_bytes: u64,
     pub file_count: u64,
+    pub revision: String,
     pub skipped_shared_dirs: Vec<String>,
     pub artifacts: Vec<ArtifactDirBreakdown>,
     pub holds: Vec<WorktreeSafetyHold>,
@@ -83,6 +88,7 @@ pub struct CleanupRuntimeContext {
     pub active_thread_worktree_ids: HashSet<String>,
     pub active_pty_worktree_ids: HashSet<String>,
     pub active_workflow_worktree_ids: HashSet<String>,
+    pub queued_worktree_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,170 +101,92 @@ pub struct CleanupExecuteResult {
     pub removed_worktree: bool,
 }
 
-fn normalized_shared_dirs(repo_root: &Path) -> HashSet<String> {
+fn normalized_shared_dirs(repo_root: &Path, wt: &Worktree) -> Result<HashSet<String>, String> {
     let mut set = HashSet::new();
-    if let Ok(Some(cfg)) = load_project_config(repo_root) {
-        if let Some(wt_cfg) = cfg.worktree {
-            for entry in wt_cfg.shared_directories {
-                let trimmed = entry.trim().trim_matches('/').replace('\\', "/");
-                if !trimmed.is_empty() {
-                    set.insert(trimmed);
-                }
+    for link in &wt.shared_links {
+        set.insert(crate::config::protected_directory(&link.relative_path)?);
+    }
+    for path in [repo_root, Path::new(&wt.path)] {
+        if let Some(worktree) = load_project_config(path)?.and_then(|c| c.worktree) {
+            for name in worktree.shared_directories {
+                set.insert(crate::config::protected_directory(&name)?);
             }
         }
+        if repo_root == Path::new(&wt.path) {
+            break;
+        }
     }
-    set
+    Ok(set)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_dir_no_symlinks(
-    root: &Path,
-    dir: &Path,
-    shared_dirs: &HashSet<String>,
-    in_artifact: bool,
-    total_bytes: &mut u64,
-    file_count: &mut u64,
-    artifacts: &mut HashMap<String, (u64, u64)>,
-    skipped_shared: &mut Vec<String>,
-    depth: usize,
-) {
-    if depth > 48 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let rel = path
-            .strip_prefix(root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+fn shared_overlap(dirs: &HashSet<String>, artifact: &str) -> bool {
+    let path = Path::new(artifact);
+    dirs.iter()
+        .any(|shared| path.starts_with(shared) || Path::new(shared).starts_with(path))
+}
 
-        // Never follow symlinks or touch configured sharedDirectories.
-        if meta.file_type().is_symlink() || shared_dirs.contains(&rel) {
-            if shared_dirs.contains(&rel) && !skipped_shared.contains(&rel) {
-                skipped_shared.push(rel);
-            }
-            continue;
-        }
-
-        if meta.is_file() {
-            let len = meta.len();
-            *total_bytes = total_bytes.saturating_add(len);
-            *file_count = file_count.saturating_add(1);
-            if in_artifact {
-                if let Some(bucket) = top_artifact_bucket(&rel) {
-                    let slot = artifacts.entry(bucket).or_insert((0, 0));
-                    slot.0 = slot.0.saturating_add(len);
-                    slot.1 = slot.1.saturating_add(1);
-                }
-            }
-        } else if meta.is_dir() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git" {
-                continue;
-            }
-            let child_is_artifact =
-                in_artifact || ARTIFACT_DIR_NAMES.iter().any(|candidate| *candidate == name);
-            if child_is_artifact && !in_artifact {
-                artifacts.entry(rel).or_insert((0, 0));
-            }
-            scan_dir_no_symlinks(
-                root,
-                &path,
-                shared_dirs,
-                child_is_artifact,
-                total_bytes,
-                file_count,
-                artifacts,
-                skipped_shared,
-                depth + 1,
-            );
-        }
+fn hard(code: &str, message: &str) -> WorktreeSafetyHold {
+    WorktreeSafetyHold {
+        code: code.into(),
+        severity: "hard".into(),
+        message: message.into(),
     }
 }
 
-fn top_artifact_bucket(rel: &str) -> Option<String> {
-    let mut prefix = String::new();
-    for seg in rel.split('/') {
-        if !prefix.is_empty() {
-            prefix.push('/');
+fn git_status(
+    wt: &Worktree,
+    shared: &HashSet<String>,
+    scan: &mut scan::Scan,
+) -> Result<(usize, bool), String> {
+    let root = Path::new(&wt.path);
+    scan.record(probe::identity(root)?.as_bytes());
+    if !wt.is_main {
+        let branch = probe::read(root, &["symbolic-ref", "-q", "--short", "HEAD"])?;
+        if branch.strip_suffix(b"\n") != Some(wt.branch.as_bytes()) {
+            return Err("checkout changed branch".into());
         }
-        prefix.push_str(seg);
-        if ARTIFACT_DIR_NAMES.contains(&seg) {
-            return Some(prefix);
-        }
     }
-    None
-}
-
-fn git_cmd(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("git {:?}: {e}", args))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok((out.status.success(), stdout))
-}
-
-/// Checks whether `wt_dir`'s HEAD is merged into `default_branch` via either
-/// normal ancestry OR squash-merge (`git commit-tree` + `git cherry`).
-fn is_branch_merged_or_squashed(wt_dir: &Path, default_branch: &str) -> Result<bool, String> {
-    if default_branch.trim().is_empty() {
-        return Err("default branch is empty".into());
-    }
-    // 1. Direct ancestor check (`git merge-base --is-ancestor HEAD <default>`)
-    let (anc_ok, _) = git_cmd(wt_dir, &["merge-base", "--is-ancestor", "HEAD", default_branch])?;
-    if anc_ok {
-        return Ok(true);
-    }
-    // 2. Squash-merge check: synthesize a dangling single-commit tree at merge-base
-    //    and ask `git cherry <default>` whether that exact patch-id is already in `<default>`.
-    let (mb_ok, merge_base) = git_cmd(wt_dir, &["merge-base", default_branch, "HEAD"])?;
-    if !mb_ok || merge_base.is_empty() {
-        return Err("failed to resolve merge-base".into());
-    }
-    let (tree_ok, head_tree) = git_cmd(wt_dir, &["rev-parse", "HEAD^{tree}"])?;
-    if !tree_ok || head_tree.is_empty() {
-        return Err("failed to resolve HEAD tree".into());
-    }
-    let (commit_ok, dangling_commit) = git_cmd(
-        wt_dir,
+    let status = probe::read(
+        root,
         &[
-            "-c",
-            "user.name=PrismRover",
-            "-c",
-            "user.email=rover@local",
-            "commit-tree",
-            &head_tree,
-            "-p",
-            &merge_base,
-            "-m",
-            "probe-squash",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored=matching",
         ],
     )?;
-    if !commit_ok || dangling_commit.is_empty() {
-        return Err("failed to synthesize squash probe commit".into());
+    scan.record(&status);
+    let mut dirty = 0;
+    let mut ignored = false;
+    for file in status.split(|c| *c == 0).filter(|v| !v.is_empty()) {
+        let rel = std::str::from_utf8(file.get(3..).ok_or("invalid status")?)
+            .map_err(|_| "non-UTF8 git path")?;
+        if (file.starts_with(b"?? ") || file.starts_with(b"!! "))
+            && shared.contains(rel.trim_end_matches('/'))
+            && wt
+                .shared_links
+                .iter()
+                .any(|link| link.relative_path == rel.trim_end_matches('/'))
+        {
+            continue;
+        }
+        if file.starts_with(b"!! ") {
+            ignored = true;
+        } else {
+            dirty += 1;
+        }
     }
-    let (cherry_ok, cherry_out) = git_cmd(wt_dir, &["cherry", default_branch, &dangling_commit])?;
-    if !cherry_ok {
-        return Err("git cherry failed".into());
-    }
-    // `git cherry` outputs `- <sha>` when the patch-id is already present on default_branch.
-    Ok(cherry_out.starts_with('-'))
+    Ok((dirty, ignored))
 }
 
-pub fn evaluate_worktree_holds(
+fn evaluate_worktree_holds(
     wt: &Worktree,
     default_branch: &str,
     shared_dirs: &HashSet<String>,
     ctx: &CleanupRuntimeContext,
+    scan: &mut scan::Scan,
 ) -> Vec<WorktreeSafetyHold> {
     let mut holds = Vec::new();
     let wt_path = Path::new(&wt.path);
@@ -292,25 +220,18 @@ pub fn evaluate_worktree_holds(
         });
     }
 
-    if !wt_path.is_dir() {
+    if ctx.queued_worktree_ids.contains(&wt.id) {
+        holds.push(hard("queued_input", "A session still has unsent messages."));
+    }
+    if !wt.git_enabled() || crate::shared::plain_directory(wt_path).is_err() {
+        holds.push(hard(
+            "unverifiable_git_state",
+            "Cannot verify this checkout.",
+        ));
         return holds;
     }
-
-    // Dirty working tree check (Fail-Closed if git fails; ignores untracked sharedDirectories symlinks)
-    match git_cmd(wt_path, &["status", "--porcelain"]) {
-        Ok((true, out)) if !out.is_empty() => {
-            let count = out
-                .lines()
-                .filter(|line| {
-                    if let Some(rest) = line.strip_prefix("?? ") {
-                        let norm = rest.trim().trim_matches('/').replace('\\', "/");
-                        if shared_dirs.contains(&norm) {
-                            return false;
-                        }
-                    }
-                    !line.trim().is_empty()
-                })
-                .count();
+    match git_status(wt, shared_dirs, scan) {
+        Ok((count, ignored)) => {
             if count > 0 {
                 holds.push(WorktreeSafetyHold {
                     code: "dirty_working_tree".into(),
@@ -318,21 +239,24 @@ pub fn evaluate_worktree_holds(
                     message: format!("存在 {count} 项未提交修改或未跟踪文件"),
                 });
             }
+            if ignored && !wt.is_main {
+                holds.push(WorktreeSafetyHold {
+                    code: "ignored_files".into(),
+                    severity: "soft".into(),
+                    message: "Ignored files will also be deleted.".into(),
+                });
+            }
         }
-        Ok((true, _)) => {}
-        _ => {
-            holds.push(WorktreeSafetyHold {
-                code: "unverifiable_git_state".into(),
-                severity: "hard".into(),
-                message: "无法读取 Git 状态（Fail-Closed 安全持锁）".into(),
-            });
+        Err(_) => {
+            holds.push(hard(
+                "unverifiable_git_state",
+                "Cannot verify the current branch and working tree.",
+            ));
             return holds;
         }
     }
-
-    // Unmerged branch check (skip for main checkout itself or when branch == default_branch)
-    if !wt.is_main && !default_branch.trim().is_empty() && wt.branch != default_branch {
-        match is_branch_merged_or_squashed(wt_path, default_branch) {
+    if !wt.is_main {
+        match probe::merged(wt_path, default_branch) {
             Ok(true) => {}
             Ok(false) => {
                 holds.push(WorktreeSafetyHold {
@@ -364,7 +288,6 @@ pub fn analyze_repo_worktrees_space(
     worktrees: &[Worktree],
     ctx: &CleanupRuntimeContext,
 ) -> WorktreeSpaceReport {
-    let shared_dirs = normalized_shared_dirs(repo_root);
     let mut entries = Vec::with_capacity(worktrees.len());
     let mut repo_total_bytes = 0u64;
     let mut repo_reclaimable_bytes = 0u64;
@@ -372,49 +295,82 @@ pub fn analyze_repo_worktrees_space(
     for wt in worktrees {
         let wt_path = Path::new(&wt.path);
         let exists = wt_path.is_dir();
-        let mut total_bytes = 0u64;
-        let mut file_count = 0u64;
-        let mut art_map: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut skipped_shared = Vec::new();
-        if exists {
-            scan_dir_no_symlinks(
-                wt_path,
-                wt_path,
-                &shared_dirs,
-                false,
-                &mut total_bytes,
-                &mut file_count,
-                &mut art_map,
-                &mut skipped_shared,
-                0,
-            );
+        let configured = normalized_shared_dirs(repo_root, wt);
+        let unreadable = configured.is_err();
+        let shared_dirs = configured.unwrap_or_default();
+        let mut scan = scan::Scan::default();
+        for label in [
+            "worktree-cleanup-v1",
+            &wt.id,
+            &wt.path,
+            &wt.repo_id,
+            &wt.branch,
+            default_branch,
+        ] {
+            scan.record(label.as_bytes());
         }
-        let mut artifacts: Vec<ArtifactDirBreakdown> = art_map
-            .into_iter()
-            .filter(|(_, (b, _))| *b > 0)
-            .map(|(rel_path, (bytes, file_count))| ArtifactDirBreakdown {
-                rel_path,
-                bytes,
-                file_count,
-            })
-            .collect();
-        artifacts.sort_by_key(|a| std::cmp::Reverse(a.bytes));
-        let artifact_bytes: u64 = artifacts.iter().map(|a| a.bytes).sum();
-        let holds = evaluate_worktree_holds(wt, default_branch, &shared_dirs, ctx);
-        let has_hard = holds.iter().any(|h| h.severity == "hard");
-        let has_any = !holds.is_empty();
-        let can_prune_artifacts = exists
-            && artifact_bytes > 0
-            && !ctx.active_thread_worktree_ids.contains(&wt.id)
-            && !ctx.active_pty_worktree_ids.contains(&wt.id);
-        let can_remove_worktree = !wt.is_main && !has_hard && !has_any;
-
-        repo_total_bytes = repo_total_bytes.saturating_add(total_bytes);
-        repo_reclaimable_bytes = repo_reclaimable_bytes.saturating_add(if can_remove_worktree {
-            total_bytes
-        } else {
-            artifact_bytes
+        let mut holds = evaluate_worktree_holds(wt, default_branch, &shared_dirs, ctx, &mut scan);
+        if unreadable {
+            holds.push(hard(
+                "unverifiable_project_config",
+                "Cannot verify shared directories in prover.yaml",
+            ));
+        }
+        if !unreadable
+            && exists
+            && !holds.iter().any(|h| h.code == "unverifiable_git_state")
+            && scan.walk(wt_path, &shared_dirs).is_err()
+        {
+            scan.artifacts.clear();
+            holds.push(hard(
+                "unverifiable_files",
+                "Cannot verify every file in the checkout.",
+            ));
+        }
+        if scan.nested && !wt.is_main {
+            holds.push(hard(
+                "nested_repository",
+                "A nested repository is still present.",
+            ));
+        }
+        if scan.physical_shared && !wt.is_main {
+            holds.push(hard(
+                "shared_directory_present",
+                "This checkout contains a physical shared directory.",
+            ));
+        }
+        let mut artifacts: Vec<_> = scan.artifacts.into_values().collect();
+        artifacts.sort_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
         });
+        let artifact_bytes = artifacts
+            .iter()
+            .fold(0u64, |sum, a| sum.saturating_add(a.bytes));
+        for item in &artifacts {
+            scan.hash.update(item.rel_path.as_bytes());
+            scan.hash.update([0]);
+        }
+        for h in &holds {
+            scan.hash.update(h.code.as_bytes());
+            scan.hash.update([0]);
+        }
+        let revision = hex::encode(scan.hash.finalize());
+        let can_prune_artifacts = exists && artifact_bytes > 0 && !holds.iter().any(blocks_prune);
+        let can_remove_worktree = exists && !wt.is_main && holds.is_empty();
+        let total_bytes = scan.bytes;
+        let file_count = scan.count;
+        let skipped_shared = scan.skipped;
+        repo_total_bytes = repo_total_bytes.saturating_add(total_bytes);
+        if can_remove_worktree || can_prune_artifacts {
+            repo_reclaimable_bytes =
+                repo_reclaimable_bytes.saturating_add(if can_remove_worktree {
+                    total_bytes
+                } else {
+                    artifact_bytes
+                });
+        }
 
         entries.push(WorktreeSpaceEntry {
             worktree_id: wt.id.clone(),
@@ -427,6 +383,7 @@ pub fn analyze_repo_worktrees_space(
             total_bytes,
             artifact_bytes,
             file_count,
+            revision,
             skipped_shared_dirs: skipped_shared,
             artifacts,
             holds,
@@ -445,23 +402,189 @@ pub fn analyze_repo_worktrees_space(
     }
 }
 
-pub fn execute_worktree_cleanup(
+fn blocks_prune(hold: &WorktreeSafetyHold) -> bool {
+    hold.severity == "hard"
+        && !matches!(
+            hold.code.as_str(),
+            "main_worktree_protected" | "nested_repository" | "shared_directory_present"
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewedCleanup {
+    pub mode: String,
+    pub expected_revision: String,
+    #[serde(default)]
+    pub acknowledged_holds: Vec<String>,
+}
+
+fn check_review(entry: &WorktreeSpaceEntry, review: &ReviewedCleanup) -> Result<(), String> {
+    match review.mode.as_str() {
+        "prune_artifacts" => {
+            if let Some(hold) = entry.holds.iter().find(|h| blocks_prune(h)) {
+                return Err(format!("safety hold blocks artifact prune: {}", hold.code));
+            }
+        }
+        "remove_worktree" => {
+            if let Some(hold) = entry.holds.iter().find(|h| h.severity == "hard") {
+                return Err(format!(
+                    "hard safety hold blocks worktree removal: {}",
+                    hold.code
+                ));
+            }
+            if let Some(hold) = entry
+                .holds
+                .iter()
+                .find(|h| !review.acknowledged_holds.contains(&h.code))
+            {
+                return Err(format!(
+                    "safety hold requires explicit acknowledgement: {}",
+                    hold.code
+                ));
+            }
+        }
+        _ => return Err("invalid cleanup mode".into()),
+    }
+    if !entry.exists || entry.revision != review.expected_revision {
+        return Err("cleanup preview expired. Refresh and review the current files.".into());
+    }
+    Ok(())
+}
+
+fn prune(entry: WorktreeSpaceEntry) -> Result<CleanupExecuteResult, String> {
+    if !entry.can_prune_artifacts {
+        return Err("no verified artifacts to remove".into());
+    }
+    let root = PathBuf::from(&entry.path)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let mut paths = Vec::with_capacity(entry.artifacts.len());
+    for candidate in &entry.artifacts {
+        let dir = root.join(&candidate.rel_path);
+        if !crate::confined::literal(&candidate.rel_path)
+            || crate::shared::plain_directory(&dir).is_err()
+            || dir.canonicalize().as_ref().ok() != Some(&dir)
+        {
+            return Err("artifact changed during cleanup. Review the current files.".into());
+        }
+        paths.push(dir);
+    }
+    let mut removed_paths = Vec::new();
+    for (item, path) in entry.artifacts.into_iter().zip(paths) {
+        std::fs::remove_dir_all(path).map_err(|e| {
+            format!(
+                "{} paths removed. Refresh before retrying: {e}",
+                removed_paths.len()
+            )
+        })?;
+        removed_paths.push(item.rel_path);
+    }
+    Ok(CleanupExecuteResult {
+        worktree_id: entry.worktree_id,
+        mode: "prune_artifacts".into(),
+        reclaimed_bytes: entry.artifact_bytes,
+        removed_paths,
+        removed_worktree: false,
+    })
+}
+
+impl crate::GitManager {
+    /// The worker owns the exclusive lease while it scans or prunes, even if
+    /// the client disconnects. Full removal uses the same manager as the
+    /// worktree RPC so watchers, links and stored metadata stay in sync.
+    pub async fn execute_reviewed_cleanup(
+        &self,
+        id: &str,
+        ctx: CleanupRuntimeContext,
+        review: ReviewedCleanup,
+        guard: crate::manager::CheckoutExclusiveGuard,
+    ) -> Result<CleanupExecuteResult, String> {
+        self.verify_or_acquire_checkout_lease(id, "cleanup", Some(&guard))
+            .map_err(|e| e.to_string())?;
+        guard
+            .require_no_local_terminal()
+            .map_err(|e| e.to_string())?;
+        let wt = self.git_worktree(id).map_err(|e| e.to_string())?;
+        let repo = self
+            .store
+            .get_repository(&wt.repo_id)
+            .map_err(|e| e.to_string())?;
+        enum Checked {
+            Pruned(CleanupExecuteResult),
+            Remove(WorktreeSpaceEntry),
+        }
+        let (guard, checked) = tokio::task::spawn_blocking(move || {
+            let mut report = analyze_repo_worktrees_space(
+                &wt.repo_id,
+                Path::new(&repo.path),
+                &repo.default_branch,
+                std::slice::from_ref(&wt),
+                &ctx,
+            );
+            let entry = report.entries.pop().ok_or("worktree analysis empty")?;
+            check_review(&entry, &review)?;
+            let action = if review.mode == "prune_artifacts" {
+                Checked::Pruned(prune(entry)?)
+            } else {
+                Checked::Remove(entry)
+            };
+            Ok::<_, String>((guard, action))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let entry = match checked {
+            Checked::Pruned(result) => return Ok(result),
+            Checked::Remove(entry) => entry,
+        };
+        let force = entry.holds.iter().any(|h| h.code == "dirty_working_tree");
+        if !self
+            .remove_worktree_with_guard(id, force, false, Some(&guard))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err(
+                "worktree removal could not be confirmed. Refresh and check its status.".into(),
+            );
+        }
+        Ok(CleanupExecuteResult {
+            worktree_id: entry.worktree_id,
+            mode: "remove_worktree".into(),
+            reclaimed_bytes: entry.total_bytes,
+            removed_paths: vec![entry.path],
+            removed_worktree: true,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn execute_worktree_cleanup(
     repo_root: &Path,
     default_branch: &str,
     wt: &Worktree,
     mode: &str,
-    acknowledged_holds: &[String],
+    ack: &[String],
     ctx: &CleanupRuntimeContext,
 ) -> Result<CleanupExecuteResult, String> {
-    let mode = mode.trim();
-    if mode != "prune_artifacts" && mode != "remove_worktree" {
-        return Err(format!("invalid cleanup mode: {mode}"));
-    }
-    let wt_path = PathBuf::from(&wt.path);
-    if !wt_path.is_dir() {
-        return Err(format!("worktree directory does not exist: {}", wt.path));
-    }
-
+    use rover_protocol::Repository;
+    use std::sync::Arc;
+    let store = Arc::new(rover_store::Store::open_in_memory().unwrap());
+    store
+        .upsert_repository(Repository {
+            id: wt.repo_id.clone(),
+            kind: "git".into(),
+            path: repo_root.to_string_lossy().into_owned(),
+            default_branch: default_branch.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.upsert_worktree(wt.clone()).unwrap();
+    let git = crate::GitManager::new(
+        store,
+        crate::DaemonConfig::default_for_product("prism-rover").unwrap(),
+        rover_platform::Product::embedded_prism_rover(),
+        None,
+    );
     let report = analyze_repo_worktrees_space(
         &wt.repo_id,
         repo_root,
@@ -469,98 +592,28 @@ pub fn execute_worktree_cleanup(
         std::slice::from_ref(wt),
         ctx,
     );
-    let entry = report
-        .entries
-        .into_iter()
-        .next()
-        .ok_or_else(|| "worktree analysis empty".to_string())?;
-
-    let ack: HashSet<&str> = acknowledged_holds.iter().map(String::as_str).collect();
-
-    if mode == "prune_artifacts" {
-        for hold in &entry.holds {
-            if matches!(
-                hold.code.as_str(),
-                "active_agent_thread" | "active_pty_session" | "pending_workflow_hold"
-            ) {
-                return Err(format!("safety hold blocks artifact prune: {}", hold.message));
-            }
-        }
-        let shared_dirs = normalized_shared_dirs(repo_root);
-        let canon_wt = std::fs::canonicalize(&wt_path).map_err(|e| e.to_string())?;
-        let mut reclaimed = 0u64;
-        let mut removed_paths = Vec::new();
-        for art in &entry.artifacts {
-            if shared_dirs.contains(&art.rel_path) {
-                continue;
-            }
-            let target = wt_path.join(&art.rel_path);
-            let Ok(meta) = std::fs::symlink_metadata(&target) else {
-                continue;
-            };
-            // Never delete symlinks or anything outside the worktree.
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
-            let Ok(canon_target) = std::fs::canonicalize(&target) else {
-                continue;
-            };
-            if !canon_target.starts_with(&canon_wt) || canon_target == canon_wt {
-                continue;
-            }
-            std::fs::remove_dir_all(&canon_target)
-                .map_err(|e| format!("remove artifact {}: {e}", art.rel_path))?;
-            reclaimed = reclaimed.saturating_add(art.bytes);
-            removed_paths.push(art.rel_path.clone());
-        }
-        return Ok(CleanupExecuteResult {
-            worktree_id: wt.id.clone(),
-            mode: mode.to_string(),
-            reclaimed_bytes: reclaimed,
-            removed_paths,
-            removed_worktree: false,
-        });
-    }
-
-    // mode == "remove_worktree"
-    for hold in &entry.holds {
-        if hold.severity == "hard" {
-            return Err(format!(
-                "hard safety hold `{}` blocks worktree removal: {}",
-                hold.code, hold.message
-            ));
-        }
-        if !ack.contains(hold.code.as_str()) {
-            return Err(format!(
-                "safety hold `{}` requires explicit acknowledgement: {}",
-                hold.code, hold.message
-            ));
-        }
-    }
-
-    let (ok, out) = git_cmd(
-        repo_root,
-        &["worktree", "remove", "--force", &wt.path],
-    )?;
-    if !ok {
-        return Err(format!("git worktree remove failed: {out}"));
-    }
-
-    Ok(CleanupExecuteResult {
-        worktree_id: wt.id.clone(),
-        mode: mode.to_string(),
-        reclaimed_bytes: entry.total_bytes,
-        removed_paths: vec![wt.path.clone()],
-        removed_worktree: true,
-    })
+    let review = ReviewedCleanup {
+        mode: mode.into(),
+        acknowledged_holds: ack.to_vec(),
+        expected_revision: report.entries[0].revision.clone(),
+    };
+    let guard = git.try_acquire_checkout_lease(&wt.id, "cleanup").unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(git.execute_reviewed_cleanup(&wt.id, ctx.clone(), review, guard))
 }
+
+#[cfg(test)]
+mod scan_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn run_git(dir: &Path, args: &[&str]) {
+    pub(super) fn run_git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .current_dir(dir)
             .args(args)
@@ -573,7 +626,7 @@ mod tests {
         assert!(status.success(), "git {:?} failed", args);
     }
 
-    fn mk_wt(id: &str, path: &Path, branch: &str, is_main: bool) -> Worktree {
+    pub(super) fn mk_wt(id: &str, path: &Path, branch: &str, is_main: bool) -> Worktree {
         Worktree {
             id: id.into(),
             repo_id: "repo_1".into(),
@@ -584,6 +637,48 @@ mod tests {
             is_main,
             created_at: "2026-12-22T00:00:00Z".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn protected_sources_under_artifact_names_survive_pruning_and_invalid_config() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path();
+        run_git(repo, &["init", "-b", "main"]);
+        run_git(repo, &["config", "user.name", "Test"]);
+        run_git(repo, &["config", "user.email", "test@example.invalid"]);
+        for path in [
+            "build/source.rs",
+            "dist/shared/schema.sql",
+            "dist/asset",
+            "target/cache",
+        ] {
+            let file = repo.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "data").unwrap();
+        }
+        run_git(repo, &["add", "build/source.rs"]);
+        run_git(repo, &["commit", "-m", "base"]);
+        let yaml = repo.join("prover.yaml");
+        let wt = mk_wt("wt", repo, "main", true);
+        let prune = || {
+            execute_worktree_cleanup(
+                repo,
+                "main",
+                &wt,
+                "prune_artifacts",
+                &[],
+                &CleanupRuntimeContext::default(),
+            )
+        };
+        std::fs::write(&yaml, "broken: [").unwrap();
+        assert!(prune().is_err());
+        assert!(repo.join("target/cache").exists());
+        std::fs::write(&yaml, "worktree:\n  sharedDirectories: [dist/shared]\n").unwrap();
+        let result = prune().unwrap();
+        assert_eq!(result.removed_paths, ["target"]);
+        for path in ["build/source.rs", "dist/shared/schema.sql", "dist/asset"] {
+            assert!(repo.join(path).exists());
         }
     }
 
@@ -611,7 +706,13 @@ mod tests {
         let wt_dir = root.path().join("wt-feat");
         run_git(
             &repo,
-            &["worktree", "add", "-b", "feat/demo", wt_dir.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/demo",
+                wt_dir.to_str().unwrap(),
+            ],
         );
         #[cfg(unix)]
         std::os::unix::fs::symlink(&shared_nm, wt_dir.join("node_modules")).unwrap();
@@ -629,22 +730,32 @@ mod tests {
 
         let wt = mk_wt("wt_feat", &wt_dir, "feat/demo", false);
         let ctx = CleanupRuntimeContext::default();
-        let rep = analyze_repo_worktrees_space(
-            "repo_1",
-            &repo,
-            "main",
-            std::slice::from_ref(&wt),
-            &ctx,
-        );
+        #[cfg(unix)]
+        let wt = {
+            let mut wt = wt;
+            wt.shared_links.push(rover_protocol::SharedDirectoryLink {
+                relative_path: "node_modules".into(),
+                source_path: shared_nm.to_str().unwrap().to_owned(),
+                link_path: wt_dir.join("node_modules").to_str().unwrap().to_owned(),
+                kind: "symlink".into(),
+            });
+            wt
+        };
+        let rep =
+            analyze_repo_worktrees_space("repo_1", &repo, "main", std::slice::from_ref(&wt), &ctx);
         let e = &rep.entries[0];
         // Shared node_modules symlink must NOT be counted as artifact or deleted!
         assert!(e.artifacts.iter().all(|a| a.rel_path != "node_modules"));
-        assert!(e.artifacts.iter().any(|a| a.rel_path == "target" && a.bytes == 4096));
+        assert!(e
+            .artifacts
+            .iter()
+            .any(|a| a.rel_path == "target" && a.bytes == 4096));
         assert!(e.holds.iter().any(|h| h.code == "dirty_working_tree"));
         assert!(e.holds.iter().any(|h| h.code == "unmerged_branch"));
 
         // Prune artifacts deletes `target` while leaving shared `node_modules` intact!
-        let prune = execute_worktree_cleanup(&repo, "main", &wt, "prune_artifacts", &[], &ctx).unwrap();
+        let prune =
+            execute_worktree_cleanup(&repo, "main", &wt, "prune_artifacts", &[], &ctx).unwrap();
         assert_eq!(prune.reclaimed_bytes, 4096);
         assert!(!wt_dir.join("target").exists());
         assert!(shared_nm.join("pkg.js").is_file());
@@ -654,13 +765,24 @@ mod tests {
         run_git(&repo, &["merge", "--squash", "feat/demo"]);
         run_git(&repo, &["commit", "-m", "squash feat"]);
 
-        let rep2 = analyze_repo_worktrees_space(
-            "repo_1",
-            &repo,
-            "main",
-            std::slice::from_ref(&wt),
-            &ctx,
-        );
+        #[cfg(unix)]
+        {
+            let mut unknown = wt.clone();
+            unknown.shared_links.clear();
+            assert!(execute_worktree_cleanup(
+                &repo,
+                "main",
+                &unknown,
+                "remove_worktree",
+                &[],
+                &ctx
+            )
+            .unwrap_err()
+            .contains("requires explicit acknowledgement"));
+            assert!(wt_dir.join("node_modules").is_symlink());
+        }
+        let rep2 =
+            analyze_repo_worktrees_space("repo_1", &repo, "main", std::slice::from_ref(&wt), &ctx);
         assert!(
             rep2.entries[0].holds.is_empty(),
             "squash-merged clean worktree should have zero holds, got {:?}",
@@ -682,7 +804,8 @@ mod tests {
         assert!(blocked.is_err());
 
         // With no active holds, worktree removes cleanly.
-        let removed = execute_worktree_cleanup(&repo, "main", &wt, "remove_worktree", &[], &ctx).unwrap();
+        let removed =
+            execute_worktree_cleanup(&repo, "main", &wt, "remove_worktree", &[], &ctx).unwrap();
         assert!(removed.removed_worktree);
         assert!(!wt_dir.exists());
     }

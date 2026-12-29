@@ -13,6 +13,8 @@ pub mod storage;
 pub mod tls_pin;
 pub mod transport;
 pub mod tray;
+#[cfg(desktop)]
+mod window_shortcut;
 
 use crate::commands::AppState;
 use crate::local_env::LocalDaemonController;
@@ -43,10 +45,12 @@ pub fn run() {
                 commands::prover_probe_local_env,
                 commands::prover_local_engine_status,
                 commands::prover_local_engine_start,
+                commands::prover_local_engine_force_stop,
                 commands::prover_stage_engine_upgrade,
                 prover_exit,
                 commands::prover_pick_local_folder,
                 commands::prover_native_status,
+                commands::prover_set_window_shortcut,
                 commands::prover_allow_file_storage,
                 commands::prover_secure_get,
                 commands::prover_secure_set,
@@ -65,13 +69,14 @@ pub fn run() {
                 commands::prover_ssh_parse_config,
                 commands::prover_ssh_probe_host,
                 commands::prover_ssh_bootstrap_host,
+                commands::prover_ssh_close_gateway,
                 commands::prover_update_tray_pending,
                 commands::prover_send_approval_notification,
             ];
             move |invoke| invoke.message.webview_ref().label() == "main" && handler(invoke)
         });
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(all(desktop, not(target_os = "linux")))]
     {
         builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     }
@@ -79,6 +84,7 @@ pub fn run() {
     builder
         .setup(|app| {
             use tauri::Manager;
+            commands::install_notification_actions(app.handle());
             #[cfg(target_os = "linux")]
             if let Some(main) = app.get_webview_window("main") {
                 file_portal::install(main)?;
@@ -97,11 +103,13 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let tray = tray::desktop::setup_tray(app.handle()).is_ok();
-                let shortcut = tray::desktop::setup_shortcut(app.handle()).is_ok();
-                if !tray || !shortcut {
-                    eprintln!("desktop integration: tray={tray} shortcut={shortcut}");
+                if !tray {
+                    eprintln!("desktop integration: tray unavailable");
                 }
-                app.manage(commands::DesktopIntegrations { tray, shortcut });
+                app.manage(commands::DesktopIntegrations {
+                    tray,
+                    shortcut: Default::default(),
+                });
             }
             Ok(())
         })
@@ -161,7 +169,9 @@ pub extern "system" fn Java_com_crackrammer_prismrover_MainActivity_nativeSetVau
 }
 
 #[tauri::command]
-fn prover_exit(app: tauri::AppHandle) {
+async fn prover_exit(app: tauri::AppHandle) {
+    #[cfg(desktop)]
+    let _ = commands::prover_set_window_shortcut(app.clone(), String::new()).await;
     EXITING.store(true, std::sync::atomic::Ordering::Release);
     app.exit(0);
 }

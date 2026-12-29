@@ -45,14 +45,15 @@
 .document-rail,
 .doc-bar {
   gap: 4px;
-  padding: 5px 9px;
+  padding: 4px 8px;
   flex: none;
   border-bottom: 1px solid var(--border-subtle);
 }
 .document-rail {
+  height: 40px;
   padding: 0 6px;
   background: var(--bg-sidebar);
-  gap: 1px;
+  gap: 2px;
 }
 .document-tabs {
   flex: 1;
@@ -61,10 +62,10 @@
 }
 .document-tabs > div {
   flex: none;
-  height: 34px;
+  height: 28px;
   gap: 2px;
-  padding: 0 5px;
-  border-radius: 9px;
+  padding: 0 6px;
+  border-radius: 7px;
   color: var(--text-secondary);
 }
 .document-tabs > div[aria-current="true"] {
@@ -93,11 +94,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-width: 32px;
-  min-height: 32px;
-  padding: 5px 8px;
-  border-radius: 7px;
+  gap: 5px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 4px 7px;
+  border-radius: 6px;
   font-weight: 500;
   white-space: nowrap;
   font-size: inherit;
@@ -122,17 +123,18 @@
 }
 .rover-root .doc-bar label,
 .rover-root .doc-input {
-  padding: 0 10px;
-  border-radius: 9px;
+  padding: 0 8px;
+  border-radius: 7px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  height: 36px;
-  gap: 8px;
+  height: 28px;
+  gap: 6px;
   flex: 1;
 }
 .rover-root .doc-bar label:focus-within,
 .rover-root .doc-input:focus {
-  border-color: var(--accent-sky);
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--text-primary) 7%, transparent);
 }
 .rover-root .doc-bar label input {
   flex: 1;
@@ -160,8 +162,9 @@
 .file-explorer > .doc-bar:last-child {
   border-bottom: none;
   border-top: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  padding: 6px 12px;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 4px 10px;
 }
 .doc-bar.doc-info {
   font-size: 11px;
@@ -204,7 +207,7 @@
   overflow-wrap: anywhere;
 }
 .doc-empty h3 {
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text-primary);
@@ -530,9 +533,6 @@
     min-width: 26px;
     padding-inline: 4px;
   }
-  .document-stage[data-panel] .document-tabs button:first-child svg {
-    display: none;
-  }
 }
 @container (max-width: 365px) {
   .document-stage[data-panel] .document-tabs {
@@ -541,9 +541,10 @@
   .document-stage[data-panel] .compact-tabs {
     flex: 1;
   }
-  .document-stage[data-panel] .compact-tabs span {
+  .document-stage[data-panel] .compact-tabs button > span:not(.tab-special-icon) {
     display: block;
-    max-width: 50px;
+    min-width: 0;
+    max-width: 145px;
   }
   .document-stage[data-panel] .panel-tools {
     margin-right: auto;
@@ -645,6 +646,74 @@
   border-color: color-mix(in srgb, var(--accent-violet) 28%, transparent);
   color: var(--accent-violet);
 }
-.document-tabs > div[aria-current="true"] .tab-special-icon {
-  box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 22%, transparent);
+.document-tabs > div[draggable] {user-select:none; transition:background-color 100ms ease}
+.document-tabs > div[draggable][data-drop] {box-shadow:inset 2px 0 var(--accent-sky);background:var(--bg-elevated)}
+.document-tabs > div[aria-current="true"] {background:var(--bg-elevated);color:var(--text-primary)}
+.document-tabs > div[draggable] button:first-child>.tab-special-icon {
+  background:transparent;
+  border:none;
+  width:16px;
+  height:16px;
+}
+.document-tabs > div[draggable] button:first-child>.tab-special-icon svg {width:15px;height:15px}
+.document-tabs > div[draggable] button:first-child>svg {flex:none}
+.tab-picker button:first-child {min-width:0}
+.tab-picker button:disabled {opacity:.4}
+.tab-picker .tab-special-icon {flex:none}
+.tab-picker > div {max-width:100%}
+@media (hover:hover) {
+ .document-tabs > div[draggable] button:last-child {color:var(--text-muted)}
+ .document-tabs > div[aria-current="false"]:not(:hover):not(:focus-within) button:last-child {opacity:.45}
+}
+
+
+.browser-share {
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  overflow: auto;
+  max-height: min(45vh, 340px);
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.browser-share p, .browser-share pre { flex-basis: 100%; margin: 0 0 4px; line-height: 1.55 }
+.browser-share pre { max-height: 130px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; padding: 8px 10px; background: var(--bg-sidebar); border-radius: 7px }
+.browser-share-modes { display: flex; flex-wrap: wrap; align-items:center; gap: 4px; flex: 1 0 100% }
+.rover-root .browser-share button { display:inline-flex; align-items:center; gap:5px; font:inherit; min-height:30px; padding:4px 8px; color:var(--text-primary); border-radius:7px; border:1px solid var(--border-subtle) }
+.rover-root .browser-share button:disabled { opacity:.55 }
+.rover-root .browser-share button:hover:enabled { background:var(--bg-hover) }
+.rover-root .browser-share button[aria-pressed=true] { background:color-mix(in srgb,var(--accent-sky) 10%,transparent); color:var(--accent-sky);border-color:currentColor }
+.rover-root .browser-share .stop-browser { color:var(--accent-rose) }
+@container (max-width:460px) {
+  .rover-root .browser-address { flex-wrap: wrap; gap: 3px; }
+  .rover-root .browser-address label { order:-1; flex-basis:100%; }
+}
+
+.browser-find.doc-bar { gap: 3px; flex-wrap: nowrap; }
+.browser-find.doc-bar > label { min-width: 0; flex: 1; }
+.browser-find.doc-bar > span { flex: 0 1 auto; font-size: 11px; }
+.browser-find.doc-bar > span:empty { display:none; }
+.browser-find.doc-bar button { flex-shrink:0; }
+.browser-footer .browser-zoom { font-variant-numeric:tabular-nums; white-space:nowrap; }
+
+
+.window-drafts {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.window-draft-list {
+  display: flex;
+  flex-direction: column;
+  padding: 0 8px 6px;
+  max-height: 140px;
+  overflow: auto;
+}
+.window-draft-list > button {
+  flex: none;
+  justify-content: flex-start;
 }

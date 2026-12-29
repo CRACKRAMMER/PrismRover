@@ -4,6 +4,22 @@
 //! `rover-coord-core` and `apps/native/src-tauri/src/rtc.rs`).
 
 use crate::p2p::HostP2pEngine;
+use rover_protocol::coord_endpoint::{endpoint, valid_device_id};
+
+async fn coord_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
+    const MAX_BYTES:usize = 4 * 1024 * 1024;
+    let mut response = request.send().await.map_err(|_| "coordinator request failed")?;
+    let status = response.status();
+    if !status.is_success() { return Err(format!("coordinator HTTP {}", status.as_u16())); }
+    let mut buf=Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_|"incomplete coordinator response")? {
+        if chunk.len() > MAX_BYTES - buf.len() {return Err("coordinator response too large".into());}
+        buf.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::NO_CONTENT { return Ok(json!({"ok":true})); }
+    serde_json::from_slice(&buf).map_err(|_|"invalid coordinator JSON".into())
+}
+
 use futures_util::{SinkExt, StreamExt};
 use rover_crypto::{
     sign_device_query, DeviceVault, HEADER_DEVICE_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP,
@@ -47,13 +63,18 @@ pub struct CoordClient {
 }
 
 impl CoordClient {
-    pub fn new(coord_url: String, device_id: String, vault: Arc<DeviceVault>) -> Self {
-        Self {
-            coord_url: coord_url.trim_end_matches('/').to_string(),
+    pub fn new(coord_url: String, device_id: String, vault: Arc<DeviceVault>) -> Result<Self, String> {
+        let url = endpoint(&coord_url)?;
+        if !valid_device_id(&device_id) { return Err("invalid coordinator device ID".into()); }
+        let builder = reqwest::Client::builder().timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if url.scheme()=="http" { builder.no_proxy() } else { builder };
+        Ok(Self {
+            coord_url: url.as_str().trim_end_matches('/').to_string(),
             device_id,
             vault,
-            http: reqwest::Client::new(),
-        }
+            http: builder.build().map_err(|_|"coordinator client unavailable")?,
+        })
     }
 
     pub fn coord_url(&self) -> &str {
@@ -90,16 +111,7 @@ impl CoordClient {
                 .header("Content-Type", "application/json")
                 .body(body_bytes);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("coord {method} {path}: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!("coord {method} {path} HTTP {status}: {text}"));
-        }
-        serde_json::from_str(&text).or_else(|_| Ok(json!({ "ok": true, "raw": text })))
+        coord_json(req).await
     }
 
     /// Executes a Citadel Bearer / unauthenticated JSON request against `prover-coord`.
@@ -118,16 +130,7 @@ impl CoordClient {
         if let Some(v) = body {
             req = req.json(v);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("coord {method} {path}: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!("coord {method} {path} HTTP {status}: {text}"));
-        }
-        serde_json::from_str(&text).or_else(|_| Ok(json!({ "ok": true, "raw": text })))
+        coord_json(req).await
     }
 
     /// Updates advertised endpoints and touches `last_seen_at` on `prover-coord`.
@@ -161,7 +164,7 @@ impl CoordClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("blind notify: {e}"))?;
+            .map_err(|_| "blind notify failed")?;
         if !resp.status().is_success() {
             return Err(format!("blind notify HTTP {}", resp.status()));
         }
@@ -197,7 +200,7 @@ impl CoordClient {
             backoff_secs = (backoff_secs * 2).min(30);
             tokio::select! {
                 _ = shutdown.changed() => {
-                    if *shutdown.borrow() { return Ok(()); }
+                    return Ok(());
                 }
                 _ = tokio::time::sleep(wait) => {}
             }
@@ -222,13 +225,15 @@ impl CoordClient {
             "{ws_base}/ws/signal?device_id={}&ts={ts}&sig={sig}",
             self.device_id
         );
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .map_err(|e| format!("connect signal ws: {e}"))?;
+        let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(12),
+            tokio_tungstenite::connect_async(&ws_url))
+            .await.map_err(|_|"signaling timeout")?
+            .map_err(|_| "signaling connection failed")?;
         let (mut tx, mut rx) = ws_stream.split();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(64);
 
-        let writer = tokio::spawn(async move {
+        let mut writer = tokio::task::JoinSet::new();
+        writer.spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 if tx.send(Message::Text(frame.into())).await.is_err() {
                     break;
@@ -241,8 +246,9 @@ impl CoordClient {
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
-                    if *shutdown.borrow() { break; }
+                    break;
                 }
+                _ = writer.join_next() => break,
                 _ = keepalive.tick() => {
                     let ping = json!({"type": "ping"}).to_string();
                     if out_tx.try_send(ping).is_err() {
@@ -302,7 +308,7 @@ impl CoordClient {
                 }
             }
         }
-        writer.abort();
+        writer.shutdown().await;
         Ok(())
     }
 }

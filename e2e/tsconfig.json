@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "noEmit": true
+  },
+  "include": ["playwright.config.ts", "fixtures/**/*.ts", "fullstack/**/*.ts", "ui/**/*.ts", "bi/**/*.ts", "perf/**/*.ts"]
+}
+

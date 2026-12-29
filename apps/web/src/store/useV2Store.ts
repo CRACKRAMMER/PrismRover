@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import {connectedHost, selectedQuotaScope, rememberQuota, pruneQuotas, type QuotaHistory} from "./hostStatus.logic";
 import type {
   AgentProvider,
   AutomationTrigger,
@@ -8,182 +9,194 @@ import type {
   DagTree,
   DesignPickResult,
   DiscoveredPort,
-  ExternalIssue,
   GlobalMemoryEntry,
+  GlobalMemoryWrite,
   NeedsYouItem,
   OrchestratorTask,
   PolicyRules,
   RacingSession,
+  RateLimitGuardStatus,
   RepoMemoryEntry,
   RoverOverview,
   Thread,
+  UsageEntry,
   UsageSummary,
   VerificationReport,
 } from "@prism-rover/protocol";
 import { useWorkbenchStore } from "./useWorkbenchStore";
 
-const sending = new Set<string>();
-export interface OfflineQueueItem {
-  // Absent on legacy entries. Never infer their owner from the current tab.
-  nodeId?: string;
-  worktreeId?: string;
-  mode?: "plan" | "execute";
-  id: string;
-  threadId: string;
-  kind: "prompt" | "inline_comment";
-  text: string;
-  createdAt: string;
-}
+import {mobileQueue,type MobileQueue} from "./offlineQueue";
+export type {OfflineQueueItem} from "./offlineQueue";
+let usageRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-const OFFLINE_QUEUE_KEY = "prismrover.offlineQueue.v1";
-
-function loadOfflineQueue(): OfflineQueueItem[] {
-  if (typeof localStorage === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-    return raw ? (JSON.parse(raw) as OfflineQueueItem[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveOfflineQueue(items: OfflineQueueItem[]) {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(items));
-  } catch {
-    // ignore storage quota
-  }
-}
-
-interface V2State {
+interface V2State extends MobileQueue {
   needsYou: NeedsYouItem[];
+  needsYouStale: boolean;
   orchestratorTasks: OrchestratorTask[];
   usageSummary: UsageSummary | null;
+  usageHost:string|null;
+  usageRevision: number;
+  lastUsageEntry: UsageEntry | null;
+  rateLimitStatus: RateLimitGuardStatus | null;
+  rateLimitHost: string | null;
+  quotaHistory: QuotaHistory;
   policyRules: PolicyRules | null;
   verificationReports: Record<string, VerificationReport>;
   racingSessions: RacingSession[];
   activeRacingId: string | null;
   dagTree: DagTree | null;
+  dagScope: string;
+  dagFailed: boolean;
   repoMemories: RepoMemoryEntry[];
   automationTriggers: AutomationTrigger[];
   bots: BotConfig[];
   roverOverview: RoverOverview | null;
   contextHub: ContextHubSnapshot | null;
-  externalIssues: ExternalIssue[];
+  contextHubFailed: boolean;
   discoveredPorts: DiscoveredPort[];
   lastDesignPick: DesignPickResult | null;
   beforeSnapshotBase64: string | null;
   afterSnapshotBase64: string | null;
-  diffIgnoreWhitespace: boolean;
-  offlineQueue: OfflineQueueItem[];
+
   loading: Record<string, boolean>;
 
   // Event-driven updates from transport push notifications
-  applyNeedsYou: (items: NeedsYouItem[]) => void;
+  applyNeedsYou: (items: NeedsYouItem[],stale?:boolean) => void;
   applyVerificationReport: (report: VerificationReport) => void;
   applyRacingSession: (session: RacingSession) => void;
   applyDiscoveredPorts: (ports: DiscoveredPort[]) => void;
+  applyUsageUpdated: (entry: UsageEntry) => void;
+  applyRateLimitStatus: (status: RateLimitGuardStatus) => void;
 
   // RPC actions
+  refreshRateLimitStatus: () => Promise<void>;
   refreshNeedsYou: () => Promise<void>;
-  refreshOrchestratorTasks: (roleId?: string) => Promise<void>;
-  upsertOrchestratorTask: (task: OrchestratorTask) => Promise<void>;
+  refreshOrchestratorTasks: (roleId?: string,repoId?:string) => Promise<void>;
+  upsertOrchestratorTask: (task: OrchestratorTask) => Promise<boolean>;
   compactThread: (threadId: string, reason?: string) => Promise<ContextCompactionRecord | null>;
   refreshUsageSummary: (repoId?: string) => Promise<void>;
-  saveBudgetAndProfiles: (opts: {
-    dailyBudgetUsd: number;
-    compactionProfileId?: string;
-    judgeProfileId?: string;
-  }) => Promise<void>;
   refreshPolicyRules: () => Promise<void>;
   savePolicyRules: (rules: PolicyRules) => Promise<void>;
-  runVerification: (worktreeId: string, threadId?: string) => Promise<VerificationReport | null>;
+  runVerification: (worktreeId: string, threadId: string | undefined, ticket: string) => Promise<VerificationReport | null>;
   refreshRacingSessions: () => Promise<void>;
-  startRacing: (opts: {
-    repoId: string;
-    baseBranch: string;
-    prompt: string;
-    candidates: Array<{ provider: string; model?: string; profileId?: string }>;
-  }) => Promise<RacingSession | null>;
+  startRacing: (opts: import("@prism-rover/protocol").RpcParams<"racing.start">) => Promise<RacingSession | null>;
   judgeRacing: (sessionId: string) => Promise<RacingSession | null>;
   adoptRacing: (sessionId: string, winnerThreadId: string, cleanupLosers?: boolean) => Promise<void>;
   setActiveRacingId: (id: string | null) => void;
   refreshDagTree: (repoId?: string) => Promise<void>;
   refreshRepoMemories: (repoId: string) => Promise<void>;
-  upsertRepoMemory: (memory: RepoMemoryEntry) => Promise<void>;
-  deleteRepoMemory: (repoId: string, id: string) => Promise<void>;
-  refreshAutomationTriggers: (repoId?: string) => Promise<void>;
-  upsertAutomationTrigger: (trigger: AutomationTrigger) => Promise<void>;
-  deleteAutomationTrigger: (id: string) => Promise<void>;
-  fetchExternalIssues: (provider: "github" | "gitlab" | "linear", repoId?: string) => Promise<void>;
-  createPullRequest: (opts: {
-    provider: "github" | "gitlab";
-    worktreeId: string;
-    title: string;
-    body: string;
-    base?: string;
-    draft?: boolean;
-  }) => Promise<string | null>;
-  pullPrCommentsToAgent: (worktreeId: string, prNumber: string, threadId: string) => Promise<void>;
-  discoverPorts: () => Promise<void>;
+  upsertRepoMemory: (memory: RepoMemoryEntry) => Promise<boolean>;
+  deleteRepoMemory: (memory: RepoMemoryEntry) => Promise<boolean>;
+  refreshAutomationTriggers: () => Promise<void>;
+  upsertAutomationTrigger: (trigger: AutomationTrigger, onError?: (reason:string)=>void, confirmTarget?: boolean, confirmBudgetRemoval?: boolean) => Promise<boolean>;
+  pauseAutomationTrigger: (trigger: AutomationTrigger) => Promise<boolean>;
+  deleteAutomationTrigger: (trigger: AutomationTrigger) => Promise<boolean>;
   wakeHost: (mac: string, broadcastAddr?: string, hostToProbe?: string, port?: number) => Promise<boolean>;
-  setDiffIgnoreWhitespace: (ignore: boolean) => void;
-  stageHunk: (worktreeId: string, patch: string) => Promise<void>;
-  unstageHunk: (worktreeId: string, patch: string) => Promise<void>;
-  discardHunk: (worktreeId: string, patch: string) => Promise<void>;
   exportAuditBundle: (threadId: string, worktreeId?: string) => Promise<{ markdown: string; fileName: string } | null>;
   setLastDesignPick: (pick: DesignPickResult | null) => void;
   setBeforeSnapshot: (img: string | null) => void;
   setAfterSnapshot: (img: string | null) => void;
-  enqueueOffline: (item: Omit<OfflineQueueItem, "id" | "createdAt">) => string;
-  removeOfflineItem: (id: string) => void;
-  flushOfflineQueue: (onlyId?: string) => Promise<number>;
-
   // First-Class Bots & Rover Chief-of-Staff Unified Context Hub
   refreshBots: () => Promise<void>;
   upsertBot: (params: Partial<BotConfig> & { name: string }) => Promise<BotConfig | null>;
-  deleteBot: (id: string) => Promise<void>;
-  runBot: (id: string, prompt?: string) => Promise<Thread | null>;
+  deleteBot: (bot: BotConfig) => Promise<boolean>;
+  runBot: (bot: BotConfig, prompt: string, newSession?: boolean) => Promise<Thread | null>;
   refreshRoverOverview: () => Promise<void>;
   refreshContextHub: () => Promise<void>;
   upsertGlobalMemory: (
-    params: Partial<GlobalMemoryEntry> & { title: string; content: string },
+    params: GlobalMemoryWrite,
   ) => Promise<GlobalMemoryEntry | null>;
-  deleteGlobalMemory: (id: string) => Promise<void>;
-  ensureRoverThread: (opts?: {
-    provider?: AgentProvider;
+  deleteGlobalMemory: (entry: GlobalMemoryEntry) => Promise<void>;
+  ensureRoverThread: (initial: {
+    provider: AgentProvider;
     model?: string;
     profileId?: string;
+    instanceId?: string;
+    reasoningEffort?: string;
   }) => Promise<Thread | null>;
 }
 
 const wb = () => useWorkbenchStore.getState();
 
+let memorySeq = 0;
+let rateSeq=0, usageSeq=0, policySeq=0;
+let needsSeq=0;
+let taskSeq=0;
+let racingSeq=0, dagSeq=0, judgeSeq=0, compactSeq=0;
+let automationSeq=0, botSeq=0, hubSeq=0, overviewSeq=0;
+type HostConnection = ReturnType<typeof wb>["transport"];
+const currentHost = (host: HostConnection) => wb().transport === host;
+function memoryFailure(host: HostConnection, error: unknown) {
+  if(!currentHost(host))return;
+  if (/memory_changed/.test(String(error))) {
+    wb().showToast(wb().locale==="zh" ? "记忆已在别处更改，请核对最新内容。" : "This memory changed elsewhere. Check the latest version.", "info");
+  } else reportFailure(host,error);
+  void useV2Store.getState().refreshContextHub();
+}
+function reportFailure(host: HostConnection, error: unknown) {
+  if(currentHost(host)) wb().showToast(error instanceof Error ? error.message : String(error), "error");
+}
+
+async function changeTrigger(method:"automation.pauseTrigger" | "automation.deleteTrigger",trigger: AutomationTrigger) {
+  const host = wb().transport;
+  if (!trigger.revision || wb().access !== "control" ||
+      (method === "automation.deleteTrigger" && !wb().canManageAgents)) return false;
+  try {
+    await host.call(method, {id:trigger.id, expectedRevision:trigger.revision});
+    if(!currentHost(host)) return false;
+    automationSeq++;
+    // Never let a stale control apply to a new revision while reloading.
+    useV2Store.setState(({automationTriggers})=>({
+      automationTriggers: automationTriggers.flatMap(t=>t.id!==trigger.id || t.revision!==trigger.revision
+        ? [t] : method==="automation.deleteTrigger" ? [] : [{...t,enabled:false,revision:undefined}])
+    }));
+    return true;
+  } catch (err) {
+    reportFailure(host,err);
+    return false;
+  } finally {
+    if(currentHost(host)) void useV2Store.getState().refreshAutomationTriggers();
+  }
+}
+
+let taskFilter="";
+
 export const useV2Store = create<V2State>((set, get) => ({
   needsYou: [],
+  needsYouStale:false,
   orchestratorTasks: [],
   usageSummary: null,
+  usageHost:null,
+  usageRevision: 0,
+  lastUsageEntry: null,
+  rateLimitStatus: null,
+  rateLimitHost: null,
+  quotaHistory: new Map(),
   policyRules: null,
   verificationReports: {},
   racingSessions: [],
   activeRacingId: null,
   dagTree: null,
+  dagScope: "",
+  dagFailed: false,
   repoMemories: [],
   automationTriggers: [],
   bots: [],
   roverOverview: null,
   contextHub: null,
-  externalIssues: [],
+  contextHubFailed: false,
   discoveredPorts: [],
   lastDesignPick: null,
   beforeSnapshotBase64: null,
   afterSnapshotBase64: null,
-  diffIgnoreWhitespace: false,
-  offlineQueue: loadOfflineQueue(),
+  ...mobileQueue(set,get),
   loading: {},
 
-  applyNeedsYou: (items) => set({ needsYou: items }),
+  applyNeedsYou: (items,stale=false) => {
+    needsSeq++;
+    if(stale||!Array.isArray(items))set({needsYouStale:true});
+    else set({needsYou:items,needsYouStale:false});
+  },
   applyVerificationReport: (report) =>
     set((s) => ({
       verificationReports: {
@@ -191,58 +204,108 @@ export const useV2Store = create<V2State>((set, get) => ({
         [report.threadId || report.worktreeId]: report,
       },
     })),
-  applyRacingSession: (session) =>
+  applyRacingSession: (session) => {
+    racingSeq++;
     set((s) => ({
       racingSessions: [
         session,
         ...s.racingSessions.filter((r) => r.id !== session.id),
       ],
-    })),
+    }));
+  },
   applyDiscoveredPorts: (ports) => set({ discoveredPorts: ports }),
+  applyUsageUpdated: (entry) => {
+    set((s) => ({
+      usageRevision: s.usageRevision + 1,
+      lastUsageEntry: entry,
+    }));
+    // Lazily refresh active summary when Usage workspace is open or summary was already loaded.
+    if (get().usageSummary !== null || wb().workspaceView === "usage") {
+      if (usageRefreshTimer !== null) clearTimeout(usageRefreshTimer);
+      usageRefreshTimer = setTimeout(() => {
+        usageRefreshTimer = null;
+        void get().refreshUsageSummary();
+      }, 400);
+    }
+  },
+  applyRateLimitStatus: (status) => {
+    ++rateSeq;
+    const host=connectedHost(wb()), key=selectedQuotaScope(wb());
+    if(!host || !key)return;
+    set(s=>({rateLimitStatus:status,rateLimitHost:host,
+      quotaHistory:rememberQuota(s.quotaHistory,key,status,new Date().toISOString())}));
+  },
 
-  refreshNeedsYou: async () => {
+  refreshRateLimitStatus: async () => {
+    const {transport,activeNodeId}=wb();
+    const seq=++rateSeq;
+    if(!connectedHost(wb()))return;
+    const current=()=>seq===rateSeq&&transport===wb().transport&&activeNodeId===connectedHost(wb());
     try {
-      const res = await wb().transport.call("needsYou.list", undefined);
-      set({ needsYou: res.items ?? [] });
+      const status=await transport.call("rateLimit.status",undefined);
+      if(current())get().applyRateLimitStatus(status);
     } catch {
-      // Older daemon or disconnected
+      if(current())set({rateLimitStatus:null,rateLimitHost:activeNodeId});
     }
   },
 
-  refreshOrchestratorTasks: async (roleId) => {
+  refreshNeedsYou: async () => {
+    const {transport}=wb();
+    const request=++needsSeq;
     try {
-      const res = await wb().transport.call(
-        "orchestrator.listTasks",
-        roleId ? { roleId } : undefined,
-      );
-      set({ orchestratorTasks: res.tasks ?? [] });
+      const res=await transport.call("needsYou.list",undefined);
+      if(request===needsSeq && wb().transport===transport)get().applyNeedsYou(res.items,res.stale);
     } catch {
-      // ignore if disconnected
+      if(request===needsSeq && wb().transport===transport)set({needsYouStale:true});
+    }
+  },
+
+  refreshOrchestratorTasks: async (roleId,repoId) => {
+    const {transport}=wb();
+    const request=++taskSeq;
+    const key=JSON.stringify([wb().activeNodeId,roleId,repoId]);
+    if(taskFilter!==key){
+      taskFilter=key;
+      set({orchestratorTasks:[]});
+    }
+    try {
+      const res=await transport.call("orchestrator.listTasks",{roleId,repoId});
+      if(transport===wb().transport&&request===taskSeq)set({orchestratorTasks:res.tasks??[]});
+    } catch {
+      // Retain the last known list only for the same project.
     }
   },
 
   upsertOrchestratorTask: async (task) => {
+    const {transport}=wb();
+    const key=taskFilter;
+    if(wb().access!=="control")return false;
     try {
-      const res = await wb().transport.call("orchestrator.upsertTask", { task });
+      const res=await transport.call("orchestrator.upsertTask",{task});
+      if(wb().transport!==transport||taskFilter!==key)return false;
+      taskSeq++;
       set((s) => ({
-        orchestratorTasks: [
-          res.task,
-          ...s.orchestratorTasks.filter((t) => t.id !== res.task.id),
-        ],
+        orchestratorTasks:[res.task,...s.orchestratorTasks.filter((t)=>t.id!==res.task.id)],
       }));
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return true;
+    }catch(err){
+      if(wb().transport===transport)wb().showToast(err instanceof Error?err.message:String(err),"error");
+      return false;
     }
   },
 
   compactThread: async (threadId, reason = "manual") => {
+    const revision=++compactSeq;
     set((s) => ({ loading: { ...s.loading, compact: true } }));
+    const host = wb().transport;
     try {
-      const { record } = await wb().transport.call("context.compact", {
+      const { record } = await host.call("context.compact", {
         threadId,
         reason,
       });
+      if(!currentHost(host) || revision!==compactSeq) return null;
       await wb().loadThread(threadId);
+      if(!currentHost(host) || revision!==compactSeq) return null;
       const zh = wb().locale === "zh";
       wb().showToast(
         zh
@@ -252,68 +315,69 @@ export const useV2Store = create<V2State>((set, get) => ({
       );
       return record;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
       return null;
     } finally {
-      set((s) => ({ loading: { ...s.loading, compact: false } }));
+      if(currentHost(host) && revision===compactSeq) set((s) => ({ loading: { ...s.loading, compact: false } }));
     }
   },
 
   refreshUsageSummary: async (repoId) => {
+    const {transport,activeNodeId}=wb();
+    const seq=++usageSeq;
+    const current=()=>seq===usageSeq&&transport===wb().transport&&activeNodeId===wb().activeNodeId;
     try {
-      const summary = await wb().transport.call(
-        "usage.summary",
-        repoId ? { repoId } : undefined,
-      );
-      set({ usageSummary: summary });
+      const summary=await transport.call("usage.summary",repoId?{repoId}:undefined);
+      if(current())set({usageSummary:summary,usageHost:activeNodeId});
     } catch {
-      // ignore
-    }
-  },
-
-  saveBudgetAndProfiles: async (opts) => {
-    try {
-      await wb().transport.call("usage.setBudget", opts);
-      await get().refreshUsageSummary();
-      await get().refreshPolicyRules();
-      wb().showToast(
-        wb().locale === "zh" ? "预算与压缩配置已保存" : "Budget & profile settings saved",
-        "success",
-      );
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current())set({usageSummary:null,usageHost:activeNodeId});
     }
   },
 
   refreshPolicyRules: async () => {
+    const {transport, activeNodeId}=wb();
+    const seq=++policySeq;
+    const current=()=>seq===policySeq && transport===wb().transport && activeNodeId===wb().activeNodeId;
     try {
-      const { rules } = await wb().transport.call("policy.getRules", undefined);
-      set({ policyRules: rules });
+      const { rules } = await transport.call("policy.getRules", undefined);
+      if(current()) set({ policyRules: rules });
     } catch {
-      // ignore
+      if(current()) set({ policyRules: null });
     }
   },
 
   savePolicyRules: async (rules) => {
+    const {transport,activeNodeId}=wb();
+    const current=()=>transport===wb().transport && activeNodeId===wb().activeNodeId;
     try {
-      const res = await wb().transport.call("policy.setRules", { rules });
+      const res = await transport.call("policy.setRules", { rules });
+      if(!current()) return;
+      ++policySeq;
       set({ policyRules: res.rules });
+      void get().refreshUsageSummary(
+        wb().worktrees?.find((item)=>item.id===wb().activeWorktreeId)?.repoId,
+      );
       wb().showToast(
-        wb().locale === "zh" ? "安全护栏规则已保存" : "Policy rules saved",
+        wb().locale === "zh" ? "已保存安全策略和预算" : "Policy and budget saved",
         "success",
       );
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current()) wb().showToast(err instanceof Error ? err.message : String(err), "error");
     }
   },
 
-  runVerification: async (worktreeId, threadId) => {
+  runVerification: async (worktreeId, threadId, ticket) => {
+    if(get().loading.verification || wb().access!=="control") return null;
+    const {transport,activeNodeId}=wb();
+    const current=()=>transport===wb().transport && activeNodeId===wb().activeNodeId;
     set((s) => ({ loading: { ...s.loading, verification: true } }));
     try {
-      const { report } = await wb().transport.call("verification.run", {
+      const { report } = await transport.call("verification.run", {
         worktreeId,
         threadId,
-      });
+        ticket,
+      }, { timeoutMs: 615000 });
+      if(!current()) return null;
       get().applyVerificationReport(report);
       const zh = wb().locale === "zh";
       wb().showToast(
@@ -328,30 +392,36 @@ export const useV2Store = create<V2State>((set, get) => ({
       );
       return report;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      if(current()) wb().showToast(err instanceof Error ? err.message : String(err), "error");
       return null;
     } finally {
-      set((s) => ({ loading: { ...s.loading, verification: false } }));
+      if(current()) set((s) => ({ loading: { ...s.loading, verification: false } }));
     }
   },
 
   refreshRacingSessions: async () => {
+    const host = wb().transport;
+    const seq=++racingSeq;
     try {
-      const res = await wb().transport.call("racing.get", undefined);
-      set({ racingSessions: res.sessions ?? [] });
+      const res = await host.call("racing.get", undefined);
+      if(currentHost(host) && seq===racingSeq) set({ racingSessions: res.sessions ?? [] });
     } catch {
       // ignore
     }
   },
 
   startRacing: async (opts) => {
+    const {transport}=wb();
     set((s) => ({ loading: { ...s.loading, racing: true } }));
     try {
-      const { session } = await wb().transport.call("racing.start", opts);
+      const { session } = await transport.call("racing.start", opts,{timeoutMs:180000});
+      if(transport!==wb().transport)return null;
       get().applyRacingSession(session);
       set({ activeRacingId: session.id });
-      await wb().refreshAll();
-      wb().showToast(
+      await wb().refreshAll().catch(()=>{});
+      if(transport!==wb().transport)return session;
+      if(session.status==="partial")wb().showToast(wb().locale==="zh"?"有方案启动失败，草稿和副本已保留。请先检查已启动的方案。":"Some launches failed. Draft and copies kept. Check existing runs before retrying.","error");
+      else wb().showToast(
         wb().locale === "zh"
           ? `已启动 ${session.candidates.length} 路并行竞速`
           : `Started ${session.candidates.length}-way parallel race`,
@@ -359,205 +429,217 @@ export const useV2Store = create<V2State>((set, get) => ({
       );
       return session;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      if(transport===wb().transport) wb().showToast(err instanceof Error ? err.message : String(err), "error");
       return null;
     } finally {
-      set((s) => ({ loading: { ...s.loading, racing: false } }));
+      if(transport===wb().transport) set((s) => ({ loading: { ...s.loading, racing: false } }));
     }
   },
 
   judgeRacing: async (sessionId) => {
+    const seq=++judgeSeq;
     set((s) => ({ loading: { ...s.loading, judge: true } }));
+    const host = wb().transport;
     try {
-      const { session } = await wb().transport.call("racing.judge", { sessionId });
+      const { session } = await host.call("racing.judge", { sessionId });
+      if(!currentHost(host) || seq!==judgeSeq)return null;
       get().applyRacingSession(session);
       return session;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
       return null;
     } finally {
-      set((s) => ({ loading: { ...s.loading, judge: false } }));
+      if(currentHost(host) && seq===judgeSeq) set((s) => ({ loading: { ...s.loading, judge: false } }));
     }
   },
 
-  adoptRacing: async (sessionId, winnerThreadId, cleanupLosers = true) => {
+  adoptRacing: async (sessionId, winnerThreadId, cleanupLosers = false) => {
+    const host = wb().transport;
+    const {activeWorktreeId,activeThreadId}=wb();
     try {
-      const { session } = await wb().transport.call("racing.adopt", {
+      const rawRes = (await host.call("racing.adopt", {
         sessionId,
         winnerThreadId,
         cleanupLosers,
-      });
+      })) as {
+        session: RacingSession;
+        cleanupRequested?: boolean;
+        cleanupResults?: Array<{
+          threadId: string;
+          worktreeId: string;
+          branch: string;
+          status: string;
+          reason: string;
+        }>;
+      };
+      if(!currentHost(host))return;
+      const { session } = rawRes;
       get().applyRacingSession(session);
       await wb().refreshAll();
+      if(!currentHost(host) || activeWorktreeId!==wb().activeWorktreeId || activeThreadId!==wb().activeThreadId)return;
       await wb().selectThread(winnerThreadId);
-      wb().showToast(
-        wb().locale === "zh" ? "已采纳胜出方案并清理其余工作树" : "Adopted winner & cleaned up other worktrees",
-        "success",
-      );
+      if(!currentHost(host))return;
+      const zh = wb().locale === "zh";
+      const cleanupRequested = rawRes.cleanupRequested ?? cleanupLosers;
+      const results = rawRes.cleanupResults ?? [];
+      if (!cleanupRequested) {
+        wb().showToast(
+          zh
+            ? "已选定胜出方案（未合入原分支，未清理其余候选）"
+            : "Selected winning candidate (no branch merge or cleanup performed)",
+          "success",
+        );
+      } else {
+        const cleaned = results.filter((r) => r.status === "cleaned").length;
+        const skipped = results.filter((r) => r.status.startsWith("skipped")).length;
+        const failed = results.filter((r) => r.status === "failed").length;
+        if (failed > 0 || skipped > 0) {
+          wb().showToast(
+            zh
+              ? `已选定胜出方案：已清理 ${cleaned} 个，跳过 ${skipped} 个，失败 ${failed} 个`
+              : `Selected winner: ${cleaned} cleaned, ${skipped} skipped, ${failed} failed`,
+            failed > 0 ? "error" : "info",
+          );
+        } else if (cleaned > 0) {
+          wb().showToast(
+            zh
+              ? `已选定胜出方案，并清理 ${cleaned} 个空闲干净工作树（分支已保留）`
+              : `Selected winner and removed ${cleaned} clean idle worktree(s) (branches kept)`,
+            "success",
+          );
+        } else {
+          wb().showToast(
+            zh
+              ? "已选定胜出方案（无需要清理的工作树）"
+              : "Selected winner (no worktrees needed cleanup)",
+            "success",
+          );
+        }
+      }
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
     }
   },
 
   setActiveRacingId: (id) => set({ activeRacingId: id }),
 
   refreshDagTree: async (repoId) => {
+    const host = wb().transport;
+    const seq=++dagSeq;
+    if(get().dagScope!==(repoId??""))set({dagScope:repoId??"",dagTree:null,dagFailed:false});
     try {
-      const dagTree = await wb().transport.call(
+      const dagTree = await host.call(
         "dag.tree",
         repoId ? { repoId } : undefined,
       );
-      set({ dagTree });
+      if(currentHost(host) && seq===dagSeq)set({ dagTree, dagFailed:false });
     } catch {
-      // ignore
+      if(currentHost(host) && seq===dagSeq)set({dagFailed:true});
     }
   },
 
   refreshRepoMemories: async (repoId) => {
     if (!repoId) return;
+    const transport = wb().transport;
+    const seq = ++memorySeq;
     try {
-      const { memories } = await wb().transport.call("memory.list", { repoId });
-      set({ repoMemories: memories ?? [] });
-    } catch {
-      // ignore
+      const { memories } = await transport.call("memory.list", { repoId });
+      if (seq !== memorySeq || transport !== wb().transport) return;
+      set({ repoMemories: (memories ?? []).filter(m => m.repoId === repoId) });
+    } catch (error) {
+      if (seq === memorySeq && transport === wb().transport)
+        wb().showToast(error instanceof Error ? error.message : String(error), "error");
     }
   },
 
   upsertRepoMemory: async (memory) => {
+    const transport = wb().transport;
     try {
-      const res = await wb().transport.call("memory.upsert", { memory });
-      set((s) => ({
-        repoMemories: [
-          res.memory,
-          ...s.repoMemories.filter((m) => m.id !== res.memory.id),
-        ],
-      }));
+      const res = await transport.call("memory.upsert", { memory });
+      if (transport !== wb().transport) return false;
+      if (wb().worktrees.find(w => w.id === wb().activeWorktreeId)?.repoId === memory.repoId) {
+        ++memorySeq;
+        set((s) => ({
+          repoMemories: [
+            res.memory,
+            ...s.repoMemories.filter((m) => m.repoId === memory.repoId && m.id !== res.memory.id),
+          ],
+        }));
+      }
       wb().showToast(
-        wb().locale === "zh" ? "仓库记忆已写入 .prover/memory/" : "Repo memory saved to .prover/memory/",
-        "success",
+        wb().locale === "zh" ? "仓库记忆已保存" : "Saved project memory", "success",
       );
+      return true;
     } catch (err) {
       wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return false;
     }
   },
 
-  deleteRepoMemory: async (repoId, id) => {
+  deleteRepoMemory: async ({repoId, id, revision}) => {
+    const transport = wb().transport;
     try {
-      await wb().transport.call("memory.delete", { repoId, id });
-      set((s) => ({ repoMemories: s.repoMemories.filter((m) => m.id !== id) }));
+      await transport.call("memory.delete", { repoId, id, expectedRevision: revision });
+      if (transport !== wb().transport) return false;
+      if (wb().worktrees.find(w => w.id === wb().activeWorktreeId)?.repoId === repoId) {
+        ++memorySeq;
+        set((s) => ({ repoMemories: s.repoMemories.filter((m) => m.repoId !== repoId || m.id !== id) }));
+      }
+      return true;
     } catch (err) {
       wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return false;
     }
   },
 
-  refreshAutomationTriggers: async (repoId) => {
+  refreshAutomationTriggers: async () => {
+    // The sidebar needs all repositories. Each panel filters the shared list locally.
+    const host=wb().transport, request=++automationSeq;
     try {
-      const { triggers } = await wb().transport.call(
-        "automation.listTriggers",
-        repoId ? { repoId } : undefined,
-      );
-      set({ automationTriggers: triggers ?? [] });
+      const { triggers } = await host.call("automation.listTriggers", undefined);
+      if(currentHost(host) && request===automationSeq) set({ automationTriggers: triggers ?? [] });
     } catch {
-      // ignore
+      // Keep the last known revisions during a brief disconnect.
     }
   },
 
-  upsertAutomationTrigger: async (trigger) => {
+  upsertAutomationTrigger: async (trigger, onError, confirmTarget = false, confirmBudgetRemoval = false) => {
+    const host = wb().transport;
+    if(!wb().canManageAgents || wb().access!=="control")return false;
     try {
-      const res = await wb().transport.call("automation.upsertTrigger", { trigger });
+      const res = await host.call("automation.upsertTrigger", { trigger, confirmTarget, confirmBudgetRemoval });
+      if(!currentHost(host))return false;
+      automationSeq++;
       set((s) => ({
         automationTriggers: [
           res.trigger,
           ...s.automationTriggers.filter((t) => t.id !== res.trigger.id),
         ],
       }));
+      return true;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  },
-
-  deleteAutomationTrigger: async (id) => {
-    try {
-      await wb().transport.call("automation.deleteTrigger", { id });
-      set((s) => ({
-        automationTriggers: s.automationTriggers.filter((t) => t.id !== id),
-      }));
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  },
-
-  fetchExternalIssues: async (provider, repoId) => {
-    set((s) => ({ loading: { ...s.loading, issues: true } }));
-    try {
-      const { issues } = await wb().transport.call("connectors.listIssues", {
-        provider,
-        repoId,
-        limit: 25,
-      });
-      set({ externalIssues: issues ?? [] });
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      set((s) => ({ loading: { ...s.loading, issues: false } }));
-    }
-  },
-
-  createPullRequest: async (opts) => {
-    try {
-      const { url } = await wb().transport.call("connectors.createPr", opts);
-      wb().showToast(`PR created: ${url}`, "success");
-      return url;
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
-      return null;
-    }
-  },
-
-  pullPrCommentsToAgent: async (worktreeId, prNumber, threadId) => {
-    try {
-      const { comments } = await wb().transport.call("connectors.pullPrComments", {
-        worktreeId,
-        prNumber,
-      });
-      if (!comments.length) {
-        wb().showToast(
-          wb().locale === "zh" ? "该 PR 暂无评审评论" : "No review comments on this PR",
-          "info",
-        );
-        return;
+      if(currentHost(host)) {
+        if(onError) onError(err instanceof Error ? err.message : String(err));
+        else reportFailure(host,err);
+        void get().refreshAutomationTriggers();
       }
-      const prompt = [
-        `Please address these review comments from PR #${prNumber}:`,
-        ...comments.map(
-          (c) =>
-            `- **${c.author}**${c.path ? ` (\`${c.path}${c.line ? `:${c.line}` : ""}\`)` : ""}: ${c.body}`,
-        ),
-      ].join("\n");
-      await wb().selectThread(threadId);
-      await wb().sendPrompt(prompt, "execute");
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      return false;
     }
   },
 
-  discoverPorts: async () => {
-    try {
-      const { ports } = await wb().transport.call("port.discover", undefined);
-      set({ discoveredPorts: ports ?? [] });
-    } catch {
-      // ignore
-    }
-  },
+  pauseAutomationTrigger: (trigger) => changeTrigger("automation.pauseTrigger",trigger),
+  deleteAutomationTrigger: (trigger) => changeTrigger("automation.deleteTrigger",trigger),
 
   wakeHost: async (mac, broadcastAddr, hostToProbe, port) => {
+    const host = wb().transport;
     try {
-      const res = await wb().transport.call("wol.wake", {
+      const res = await host.call("wol.wake", {
         mac,
         broadcastAddr,
         hostToProbe,
         port,
       });
+      if(!currentHost(host))return false;
       wb().showToast(
         res.reachable
           ? wb().locale === "zh"
@@ -570,72 +652,21 @@ export const useV2Store = create<V2State>((set, get) => ({
       );
       return res.sent;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
       return false;
     }
   },
 
-  setDiffIgnoreWhitespace: (ignore) => {
-    set({ diffIgnoreWhitespace: ignore });
-    const wt = wb().activeWorktreeId;
-    if (wt) {
-      const scope = wb().diffScope;
-      void wb()
-        .transport.call("git.diff", {
-          worktreeId: wt,
-          staged: scope === "staged",
-          baseRef: scope === "base" ? "HEAD" : undefined,
-          ignoreWhitespace: ignore,
-        })
-        .then((diff) => {
-          useWorkbenchStore.setState((s) => ({
-            gitDiff: { ...s.gitDiff, [wt]: diff },
-          }));
-        })
-        .catch(() => {});
-    }
-  },
-
-  stageHunk: async (worktreeId, patch) => {
-    try {
-      await wb().transport.call("git.stage", { worktreeId, patch });
-      await wb().refreshWorktreeGit(worktreeId);
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  },
-
-  unstageHunk: async (worktreeId, patch) => {
-    try {
-      await wb().transport.call("git.unstage", { worktreeId, patch });
-      await wb().refreshWorktreeGit(worktreeId);
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  },
-
-  discardHunk: async (worktreeId, patch) => {
-    try {
-      await wb().transport.call("git.discard", { worktreeId, patch });
-      await wb().refreshWorktreeGit(worktreeId);
-      wb().showToast(
-        wb().locale === "zh" ? "已丢弃选中代码块" : "Discarded selected hunk",
-        "info",
-      );
-    } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  },
-
   exportAuditBundle: async (threadId, worktreeId) => {
+    const host = wb().transport;
     try {
-      const res = await wb().transport.call("review.exportAuditBundle", {
+      const res = await host.call("review.exportAuditBundle", {
         threadId,
         worktreeId,
       });
-      return res;
+      return currentHost(host) && wb().activeThreadId===threadId ? res : null;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
       return null;
     }
   },
@@ -644,56 +675,11 @@ export const useV2Store = create<V2State>((set, get) => ({
   setBeforeSnapshot: (img) => set({ beforeSnapshotBase64: img }),
   setAfterSnapshot: (img) => set({ afterSnapshotBase64: img }),
 
-  enqueueOffline: (item) => {
-    const entry: OfflineQueueItem = {
-      ...item,
-      id: "oq_" + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,"0")).join(""),
-      createdAt: new Date().toISOString(),
-    };
-    const next = [...get().offlineQueue, entry];
-    saveOfflineQueue(next);
-    set({ offlineQueue: next });
-    return entry.id;
-  },
-
-  removeOfflineItem: (id) => {
-    const next = get().offlineQueue.filter((i) => i.id !== id);
-    saveOfflineQueue(next);
-    set({ offlineQueue: next });
-  },
-
-  flushOfflineQueue: async (onlyId) => {
-    let sent = 0;
-    for (const item of get().offlineQueue) {
-      const state = wb();
-      if ((onlyId && item.id !== onlyId) || sending.has(item.id) ||
-          !get().offlineQueue.includes(item) || item.kind !== "prompt" ||
-          !item.nodeId || !item.worktreeId || !item.mode ||
-          state.connectionState.phase !== "open" || state.access !== "control" ||
-          state.activeNodeId !== item.nodeId || state.desk?.sessions[item.threadId]?.state ||
-          !state.threads.some(t => t.id === item.threadId && t.worktreeId === item.worktreeId)) continue;
-      sending.add(item.id);
-      try {
-        const result = await state.transport.call("thread.prompt", {
-          requestId: item.id, expectedNodeId: item.nodeId, expectedWorktreeId: item.worktreeId,
-          threadId: item.threadId, text: item.text, mode: item.mode,
-        }, {nodeId: item.nodeId});
-        if (result.accepted) {
-          get().removeOfflineItem(item.id);
-          sent++;
-        }
-      } catch {
-        state.showToast(state.locale === "zh" ? "任务未确认，已保留在队列中" : "No confirmation. Task kept in queue.", "info");
-      } finally {
-        sending.delete(item.id);
-      }
-    }
-    return sent;
-  },
-
   refreshBots: async () => {
+    const host=wb().transport; const request=++botSeq;
     try {
-      const res = await wb().transport.call("bot.list", undefined);
+      const res = await host.call("bot.list", undefined);
+      if(!currentHost(host) || request!==botSeq)return;
       set({ bots: res.bots ?? [] });
     } catch {
       // daemon offline or older build
@@ -701,10 +687,13 @@ export const useV2Store = create<V2State>((set, get) => ({
   },
 
   upsertBot: async (params) => {
+    const host=wb().transport;
+    if(!wb().canManageAgents || wb().access!=="control" || get().loading.bot)return null;
     set((s) => ({ loading: { ...s.loading, bot: true } }));
     try {
-      await wb().ensureLocalConnection();
-      const res = await wb().transport.call("bot.upsert", params);
+      const res = await host.call("bot.upsert", params);
+      if(!currentHost(host))return null;
+      botSeq++;
       set((s) => ({
         bots: [res.bot, ...s.bots.filter((b) => b.id !== res.bot.id)],
       }));
@@ -714,57 +703,67 @@ export const useV2Store = create<V2State>((set, get) => ({
       );
       return res.bot;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
       return null;
     } finally {
-      set((s) => ({ loading: { ...s.loading, bot: false } }));
+      if(currentHost(host))set((s) => ({ loading: { ...s.loading, bot: false } }));
     }
   },
 
-  deleteBot: async (id) => {
+  deleteBot: async (bot) => {
+    const host=wb().transport;
+    if(!wb().canManageAgents || wb().access!=="control")return false;
     try {
-      await wb().transport.call("bot.delete", { id });
-      set((s) => ({ bots: s.bots.filter((b) => b.id !== id) }));
-      wb().showToast(
-        wb().locale === "zh" ? "Bot 已删除" : "Bot deleted",
-        "info",
-      );
+      await host.call("bot.delete", { id:bot.id, expectedUpdatedAt:bot.updatedAt });
+      if(!currentHost(host))return false;
+      botSeq++;
+      set((s) => ({ bots: s.bots.filter((b) => b.id !== bot.id || b.updatedAt!==bot.updatedAt) }));
+      wb().showToast(wb().locale === "zh" ? "Bot 已删除" : "Bot deleted", "info");
+      return true;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
+      return false;
+    } finally {
+      if(currentHost(host))void get().refreshBots();
     }
   },
 
-  runBot: async (id, prompt) => {
+  runBot: async (bot, prompt, newSession = false) => {
+    const host=wb().transport;
+    if(get().loading.botRun || wb().access!=="control" || !bot.enabled ||
+       (!newSession && !prompt.trim()))return null;
     set((s) => ({ loading: { ...s.loading, botRun: true } }));
     try {
-      await wb().ensureLocalConnection();
-      const res = await wb().transport.call("bot.run", { id, prompt });
+      const res = await host.call("bot.run", {
+        id:bot.id, expectedUpdatedAt:bot.updatedAt, prompt, newSession, requestId:crypto.randomUUID(),
+      });
+      if(!currentHost(host))return null;
+      botSeq++;
       set((s) => ({
         bots: [res.bot, ...s.bots.filter((b) => b.id !== res.bot.id)],
       }));
+      // Only the still-mounted bot view decides whether to select the thread.
+      // A late reply must never navigate away from a new conversation.
       useWorkbenchStore.setState((s) => ({
-        threads: [
-          res.thread,
-          ...s.threads.filter((t) => t.id !== res.thread.id),
-        ],
-        activeThreadId: res.thread.id,
-        activeWorktreeId: res.thread.worktreeId || s.activeWorktreeId,
-        workspaceView: "chat",
-        onboardingDismissed: true,
+        threads:s.threads.some(t=>t.id===res.thread.id)?s.threads:[res.thread,...s.threads],
       }));
-      await wb().loadThread(res.thread.id);
       return res.thread;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
+      if(currentHost(host)) {
+        void get().refreshBots();
+      }
       return null;
     } finally {
-      set((s) => ({ loading: { ...s.loading, botRun: false } }));
+      if(currentHost(host))set((s) => ({ loading: { ...s.loading, botRun: false } }));
     }
   },
 
   refreshRoverOverview: async () => {
+    const host=wb().transport; const request=++overviewSeq;
     try {
-      const overview = await wb().transport.call("rover.overview", undefined);
+      const overview = await host.call("rover.overview", undefined);
+      if(!currentHost(host) || request!==overviewSeq)return;
       set({ roverOverview: overview });
     } catch {
       // ignore if disconnected
@@ -772,82 +771,90 @@ export const useV2Store = create<V2State>((set, get) => ({
   },
 
   refreshContextHub: async () => {
-    set((s) => ({ loading: { ...s.loading, contextHub: true } }));
+    const host=wb().transport; const request=++hubSeq;
+    set((s) => ({ contextHubFailed:false, loading: { ...s.loading, contextHub: true } }));
     try {
-      const hub = await wb().transport.call("rover.contextHub", undefined);
-      set({ contextHub: hub });
+      const hub = await host.call("rover.contextHub", undefined);
+      if(!currentHost(host) || request!==hubSeq)return;
+      set({ contextHub: hub, contextHubFailed:false });
     } catch {
-      // ignore if disconnected
+      if(currentHost(host) && request===hubSeq)set({contextHubFailed:true});
     } finally {
-      set((s) => ({ loading: { ...s.loading, contextHub: false } }));
+      if(currentHost(host) && request===hubSeq)set((s) => ({ loading: { ...s.loading, contextHub: false } }));
     }
   },
 
   upsertGlobalMemory: async (params) => {
+    const host=wb().transport;
+    if(wb().access!=="control")return null;
     try {
-      await wb().ensureLocalConnection();
-      const res = await wb().transport.call("rover.memory.upsert", params);
-      set((s) => {
-        const hub = s.contextHub;
-        if (!hub) return s;
-        return {
-          contextHub: {
-            ...hub,
-            globalMemories: [
-              res.memory,
-              ...hub.globalMemories.filter((m) => m.id !== res.memory.id),
-            ],
-          },
-        };
-      });
+      const res = await host.call("rover.memory.upsert", params);
+      if(!currentHost(host))return null;
       void get().refreshContextHub();
       void get().refreshRoverOverview();
-      wb().showToast(
-        wb().locale === "zh" ? "全局记忆已保存并同步至 Rover" : "Global memory saved to Rover",
-        "success",
+      const zh=wb().locale==="zh";
+      wb().showToast(res.mirrored
+        ? (zh?"已保存全局记忆":"Global memory saved")
+        : (zh?"已保存，但无法更新本地 Markdown 副本。":"Saved, but could not update the local Markdown copy."),
+        res.mirrored?"success":"info",
       );
       return res.memory;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      memoryFailure(host,err);
       return null;
     }
   },
 
-  deleteGlobalMemory: async (id) => {
+  deleteGlobalMemory: async (entry) => {
+    const host=wb().transport;
+    if(wb().access!=="control")return;
     try {
-      await wb().transport.call("rover.memory.delete", { id });
-      set((s) => {
-        const hub = s.contextHub;
-        if (!hub) return s;
-        return {
-          contextHub: {
-            ...hub,
-            globalMemories: hub.globalMemories.filter((m) => m.id !== id),
-          },
-        };
-      });
+      const res=await host.call("rover.memory.delete", {id:entry.id,expectedUpdatedAt:entry.updatedAt});
+      if(!currentHost(host))return;
+      if(!res.mirrored)wb().showToast(wb().locale==="zh" ? "已删除记忆，但无法移除本地 Markdown 副本。" : "Deleted memory. The local Markdown copy could not be removed.", "info");
+      void get().refreshContextHub();
       void get().refreshRoverOverview();
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      memoryFailure(host,err);
     }
   },
 
-  ensureRoverThread: async (opts) => {
+  ensureRoverThread: async (initial) => {
+    const host=wb().transport;
     try {
-      await wb().ensureLocalConnection();
-      const res = await wb().transport.call("rover.thread", opts);
-      useWorkbenchStore.setState((s) => ({
-        threads: [
-          ...s.threads.filter((t) => t.id !== res.thread.id),
-          res.thread,
-        ],
-        activeThreadId: res.thread.id,
-      }));
-      await wb().loadThread(res.thread.id);
-      return res.thread;
+      const {thread}=await host.call("rover.thread",{initial});
+      if (!currentHost(host) || thread.id!=="rover_main" || thread.worktreeId!=="wt_rover_main" || thread.roleId!=="rover")return null;
+      // A late response may populate the catalog. Only the initiating,
+      // still-visible composer can select it or submit the first prompt.
+      useWorkbenchStore.setState(s=>s.threads.some(t=>t.id===thread.id)
+        ? s : {threads:[...s.threads,thread]});
+      return thread;
     } catch (err) {
-      wb().showToast(err instanceof Error ? err.message : String(err), "error");
+      reportFailure(host,err);
       return null;
     }
   },
 }));
+
+// A host facade changes even when a previously connected node is selected
+// again. Only device preferences and explicitly routed drafts outlive it.
+useWorkbenchStore.subscribe?.((next,prev)=>{
+  if(next.transport===prev.transport && next.nodes===prev.nodes && next.connectionState===prev.connectionState && next.activeNodeId===prev.activeNodeId)return;
+  const state=useV2Store.getState();
+  const quotaHistory=next.nodes===prev.nodes && next.connectionState===prev.connectionState
+    ? state.quotaHistory : pruneQuotas(state.quotaHistory,next);
+  if(next.transport===prev.transport){
+    if(connectedHost(prev)!==connectedHost(next) || selectedQuotaScope(next)!==selectedQuotaScope(prev)) {
+      ++rateSeq;
+      useV2Store.setState({rateLimitStatus:null,rateLimitHost:null,quotaHistory});
+    } else if (state.quotaHistory!==quotaHistory)useV2Store.setState({quotaHistory});
+    return;
+  }
+  ++rateSeq;
+  needsSeq++;
+  taskSeq++;
+  memorySeq++;
+  taskFilter="";
+  if(usageRefreshTimer!==null){clearTimeout(usageRefreshTimer);usageRefreshTimer=null;}
+  useV2Store.setState({...useV2Store.getInitialState(),offlineQueue:state.offlineQueue,quotaHistory});
+});

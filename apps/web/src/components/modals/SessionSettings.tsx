@@ -1,16 +1,27 @@
+import {canMark,toggleDone} from "@/store/threadMarks";
+import {manualAction,runLabel,scheduleStatus} from "./schedule.logic";
+import {sessionVersion} from "@/store/threadEvents.logic";
+import { GroupAction, GroupChoices } from "../layout/GroupMenu";
 import { FolderAction } from "./Folders";
 import { useState, useEffect, useRef, type ReactNode } from "react";
 import {
   Archive,
   CalendarClock,
+  CircleCheck,
+  Circle,
   Ellipsis,
+  Pin,
+  PinOff,
   RotateCcw,
   Trash2,
 } from "lucide-react";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
+import { EMPTY_PIN_LIST, useSidebarPrefs } from "@/store/sidebarPrefs";
 import type { Thread, Schedule } from "@prism-rover/protocol";
 import { Action, Field, Choice, TextField } from "../ui/Controls";
 import { editDesk } from "@/store/outbox";
+import { threadDrafts, promptTitle } from "@/store/threadDrafts";
+import { resumeOrigin } from "../canvas/decisionNavigation";
 import { Modal } from "../ui/Modal";
 import { useAnchoredMenu } from "../ui/useAnchoredMenu";
 import { createPortal } from "react-dom";
@@ -24,13 +35,21 @@ export function SessionRow({
 }) {
   const zh = store((s) => s.locale === "zh"),
     desk = store((s) => s.desk),
-    view = store((s) => s.access === "view");
-  const [menu, show] = useState<{ anchor: HTMLElement; page: string } | null>(
+    view = store((s) => s.access === "view"),
+    hostId = store((s) => s.activeNodeId);
+  const pinnedThreadIds = useSidebarPrefs(
+    (s) => s.pinnedThreadIdsByHost[hostId || "local"] ?? EMPTY_PIN_LIST,
+  );
+  const togglePinThread = useSidebarPrefs((s) => s.togglePinThread);
+  const isPinned = pinnedThreadIds.includes(thread.id);
+  const [menu, show] = useState<{ anchor: HTMLElement; page: string; target?:string } | null>(
     null,
   );
   const anchor = useRef<HTMLButtonElement>(null);
-  const popup = useAnchoredMenu(menu, () => show(null));
+  const popup = useAnchoredMenu(menu, () => show(null), () => show(menu?{anchor:menu.anchor,page:"session"}:null));
   const [dialog, set] = useState("");
+  const dialogVersion = useRef<number>(undefined);
+  const revision=sessionVersion(thread,desk);
   const [title, rename] = useState("");
   const timer = useRef<number>(undefined);
   const id = thread.id,
@@ -47,7 +66,7 @@ export function SessionRow({
   const scheduled = desk?.jobs.some((j) => j.threadId === id && j.enabled);
   const stop = () => clearTimeout(timer.current);
   useEffect(() => stop, []);
-  if (view || !desk) return <>{children}</>;
+  if (view || !desk) return <div className="session-row">{children}</div>;
   const open = () =>
     show(anchor.current ? { anchor: anchor.current, page: "session" } : null);
   const run = async (action: string) => {
@@ -58,6 +77,7 @@ export function SessionRow({
         threadId: id,
         text: title,
         confirm: dialog === "trash",
+        expectedVersion: dialog ? dialogVersion.current : revision,
       })
     )
       set("");
@@ -80,6 +100,7 @@ export function SessionRow({
       onPointerCancel={stop}
     >
       {children}
+      {thread.markedDone && <CircleCheck size={14} className="shrink-0 text-[var(--accent-emerald)]" aria-label={zh ? "已标记完成" : "Marked done"} />}
       {archiving && <Archive size={13} />}
       {!!waiting && <small>{waiting}</small>}
       <Action
@@ -89,21 +110,50 @@ export function SessionRow({
         aria-expanded={!!menu}
         onClick={() => (menu ? show(null) : open())}
       >
-        <Ellipsis size={16} />
+        <Ellipsis size={14} />
       </Action>
       {menu &&
         createPortal(
           <div ref={popup} className="runtime-menu session-menu">
+            {menu.page==="groups"?
+              <GroupChoices ids={[id]} onBack={open} done={()=>show(null)}/>:<>
             <Action
               className="model-row"
               onClick={() => {
                 show(null);
+                togglePinThread(hostId, id);
+              }}
+            >
+              {isPinned ? <PinOff size={15} /> : <Pin size={15} />}
+              {isPinned
+                ? zh
+                  ? "取消置顶"
+                  : "Unpin thread"
+                : zh
+                  ? "置顶会话"
+                  : "Pin thread"}
+            </Action>
+            {!view && canMark(thread) && !archiving && info?.state!=="removing" && (
+              <Action className="model-row" onClick={() => {
+                show(null);
+                toggleDone(thread);
+              }}>
+                {thread.markedDone ? <Circle size={15}/> : <CircleCheck size={15}/>}
+                {thread.markedDone ? zh ? "取消完成标记" : "Mark not done" : zh ? "标记为完成" : "Mark done"}
+              </Action>
+            )}
+            <Action
+              className="model-row"
+              onClick={() => {
+                show(null);
+                dialogVersion.current=revision;
                 rename(thread.title);
                 set("rename");
               }}
             >
               {name}
             </Action>
+            <GroupAction show={()=>show({...menu,page:"groups",target:"group"})}/>
             <FolderAction repoId={thread.repoId} threadId={id} close={()=>show(null)} />
             {waiting > 0 && (
               <Action
@@ -118,7 +168,8 @@ export function SessionRow({
             )}
             <Action
               className="model-row"
-              disabled={!!waiting || info?.state === "removing"}
+              disabled={!archiving && (!!waiting || info?.state === "removing" || pending || thread.status==="blocked")}
+              title={pending||thread.status==="blocked" ? (zh?"请先处理待办":"Resolve pending decisions first") : undefined}
               onClick={() => void run(archiving ? "restore" : "archive")}
             >
               <Archive size={15} />
@@ -148,12 +199,14 @@ export function SessionRow({
               disabled={!!waiting || info?.state === "removing"}
               onClick={() => {
                 show(null);
+                dialogVersion.current=revision;
                 set("trash");
               }}
             >
               <Trash2 size={15} />
               {trash}
             </Action>
+            </>}
           </div>,
           menu.anchor.closest(".rover-root") ?? document.body,
         )}
@@ -188,8 +241,8 @@ export function SessionRow({
               {active && (
                 <p className="danger">
                   {zh
-                    ? "将终止当前任务并关闭待答问题和审批。"
-                    : "Stop active work and cancel pending questions and approvals."}
+                    ? "请先完成或停止任务，并处理待答问题和审批。"
+                    : "Finish or stop work and resolve pending questions and approvals first."}
                 </p>
               )}
               {scheduled && (
@@ -204,7 +257,7 @@ export function SessionRow({
           <Action
             type="submit"
             className="desk-primary"
-            disabled={dialog === "rename" ? !title.trim() : !!waiting}
+            disabled={dialog === "rename" ? !title.trim() : !!waiting || active}
           >
             {dialog === "rename" ? (zh ? "保存" : "Save") : trash}
           </Action>
@@ -220,9 +273,15 @@ export function Sessions() {
     hidden = store((s) => s.hiddenThreads),
     local = store((s) => s.canManageAgents),
     view = store((s) => s.access === "view");
-  const [trash, toggle] = useState(false),
+  const focus = store(s=>s.archiveReturn);
+  const node = store(s=>s.activeNodeId);
+  const original = hidden.find(t=>t.id===focus);
+  const restored = store(s=>focus && s.threads.some(t=>t.id===focus));
+  const draft=original && node ? threadDrafts.get(JSON.stringify([node,original.id])) : undefined;
+  const [busy, setBusy] = useState(false);
+  const [trash, toggle] = useState(() => !!focus && desk?.sessions[focus]?.state==="trash"),
     [query, search] = useState(""),
-    [purging, ask] = useState(""),
+    [purging, ask] = useState<{id:string;version?:number}>(),
     [days, setDays] = useState<number>();
   if (!desk) return <p>{zh ? "请更新主机引擎" : "Update the host engine"}</p>;
   const items = hidden.filter(
@@ -230,6 +289,23 @@ export function Sessions() {
       (desk.sessions[th.id]?.state === "trash") === trash &&
       th.title.toLowerCase().includes(query.toLowerCase()),
   );
+  if (original && items.includes(original)) {
+    items.splice(items.indexOf(original),1);
+    items.unshift(original);
+  }
+  const restore = async (id:string) => {
+    if (busy) return;
+    const before = store.getState();
+    setBusy(true);
+    try {
+      if (!await editDesk({action:"restore",threadId:id})) return;
+      const next = store.getState();
+      if (id===focus && next.transport===before.transport && next.archiveReturn===id &&
+          next.settingsOpen && next.activeThreadId===before.activeThreadId) await resumeOrigin(id);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className="desk-pane">
       <div>
@@ -271,8 +347,8 @@ export function Sessions() {
                   );
                 }).length +
                 (zh
-                  ? " 个会话将立即永久删除"
-                  : " sessions will be deleted immediately")
+                  ? " 个会话已到期。确认后将永久删除无活动工作的到期会话。"
+                  : " expired. Applying permanently deletes eligible sessions with no pending work.")
               : ""}
           </p>
           <Action
@@ -294,15 +370,27 @@ export function Sessions() {
         placeholder={zh ? "搜索会话" : "Find session"}
         onChange={(e) => search(e.target.value)}
       />
-      {!items.length && <p>{zh ? "此处暂无会话" : "No sessions here"}</p>}
+      {focus && !busy && !original && (restored
+        ? <Action onClick={()=>void resumeOrigin(focus)}>{zh?"已恢复，返回原会话":"Restored · Return to conversation"}</Action>
+        : <p role="status">{zh?"原会话已不可用":"Original conversation unavailable"}</p>)}
+      {!items.length && !restored && <p>{zh ? "此处暂无会话" : "No sessions here"}</p>}
       {items.map((th) => (
-        <div key={th.id}>
+        <div key={th.id} data-testid={th.id===focus ? "return-origin" : undefined}>
           <span>
+            {th.id===focus && <small>{trash ? (zh?"原会话已移入回收站":"Original conversation in trash")
+              : (zh?"原会话已归档":"Original conversation archived")}</small>}
             {th.title}
+            {th.id===focus && draft && <small>{zh?"本机草稿 · ":"Local draft · "}{promptTitle(draft)|| (zh?"保留在此设备":"Saved on this device")}</small>}
             <small>
               {th.provider}{" "}
-              {trash &&
-                !!desk.retention &&
+              {trash && desk.cleanupSkipped?.[th.id] ? (
+                <span role="status">{desk.cleanupSkipped[th.id]==="scheduled"
+                  ? zh?"等待下一批清理":"Scheduled for cleanup"
+                  : desk.cleanupSkipped[th.id]==="storage"
+                    ? zh?"存储不可用，稍后重试":"Storage unavailable. Retrying later"
+                    : zh?"待任务或审批结束后再清理":"Waiting for work or approvals to finish"}</span>
+              ) : trash &&
+                !!desk.retention && desk.sessions[th.id]?.removed &&
                 new Date(
                   (desk.sessions[th.id].removed! + desk.retention * 86400) *
                     1000,
@@ -312,22 +400,22 @@ export function Sessions() {
           {!view && (
             <>
               <Action
-                title={zh ? "恢复" : "Restore"}
-                onClick={() =>
-                  void editDesk({ action: "restore", threadId: th.id })
-                }
+                className={th.id===focus?"desk-primary":undefined}
+                disabled={busy}
+                onClick={()=>void restore(th.id)}
               >
                 <RotateCcw size={16} />
-                {zh ? "恢复" : "Restore"}
+                {th.id===focus ? (zh?"恢复并返回":"Restore and return") : (zh ? "恢复" : "Restore")}
               </Action>
               {trash &&
-                (purging === th.id ? (
+                (purging?.id === th.id ? (
                   <>
                     <Action
                       className="danger"
                       onClick={() =>
                         void editDesk({
                           action: "purge",
+                          expectedVersion:purging.version,
                           threadId: th.id,
                           confirm: true,
                         })
@@ -335,14 +423,14 @@ export function Sessions() {
                     >
                       {zh ? "确认永久删除" : "Delete forever"}
                     </Action>
-                    <Action onClick={() => ask("")}>
+                    <Action onClick={() => ask(undefined)}>
                       {zh ? "取消" : "Cancel"}
                     </Action>
                   </>
                 ) : (
                   <Action
                     title={zh ? "永久删除" : "Delete forever"}
-                    onClick={() => ask(th.id)}
+                    onClick={() => ask({id:th.id,version:desk.sessions[th.id]?.version})}
                   >
                     <Trash2 size={16} />
                   </Action>
@@ -362,42 +450,14 @@ const asLocal = (seconds: number) => {
     .toISOString()
     .slice(0, 16);
 };
-const runLabels: Record<string, string> = {
-  missed: "已跳过（主机离线或调度延迟）",
-  retry: "等待补跑",
-  superseded: "计划已更改，无法补跑",
-  claimed: "正在准备",
-  started: "执行中",
-  completed: "已完成",
-  cancelled: "已停止",
-  failed: "执行失败",
-  review: "引擎重启，请核对结果",
-  busy: "工作区忙，已跳过",
-  rejected: "启动被拒绝",
-  tree_error: "创建工作树失败",
-  policy: "策略禁止自动执行",
-  unavailable: "会话或工作树不可用",
-};
-function scheduleStatus(job: Schedule, zh: boolean) {
-  if (job.running) return zh ? "执行中" : "Running";
-  if (job.history?.some((h) => h.result === "retry"))
-    return zh ? "等待补跑" : "Retry queued";
-  if (job.enabled) return zh ? "已启用" : "Active";
-  const last = job.history?.[0];
-  if (
-    last &&
-    (last.result === "review" || (job.every === "once" && last.at === job.next))
-  ) {
-    if (zh) return runLabels[last.result] ?? last.result;
-    return last.result === "review"
-      ? "Check last run"
-      : last.result[0].toUpperCase() +
-          last.result.slice(1).replaceAll("_", " ");
-  }
-  return zh ? "已暂停" : "Paused";
+export function Schedules() {
+  const node = store(s => s.activeNodeId);
+  return <ScheduleList key={node} />;
 }
 
-export function Schedules() {
+function ScheduleList() {
+  const control = store(s => s.access==="control");
+  const worktrees = store(s => s.worktrees);
   const zh = store((s) => s.locale === "zh"),
     desk = store((s) => s.desk),
     local = store((s) => s.canManageAgents && s.access === "control");
@@ -408,7 +468,14 @@ export function Schedules() {
   const command = async (action: string, j: Schedule) => {
     busySet(true);
     try {
-      if (await editDesk({ action: "job." + action, id: j.id, job: j }))
+      const source = threads.find((t) => t.id===j.threadId);
+      const job = action==="save" && source ? {
+        id:j.id, threadId:source.id, name:j.name, text:j.text, mode:j.mode, next:j.next, every:j.every,
+        revision:j.revision, enabled:true, catchUp:j.catchUp, provider:source.provider, model:source.model,
+        instanceId:source.instanceId, profileId:source.profileId, reasoningEffort:source.reasoningEffort,
+        repoId:source.repoId, worktreeId:source.worktreeId,
+      } : undefined;
+      if (await editDesk({ action:"job."+action, id:j.id, expectedRevision:j.revision, job }))
         set(undefined);
     } finally {
       busySet(false);
@@ -419,16 +486,20 @@ export function Schedules() {
     (t) =>
       t.provider !== "agy" &&
       t.policy !== "turbo" &&
-      !desk.sessions[t.id]?.state,
+      !!t.repoId && worktrees.some(w => w.id===t.worktreeId && w.repoId===t.repoId) &&
+      (t.provider!=="api" || !!t.profileId) && !t.sideChatParentId &&
+      !t.roleId?.startsWith("delegate:") && !t.roleId?.startsWith("consult:") &&
+      t.lifecycle!=="archived" && t.lifecycle!=="trashed" && !desk.sessions[t.id]?.state,
   );
-  const canSave = sources.some((t) => t.id === draft?.threadId);
-  if (draft)
+  const currentSource=sources.find((t)=>t.id===draft?.threadId);
+  const canSave = !!currentSource;
+  if (draft && local)
     return (
       <form
         className="desk-pane"
         onSubmit={(e) => {
           e.preventDefault();
-          void command("save", draft);
+          if (!busy && canSave) void command("save", draft);
         }}
       >
         <Field
@@ -451,12 +522,13 @@ export function Schedules() {
             )}
             {sources.map((t) => (
               <option key={t.id} value={t.id}>
-                {t.title} · {t.provider}
+                {t.title} · {t.provider}{t.model && " / "+t.model}
               </option>
             ))}
           </Choice>
         </label>
         <label>
+          {currentSource && <small>{[worktrees.find(w=>w.id===currentSource.worktreeId)?.name,currentSource.provider,currentSource.model,currentSource.reasoningEffort,currentSource.policy].filter(Boolean).join(" · ")}</small>}
           {zh ? "运行方式" : "Run in"}
           <Choice
             value={draft.mode}
@@ -520,8 +592,8 @@ export function Schedules() {
         </label>
         <p>
           {zh
-            ? "按主机时间运行，使用来源会话的助手与权限。独立会话共享项目文件，独立工作树使用新分支。"
-            : "Uses host time and source agent permissions. New sessions share files. New worktrees use separate branches."}
+            ? "使用本设备的时区选择时间。主机每 24 小时或每 7 天执行一次。来源会话的模型、端点或权限变化后将暂停，等待你重新确认。"
+            : "Times use this device’s time zone. Repeats use fixed 24-hour or 7-day intervals. Changes to the source model, endpoint or permissions require review."}
         </p>
         <div>
           <Action type="button" onClick={() => set(undefined)}>
@@ -576,8 +648,8 @@ export function Schedules() {
       )}
       {!desk.jobs.length && <p>{zh ? "暂无定时任务" : "No scheduled tasks"}</p>}
       {desk.jobs.map((j) => {
-        const pending = j.history?.some((h) => h.result === "retry");
-        const canPause = j.enabled || pending;
+        const runAction = local && manualAction(j,Date.now()/1000);
+        const canPause = j.enabled || j.running;
         const expired = !canPause && j.next <= Date.now() / 1000;
         const mode = {
           session: zh ? "独立会话" : "New session",
@@ -601,7 +673,7 @@ export function Schedules() {
               </small>
             </div>
             <p>
-              {mode} · {every}
+              {mode} · {every} {[j.provider,j.model,j.reasoningEffort].filter(Boolean).join(" / ")}
               {j.enabled && (
                 <>
                   {zh ? " · 下次执行 " : " · Next "}
@@ -609,10 +681,22 @@ export function Schedules() {
                 </>
               )}
             </p>
+            {control && !local && canPause && (
+              <Action disabled={busy} onClick={()=>void command("pause",j)}>{zh?"暂停":"Pause"}</Action>
+            )}
             {local && (
               <div className="schedule-actions">
+                {runAction && (
+                  <Action
+                    disabled={busy}
+                    title={zh?"单独运行一次，保留原定时间":"Run once without changing the schedule"}
+                    onClick={()=>void command("run",j)}
+                  >
+                    {runAction==="missed" ? zh?"补跑":"Run missed" : zh?"立即运行":"Run now"}
+                  </Action>
+                )}
                 <Action
-                  disabled={busy || j.running || pending}
+                  disabled={busy || j.running}
                   onClick={() => set(j)}
                 >
                   {expired
@@ -623,9 +707,9 @@ export function Schedules() {
                       ? "编辑"
                       : "Edit"}
                 </Action>
-                {!expired && (
+                {!expired && j.targetStatus!=="requiresBinding" && (
                   <Action
-                    disabled={busy || j.running}
+                    disabled={busy}
                     onClick={() =>
                       void command(canPause ? "pause" : "resume", j)
                     }
@@ -654,21 +738,12 @@ export function Schedules() {
                   {zh ? "执行记录" : "Run history"} · {j.history.length}
                 </summary>
                 {j.history.map((h, i) => (
-                  <div key={i}>
+                  <div key={h.runId || i}>
                     <span>
                       {new Date(h.at * 1000).toLocaleString()} ·{" "}
-                      {zh ? (runLabels[h.result] ?? h.result) : h.result}
+                      {h.manual && (zh ? "手动 · " : "Manual · ")}
+                      {runLabel(h.result,zh)}
                     </span>
-                    {local && h.result === "missed" && (
-                      <Action
-                        disabled={busy || j.running}
-                        onClick={() =>
-                          void command("retry", { ...j, next: h.at })
-                        }
-                      >
-                        {zh ? "补跑" : "Run missed"}
-                      </Action>
-                    )}
                     {h.threadId && threads.some((t) => t.id === h.threadId) && (
                       <Action
                         onClick={() => {
@@ -701,15 +776,21 @@ export function Power() {
         <small>
           {desk.powerFailed
             ? zh
-              ? "系统未允许"
-              : "Unavailable"
+              ? "系统未授予防休眠权限，将自动重试"
+              : "Sleep protection unavailable. Retrying automatically."
             : desk.awake
               ? zh
                 ? "正在保持唤醒"
                 : "Keeping awake"
-              : zh
-                ? "允许息屏和手动休眠"
-                : "Display sleep and manual sleep remain available"}
+              : desk.power === "tasks"
+                ? zh
+                  ? "运行任务或终端时保持主机唤醒"
+                  : "Keeps the host awake during active tasks or terminals"
+                : desk.power === "engine" || desk.power === "app"
+                  ? zh ? "等待主机确认" : "Waiting for the host"
+                  : zh
+                    ? "允许息屏和手动休眠"
+                    : "Display sleep and manual sleep remain available"}
         </small>
       </span>
       <Choice

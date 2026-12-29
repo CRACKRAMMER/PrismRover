@@ -13,7 +13,18 @@ export type TransportKind = "live";
 export type ConnectionState =
   | { phase: "idle" }
   | { phase: "connecting"; attempt: number }
-  | { phase: "open"; latencyMs?: number; recovery?:{host:string; count:number; gap:boolean} }
+  | {
+      phase: "open";
+      latencyMs?: number;
+      recovery?: {
+        host: string;
+        count: number;
+        gap: boolean;
+        snapshotRequired?: boolean;
+        authEpoch?: number;
+        scannedThrough?: number;
+      };
+    }
   | { phase: "reconnecting"; attempt: number; retryInMs: number; lastError?: string }
   | { phase: "unauthorized"; message: string }
   | { phase: "closed"; lastError?: string };
@@ -30,6 +41,8 @@ export type LinkKind =
 /** UI-level view of a reachable PrismRover target (proverd node or SSH host). */
 export interface TargetNode {
   id: string;
+  /** Local startup preference only. Never conveys a permission or routing scope. */
+  preferredOnStartup?: boolean;
   name: string;
   kind: TargetKind;
   /** Effective data-plane route label (Zero-Relay direct or P2P). */
@@ -60,6 +73,9 @@ export interface TargetNode {
 export interface AddNodeRequest {
   rtc?: import("@/platform").NativeConnectParams["rtc"];
   expectedHost?: string;
+  sshGateway?: string;
+  /** One interactive pairing only. Never persist or use for reconnection. */
+  previousFingerprint?: string;
   endpoints?: string[];
   kind: TargetKind;
   name: string;
@@ -69,6 +85,7 @@ export interface AddNodeRequest {
   /** Optional SHA-256 fingerprint to pin in Tauri native storage. */
   pinnedFingerprint?: string;
   /** SSH fields */
+  expectedHostKeySha256?: string;
   host?: string;
   hostname?: string;
   user?: string;

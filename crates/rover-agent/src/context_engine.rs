@@ -70,7 +70,7 @@ static QUOTA_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 
 static RETRY_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:retry[- ]after[:\s]+|try again in\s+|resets?\s+in\s+|wait\s+)([0-9]+(?:\s*(?:ms|s|sec(?:onds?)?|m|min(?:utes?)?|h|hours?))?)")
+    Regex::new(r"(?i)\b(?:retry[- _]after[ :=]+|try again in +|resets? in +|wait +)([0-9]{1,18}) *(ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)?\b")
         .expect("static retry-after regex")
 });
 
@@ -91,14 +91,25 @@ pub fn detect_quota_exhausted(text: &str) -> Option<QuotaFailure> {
     } else {
         0
     };
-    let retry_after = RETRY_AFTER_RE
-        .captures(trimmed)
-        .map(|c| c[1].trim().to_string())
+    let retry_after = RETRY_AFTER_RE.captures(trimmed)
+        .and_then(|c| {
+            let hint = format!("{}{}", &c[1], c.get(2).map_or("", |m| m.as_str()));
+            crate::rate_limit_guard::parse_retry_after_secs(&hint)
+        })
+        .map(|seconds| format!("{seconds}s"))
         .unwrap_or_default();
+    let mut reason = if http_status == 429 {
+        "HTTP 429: rate limit reached".to_string()
+    } else {
+        "Provider quota exceeded".to_string()
+    };
+    if !retry_after.is_empty() {
+        reason.push_str(&format!(" (retry-after: {retry_after})"));
+    }
     Some(QuotaFailure {
         detected: true,
         http_status,
-        reason: trimmed.chars().take(300).collect(),
+        reason,
         retry_after,
     })
 }
@@ -144,6 +155,45 @@ pub fn l1_clear_old_tool_results(
     (cleared, before, after)
 }
 
+/// Reuse the same text-only projection as the next provider request.
+/// No attachments, selection handles or interrupted, unanswered prompts.
+pub(crate) fn summary_events(window: rover_store::ChatWindow) -> Vec<ThreadEvent> {
+    let mut out=Vec::new();
+    let mut push=|m:&rover_store::ForkMessage, key:&str| {
+        out.push(ThreadEvent{
+            id:String::new(),thread_id:String::new(),timestamp:String::new(),event_id:0,
+            kind:m.kind.clone(),turn:m.turn,payload:serde_json::json!({(key):m.text}),
+        });
+    };
+    if let Some(m)=window.summary {
+        push(&m,"summaryMarkdown");
+    }
+    for group in window.entries.chunk_by(|a,b|a.turn==b.turn) {
+        let both=group.iter().any(|m|m.kind=="user_message") && group.iter().any(|m|m.kind=="assistant_message");
+        for m in group {
+            if m.kind=="handoff" { push(m,"summary"); }
+            else if both { push(m,"text"); }
+        }
+    }
+    out
+}
+
+pub(crate) fn context_tokens(window:&rover_store::ChatWindow)->i64{
+    window.summary.iter().chain(&window.entries).map(|m| estimate_tokens(&m.text)).sum()
+}
+
+fn clip_summary(text:&str,limit:usize)->String {
+    let mut chars=text.chars();
+    let mut start:String=chars.by_ref().take(limit).collect();
+    if chars.next().is_none(){return start}
+    // Keep early decisions as well as recent progress, never cut a UTF-8 sequence.
+    start.truncate(start.char_indices().nth(limit/2).map_or(start.len(), |(i,_)|i));
+    let tail:String=text.chars().rev().take(limit/2).collect();
+    start.push_str("\n[…]\n");
+    start.extend(tail.chars().rev());
+    start
+}
+
 /// Layer 2 Deterministic Zero-Config Structured Compaction Fallback:
 /// Compacts an entire thread history into a tight, factual Markdown context block
 /// (`Objective + Recent Turns + Key Files & Diff + Latest Checkpoint`) without requiring
@@ -176,6 +226,22 @@ pub fn l2_build_structured_summary(
         out.push_str(&format!("- Active changes:\n{}\n", diff_summary.trim()));
     }
 
+    // Flatten only our own deterministic wrapper. Without this the next
+    // compaction either forgot earlier decisions or recursively nested titles,
+    // checkpoints and diff summaries until they exhausted the context window.
+    const HISTORY:&str="\n### Recent Dialogue Highlights\n";
+    let previous=events.iter().rev()
+        .filter(|e|matches!(e.kind.as_str(),"context_compacted"|"context_rebuilt"))
+        .filter_map(|e|e.payload.get("summaryMarkdown")?.as_str())
+        .find(|s|!s.trim().is_empty())
+        .map(|s|if s.starts_with("## Compacted Session Context — "){
+            s.split_once(HISTORY).map_or("",|(_,body)|body)
+        } else {s}).unwrap_or("").trim();
+    if !previous.is_empty(){
+        out.push_str(HISTORY);
+        out.push_str(&clip_summary(previous,3200));
+        out.push('\n');
+    }
     // Keep the most recent 6 dialogue turns concisely.
     let dialogue: Vec<&ThreadEvent> = events
         .iter()
@@ -183,7 +249,7 @@ pub fn l2_build_structured_summary(
         .collect();
     let tail_start = dialogue.len().saturating_sub(6);
     if !dialogue[tail_start..].is_empty() {
-        out.push_str("\n### Recent Dialogue Highlights\n");
+        if previous.is_empty() { out.push_str(HISTORY); }
         for ev in &dialogue[tail_start..] {
             let txt = ev
                 .payload

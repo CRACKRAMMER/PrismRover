@@ -92,12 +92,14 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
         *is_binary = false;
     };
 
-    for raw_line in raw.lines() {
+    // Strip CR for structured display only. In a patch body CR is part of
+    // the file and must survive indexing and reverse application.
+    for raw_line in raw.split_terminator('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
         if (old_left > 0 || new_left > 0) && !combined {
             if let (Some(h), Some(c)) = (hunk.as_mut(), cur.as_mut()) {
-                raw_buf.push_str(line);
+                raw_buf.push_str(raw_line);
                 raw_buf.push('\n');
                 if let Some(rest) = line.strip_prefix('+') {
                     h.lines.push(GitDiffLine {
@@ -106,7 +108,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
                         new_line,
                         content: rest.to_string(),
                     });
-                    new_line += 1;
+                    new_line = new_line.saturating_add(1);
                     new_left -= 1;
                     c.additions += 1;
                 } else if let Some(rest) = line.strip_prefix('-') {
@@ -116,7 +118,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
                         new_line: 0,
                         content: rest.to_string(),
                     });
-                    old_line += 1;
+                    old_line = old_line.saturating_add(1);
                     old_left -= 1;
                     c.deletions += 1;
                 } else if line.starts_with('\\') {
@@ -129,8 +131,8 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
                         new_line,
                         content: content.to_string(),
                     });
-                    old_line += 1;
-                    new_line += 1;
+                    old_line = old_line.saturating_add(1);
+                    new_line = new_line.saturating_add(1);
                     old_left -= 1;
                     new_left -= 1;
                 }
@@ -162,7 +164,10 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
                 deletions: 0,
                 language: String::new(),
                 hunks: Vec::new(),
+                preview: String::new(),
+                counts_unknown: false,
                 raw_patch: String::new(),
+                review_revision: String::new(),
                 image_diff: None,
             });
         } else if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
@@ -190,7 +195,10 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
                 deletions: 0,
                 language: String::new(),
                 hunks: Vec::new(),
+                preview: String::new(),
+                counts_unknown: false,
                 raw_patch: String::new(),
+                review_revision: String::new(),
                 image_diff: None,
             });
             combined = true;
@@ -275,7 +283,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<GitFileDiff> {
         }
 
         if cur.is_some() {
-            raw_buf.push_str(line);
+            raw_buf.push_str(raw_line);
             raw_buf.push('\n');
         }
     }
@@ -306,7 +314,7 @@ pub fn build_hunk_patch(file_diff: &GitFileDiff, hunk_index: usize) -> Option<St
     let mut hunk_blocks: Vec<Vec<&str>> = Vec::new();
     let mut in_hunk = false;
 
-    for line in file_diff.raw_patch.lines() {
+    for line in file_diff.raw_patch.split_terminator('\n') {
         if line.starts_with("@@ ") {
             in_hunk = true;
             hunk_blocks.push(vec![line]);
@@ -352,11 +360,10 @@ fn parse_hunk_header(line: &str) -> Option<GitDiffHunk> {
 }
 
 fn parse_range(s: &str) -> Option<(i32, i32)> {
-    if let Some((a, b)) = s.split_once(',') {
-        Some((a.parse().ok()?, b.parse().ok()?))
-    } else {
-        Some((s.parse().ok()?, 1))
-    }
+    let (a,b)=s.split_once(',').unwrap_or((s,"1"));
+    let (start,count)=(a.parse::<i32>().ok()?,b.parse::<i32>().ok()?);
+    if start < 0 || count < 0 || start.checked_add(count.max(1)).is_none() { return None; }
+    Some((start,count))
 }
 
 fn parse_diff_git_header(s: &str) -> (String, String) {

@@ -64,3 +64,9 @@ it("reveals work resumed on another client and protects terminals, approvals and
     expect(projectList("host", [repo], activity).repos).toEqual([repo]);
   }
 });
+
+it("does not move project-bound bots into the virtual workspace when their tree is removed", () => {
+  const global = {...session, id:"bot", repoId:"", worktreeId:"wt_rover_main", roleId:"bot:one"};
+  const orphan = {...session, id:"orphan", worktreeId:"missing", roleId:"bot:two"};
+  expect(projectList("another", [repo], {...activity,threads:[global,orphan]}).threads).toEqual([global]);
+});

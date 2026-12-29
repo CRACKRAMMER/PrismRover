@@ -48,7 +48,10 @@ export function applyThemePreference(pref: ThemePreference): ResolvedTheme {
  * Keeps `<meta name="color-scheme">`, `data-theme`, and JS consumers (e.g. xterm.js)
  * synchronized with both manual overrides and live OS system preference changes.
  */
-export function useResolvedTheme(pref: ThemePreference): {
+export function useResolvedTheme(
+  pref: ThemePreference,
+  onExternalChange?: (next: ThemePreference) => void,
+): {
   resolved: ResolvedTheme;
   systemTheme: ResolvedTheme;
 } {
@@ -67,6 +70,18 @@ export function useResolvedTheme(pref: ThemePreference): {
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, []);
+
+  useEffect(() => {
+    if (!onExternalChange) return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== STORAGE_KEY) return;
+      const next: ThemePreference =
+        ev.newValue === "light" || ev.newValue === "dark" ? ev.newValue : "system";
+      onExternalChange(next);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [onExternalChange]);
 
   return {
     resolved: pref === "system" ? systemTheme : pref,

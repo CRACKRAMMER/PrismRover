@@ -1,0 +1,121 @@
+/* Keep the model name readable when the driver, profile or path is long. */
+.active-model-label {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+}
+.active-model-source {
+  display: flex;
+  /* Shrink the profile first, and only if the pair actually overflows. */
+  flex-shrink: 4;
+  min-width: min(27%, 3.5em);
+  justify-content: flex-end;
+}
+.active-model-name {
+  /* When the profile is hidden, the model can use the entire label. */
+  min-width: 0;
+  text-align: start;
+}
+.runtime-agents [data-current-model] {
+  padding: 6px 9px 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.runtime-agents [data-current-model] span {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.runtime-parallel,
+.runtime-presets {
+  border-top: 1px solid var(--border-subtle);
+  padding-block: 5px;
+}
+.rover-root .runtime-presets header {
+  padding: 2px 7px 3px;
+  min-height: 24px;
+  font-size: 12px;
+}
+.preset-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 4px;
+}
+.preset-list button,
+.runtime-parallel button {
+  font-size: 12px;
+  min-height: 29px;
+  color: var(--text-secondary);
+  border-radius: 7px;
+  padding-inline: 7px;
+}
+.preset-list .preset-entry {
+  display: flex;
+  max-width: 100%;
+  background: var(--bg-elevated);
+  border-radius: 7px;
+}
+.preset-entry button:last-child:not(:first-child) {
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.runtime-parallel .parallel-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  text-align: start;
+  font-weight: 500;
+}
+.runtime-parallel .parallel-toggle[aria-pressed="true"] {
+  color: var(--accent-sky);
+  background: var(--wb-soft);
+}
+.runtime-parallel button:hover,
+.preset-list button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.preset-list .preset-add {
+  color: var(--accent-sky);
+}
+.runtime-presets > :last-child:not(.preset-list) {
+  padding: 5px;
+}
+@container (max-width: 475px) {
+  .active-model-label .active-model-source {
+    display: none;
+  }
+  .rover-root .compose-bar .compose-model .agent-choice {
+    font-size: 13px;
+  }
+}
+@media (pointer: coarse) {
+  .rover-root .runtime-picker[data-page="agent"] {
+    width: 324px;
+  }
+  .rover-root .runtime-picker :is(button, .model-row, header button, input),
+  .rover-root :is(.add-menu, .policy-menu) .model-row {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .rover-root .runtime-picker .model-row,
+  .rover-root .runtime-picker input {
+    font-size: clamp(14px, var(--wb-size), 17px);
+  }
+  .preset-list button,
+  .runtime-parallel button {
+    padding-inline: 10px;
+    font-size: 14px;
+  }
+  .runtime-agents [data-current-model] {
+    font-size: 13px;
+  }
+  .rover-root .runtime-picker .catalog-filter {
+    min-height: 46px;
+  }
+}

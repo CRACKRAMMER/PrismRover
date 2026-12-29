@@ -1,354 +1,188 @@
-import { useCallback, useEffect, useState } from "react";
-import {
-  CheckCircle2,
-  Clock,
-  GitBranch,
-  Loader2,
-  Play,
-  Plus,
-  RefreshCw,
-  Trash2,
-  XCircle,
-} from "lucide-react";
-import type { DurableWorkflowRunView, DurableWorkflowView } from "@prism-rover/protocol";
-import { Action, Field } from "@/components/ui/Controls";
-import { useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronRight, GitBranch, ListChecks, Pencil, Plus, RefreshCw, Trash2, Workflow } from "lucide-react";
+import type { DurableWorkflowView } from "@prism-rover/protocol";
+import { Action, Choice } from "@/components/ui/Controls";
+import { useWorkbenchStore as useStore } from "@/store/useWorkbenchStore";
+import { WorkflowDesigner,stepIcons } from "../automation/WorkflowDesigner";
+import {RemoteScheduleLine,ScheduleLine,UnconfirmedWrites,useScheduleBook} from "../automation/WorkflowSchedule";
+import { WorkflowTarget } from "../automation/WorkflowTarget";
+import { useWorkflowTarget } from "../automation/workflowInbox";
+import { connectedHost } from "@/store/hostStatus.logic";
+import { ManualWorkflowRun } from "../automation/ManualWorkflowRun";
+import { WorkflowRunCard } from "../automation/WorkflowRunCard";
+import { isWaiting,mergeRun,runOrder,newStep,type Draft,type Run } from "../automation/workflow.logic";
+import "../automation/workflow.css";
+import {scopeOf} from "@/store/documents";
+import {usePluginRecipe} from "../plugins/catalog";
 
 export function WorkflowsPanel() {
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const readOnly = useWorkbenchStore((s) => s.access === "view");
-  const repos = useWorkbenchStore((s) => s.repos);
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
-  const showToast = useWorkbenchStore((s) => s.showToast);
+  const host=useStore(s=>s.activeNodeId);
+  return <WorkflowRoute key={host} />;
+}
 
-  const [workflows, setWorkflows] = useState<DurableWorkflowView[]>([]);
-  const [runs, setRuns] = useState<DurableWorkflowRunView[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [name, setName] = useState("");
-  const [prompt, setPrompt] = useState("");
-  const [verifyCmd, setVerifyCmd] = useState("cargo test");
-  const [needApproval, setNeedApproval] = useState(true);
-  const [signalNote, setSignalNote] = useState<Record<string, string>>({});
+function WorkflowRoute(){
+  const target=useWorkflowTarget();
+  const [opened,open]=useState(!target);
+  // Preserve a designer already open in this workspace, but do not load
+  // all templates, schedules or history merely to review one request.
+  useEffect(()=>{if(!target)open(true);},[target]);
+  return <>
+    {target&&<WorkflowTarget key={target.requestId} target={target}/>}
+    {opened&&<div hidden={!!target}><HostWorkflows/></div>}
+  </>;
+}
 
-  const refresh = useCallback(async () => {
+function HostWorkflows() {
+  const zh=useStore(s=>s.locale==="zh");
+  const canAct=useStore(s=>s.access==="control"&&!!connectedHost(s));
+  const owner=useStore(s=>s.canManageAgents && s.access==="control");
+  const repos=useStore(s=>s.repos);
+  const trees=useStore(s=>s.worktrees);
+  const selected=useStore(s=>s.activeWorktreeId);
+  const transport=useStore(s=>s.transport);
+  const activeRepo=repos.find(r=>r.id===trees.find(t=>t.id===selected)?.repoId);
+  const [templates,setTemplates]=useState<DurableWorkflowView[]>([]);
+  const [reading,reloadBook]=useState(0);
+  const book=useScheduleBook(owner,reading);
+  const [runs,setRuns]=useState<Run[]>([]);
+  const [busy,setBusy]=useState(false);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState("");
+  const scope=useStore(scopeOf);
+  const [draft,edit]=useState<Draft>();
+  const recipe=usePluginRecipe(s=>s.recipe);
+  useEffect(()=>{
+    if(!owner||!activeRepo||!recipe||recipe.scope!==scope||draft)return;
+    edit({name:recipe.name,repoId:activeRepo.id,baseBranch:activeRepo.defaultBranch,
+      description:recipe.source,enabled:false,steps:[{...newStep([],"agent_prompt",zh),prompt:recipe.prompt}]});
+    usePluginRecipe.setState({recipe:undefined});
+  },[owner,activeRepo,scope,recipe,draft,zh]);
+  const [confirm,remove]=useState<string>();
+  const [targets,choose]=useState<Record<string,string>>({});
+  const seq=useRef(0);
+  const current=()=>useStore.getState().transport===transport;
+  const update=useCallback((r:Run)=>{
+    if (useStore.getState().transport===transport) setRuns(items=>mergeRun(items,r));
+  },[transport]);
+
+  const refresh=useCallback(async()=>{
+    const id=++seq.current;
     setLoading(true);
     try {
-      const transport = useWorkbenchStore.getState().transport;
-      const [wfRes, runRes] = await Promise.all([
-        transport.call("workflow.list", undefined),
-        transport.call("workflow.runs", { limit: 30 }),
-      ]);
-      setWorkflows(wfRes.workflows ?? []);
-      setRuns(runRes.runs ?? []);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setLoading(false);
+      const [w,r]=await Promise.all([transport.call("workflow.list",undefined),transport.call("workflow.runs",{limit:100})]);
+      if(id!==seq.current||useStore.getState().transport!==transport)return;
+      setTemplates(w.workflows??[]);
+      reloadBook(n=>n+1);
+      setRuns(old=>old.reduce((acc,view)=>mergeRun(acc,view),[...(r.runs??[])].sort(runOrder)));
+      setError("");
+    }catch(e){
+      if(id===seq.current)setError(e instanceof Error?e.message:String(e));
+    }finally{
+      if(id===seq.current)setLoading(false);
     }
-  }, [showToast]);
+  },[transport]);
 
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const createPreset = async () => {
-    if (!name.trim() || readOnly) return;
-    const steps: DurableWorkflowView["steps"] = [
-      { id: "wt", kind: "worktree_create", title: zh ? "创建隔离 Worktree" : "Create Worktree" },
-      {
-        id: "agent",
-        kind: "agent_prompt",
-        title: zh ? "Agent 执行任务" : "Agent Execute",
-        prompt: prompt.trim() || name.trim(),
-        provider: "codex",
-      },
-    ];
-    if (verifyCmd.trim()) {
-      steps.push({
-        id: "verify",
-        kind: "shell_verify",
-        title: zh ? "验证测试" : "Verify Tests",
-        command: verifyCmd.trim(),
-      });
-    }
-    if (needApproval) {
-      steps.push({
-        id: "approve",
-        kind: "human_signal",
-        title: zh ? "人工确认提交" : "Human Sign-Off",
-        prompt: zh ? "检查变更与测试结果后批准提交？" : "Approve diff & commit?",
-        signalName: "approve_commit",
-        signalTimeoutHours: 72,
-      });
-    }
-    steps.push({
-      id: "commit",
-      kind: "git_commit",
-      title: zh ? "自动提交变更" : "Commit Changes",
-      commitMessage: `chore(workflow): ${name.trim()}`,
+  useEffect(()=>{
+    const off=transport.on("workflow.updated",(view,meta)=>{
+      if(meta.nodeId===useStore.getState().activeNodeId && view?.run?.id && Array.isArray(view.steps)) update(view);
     });
-
-    try {
-      await useWorkbenchStore.getState().transport.call("workflow.upsert", {
-        name: name.trim(),
-        description: prompt.trim(),
-        repoId: repos[0]?.id ?? "",
-        baseBranch: repos[0]?.defaultBranch ?? "main",
-        steps,
-        enabled: true,
-      });
-      setName("");
-      setPrompt("");
-      showToast(zh ? "已保存持久化工作流" : "Durable workflow saved", "success");
-      await refresh();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+    const wake=()=>{if(document.visibilityState==="visible"&&current())void refresh();};
+    document.addEventListener("visibilitychange",wake);
+    void refresh();
+    return ()=>{seq.current++;off();document.removeEventListener("visibilitychange",wake);};
+  },[transport,refresh,update]);
+  const startDraft=(preset=false)=>{
+    remove(undefined);
+    const next:Draft={name:preset?(zh?"审查暂存内容":"Review staged changes"):"",repoId:activeRepo?.id??"",
+      baseBranch:activeRepo?.defaultBranch??"",description:"",enabled:true,steps:[]};
+    if(preset){
+      next.steps.push({...newStep([],"human_signal",zh),prompt:zh?"确认本次提交的文件？":"Confirm the staged files for this commit?"});
+      next.steps.push(newStep(next.steps,"git_commit",zh));
     }
+    edit(next);
   };
+  async function apply(fn:()=>Promise<void>){
+    if(busy||!current()||!canAct)return;
+    setBusy(true);setError("");
+    try { await fn(); if(current())await refresh(); }
+    catch(e){ if(current())setError(e instanceof Error?e.message:String(e)); }
+    finally {setBusy(false);}
+  }
+  const save=()=>void apply(async()=>{
+    if(!draft||!owner)return;
+    await transport.call("workflow.upsert",{id:draft.id,name:draft.name.trim(),steps:draft.steps,
+      description:draft.description,repoId:draft.repoId,baseBranch:draft.baseBranch,enabled:draft.enabled,expectedVersion:draft.version??0});
+    if(current())edit(undefined);
+  });
 
-  const startWorkflow = async (workflowId: string) => {
-    try {
-      await useWorkbenchStore.getState().transport.call("workflow.start", {
-        workflowId,
-        worktreeId: activeWorktreeId ?? undefined,
-      });
-      showToast(zh ? "工作流已启动" : "Workflow started", "info");
-      await refresh();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-
-  const resolveSignal = async (runId: string, approved: boolean) => {
-    try {
-      await useWorkbenchStore.getState().transport.call("workflow.signal", {
-        runId,
-        approved,
-        response: signalNote[runId] ?? "",
-      });
-      showToast(
-        approved
-          ? zh
-            ? "已批准，工作流继续执行"
-            : "Approved; workflow resumed"
-          : zh
-            ? "已拒绝并终止该次运行"
-            : "Rejected & cancelled run",
-        approved ? "success" : "info",
-      );
-      await refresh();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-
-  return (
-    <div className="space-y-4 text-xs">
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-            <GitBranch size={14} className="text-[var(--accent-sky)]" />
-            <span>
-              {zh
-                ? "持久化可恢复工作流 (Durable Workflows)"
-                : "Durable Resumable Workflows"}
-            </span>
-          </div>
-          <Action
-            type="button"
-            disabled={loading}
-            onClick={() => void refresh()}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px]"
-          >
-            {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-            <span>{zh ? "刷新" : "Refresh"}</span>
-          </Action>
-        </div>
-        <p className="text-[11px] text-[var(--text-muted)]">
-          {zh
-            ? "每一步状态持久化至 SQLite：支持人工信号挂起（最长 7 天），宿主机重启后自动从断点续跑而不重复执行已完成步骤。"
-            : "Step-checkpointed in SQLite: supports DurableDeferred human signals (up to 7 days) and resumes cleanly across daemon restarts."}
-        </p>
-
-        {!readOnly && (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <Field
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={zh ? "工作流名称（如：夜间测试修复）" : "Workflow name"}
-              className="prism-focus rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px]"
-            />
-            <Field
-              value={verifyCmd}
-              onChange={(e) => setVerifyCmd(e.target.value)}
-              placeholder={zh ? "验证命令（可选，如 cargo test）" : "Verify command (optional)"}
-              className="font-mono-num prism-focus rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px]"
-            />
-            <Field
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder={zh ? "Agent 执行指令" : "Agent prompt"}
-              className="prism-focus rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] sm:col-span-2"
-            />
-            <div className="flex items-center justify-between sm:col-span-2">
-              <label className="inline-flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={needApproval}
-                  onChange={(e) => setNeedApproval(e.target.checked)}
-                />
-                <span>{zh ? "提交前挂起等待人工审批信号 (DurableDeferred)" : "Wait for human approval signal before commit"}</span>
-              </label>
-              <Action
-                type="button"
-                disabled={!name.trim()}
-                onClick={() => void createPreset()}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[11px] text-[var(--btn-primary-fg)] disabled:opacity-50"
-              >
-                <Plus size={12} />
-                <span>{zh ? "新建工作流" : "Create workflow"}</span>
-              </Action>
-            </div>
-          </div>
-        )}
+  const waiting=runs.filter(isWaiting);
+  const history=runs.filter(r=>!isWaiting(r));
+  const card=(r:Run)=><WorkflowRunCard key={r.run.id+"."+r.run.activeRequestId} item={r} update={update} canAct={canAct}/>;
+  return <div className="workflow-studio" data-testid="workflow-studio">
+    <header className="flow-heading">
+      <div className="flow-spacer"><h2>{zh?"工作流":"Workflows"}</h2>
+        <small>{zh?"连接步骤、预览分支，在需要时暂停确认。":"Connect steps, preview paths and pause for review."}</small>
       </div>
-
-      {/* Saved Workflow Definitions */}
-      {workflows.length > 0 && (
-        <div className="space-y-2">
-          {workflows.map((wf) => (
-            <div
-              key={wf.id}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3"
-            >
-              <div>
-                <div className="font-medium text-[var(--text-primary)]">{wf.name}</div>
-                <div className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
-                  {wf.steps.map((s) => s.kind).join(" → ")}
-                </div>
+      <Action variant="text" aria-label={zh?"刷新工作流":"Refresh workflows"} disabled={loading}
+        onClick={()=>void refresh()}><RefreshCw size={15} className={loading?"animate-spin":""}/></Action>
+      {owner&&!draft&&<Action variant="solid" onClick={()=>startDraft()} disabled={busy}><Plus size={16}/>{zh?"新建工作流":"New workflow"}</Action>}
+    </header>
+    {error&&<p className="flow-error" role="alert">{error}</p>}
+    {owner&&<UnconfirmedWrites controller={book} zh={zh}/>}
+    {waiting.length>0&&<section><h3>{zh?"待确认":"Needs review"} · {waiting.length}</h3>{waiting.map(card)}</section>}
+    {owner&&draft?<WorkflowDesigner draft={draft} update={edit} submit={save} cancel={()=>edit(undefined)} busy={busy}/>:
+      <section>
+        {!loading&&!templates.length&&<div className="flow-empty">
+          <Workflow size={26}/>
+          <strong>{zh?"把重复的步骤保存为工作流":"Turn repeatable steps into a workflow"}</strong>
+          <p>{owner?(zh?"从空白流程开始，或先试试不调用模型的提交审查。":"Start from scratch or try a staged review without a model."):(zh?"在本机创建工作流后，可从这里查看运行情况。":"Workflows created on the host will appear here.")}</p>
+          {owner&&<Action variant="outlined" onClick={()=>startDraft(true)}><ListChecks size={16}/>{zh?"使用提交审查模板":"Use review template"}</Action>}
+        </div>}
+        {templates.length>0&&<h3>{zh?"已保存":"Saved"} · {templates.length}</h3>}
+        {templates.map(w=>{
+          const repo=repos.find(r=>r.id===w.repoId);
+          const candidates=trees.filter(t=>t.status==="ready"&&t.repoId===w.repoId);
+          const tree=candidates.find(t=>t.id===(targets[w.id]??selected));
+          const isolated=w.steps[0]?.kind==="worktree_create";
+          const dropping=confirm===w.id;
+          return <article className="flow-template" key={w.id} data-template={w.id}>
+            <div className="flow-line">
+              <div className="flow-spacer"><strong>{w.name}</strong>
+                <small>{[repo?.name??(zh?"项目不可用":"Project unavailable"),"v"+(w.version??1),!w.enabled&&(zh?"已停用":"Disabled")].filter(Boolean).join(" · ")}</small>
               </div>
-              <div className="flex items-center gap-1.5">
-                <Action
-                  type="button"
-                  disabled={readOnly}
-                  onClick={() => void startWorkflow(wf.id)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--accent-emerald)] hover:bg-[var(--bg-hover)]"
-                >
-                  <Play size={11.5} />
-                  <span>{zh ? "启动" : "Run"}</span>
-                </Action>
-                <Action
-                  type="button"
-                  disabled={readOnly}
-                  onClick={async () => {
-                    await useWorkbenchStore.getState().transport.call("workflow.delete", { id: wf.id });
-                    await refresh();
-                  }}
-                  className="rounded-md border border-[var(--border-subtle)] p-1.5 text-[var(--accent-rose)] hover:bg-[var(--accent-rose)]/10"
-                >
-                  <Trash2 size={11.5} />
-                </Action>
-              </div>
+              {owner&&<>
+                <Action variant="text" size="small" disabled={busy} aria-label={(zh?"编辑":"Edit")+" · "+w.name}
+                  onClick={()=>{edit({...w});remove(undefined);}}><Pencil size={15}/></Action>
+                <Action variant="text" size="small" disabled={busy} aria-label={(zh?"删除":"Delete")+" · "+w.name}
+                  onClick={()=>remove(dropping?undefined:w.id)}><Trash2 size={15}/></Action>
+              </>}
             </div>
-          ))}
-        </div>
-      )}
-
-      {/* Active & Recent Runs */}
-      {runs.length > 0 && (
-        <div className="space-y-2">
-          <div className="text-[11px] font-medium text-[var(--text-muted)]">
-            {zh ? "运行记录与挂起审批" : "Workflow Runs & Pending Signals"}
-          </div>
-          {runs.map(({ run, steps }) => (
-            <div
-              key={run.id}
-              className={`rounded-lg border p-3 space-y-2 ${
-                run.status === "waiting_signal"
-                  ? "border-[var(--accent-amber)]/50 bg-[var(--accent-amber)]/6"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                  {run.status === "completed" ? (
-                    <CheckCircle2 size={13} className="text-[var(--accent-emerald)]" />
-                  ) : run.status === "failed" || run.status === "cancelled" ? (
-                    <XCircle size={13} className="text-[var(--accent-rose)]" />
-                  ) : (
-                    <Clock size={13} className="text-[var(--accent-amber)]" />
-                  )}
-                  <span>{run.workflowName || run.workflowId}</span>
-                  <span className="font-mono-num rounded bg-[var(--bg-surface)] px-1.5 py-px text-[10px] text-[var(--text-muted)]">
-                    {run.status}
-                  </span>
-                </div>
-                <span className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
-                  {run.id}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {steps.map((st) => (
-                  <span
-                    key={st.stepIndex}
-                    className={`font-mono-num rounded border px-1.5 py-0.5 text-[10px] ${
-                      st.status === "completed"
-                        ? "border-[var(--accent-emerald)]/40 text-[var(--accent-emerald)]"
-                        : st.status === "waiting_signal"
-                          ? "border-[var(--accent-amber)]/40 text-[var(--accent-amber)]"
-                          : st.status === "failed"
-                            ? "border-[var(--accent-rose)]/40 text-[var(--accent-rose)]"
-                            : "border-[var(--border-subtle)] text-[var(--text-muted)]"
-                    }`}
-                  >
-                    {st.stepIndex + 1}. {st.title} ({st.status})
-                  </span>
-                ))}
-              </div>
-
-              {run.status === "waiting_signal" && !readOnly && (
-                <div className="space-y-2 rounded-md border border-[var(--accent-amber)]/30 bg-[var(--bg-surface)] p-2.5">
-                  <div className="font-medium text-[var(--accent-amber)]">
-                    {zh ? "挂起等待人工信号: " : "Waiting for human signal: "}
-                    {run.signalPrompt || run.waitingSignal}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Field
-                      value={signalNote[run.id] ?? ""}
-                      onChange={(e) =>
-                        setSignalNote((prev) => ({ ...prev, [run.id]: e.target.value }))
-                      }
-                      placeholder={zh ? "附言（可选）" : "Note (optional)"}
-                      className="prism-focus flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px]"
-                    />
-                    <Action
-                      type="button"
-                      onClick={() => void resolveSignal(run.id, true)}
-                      className="rounded-md bg-[var(--accent-emerald)] px-2.5 py-1 text-[11px] font-medium text-white"
-                    >
-                      {zh ? "批准续跑" : "Approve & Resume"}
-                    </Action>
-                    <Action
-                      type="button"
-                      onClick={() => void resolveSignal(run.id, false)}
-                      className="rounded-md border border-[var(--accent-rose)]/40 px-2.5 py-1 text-[11px] text-[var(--accent-rose)]"
-                    >
-                      {zh ? "拒绝" : "Reject"}
-                    </Action>
-                  </div>
-                </div>
-              )}
-
-              {run.lastError && (
-                <div className="font-mono-num text-[10.5px] text-[var(--accent-rose)]">
-                  {run.lastError}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
+            <ol className="flow-chain">{w.steps.map((s,i)=>{
+              const Icon=stepIcons[s.kind]??Workflow;
+              return <li key={s.id}>{i>0&&<ChevronRight size={13}/>}<Icon size={14}/>{s.title}</li>;
+            })}</ol>
+            {dropping&&owner?<div className="flow-actions"><small>{zh?"删除定义，保留正在运行的任务和历史记录？":"Delete this definition? Runs and history are kept."}</small>
+              <span className="flow-spacer"/>
+              <Action variant="text" onClick={()=>remove(undefined)}>{zh?"取消":"Cancel"}</Action>
+              <Action variant="outlined" disabled={busy} onClick={()=>void apply(async()=>{
+                await transport.call("workflow.delete",{id:w.id,expectedVersion:w.version??1});remove(undefined);
+              })}>{zh?"删除工作流":"Delete workflow"}</Action>
+            </div>:<div className="flow-actions">
+              <GitBranch size={14}/>
+              {isolated?<small>{zh?"新工作树":"New worktree"} · {w.baseBranch||"HEAD"}</small>:
+                <Choice aria-label={zh?"运行工作树":"Run checkout"} value={tree?.id??""} disabled={!canAct||busy}
+                  onChange={e=>choose({...targets,[w.id]:e.target.value})}>
+                  <option disabled value="">{zh?"选择工作树":"Select checkout"}</option>
+                  {candidates.map(t=><option key={t.id} value={t.id}>{t.branch||t.name||t.path}</option>)}
+                </Choice>}
+              <span className="flow-spacer"/>
+              {canAct&&<ManualWorkflowRun workflow={w} tree={tree} available={!!repo} busy={busy} apply={apply} update={update}/>}
+            </div>}
+            {!owner && <RemoteScheduleLine id={w.id} controller={book} zh={zh}/>}
+            {owner&&!dropping&&<ScheduleLine workflow={w} tree={tree?.id} controller={book} zh={zh}/>}
+          </article>
+        })}
+      </section>}
+    {history.length>0&&<section><h3>{zh?"运行记录":"Run history"} · {history.length}</h3>{history.map(card)}</section>}
+  </div>
 }

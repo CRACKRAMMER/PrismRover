@@ -4,13 +4,27 @@
 //! adding the Native Context Engine, Orca-fusion Orchestrator, Verification
 //! Gates, Parallel Racing, Session DAG, Repo Memory, and Fail-Closed WebRTC P2P.
 
+mod power;
+mod remote;
+mod chart_rpc;
+mod continuity_rpc;
+mod delivery_rpc;
+mod extension_rpc;
+mod plugin_rpc;
+mod port_rpc;
+mod delegation_rpc;
 mod ecosystem_rpc;
+mod hub_rpc;
 mod provider_watcher;
 mod rover_hub;
+mod global_memory;
+mod repo_memory;
 mod rpc;
 #[cfg(test)]
 mod rpc_tests;
+mod swarm_rpc;
 mod upgrade;
+mod webhooks;
 
 use chrono::Utc;
 use clap::Parser;
@@ -19,11 +33,11 @@ use rover_agent::{AgentManager, ProfileStore};
 use rover_crypto::{atomic, DeviceVault};
 use rover_git::{load_daemon_config, EventPublisher, GitManager};
 use rover_net::{
-    build_advertised_endpoints, discover_routes, resolve_bind_addr, serve_http, serve_pinned_tls,
+    discover_routes, resolve_bind_addr, serve_http, serve_pinned_tls,
     store_peer_authorizer, CoordClient, CoordInviteInfo, EventBus, HostP2pEngine, RpcServer,
     ServerOptions,
 };
-use rover_orchestrator::{OrchestratorDesk, RacingOrchestrator};
+use rover_orchestrator::{OrchestratorDesk, RacingOrchestrator, SwarmCoordinator};
 use rover_platform::{Host as PlatformHost, Product};
 use rover_protocol::{StoredEvent, PROTOCOL_VERSION};
 use rover_pty::{PtyCallbacks, PtyManager};
@@ -31,7 +45,6 @@ use rover_ssh::{PortForwardManager, SshManager};
 use rover_store::Store;
 use rpc::{register_all_methods, DaemonHandles};
 use serde_json::Value;
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -74,6 +87,12 @@ struct Cli {
     no_auth: bool,
     #[arg(long, default_value = "")]
     desktop_upgrade_from: String,
+    /// Issue an SSH pairing request over stdin. Never read or export the owner's token over SSH.
+    #[arg(long, hide = true)]
+    ssh_request: bool,
+    /// Local runtime status and graceful, instance-checked shutdown for an SSH owner.
+    #[arg(long,hide=true,conflicts_with="ssh_request")]
+    ssh_service: Option<String>,
     #[arg(long)]
     version: bool,
 }
@@ -92,7 +111,7 @@ impl EventPublisher for BusPublisher {
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "role-mcp" {
-        run_role_mcp_stdio().await;
+        let _ = rover_agent::serve_local_mcp_stdio(tokio::io::stdin(), tokio::io::stdout(), &rover_agent::local_rpc::RoleBridge).await;
         return;
     }
 
@@ -106,10 +125,13 @@ async fn main() {
         return;
     }
 
-    let product = match std::env::var("PROVER_PRODUCT_JSON") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            Product::from_json(&raw).unwrap_or_else(|_| Product::embedded_prism_rover())
-        }
+    // Native service declarations and hashes must come from the trusted build.
+    // A shell, desktop launcher or project must never replace them at runtime.
+    let product = match option_env!("PROVER_PRODUCT_JSON") {
+        Some(raw) if !raw.trim().is_empty() => Product::from_json(raw).unwrap_or_else(|_| {
+            eprintln!("proverd: invalid embedded product");
+            std::process::exit(1);
+        }),
         _ => Product::embedded_prism_rover(),
     };
 
@@ -128,6 +150,20 @@ async fn main() {
 
     if !cli.data_dir.is_empty() {
         cfg.data_dir = cli.data_dir.clone();
+    }
+    if let Some(action)=cli.ssh_service {
+        match remote::ssh_service(&cfg.data_dir,&action).await {
+            Ok(status)=>println!("{status}"),
+            Err(code)=>std::process::exit(code),
+        }
+        return;
+    }
+    if cli.ssh_request {
+        match remote::ssh_request(&cfg.data_dir).await {
+            Ok(receipt) => println!("{receipt}"),
+            Err(status) => std::process::exit(status),
+        }
+        return;
     }
     if !cli.listen.is_empty() {
         cfg.listen_addr = cli.listen.clone();
@@ -170,17 +206,10 @@ async fn main() {
     }
 
     let data_dir = PathBuf::from(&cfg.data_dir);
-    if let Err(e) = std::fs::create_dir_all(&data_dir) {
+    if let Err(e) = atomic::prepare_private_dir(&data_dir) {
         eprintln!("proverd: create data dir failed: {e}");
         std::process::exit(1);
     }
-
-    // Configure disk shell-env cache and warm up login-shell PATH hydration in the background
-    // so GUI-launched macOS/Linux daemons discover Homebrew/nvm/fnm CLIs without slowing startup.
-    rover_platform::cli_env::init_cache_dir(&data_dir);
-    tokio::task::spawn_blocking(|| {
-        let _ = rover_platform::cli_env::hydrated_env_snapshot(false);
-    });
 
     if !cli.desktop_upgrade_from.is_empty() {
         match wait_for_upgrade(
@@ -203,13 +232,7 @@ async fn main() {
 
     // Hold exclusive engine.lock for the daemon's entire lifetime.
     let lock_path = data_dir.join("engine.lock");
-    let engine_lock = match OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
+    let engine_lock = match atomic::open_private_lock(&lock_path) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("proverd: open engine.lock: {e}");
@@ -221,8 +244,26 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let net_disc = discover_routes();
-    if cli.listen.is_empty() && !cfg.coord.bind_mode.is_empty() && cfg.coord.bind_mode != "local" {
+    // Never start work on an endpoint the shell cannot safely rediscover.
+    let rt_path = cfg.runtime_info_path();
+    if let Err(e) = atomic::private_entry_exists(&rt_path) {
+        eprintln!("proverd: invalid runtime descriptor: {e}");
+        std::process::exit(1);
+    }
+
+    // Configure disk shell-env cache and warm up login-shell PATH hydration in the background
+    // so GUI-launched macOS/Linux daemons discover Homebrew/nvm/fnm CLIs without slowing startup.
+    rover_platform::cli_env::init_cache_dir(&data_dir);
+    tokio::task::spawn_blocking(|| {
+        let _ = rover_platform::cli_env::hydrated_env_snapshot(false);
+    });
+
+    let resolve_mode = cli.listen.is_empty() && !cfg.coord.bind_mode.is_empty() && cfg.coord.bind_mode != "local";
+    let net_disc = if resolve_mode || cfg.coord.enable_tls && !cfg.listen_addr
+        .parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback()) {
+        discover_routes()
+    } else { Default::default() };
+    if resolve_mode {
         let port = cfg
             .listen_addr
             .rsplit(':')
@@ -260,9 +301,19 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let _ = store.mark_orphan_ptys_exited();
+    if let Err(err) = store.mark_orphan_ptys_exited() {
+        eprintln!("proverd: could not recover runtime state: {err}");
+        std::process::exit(1);
+    }
 
     let bus = Arc::new(EventBus::new(store.clone()));
+    let git = Arc::new(GitManager::new(
+        store.clone(),
+        cfg.clone(),
+        product.clone(),
+        Some(Arc::new(BusPublisher(bus.clone()))),
+    ));
+    let terminal_git = git.clone();
     let pty_created = bus.clone();
     let pty_exited = bus.clone();
     let store_for_pty_create = store.clone();
@@ -271,6 +322,11 @@ async fn main() {
         cfg.pty_buffer_bytes,
         cfg.default_shell.clone(),
         PtyCallbacks {
+            reserve_directory: Some(Arc::new(move |cwd| {
+                let lease=terminal_git.try_terminal_activity(cwd)
+                    .map_err(|err|rover_pty::PtyError::Io(err.to_string()))?;
+                Ok(Box::new(lease))
+            })),
             on_create: Some(Arc::new(move |sess| {
                 let _ = store_for_pty_create.save_pty_session(&sess);
                 pty_created.publish_ephemeral(
@@ -290,27 +346,13 @@ async fn main() {
 
     let ports = Arc::new(PortForwardManager::new());
     let ssh = Arc::new(SshManager::new(store.clone(), pty.clone(), ports.clone(), None));
-    let git = Arc::new(GitManager::new(
-        store.clone(),
-        cfg.clone(),
-        product.clone(),
-        Some(Arc::new(BusPublisher(bus.clone()))),
-    ));
-    let profiles = match ProfileStore::open_with_vault(Some(&data_dir), Some(vault.clone()))
-        .or_else(|err| {
-            eprintln!("proverd: vault-backed profile store failed ({err}); falling back to local profile store");
-            ProfileStore::open(Some(&data_dir))
-        })
-        .or_else(|err| {
-            eprintln!("proverd: local profile store failed ({err}); falling back to default profile store");
-            ProfileStore::open(None)
-        }) {
-        Ok(p) => Arc::new(p),
-        Err(e) => {
-            eprintln!("proverd: open profile store: {e}");
-            std::process::exit(1);
-        }
-    };
+    let profiles = Arc::new(
+        ProfileStore::open_with_vault(Some(&data_dir), Some(vault.clone()))
+            .unwrap_or_else(|_| {
+                eprintln!("proverd: API settings locked. Check the host keyring and profile metadata.");
+                ProfileStore::locked()
+            }),
+    );
     let agent = AgentManager::new(
         store.clone(),
         profiles,
@@ -320,6 +362,10 @@ async fn main() {
         product.clone(),
         cfg.clone(),
     );
+    let resolved_cfg_dir = cfg_dir_opt
+        .clone()
+        .or_else(|| rover_git::config_dir(&product.product_id).ok());
+    agent.set_config_dir(resolved_cfg_dir);
     // Warm up disk provider status cache and start host CLI/config watcher.
     {
         let agent_warm = agent.clone();
@@ -349,7 +395,11 @@ async fn main() {
     let listen_str = bound_addr.to_string();
     let http_scheme = if cfg.coord.enable_tls { "https" } else { "http" };
     let ws_scheme = if cfg.coord.enable_tls { "wss" } else { "ws" };
-    let advertised = build_advertised_endpoints(&net_disc, bound_addr.port(), ws_scheme);
+    if !bound_addr.ip().is_loopback() && (!cfg.coord.enable_tls || cfg.auth_disabled) {
+        eprintln!("proverd: public listeners require authenticated TLS");
+        std::process::exit(1);
+    }
+    let advertised = rover_net::netroute::listener_endpoints(&net_disc, bound_addr).await;
     let p2p_enabled = !cfg.coord.direct_only && !cfg.coord.url.is_empty();
 
     let server = RpcServer::new(
@@ -366,12 +416,14 @@ async fn main() {
             listen_addr: listen_str.clone(),
             auth_token: cfg.auth_token.clone(),
             auth_disabled: cfg.auth_disabled,
+            tls: cfg.coord.enable_tls,
             dtls_fingerprint: identity.dtls_fingerprint.clone(),
             advertised_endpoints: advertised.clone(),
             p2p_enabled,
         },
     );
 
+    if desktop_managed { server.set_remote_enabled(false); }
     let platform_host = Arc::new(
         PlatformHost::new(product.clone(), data_dir.clone())
             .expect("initialize Platform 1.4 host"),
@@ -384,6 +436,7 @@ async fn main() {
     let p2p_slot: Arc<std::sync::RwLock<Option<Arc<HostP2pEngine>>>> =
         Arc::new(std::sync::RwLock::new(None));
 
+    let mut remote_session = remote::RemoteSession::default();
     // Optional Fail-Closed No-TURN WebRTC P2P signaling loop when coord URL is configured.
     if p2p_enabled {
         let stun_host = url::Url::parse(&cfg.coord.url)
@@ -408,14 +461,17 @@ async fn main() {
             server.clone(),
             pty.clone(),
             ice,
-            Some(Arc::new(move |id| ports_resolver.resolve_target(id))),
+            Some(Arc::new(move |id| ports_resolver.resolve_paired(id))),
             Some(store_peer_authorizer(store.clone())),
         ) {
             let client = Arc::new(CoordClient::new(
                 cfg.coord.url.clone(),
                 cfg.node_id.clone(),
                 vault.clone(),
-            ));
+            ).unwrap_or_else(|reason| {
+                eprintln!("proverd: {reason}");
+                std::process::exit(1);
+            }));
             *coord_slot.write().expect("coord lock") = Some(client.clone());
             *p2p_slot.write().expect("p2p lock") = Some(p2p_engine.clone());
             server.set_coord_info(Some(CoordInviteInfo {
@@ -424,9 +480,9 @@ async fn main() {
                 stun_endpoints: stun_list,
             }));
             let sd = shutdown_rx.clone();
-            tokio::spawn(async move {
+            remote_session.signal = Some(tokio::spawn(async move {
                 let _ = client.run_signaling_loop(p2p_engine, sd).await;
-            });
+            }));
         }
     }
 
@@ -449,12 +505,25 @@ async fn main() {
         }
     }));
 
+    let swarm = SwarmCoordinator::new(
+        store.clone(),
+        git.clone(),
+        agent.clone(),
+        bus.clone(),
+    );
+    let webhooks = Arc::new(webhooks::WebhookState::new(
+        store.clone(),
+        agent.clone(),
+        desk.clone(),
+        listen_str.clone(),
+    ));
     let handles = Arc::new(DaemonHandles {
         instance_id: instance_id.clone(),
         desktop_managed,
         desktop_build: DESKTOP_BUILD.to_string(),
         vault: vault.clone(),
         platform_host: platform_host.clone(),
+        remote: tokio::sync::Mutex::new(remote_session),
         coord_client: coord_slot.clone(),
         p2p_engine: p2p_slot,
         ports: ports.clone(),
@@ -462,8 +531,11 @@ async fn main() {
         ssh: ssh.clone(),
         agent: agent.clone(),
         desk: desk.clone(),
+        power: Default::default(),
         racing,
+        swarm,
         workflows: workflows.clone(),
+        webhooks: webhooks.clone(),
         shutdown_tx: shutdown_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
     });
@@ -484,11 +556,12 @@ async fn main() {
     server
         .engine
         .set_computer_use_enabled(cfg.policy.computer_use_enabled);
-    let agent_for_auto_approval = agent.clone();
+    let agent_for_auto_approval = Arc::downgrade(&agent);
     server.engine.set_approval_hook(Arc::new(
         move |thread_id: String, action_kind: String, title: String, command: String, desc: String| {
             let ag = agent_for_auto_approval.clone();
             Box::pin(async move {
+                let Some(ag)=ag.upgrade() else{return (false,"session unavailable".into())};
                 ag.request_external_approval(&thread_id, &action_kind, &title, &command, "", &desc)
                     .await
             })
@@ -499,14 +572,33 @@ async fn main() {
         let eng = engine_for_agent.clone();
         Box::pin(async move { eng.run_agent_tool(&thread_id, &tool, args).await })
     }));
+    let recipients=Arc::downgrade(&agent);
+    server.engine.set_subject_lookup(Arc::new(move |thread|recipients.upgrade()?.automation_subject(thread)));
+    let engine_for_browser_ctx=server.engine.clone();
+    agent.set_browser_context_hook(Arc::new(move |thread,source_id|{
+        let snap=engine_for_browser_ctx.resolve_reference(thread,source_id)?;
+        Some(format!("{}\n{}\n{}",snap.title,snap.url,snap.text_excerpt).trim().to_string())
+    }));
 
     // 1c. Wire Rover Chief-of-Staff Meta-Tools into the built-in API Agent loop.
-    let handles_for_meta = handles;
-    let store_for_meta = store.clone();
+    let handles_for_meta = Arc::downgrade(&handles);
+    let server_for_meta = Arc::downgrade(&server);
     agent.set_meta_tool_hook(Arc::new(move |thread_id: String, tool: String, args: serde_json::Value| {
         let h = handles_for_meta.clone();
-        let st = store_for_meta.clone();
-        Box::pin(async move { rover_hub::execute_rover_meta_tool(&h, &st, &thread_id, &tool, args).await })
+        let server = server_for_meta.clone();
+        Box::pin(async move {
+            let h = h.upgrade().ok_or_else(||"host unavailable".to_string())?;
+            let server = server.upgrade().ok_or_else(||"host unavailable".to_string())?;
+            if swarm_rpc::is_swarm_tool(&tool) {
+                swarm_rpc::execute_swarm_tool_string(&h, &thread_id, &tool, args).await
+            } else if delegation_rpc::is_delegation_tool(&tool) {
+                delegation_rpc::execute_delegation_tool_string(&h, &thread_id, &tool, args).await
+            } else if hub_rpc::is_hub_agent_tool(&tool) {
+                hub_rpc::execute_hub_agent_tool_string(&h, &thread_id, &tool, args).await
+            } else {
+                rover_hub::execute_rover_meta_tool(&h, &server, &thread_id, &tool, args).await
+            }
+        })
     }));
 
     // 2. Start real-time file watchers (`fs.changed`) for all existing worktrees.
@@ -517,18 +609,64 @@ async fn main() {
     }
 
     // 3. Start Desk / Cron background scheduler loop (15s tick, graceful shutdown).
-    desk.clone()
-        .spawn_scheduler_loop(agent.clone(), shutdown_rx.clone());
+    let power_task = tokio::spawn(power::monitor(handles.clone(), Arc::downgrade(&server)));
+    let scheduler=Arc::downgrade(&server);
+    desk.clone().spawn_scheduler_loop(agent.clone(),shutdown_rx.clone(),
+        ecosystem_rpc::schedule_hook(&handles,scheduler.clone()),
+        move ||scheduler.upgrade().and_then(|srv|srv.admit()));
 
-    // 4. Resume unfinished Durable Workflows + warm up AI Vault FTS5 index asynchronously.
+    let pool = agent.mcp_pool.clone();
+    let mut pool_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                    pool.evict_idle(std::time::Duration::from_secs(15 * 60)).await;
+                }
+                _ = pool_shutdown.changed() => break,
+            }
+        }
+    });
+
+    // 4. Resume unfinished Durable Workflows + warm up AI Vault FTS5 index asynchronously
+    //    + periodically prune old event rows to bound SQLite growth.
     {
         let wf_recover = workflows.clone();
+        let waiting = workflows.clone();
+        let wf_bus = agent.bus.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if let Ok(views) = waiting.expire_decisions() {
+                    for view in views {
+                        if let Ok(value) = serde_json::to_value(view) {
+                            wf_bus.publish_ephemeral(rover_protocol::EVENT_WORKFLOW_UPDATED, &value);
+                        }
+                    }
+                }
+            }
+        });
         tokio::spawn(async move {
             let _ = wf_recover.recover_unfinished_runs().await;
         });
         let vault_idx = agent.vault_indexer.clone();
         tokio::task::spawn_blocking(move || {
             let _ = vault_idx.run_pass(500, false);
+        });
+        let prune_store = store.clone();
+        let mut prune_sd = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let st = prune_store.clone();
+                let _ = tokio::task::spawn_blocking(move || st.prune_old_events(50_000, 30)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)) => {}
+                    _ = prune_sd.changed() => break,
+                }
+            }
         });
     }
 
@@ -560,9 +698,12 @@ async fn main() {
         started_at: Utc::now().to_rfc3339(),
     };
 
-    let rt_path = cfg.runtime_info_path();
-    if let Ok(bytes) = serde_json::to_vec_pretty(&rt_info) {
-        let _ = atomic::replace_private(&rt_path, &bytes);
+    let publish = serde_json::to_vec_pretty(&rt_info)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| atomic::replace_private(&rt_path, &bytes));
+    if let Err(e) = publish {
+        eprintln!("proverd: unable to publish local runtime descriptor: {e}");
+        std::process::exit(1);
     }
 
     eprintln!(
@@ -571,9 +712,25 @@ async fn main() {
     );
 
     let srv_for_ports = server.clone();
-    let router = server.router(Some(ports.clone().router_with_auth(Some(Arc::new(
-        move |tok| srv_for_ports.verify_remote_bearer(tok),
-    )))));
+    let hook_host=Arc::downgrade(&server);
+    let hooks=webhooks::router(webhooks.clone()).layer(axum::middleware::from_fn(
+        move |req:axum::extract::Request,next:axum::middleware::Next|{
+            let lease=hook_host.upgrade().and_then(|s|s.admit());
+            async move {
+                let Some(_lease)=lease else {
+                    use axum::response::IntoResponse;
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                next.run(req).await
+            }
+        }));
+    let extra_router = ports
+        .clone()
+        .router_with_auth(Some(Arc::new(move |tok| {
+            srv_for_ports.verify_owner_bearer(tok)
+        })))
+        .merge(hooks);
+    let router = server.router(Some(extra_router));
     let sd_sig = shutdown_tx.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
@@ -604,12 +761,20 @@ async fn main() {
         serve_http(listener, router, shutdown_rx).await
     };
 
+    let _ = shutdown_tx.send(true);
+    let _ = power_task.await;
+    server.engine.force_stop().await;
     agent.mcp_pool.shutdown_all().await;
     platform_host.close().await;
     git.stop_watchers();
     ports.close_all();
     pty.close_all();
     remove_if_owned(&rt_path, rt_info.pid);
+    // After descriptor removal a new build may take ownership. On Unix,
+    // a concurrent fork can still hold a duplicate until the child execs.
+    if let Err(error) = engine_lock.unlock() {
+        eprintln!("proverd: could not release engine lock: {error}");
+    }
     drop(engine_lock);
 
     if let Err(e) = serve_res {
@@ -619,7 +784,7 @@ async fn main() {
 }
 
 fn remove_if_owned(rt_path: &Path, my_pid: u32) {
-    if let Ok(raw) = std::fs::read_to_string(rt_path) {
+    if let Ok(raw) = atomic::read_runtime(rt_path) {
         if let Ok(rt) = serde_json::from_str::<RuntimeInfo>(&raw) {
             if rt.pid == my_pid {
                 let _ = std::fs::remove_file(rt_path);
@@ -640,66 +805,4 @@ fn normalize_arch(raw: &str) -> &'static str {
         "aarch64" => "arm64",
         _ => "unknown",
     }
-}
-
-/// Platform 1.4 Role MCP stdio server exposing verified service tools to role-scoped agents.
-async fn run_role_mcp_stdio() {
-    use rover_agent::{serve_local_mcp_stdio, McpHostBridge};
-    use rover_git::default_data_dir;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::time::Duration;
-
-    let product = match std::env::var("PROVER_PRODUCT_JSON") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            Product::from_json(&raw).unwrap_or_else(|_| Product::embedded_prism_rover())
-        }
-        _ => Product::embedded_prism_rover(),
-    };
-    let data_dir = default_data_dir(&product.product_id)
-        .unwrap_or_else(|_| std::env::temp_dir().join("prism-rover"));
-    let Ok(host) = PlatformHost::new(product, data_dir) else {
-        return;
-    };
-    let host = Arc::new(host);
-
-    struct RoleMcpBridge {
-        host: Arc<PlatformHost>,
-    }
-    impl McpHostBridge for RoleMcpBridge {
-        fn call_tool<'a>(
-            &'a self,
-            tool_name: &'a str,
-            arguments: Value,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
-            let host = self.host.clone();
-            let name = tool_name.to_string();
-            Box::pin(async move {
-                let (svc_id, method) = name.split_once('.').unwrap_or((name.as_str(), "call"));
-                let svc = host
-                    .product()
-                    .services
-                    .iter()
-                    .find(|s| s.id == svc_id)
-                    .cloned()
-                    .ok_or_else(|| format!("service {svc_id} not registered in role manifest"))?;
-                let scope = rover_platform::Scope {
-                    workspace: std::env::var("PRISM_ROVER_WORKTREE_ID").unwrap_or_default(),
-                    thread: std::env::var("PRISM_ROVER_THREAD_ID").unwrap_or_default(),
-                    root: std::env::current_dir()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    context: None,
-                };
-                let map = arguments.as_object().cloned().unwrap_or_default();
-                host.invoke_service(&scope, &svc, method, &map, Duration::from_secs(30))
-                    .await
-                    .map_err(|e| e.to_string())
-            })
-        }
-    }
-
-    let bridge = RoleMcpBridge { host: host.clone() };
-    let _ = serve_local_mcp_stdio(tokio::io::stdin(), tokio::io::stdout(), &bridge).await;
-    host.close().await;
 }

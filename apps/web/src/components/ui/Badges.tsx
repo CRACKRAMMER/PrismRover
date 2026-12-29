@@ -17,19 +17,19 @@ export function NodeStatusDot({ status }: { status: TargetStatus }) {
 }
 
 const PROVIDER_META: Record<AgentProvider, { short: string; label: string; cls: string }> = {
-  claude_code: { short: "CLAUDE", label: "Claude Code", cls: "border-[var(--accent-amber)]/30 bg-[var(--accent-amber)]/10 text-[var(--accent-amber)]" },
-  codex: { short: "CODEX", label: "Codex", cls: "border-[var(--accent-emerald)]/30 bg-[var(--accent-emerald)]/10 text-[var(--accent-emerald)]" },
-  api: { short: "API", label: "Native API", cls: "border-[var(--accent-violet)]/30 bg-[var(--accent-violet)]/10 text-[var(--accent-violet)]" },
+  claude_code: { short: "Claude", label: "Claude Code", cls: "border-transparent bg-[var(--bg-elevated)] text-[var(--text-muted)]" },
+  codex: { short: "Codex", label: "Codex", cls: "border-transparent bg-[var(--bg-elevated)] text-[var(--text-muted)]" },
+  api: { short: "API", label: "Native API", cls: "border-transparent bg-[var(--bg-elevated)] text-[var(--text-muted)]" },
 };
 
 export function ProviderBadge({ provider, full = false }: { provider: AgentProvider; full?: boolean }) {
   const label = useWorkbenchStore(s=>s.agents.find(a=>a.id===provider)?.label);
   const m = Object.hasOwn(PROVIDER_META,provider) ? PROVIDER_META[provider] : {
     short: label ?? provider, label: label ?? provider,
-    cls: "max-w-40 truncate border-[var(--accent-sky)]/30 bg-[var(--accent-sky)]/10 text-[var(--accent-sky)]",
+    cls: "max-w-32 truncate border-transparent bg-[var(--bg-elevated)] text-[var(--text-muted)]",
   };
   return (
-    <span className={`inline-flex items-center rounded-md border px-1.5 py-px font-mono-num text-[9.5px] font-semibold tracking-wide ${m.cls}`}>
+    <span className={`inline-flex items-center rounded px-1 py-px font-mono-num text-[9.5px] font-medium ${m.cls}`}>
       {full ? m.label : m.short}
     </span>
   );

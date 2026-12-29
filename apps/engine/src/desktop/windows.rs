@@ -6,13 +6,13 @@
 //! `SelectionItemPattern`), redacts `IsPassword` controls, blocks password
 //! managers, and enforces Windows blocked key-combo guardrails (`super::safety`).
 
+use super::bridge_io::Helper;
 use super::safety::{check_blocked_key_combo, is_blocked_password_manager};
 use crate::{field, sensitive_field_label};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::{path::PathBuf, process::Command, time::Duration};
 
 const WINDOWS_UIA_SERVE_SCRIPT: &str = r#"
 $ErrorActionPreference = "Stop"
@@ -68,6 +68,7 @@ public static class PrismWin32 {
 
 function Handle-Req($req) {
     $op = [string]$req.op
+    if ($op -eq "probe") { return @{ ready = $true } }
     if ($op -eq "windows") {
         $items = @()
         $root = [System.Windows.Automation.AutomationElement]::RootElement
@@ -78,10 +79,11 @@ function Handle-Req($req) {
                 if ($hwnd -eq [IntPtr]::Zero -or -not [PrismWin32]::IsWindowVisible($hwnd)) { continue }
                 $name = [string]$w.Current.Name
                 if ([string]::IsNullOrWhiteSpace($name)) { continue }
-                $pid = [int]$w.Current.ProcessId
+                $windowPid = [int]$w.Current.ProcessId
                 $procName = ""
-                try { $procName = (Get-Process -Id $pid -ErrorAction SilentlyContinue).ProcessName } catch {}
-                $items += @{ hwnd = [int64]$hwnd; pid = $pid; processName = $procName; title = $name }
+                try { $procName = (Get-Process -Id $windowPid -ErrorAction SilentlyContinue).ProcessName } catch {}
+                if (-not $procName -or $items.Count -ge 256) { continue }
+                $items += @{ hwnd = [int64]$hwnd; pid = $windowPid; processName = $procName; title = $name }
             } catch {}
         }
         return @{ items = $items }
@@ -92,7 +94,17 @@ function Handle-Req($req) {
         return @{ error = "Window no longer available" }
     }
     $winEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $winTitle = [string]$winEl.Current.Name
+    $winTitle = ([string]$winEl.Current.Name).Trim()
+    function Assert-Window {
+        $actualPid = [int]$winEl.Current.ProcessId
+        if ($actualPid -ne [int]$req.pid -or
+            [int64]$winEl.Current.NativeWindowHandle -ne [int64]$req.hwnd -or
+            ([string]$winEl.Current.Name).Trim() -cne [string]$req.title -or
+            (Get-Process -Id $actualPid -ErrorAction Stop).ProcessName -cne [string]$req.processName) {
+            throw "Window changed"
+        }
+    }
+    Assert-Window
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 
     $items = @()
@@ -114,7 +126,7 @@ function Handle-Req($req) {
             $ctrl = $cur.ControlType.ProgrammaticName.Replace("ControlType.", "")
             $label = ([string]$cur.Name).Trim()
             if ($label.Length -gt 120) { $label = $label.Substring(0, 120) }
-            if ($cur.IsPassword -or $label -match "(?i)password|passwd|passcode|otp|验证码|密码") {
+            if ($cur.IsPassword -or $label -match "(?i)password|passwd|passcode|otp|verification code|pin code|security code|card number|credit card|cvv|cvc|api[ _]key|private key|银行卡|安全码|私钥|验证码|密码") {
                 $sensitive = $true
                 $lines += "$ctrl · [REDACTED]"
                 continue
@@ -130,10 +142,12 @@ function Handle-Req($req) {
             if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) { $canClick = $true }
             $tp = $null
             if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) { $canClick = $true }
+            $sp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) { $canClick = $true }
             if ($cur.IsEnabled -and ($canFill -or $canClick) -and $items.Count -lt 180) {
                 $id = "$path`:$ctrl`:$label"
                 $items += @{ id = $id; label = $(if ($label) { $label } else { $ctrl }); role = $ctrl; fill = $canFill }
-                if ($req.target -and [string]$req.target -eq $id) { $targetEl = $el }
+                if ($req.target -and [string]$req.target -ceq $id -and ($op -ne "fill" -or $canFill)) { $targetEl = $el }
             }
             $child = $walker.GetFirstChild($el)
             $idx = 0
@@ -143,10 +157,13 @@ function Handle-Req($req) {
                 $child = $walker.GetNextSibling($child)
                 $idx++
             }
+            if ($null -ne $child) { $sensitive = $true }
             for ($i = $children.Count - 1; $i -ge 0; $i--) { $stack.Push($children[$i]) }
-        } catch {}
+        } catch { $sensitive = $true }
     }
 
+    if ($stack.Count -gt 0 -or $sensitive) { return @{ sensitive = $true } }
+    Assert-Window
     if ($op -eq "click") {
         if ($sensitive) { return @{ sensitive = $true } }
         if ($targetEl -eq $null) { return @{ error = "Control unavailable. Refresh first" } }
@@ -170,8 +187,13 @@ function Handle-Req($req) {
         $vp.SetValue([string]$req.text)
     }
 
-    $shot = ""
-    if (-not $sensitive) { $shot = [PrismWin32]::CaptureWindowBase64($hwnd) }
+    if ($op -eq "click" -or $op -eq "fill") {
+        # A mutation may have opened a sensitive dialog. Never capture it
+        # using the pre-action inspection.
+        return @{ performed = $true; mode = "background" }
+    }
+    $shot = [PrismWin32]::CaptureWindowBase64($hwnd)
+    Assert-Window
     $txt = ($lines -join "`n")
     if ($txt.Length -gt 8000) { $txt = $txt.Substring(0, 8000) }
     $resp = @{ title = $winTitle; items = $items; text = $txt; sensitive = $sensitive; mode = "background" }
@@ -189,84 +211,62 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $res = Handle-Req $req
         [Console]::Out.WriteLine(($res | ConvertTo-Json -Depth 6 -Compress))
     } catch {
-        [Console]::Out.WriteLine((@{ error = $_.Exception.Message } | ConvertTo-Json -Compress))
+        [Console]::Out.WriteLine((@{ error = "Window unavailable or changed. Refresh the window list." } | ConvertTo-Json -Compress))
     }
     [Console]::Out.Flush()
 }
 "#;
 
-fn find_powershell() -> Option<&'static str> {
-    for bin in ["pwsh.exe", "powershell.exe"] {
-        if Command::new(bin)
-            .args(["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return Some(bin);
-        }
+fn find_powershell() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut dir = vec![0u16; 32768];
+    // SAFETY: the vector has the advertised number of writable UTF-16 units.
+    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
+    if len == 0 || len >= dir.len() {
+        return None;
     }
-    None
+    let path = PathBuf::from(OsString::from_wide(&dir[..len]))
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    (path.is_absolute() && path.is_file()).then_some(path)
 }
 
-struct ServeBridge {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    _script_file: tempfile::NamedTempFile,
-}
-
+struct ServeBridge(Helper);
 impl ServeBridge {
     fn spawn() -> Result<Self> {
-        let ps = find_powershell().context("PowerShell is required for Windows Computer Use")?;
-        let mut script_file = tempfile::Builder::new()
-            .prefix("prismrover-uia-")
-            .suffix(".ps1")
-            .tempfile()?;
-        script_file.write_all(WINDOWS_UIA_SERVE_SCRIPT.as_bytes())?;
-        script_file.flush()?;
-        let mut child = Command::new(ps)
+        use std::os::windows::process::CommandExt;
+        let ps =
+            find_powershell().context("System PowerShell is required for Windows Computer Use")?;
+        let home = ps.parent().context("missing system shell directory")?;
+        // Only the fixed program is passed as a command. User input and UI
+        // values always travel as JSON over the private pipe.
+        let mut command = Command::new(&ps);
+        command
+            .current_dir(home)
+            .env("PSModulePath", home.join("Modules"))
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .args([
                 "-NoProfile",
                 "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(script_file.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn Windows UIA serve process")?;
-        let stdin = child.stdin.take().context("missing stdin")?;
-        let stdout = BufReader::new(child.stdout.take().context("missing stdout")?);
-        Ok(Self {
-            child,
-            stdin,
-            stdout,
-            _script_file: script_file,
-        })
+                "-NoLogo",
+                "-Command",
+                WINDOWS_UIA_SERVE_SCRIPT,
+            ]);
+        Ok(Self(Helper::start(&mut command, false)?))
     }
 
     fn call(&mut self, req: &Value) -> Result<Value> {
-        let mut line = serde_json::to_string(req)?;
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.flush()?;
-        let mut out = String::new();
-        let n = self.stdout.read_line(&mut out)?;
-        ensure!(n > 0, "Windows UIA bridge closed unexpectedly");
-        serde_json::from_str(out.trim()).context("parse Windows UIA JSON")
-    }
-}
-
-impl Drop for ServeBridge {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut line = serde_json::to_vec(req)?;
+        line.push(b'\n');
+        let reply = self.0.call(line, Duration::from_secs(12))?;
+        let value: Value =
+            serde_json::from_slice(&reply).context("invalid Windows UIA response")?;
+        if value.get("error").is_some() {
+            bail!("Window unavailable or changed. Refresh the window list.");
+        }
+        Ok(value)
     }
 }
 
@@ -300,11 +300,18 @@ pub fn windows() -> Result<Value> {
     let raw = bridge.call(&json!({ "op": "windows" }))?;
     let mut items = Vec::new();
     for entry in raw["items"].as_array().cloned().unwrap_or_default() {
-        let proc_name = entry["processName"].as_str().unwrap_or("").trim().to_string();
+        let proc_name = entry["processName"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let title = entry["title"].as_str().unwrap_or("").trim().to_string();
         let hwnd = entry["hwnd"].as_i64().unwrap_or(0);
         let pid = entry["pid"].as_i64().unwrap_or(0) as i32;
         if hwnd == 0
+            || pid <= 0
+            || title.is_empty()
+            || proc_name.is_empty()
             || proc_name.to_ascii_lowercase().contains("prismrover")
             || title.to_ascii_lowercase().contains("prismrover")
             || is_blocked_password_manager(&proc_name)
@@ -343,7 +350,13 @@ impl WindowsSession {
         let target = field(a, "target")?;
         let pin: WinPin = serde_json::from_str(target).context("invalid Windows window target")?;
         ensure!(
-            !is_blocked_password_manager(&pin.process_name)
+            pin.hwnd != 0
+                && pin.pid > 0
+                && !pin.process_name.trim().is_empty()
+                && !pin.title.trim().is_empty()
+                && !pin.process_name.to_ascii_lowercase().contains("prismrover")
+                && !pin.title.to_ascii_lowercase().contains("prismrover")
+                && !is_blocked_password_manager(&pin.process_name)
                 && !is_blocked_password_manager(&pin.title)
                 && !sensitive_field_label(&pin.title),
             "Protected credential/password-manager window cannot be automated"
@@ -370,13 +383,26 @@ impl WindowsSession {
         let req = json!({
             "op": op,
             "hwnd": self.pin.hwnd,
+            "pid": self.pin.pid,
+            "processName": self.pin.process_name,
+            "title": self.pin.title,
             "target": a.get("target").and_then(Value::as_str).unwrap_or(""),
             "text": a.get("text").and_then(Value::as_str).unwrap_or(""),
         });
-        let out = self.bridge.call(&req)?;
-        if let Some(err) = out.get("error").and_then(Value::as_str) {
-            bail!("{err}");
+        self.bridge.call(&req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_helper_starts_without_inspecting_real_windows() {
+        let mut helper = ServeBridge::spawn().unwrap();
+        for _ in 0..2 {
+            assert_eq!(helper.call(&json!({"op":"probe"})).unwrap()["ready"], true);
         }
-        Ok(out)
+        assert!(helper.call(&json!({"op":"inspect","hwnd":0})).is_err());
     }
 }

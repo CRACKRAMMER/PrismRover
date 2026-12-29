@@ -1,4 +1,7 @@
+import { useShortcutHint } from "@/shortcuts/bindings";
+import { NeedsYouIndicator } from "./GlobalNeedsYouPopup";
 import { useEffect, useRef, useState } from "react";
+import { WorkspaceOverview } from "./WorkspaceOverview";
 import { runCommand } from "@/platform/runtime";
 import { allowed, hasGit, features } from "@/platform/workspaces";
 import { ExpandSidebar, ResumePanel } from "./WorkspaceStart";
@@ -10,7 +13,9 @@ import {
   GitBranch,
   GitCompareArrows,
   Globe,
+  LoaderCircle,
   Search,
+  Sparkles,
   SquareTerminal,
 } from "lucide-react";
 import type { Thread, Worktree } from "@prism-rover/protocol";
@@ -24,7 +29,9 @@ import {
 export function ThreadControlBar({
   thread,
   worktree,
+  compact = false,
 }: {
+  compact?: boolean;
   thread: Thread;
   worktree?: Worktree;
 }) {
@@ -33,6 +40,8 @@ export function ThreadControlBar({
   const handoffToTerminal = useWorkbenchStore((s) => s.handoffToTerminal);
   const inspectorOpen = useWorkbenchStore((s) => s.inspectorOpen);
   const inspectorTab = useWorkbenchStore((s) => s.inspectorTab);
+  const findKey = useShortcutHint("find");
+  const terminalKey = useShortcutHint("terminal");
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const toggleInspectorTab = useWorkbenchStore((s) => s.toggleInspectorTab);
   const gitDiffMap = useWorkbenchStore((s) => s.gitDiff);
@@ -49,6 +58,7 @@ export function ThreadControlBar({
   const [confirmHandoff, setConfirmHandoff] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
+  const [summarizingTitle, setSummarizingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(thread.title);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const renameThread = useWorkbenchStore((s) => s.renameThread);
@@ -88,13 +98,71 @@ export function ThreadControlBar({
     if (!ok) setTitleDraft(thread.title);
   };
 
+  const summarizeTitle = async () => {
+    if (summarizingTitle || viewOnly) return;
+    setSummarizingTitle(true);
+    const { transport, showToast } = useWorkbenchStore.getState();
+    const active = () => {
+      const s=useWorkbenchStore.getState();
+      return s.transport===transport && s.activeThreadId===thread.id;
+    };
+    try {
+      const res = await transport.call("thread.summarizeTitle", {
+        threadId: thread.id,
+        force: true,
+      });
+      if (active() && res?.thread?.id === thread.id) {
+        const local = useWorkbenchStore.getState().threads.find(t=>t.id===thread.id);
+        if (!local || (local.stateVersion??0)>(res.thread.stateVersion??0)) return;
+        const nextTitle = res.thread.title || res.title;
+        useWorkbenchStore.setState((s) => ({
+          threads: s.threads.map((th) =>
+            th.id === thread.id
+              ? {
+                  ...th,
+                  title: nextTitle || th.title,
+                  titleLocked: res.thread.titleLocked ?? th.titleLocked,
+                  stateVersion: res.thread.stateVersion ?? th.stateVersion,
+                  updatedAt: res.thread.updatedAt || th.updatedAt,
+                }
+              : th,
+          ),
+        }));
+        if (res.updated && nextTitle) {
+          showToast(
+            zh ? `标题已整理：${nextTitle}` : `Title summarized: ${nextTitle}`,
+            "success",
+          );
+        }
+      }
+    } catch (err) {
+      if (active()) showToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSummarizingTitle(false);
+    }
+  };
+
+  const canSummarizeTitle =
+    !viewOnly &&
+    !editingTitle &&
+    thread.id !== "rover_main" &&
+    thread.status !== "working" &&
+    thread.status !== "blocked";
+
   const diffFiles = worktree ? (gitDiffMap[worktree.id]?.files.length ?? 0) : 0;
+  const deciding = useWorkbenchStore(s =>
+    s.permissions.some(p => p.threadId === thread.id && p.status === "pending") ||
+    s.questions.some(q => q.threadId === thread.id && q.status === "pending"));
   const canHandoffCli =
+    !deciding && thread.status !== "working" && !thread.sideChatParentId &&
+    (!thread.lifecycle || thread.lifecycle === "active") &&
     features.terminal &&
     !viewOnly &&
-    ["codex", "claude_code", "opencode", "gemini_cli", "gemini"].includes(
+    ["codex", "claude_code", "opencode"].includes(
       thread.provider,
     );
+
+  useEffect(() => setConfirmHandoff(false), [canHandoffCli, thread.id, thread.provider]);
 
   const drawerButtons: Array<{
     id: InspectorTab | "browser";
@@ -116,8 +184,86 @@ export function ThreadControlBar({
     },
   ];
 
+  const titleControl = editingTitle ? (
+    <input
+      ref={titleInputRef}
+      type="text"
+      aria-label={zh ? "重命名会话" : "Rename thread"}
+      value={titleDraft}
+      maxLength={150}
+      onChange={(e) => setTitleDraft(e.target.value)}
+      onBlur={() => void commitRename()}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void commitRename();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          setTitleDraft(thread.title);
+          setEditingTitle(false);
+        }
+      }}
+      className="h-7 min-w-[120px] max-w-[260px] rounded-md border border-[var(--accent-sky)] bg-[var(--bg-surface)] px-2 text-[13px] font-semibold text-[var(--text-primary)] outline-none"
+    />
+  ) : (
+    <div className="group flex min-w-0 items-center gap-0.5">
+      <h2
+        title={
+          viewOnly
+            ? thread.title
+            : `${thread.title} (${zh ? "双击重命名" : "Double-click to rename"})`
+        }
+        onDoubleClick={startRename}
+        className={`truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)] ${
+          viewOnly ? "" : "cursor-text rounded px-1 py-0.5 hover:bg-[var(--bg-hover)]/70"
+        }`}
+      >
+        {thread.title}
+      </h2>
+      {canSummarizeTitle && (
+        <Action
+          type="button"
+          disabled={summarizingTitle}
+          onClick={() => void summarizeTitle()}
+          title={zh ? "整理标题" : "Summarize title"}
+          aria-label={zh ? "整理标题" : "Summarize title"}
+          data-testid="summarize-title-btn"
+          className="prism-focus inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] opacity-60 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] hover:opacity-100 group-hover:opacity-100 disabled:opacity-40"
+        >
+          {summarizingTitle ? (
+            <LoaderCircle className="h-3 w-3 animate-spin" />
+          ) : (
+            <Sparkles className="h-3 w-3" />
+          )}
+        </Action>
+      )}
+    </div>
+  );
+  if (compact) {
+    return (
+      <div className="mobile-thread flex min-w-0 flex-1 items-center gap-1">
+        <div className="min-w-0 flex-1 leading-tight">
+          <div className="flex min-w-0 items-center gap-1">
+            <ThreadStatusDot status={thread.status} />
+            {titleControl}
+          </div>
+          {repo?.name && (
+            <div className="truncate pl-3 text-[11px] text-[var(--text-muted)]">
+              {repo.name}
+            </div>
+          )}
+        </div>
+        {viewOnly && (
+          <span className="shrink-0 text-xs">{zh ? "只读" : "Read only"}</span>
+        )}
+        <WorkspaceOverview key={thread.id} />
+      </div>
+    );
+  }
+
   return (
-    <header className="thread-head flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-4">
+    <header className="thread-head flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-4">
       {/* Left: Collapsed Sidebar Expand + T3 Code Breadcrumb (Project / Title / Branch / Origin) */}
       <div className="flex min-w-0 items-center gap-1.5">
         <ExpandSidebar />
@@ -138,42 +284,7 @@ export function ThreadControlBar({
             </span>
           </>
         )}
-        {editingTitle ? (
-          <input
-            ref={titleInputRef}
-            type="text"
-            aria-label={zh ? "重命名会话" : "Rename thread"}
-            value={titleDraft}
-            maxLength={150}
-            onChange={(e) => setTitleDraft(e.target.value)}
-            onBlur={() => void commitRename()}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void commitRename();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                setTitleDraft(thread.title);
-                setEditingTitle(false);
-              }
-            }}
-            className="h-7 min-w-[120px] max-w-[260px] rounded-md border border-[var(--accent-sky)] bg-[var(--bg-surface)] px-2 text-[13px] font-semibold text-[var(--text-primary)] outline-none"
-          />
-        ) : (
-          <h2
-            title={
-              viewOnly
-                ? thread.title
-                : `${thread.title} (${zh ? "双击重命名" : "Double-click to rename"})`
-            }
-            onDoubleClick={startRename}
-            className={`truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)] ${
-              viewOnly ? "" : "cursor-text rounded px-1 py-0.5 hover:bg-[var(--bg-hover)]/70"
-            }`}
-          >
-            {thread.title}
-          </h2>
-        )}
+        {titleControl}
 
         {worktree?.branch && !thread.title.endsWith(" · " + worktree.branch) && (
           <span className="font-mono-num hidden items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] sm:inline-flex">
@@ -203,12 +314,13 @@ export function ThreadControlBar({
 
       {/* Right: In-thread Find + One-way CLI Handoff + Right-Pane Terminal & Inspector Toggles */}
       <div className="flex shrink-0 items-center gap-1">
+        <NeedsYouIndicator threadId={thread.id} />
         <Action
           type="button"
           onClick={() =>
             window.dispatchEvent(new Event("rover-find-in-thread"))
           }
-          title={zh ? "在当前会话中查找 (⌘F)" : "Find in thread (⌘F)"}
+          title={(zh ? "在当前会话中查找" : "Find in thread") + (findKey ? " ("+findKey+")" : "")}
           aria-label={zh ? "在会话中查找" : "Find in thread"}
           className="prism-focus hidden h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:inline-flex"
         >
@@ -218,7 +330,7 @@ export function ThreadControlBar({
           (confirmHandoff ? (
             <div className="hidden items-center gap-1 rounded-lg border border-[var(--accent-amber)]/40 bg-[var(--accent-amber)]/10 px-2 py-0.5 text-[11px] md:inline-flex">
               <span className="text-[var(--text-primary)]">
-                {zh ? "释放托管并在终端接续？" : "Hand off to terminal?"}
+                {zh ? "在独立终端打开助手？" : "Hand off to terminal?"}
               </span>
               <Action
                 type="button"
@@ -250,8 +362,8 @@ export function ThreadControlBar({
               onClick={() => setConfirmHandoff(true)}
               title={
                 zh
-                  ? "单向逃生舱：结束结构化托管并在右侧终端运行 CLI 接续此会话"
-                  : "One-way escape hatch: resume this CLI session in an independent right-pane terminal"
+                  ? "在右侧终端启动助手，有可恢复记录时接续会话"
+                  : "Open the assistant in the terminal. Resume if a saved session is available."
               }
               className="prism-focus hidden h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:inline-flex"
             >
@@ -264,12 +376,8 @@ export function ThreadControlBar({
           <Action
             type="button"
             onClick={() => toggleInspectorTab("pty")}
-            title={
-              zh
-                ? "在右侧分栏展开/收起工作区终端 (Ctrl+` / Cmd+J)"
-                : "Toggle right-pane workspace terminal (Ctrl+` / Cmd+J)"
-            }
-            className={`prism-focus hidden h-7 items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium transition-colors md:inline-flex ${
+            title={(zh ? "切换工作区终端" : "Toggle workspace terminal") + (terminalKey ? " ("+terminalKey+")" : "")}
+              className={`prism-focus hidden h-7 items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium transition-colors md:inline-flex ${
               terminalOpen
                 ? "bg-[var(--accent-emerald)]/15 text-[var(--accent-emerald)]"
                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -285,10 +393,9 @@ export function ThreadControlBar({
           </Action>
         )}
 
-        <div className="mx-0.5 hidden h-4 w-px bg-[var(--border-subtle)] md:block" />
-
         {!inspectorOpen && (
           <div className="thread-tools hidden items-center gap-0.5 md:flex">
+            <div className="mx-0.5 h-3.5 w-px bg-[var(--border-subtle)]" />
             {drawerButtons
               .filter((b) => allowed(b.id, hasGit(worktree)))
               .map((btn) => {
@@ -334,6 +441,7 @@ export function ThreadControlBar({
               })}
           </div>
         )}
+        <WorkspaceOverview key={thread.id} />
         <ResumePanel />
       </div>
     </header>

@@ -1,22 +1,17 @@
 // Run with an isolated session service. Optional AT-SPI fixture under a private bus.
+import { fixtureEnv, shutdownFixture } from "./automation-fixture.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, readlink, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [host, engine, newer] = process.argv.slice(2).map((p) => resolve(p));
 const home = await mkdtemp(join(tmpdir(), "rover-automation-"));
-const env = {
-  HOME: home,
-  PATH: process.env.PATH,
-  PRISM_ROVER_CONFIG_DIR: join(home, "cfg"),
-  PRISM_ROVER_DATA_DIR: home,
-  PRISM_ROVER_DESKTOP_LAUNCH: "1",
-};
+const env = fixtureEnv(home);
 const calls = [];
 const preview = createServer(async (req, res) => {
   if (req.method === "POST") {
@@ -62,6 +57,14 @@ const preview = createServer(async (req, res) => {
     return;
   }
   res.setHeader("Content-Type", "text/html");
+  if(req.url === "/other-tab"){
+    res.end('<p>Private tab</p><script>console.error("previous-tab-secret")</script>');
+    return;
+  }
+  if(req.url === "/late-form"){
+    res.end('<button onclick="for(let n=0;n<280;n++)document.body.append(document.createElement(\'input\'));const box=document.createElement(\'input\');box.type=\'password\';document.body.append(box)">Expand</button><p>Public section</p>');
+    return;
+  }
   res.end(
     req.url === "/sensitive"
       ? "<input type=password>"
@@ -76,6 +79,62 @@ async function until(f) {
     await delay(100);
   }
   throw Error("timeout");
+}
+
+// Inspect only children of this test worker. Never kill by executable
+// name. Retain a reference to the private directory until cleanup ends.
+async function activeBrowser(worker) {
+  const root = "/proc/" + worker.pid + "/task";
+  const tasks = await readdir(root);
+  for (const tid of tasks) {
+    const ids = await readFile(join(root,tid,"children"),"utf8").catch(()=>"");
+    for (const pid of ids.trim().split(/\s+/).filter(Boolean)) {
+      const dir = "/proc/" + pid;
+      const args = await readFile(dir + "/cmdline","utf8").catch(()=>"");
+      if (!args.split("\0").some(a=>a.startsWith("--user-data-dir=" + home + "/"))) continue;
+      assert.equal(await readlink(dir + "/cwd"),home);
+      // Follow the worker's own children only. A dead leader is not
+      // sufficient evidence that Chromium, its renderers and its GPU stopped.
+      const owned = new Map();
+      async function track(id) {
+        if (owned.has(id)) return;
+        const path = "/proc/" + id;
+        if ((await readlink(path+"/cwd").catch(()=>null)) !== home) return;
+        const entry = await stat(path).catch(()=>null);
+        if (!entry) return;
+        owned.set(id,entry.ino);
+        for (const t of await readdir(path+"/task").catch(()=>[])) {
+          const ids = await readFile(join(path,"task",t,"children"),"utf8").catch(()=>"");
+          for (const c of ids.trim().split(/\s+/).filter(Boolean)) await track(c);
+        }
+      }
+      await track(pid);
+      assert(owned.has(pid));
+      const belongs = async (id) => {
+        const path = "/proc/" + id;
+        try {
+          return (await stat(path)).ino === owned.get(id) && await readlink(path+"/cwd")===home;
+        } catch {return false;}
+      };
+      return {
+        count: owned.size,
+        async released() {
+          for (const id of owned.keys()) if (await belongs(id)) return false;
+          return true;
+        },
+        async clean() {
+          for (const id of owned.keys()) {
+            if (await belongs(id)) {
+              try { process.kill(Number(id),"SIGKILL"); }
+              catch (e) { if(e.code!=="ESRCH") throw e; }
+            }
+          }
+          await until(this.released);
+        },
+      };
+    }
+  }
+  throw Error("no owned browser found for this engine generation");
 }
 
 async function runtime(child) {
@@ -117,6 +176,16 @@ async function connect(rt) {
     });
 }
 try {
+  // Obsolete helper variables must never select a second startup path
+  // before the managed host instance and its runtime record are validated.
+  const marker = join(home, "legacy-display");
+  const unexpected = spawnSync(engine, [], { env: {
+    ...env, ROVER_VIRTUAL_LAUNCH:"1", ROVER_VDISPLAY_OUT:marker,
+    ROVER_VAPP_CMD:"true",
+  }, cwd:home, timeout:5000 });
+  assert.ifError(unexpected.error);
+  assert.notEqual(unexpected.status, 0);
+  await assert.rejects(stat(marker), {code:"ENOENT"});
   preview.listen(0, "127.0.0.1");
   await once(preview, "listening");
   const child = spawn(host, ["--direct-only", "--listen", "127.0.0.1:0"], {
@@ -129,21 +198,31 @@ try {
     call = await connect(rt);
   const boot = (binary) => {
     const worker = spawn(binary, [rt.instanceId, join(home, "daemon.json")], {
+      env: {
+        ...env,
+        ...(process.env.ROVER_ATSPI_FIXTURE ? {
+          DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS,
+          DISPLAY:process.env.DISPLAY, XAUTHORITY:process.env.XAUTHORITY,
+          XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR,
+        } : {}),
+      },
+      cwd: home,
       stdio: "inherit",
     });
     children.push(worker);
     return worker;
   };
-  boot(engine);
+  let activeWorker = boot(engine);
   const status = async () => (await call("engine.status")).core;
   await until(async () => (await status()).build);
   const before = await status();
   const { session } = await call("pty.create", { shell: "/bin/sh", cwd: home });
   const sessionId = session.id;
   const first = await call("pty.attach", { sessionId });
+  const { controlEpoch } = await call("pty.takeControl", { sessionId });
   const run = (op, params = {}) => call("automation.run", { op, ...params });
   await assert.rejects(
-    run("start", { kind: "browser", url: "https://example.org" }),
+    run("start", { kind: "browser", url: "file:///invalid" }),
   );
   if (!process.env.ROVER_ATSPI_FIXTURE) {
     const url = "http://127.0.0.1:" + preview.address().port;
@@ -184,6 +263,10 @@ try {
     });
     assert(initial.image.length > 100);
     assert(initial.logs.some((l) => l.includes("demo failure")));
+    assert.equal((await run("page_find",{text:"Before"})).passed,true);
+    assert.equal((await run("page_find",{text:"No matches here"})).passed,false);
+    await assert.rejects(run("page_find",{text:"X".repeat(257)}));
+    assert.equal((await run("status")).authorized,false);
     assert((await call("engine.status")).busy);
     const other = await connect(rt);
     await assert.rejects(other("automation.run", { op: "inspect" }));
@@ -192,18 +275,24 @@ try {
       next = boot(newer);
       await until(async () => (await status()).waiting);
     }
+    await assert.rejects(call("automation.agentTool", {
+      tool:"browser_read",threadId:thread.id,args:{op:"inspect"}
+    }),/share/);
+    await run("set_agent_control",{threadId:thread.id,enabled:true,readOnly:true});
     await call("thread.prompt", {
       threadId: thread.id,
       text: "test",
       mode: "execute",
     });
-    await until(async () => !!(await run("status")).pending);
-    assert(calls[0].tools.some((t) => t.function.name === "computer_use"));
-    const action = (await run("status")).pending;
-    assert.equal(action.action.text, "approved");
+    const permissions=async()=> (await call("permission.list",{threadId:thread.id})).permissions;
+    await until(async () => (await permissions()).some(p=>p.actionKind==="browser_use"));
+    assert(calls[0].tools.some((t) => t.function.name === "browser_use"));
+    const action = (await permissions()).find(p=>p.actionKind==="browser_use");
+    assert.equal(action.single,true);
+    assert.equal(JSON.parse(action.description).text, "approved");
     assert.equal(calls.length, 2);
-    await run("approve", { id: action.id });
-    await assert.rejects(run("approve", { id: action.id }));
+    await call("permission.resolve",{permissionId:action.id,decision:"allow_once"});
+    await assert.rejects(call("permission.resolve",{permissionId:action.id,decision:"allow_once"}));
     await until(async () => calls.length === 3);
     const response = JSON.parse(calls[2].messages.at(-1).content);
     assert(!response.image && !response.logs && response.items.length);
@@ -215,14 +304,25 @@ try {
       "PASS API tool inspect, explicit approval, single use, image stays local",
     );
     await run("pause");
+    await assert.rejects(run("inspect"));
+    await run("resume");
+    const current=await run("inspect");
     await run("fill", {
-      target: initial.items.find((i) => i.fill).id,
+      target: current.items.find((i) => i.fill).id,
       text: "hello",
     });
     await run("click", {
-      target: initial.items.find((i) => i.label === "Apply").id,
+      target: (await run("inspect")).items.find((i) => i.label === "Apply").id,
     });
     assert((await run("assert", { text: "hello" })).passed);
+    const box=(await run("inspect")).items.find(i=>i.fill);
+    await run("click",{target:box.id});
+    const paste="验证".repeat(1200)+"末尾标记";
+    await run("insert_text",{text:paste,fast:true});
+    await run("click",{target:(await run("inspect")).items.find(i=>i.label==="Apply").id});
+    assert((await run("assert",{text:"末尾标记"})).passed);
+    await assert.rejects(run("insert_text",{text:"汉".repeat(23000),fast:true}));
+    console.log("PASS long UTF-8 paste preserves the end, oversize paste rejected");
     await run("stop");
     if (newer) {
       await until(async () => (await status()).build > before.build);
@@ -234,7 +334,7 @@ try {
       list.sessions.find((s) => s.id === sessionId).pid,
       session.pid,
     );
-    await call("pty.input", { sessionId, data: "echo survived\r" });
+    await call("pty.input", { sessionId, controlEpoch, data: "echo survived\r" });
     await delay(300);
     const replay = await call("pty.attach", { sessionId, sinceSeq: first.seq });
     assert(replay.controlling && replay.seq > first.seq);
@@ -248,12 +348,69 @@ try {
         .sensitive,
     );
     await run("stop");
+    await run("start",{kind:"browser",url:url+"/other-tab",threadId:thread.id});
+    const focused=await run("new_tab",{url});
+    assert.equal(focused.tabs.length,2);
+    await run("set_agent_control",{threadId:thread.id,enabled:true,readOnly:true});
+    const readPage=async op=>JSON.parse((await call("automation.agentTool",{tool:"browser_read",threadId:thread.id,args:{op}})).output);
+    assert.equal((await readPage("list_tabs")).tabs.length,1);
+    assert.equal((await readPage("inspect")).tabs,undefined);
+    const diagnostics=await readPage("console_logs");
+    assert.equal(diagnostics.consoleLogs.some(l=>l.includes("previous-tab-secret")),false);
+    await run("stop");
+    console.log("PASS diagnostics and tab titles are limited to the current share");
+    await run("start",{kind:"browser",url:url+"/?access_token=sample",threadId:thread.id});
+    await assert.rejects(run("capture_reference",{threadId:thread.id}));
+    await assert.rejects(run("set_agent_control",{threadId:thread.id,enabled:true,readOnly:true}));
+    await run("stop");
+    const initialForm=await run("start",{kind:"browser",url:url+"/late-form",threadId:thread.id});
+    assert.equal(initialForm.sensitive,false);
+    await run("set_agent_control",{threadId:thread.id,enabled:true,readOnly:true});
+    await run("click",{target:initialForm.items.find(i=>i.label==="Expand").id,fast:true});
+    const modelView=(op)=>call("automation.agentTool",{tool:"browser_read",threadId:thread.id,args:{op}});
+    await assert.rejects(modelView("visual_snapshot"),/sensitive|share|private/i);
+    await assert.rejects(modelView("console_logs"),/share|private/i);
+    assert.equal((await run("status")).authorized,false);
+    await run("stop");
+    console.log("PASS current page privacy beyond the element limit, automatic revocation");
+    if (process.platform === "linux") {
+      for (const signal of ["SIGTERM","SIGKILL"]) {
+        await run("start", {kind:"browser",url,threadId:thread.id});
+        const probe = await activeBrowser(activeWorker);
+        try {
+          const exited = once(activeWorker,"exit",{signal:AbortSignal.timeout(8000)});
+          activeWorker.kill(signal);
+          await exited;
+          await until(probe.released).catch(()=>assert.fail("orphaned browser after " + signal));
+          await until(async()=>!(await status()).active && !(await status()).build);
+          console.log("PASS browser released on engine " + signal, probe.count, "processes");
+        } finally {
+          await probe.clean();
+        }
+        activeWorker = boot(engine);
+        await until(async()=>(await status()).build === before.build);
+        await assert.rejects(run("inspect"));
+      }
+    }
+    // Exercise the same finalizer used after a failed assertion, with a live target.
+    if (process.platform === "linux") {
+      await run("start", {kind:"browser",url,threadId:thread.id});
+      const probe = await activeBrowser(activeWorker);
+      try {
+        await shutdownFixture([null,activeWorker],[]);
+        await until(probe.released);
+      } finally {
+        await probe.clean();
+      }
+      console.log("PASS interrupted test releases browser helpers");
+    }
     // Generate output while detached, then exercise both retained and lost history.
     const MiB = 1024 * 1024;
     let cursor = replay.seq;
     for (const size of [3, 9]) {
+      const lease = await call("pty.takeControl", { sessionId });
       await call("pty.input", {
-        sessionId,
+        sessionId, controlEpoch: lease.controlEpoch,
         data:
           "sleep .2; head -c " +
           size * MiB +
@@ -313,9 +470,6 @@ try {
     console.log("PASS AT-SPI single-window pause, resume, click, stale control rejection and stop");
   }
 } finally {
-  for (const s of sockets) s.close();
-  for (const p of children) if (p.exitCode === null) p.kill();
-  preview.close();
-  await delay(500);
+  await shutdownFixture(children, sockets, preview);
   await rm(home, { recursive: true, force: true });
 }

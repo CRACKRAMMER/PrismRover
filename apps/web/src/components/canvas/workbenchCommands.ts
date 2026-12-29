@@ -67,6 +67,18 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
     descEn: "Toggle Remote Control (proverd)",
   },
   {
+    id: "cost",
+    name: "cost",
+    descZh: "打开 Token 用量与费用分析面板",
+    descEn: "Open Token Usage & Cost analytics workspace",
+  },
+  {
+    id: "usage",
+    name: "usage",
+    descZh: "打开 Token 用量与费用分析面板 (/cost 别名)",
+    descEn: "Open Token Usage & Cost analytics workspace (alias for /cost)",
+  },
+  {
     id: "settings",
     name: "settings",
     descZh: "打开左下角设置与控制面",
@@ -79,3 +91,13 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
     descEn: "Open Environment Doctor for PATH, CLI auth, and Git health",
   },
 ];
+
+/**
+ * Matches `/cost`, `/usage`, or `<workbenchPrefix>cost` / `<workbenchPrefix>usage`.
+ */
+export function isUsageCommand(raw: string, workbenchPrefix = "!"): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const escaped = workbenchPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^(?:/|${escaped})(?:cost|usage)$`, "i").test(trimmed);
+}

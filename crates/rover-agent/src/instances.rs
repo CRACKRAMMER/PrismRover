@@ -66,7 +66,7 @@ pub fn build_instance_env(
             "codex" => "CODEX_HOME",
             "claude_code" => "CLAUDE_CONFIG_DIR",
             "opencode" => "OPENCODE_CONFIG_DIR",
-            "gemini_cli" => "GEMINI_CLI_HOME",
+            "pi" => "PI_CODING_AGENT_DIR",
             _ => "XDG_CONFIG_HOME",
         };
         merged.insert(env_var.to_string(), expanded);
@@ -75,14 +75,14 @@ pub fn build_instance_env(
 }
 
 /// Idempotently mirrors host-local `api_profiles.json` (while keeping secrets
-/// strictly in `0600` `api_profiles.json`) and legacy `cli_overrides` into
+/// in the host vault) and legacy `cli_overrides` into
 /// `provider_instances` so all providers participate in the unified registry.
 pub fn sync_legacy_instances(
     store: &Store,
     profiles: &ProfileStore,
     cli_overrides: &HashMap<String, String>,
 ) {
-    let existing = store.list_provider_instances("").unwrap_or_default();
+    let Ok(existing) = store.list_provider_instances("") else { return; };
     let existing_by_id: HashMap<String, ProviderInstance> =
         existing.into_iter().map(|i| (i.id.clone(), i)).collect();
 
@@ -108,7 +108,7 @@ pub fn sync_legacy_instances(
             created_at: prev
                 .map(|p| p.created_at.clone())
                 .unwrap_or_else(|| prof.created_at.clone()),
-            updated_at: String::new(),
+            updated_at: prev.map(|p|p.updated_at.clone()).unwrap_or_default(),
         };
         let needs_write = match prev {
             None => true,
@@ -118,14 +118,13 @@ pub fn sync_legacy_instances(
                     || p.api_profile_id != desired.api_profile_id
             }
         };
-        if needs_write {
-            let _ = store.upsert_provider_instance(desired);
-        }
+        if needs_write && store.upsert_provider_instance(desired).is_err() {return;}
     }
 
     // Clean up stale mirrored API instances whose backing profile was deleted.
     for (id, inst) in &existing_by_id {
-        if id.starts_with(API_INSTANCE_PREFIX)
+        if !profiles.is_locked()
+            && id.starts_with(API_INSTANCE_PREFIX)
             && inst.driver == "api"
             && !valid_api_instance_ids.contains(id)
         {
@@ -136,7 +135,7 @@ pub fn sync_legacy_instances(
     // 2. Mirror non-empty built-in CLI path overrides into default driver instances.
     for (driver, override_path) in cli_overrides {
         let trimmed = override_path.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || rover_platform::adapter_guard::retired_driver(driver) {
             continue;
         }
         let inst_id = format!("{DEFAULT_CLI_INSTANCE_PREFIX}{driver}");
@@ -161,9 +160,9 @@ pub fn sync_legacy_instances(
                 default_model: prev.map(|p| p.default_model.clone()).unwrap_or_default(),
                 custom_models: prev.map(|p| p.custom_models.clone()).unwrap_or_default(),
                 created_at: prev.map(|p| p.created_at.clone()).unwrap_or_default(),
-                updated_at: String::new(),
+                updated_at: prev.map(|p|p.updated_at.clone()).unwrap_or_default(),
             };
-            let _ = store.upsert_provider_instance(desired);
+            if store.upsert_provider_instance(desired).is_err() {return;}
         }
     }
 }
@@ -174,10 +173,90 @@ pub fn default_driver_display_name(driver: &str) -> &'static str {
         "claude_code" => "Default Claude",
         "opencode" => "Default OpenCode",
         "pi" => "Default Pi",
-        "gemini_cli" => "Default Gemini",
         "api" => "API",
         _ => "Default",
     }
+}
+
+/// Instance metadata is non-secret and is stored in SQLite. Credentials must
+/// use the profile vault. Reject environment hooks which could redirect the
+/// host or replace the storage/authentication context while passing a profile.
+pub(crate) fn validate_instance_runtime(inst: &ProviderInstance) -> Result<(), String> {
+    if rover_platform::adapter_guard::retired_driver(&inst.driver) {
+        return Err("this assistant adapter is disabled".into());
+    }
+    rover_platform::adapter_guard::check_command(&inst.binary_override, &[])?;
+    let raw=inst.config_home.trim();
+    if !raw.is_empty() && (!expand_tilde(raw, home_dir().as_deref()).is_absolute()
+        || raw.chars().any(char::is_control)) {
+        return Err("config home must be an absolute directory".into());
+    }
+    if inst
+        .id
+        .strip_prefix(DEFAULT_CLI_INSTANCE_PREFIX)
+        .is_some_and(|id| id != inst.driver)
+        || inst
+            .id
+            .strip_prefix(API_INSTANCE_PREFIX)
+            .is_some_and(|id| inst.driver != "api" || id != inst.api_profile_id)
+        || (inst.driver == "api"
+            && (inst.api_profile_id.is_empty() || !inst.binary_override.is_empty()))
+    {
+        return Err("instance ID is incompatible with this driver or profile".into());
+    }
+    for (k, v) in &inst.env {
+        let key = k.to_ascii_uppercase();
+        if key.is_empty()
+            || key.len() > 128
+            || key.starts_with(|c: char| c.is_ascii_digit())
+            || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || v.as_bytes().contains(&0)
+            || v.len() > 8192
+            || [
+                "TOKEN",
+                "PASSWORD",
+                "SECRET",
+                "CREDENTIAL",
+                "API_KEY",
+                "APIKEY",
+                "AUTH",
+                "PRIVATE_KEY",
+                "BASE_URL",
+                "PROXY",
+            ]
+            .iter()
+            .any(|fragment| key.contains(fragment))
+            || [
+                "PRISM_", "PROVER_", "GEMINI_", "DBUS_", "XDG_", "LD_", "DYLD_", "SSH_", "GIT_",
+                "SSL_",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+            || matches!(
+                key.as_str(),
+                "HOME"
+                    | "PATH"
+                    | "USERPROFILE"
+                    | "APPDATA"
+                    | "LOCALAPPDATA"
+                    | "SHELL"
+                    | "ENV"
+                    | "BASH_ENV"
+                    | "NODE_OPTIONS"
+                    | "PYTHONPATH"
+                    | "PYTHONHOME"
+                    | "RUSTC_WRAPPER"
+                    | "OPENAI_API_BASE"
+                    | "CODEX_HOME"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "OPENCODE_CONFIG_DIR"
+                    | "PI_CODING_AGENT_DIR"
+            )
+        {
+            return Err("invalid or reserved instance environment variable, use a secure profile for credentials".into());
+        }
+    }
+    Ok(())
 }
 
 /// Persists a `ProviderInstance` and returns `(saved_instance, catalog_only)`.
@@ -207,12 +286,27 @@ pub fn upsert_instance(
     if inst.id.trim().is_empty() {
         let mut bytes = [0u8; 6];
         rand::thread_rng().fill_bytes(&mut bytes);
-        inst.id = format!("inst_{}_{}", inst.driver, hex::encode(bytes));
+        // The inst_api_ and inst_default_ namespaces are reserved for mirrors.
+        inst.id = format!("inst_named_{}", hex::encode(bytes));
     } else {
         inst.id = inst.id.trim().to_string();
     }
 
-    let prev = store.get_provider_instance(&inst.id).ok();
+    validate_instance_runtime(&inst)?;
+    let prev = match store.get_provider_instance(&inst.id) {
+        Ok(prev) => Some(prev),
+        Err(rover_store::StoreError::NotFound) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if prev.is_none() && (inst.id.starts_with(API_INSTANCE_PREFIX) || inst.id.starts_with(DEFAULT_CLI_INSTANCE_PREFIX)) {
+        return Err("this instance ID is reserved".into());
+    }
+    if prev.as_ref().is_some_and(|p| p.updated_at != inst.updated_at) {
+        return Err("instance changed or deleted, reopen settings".into());
+    }
+    if prev.as_ref().is_some_and(|p| p.driver != inst.driver) {
+        return Err("create a new instance to change driver".into());
+    }
     let catalog_only = prev
         .as_ref()
         .map(|old| is_catalog_only_change(old, &inst))
@@ -280,9 +374,15 @@ mod tests {
             ..Default::default()
         };
         let out = build_instance_env(&codex_inst, &base);
-        assert_eq!(out.get("OPENAI_API_KEY").map(String::as_str), Some("sk-test"));
+        assert_eq!(
+            out.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-test")
+        );
         assert_eq!(out.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
-        assert_eq!(out.get("CODEX_HOME").map(String::as_str), Some("/tmp/codex-work"));
+        assert_eq!(
+            out.get("CODEX_HOME").map(String::as_str),
+            Some("/tmp/codex-work")
+        );
 
         let claude_inst = ProviderInstance {
             id: "inst_2".into(),
@@ -299,10 +399,28 @@ mod tests {
     }
 
     #[test]
+    fn named_api_instance_is_not_a_mirror_and_stale_edits_cannot_resurrect_it() {
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::open(dir.path().join("instances.db")).unwrap();
+        let (mut v1,_)=upsert_instance(&store,ProviderInstance{
+            driver:"api".into(),name:"Alias".into(),api_profile_id:"example".into(),enabled:true,..Default::default()
+        }).unwrap();
+        assert!(!v1.id.starts_with(API_INSTANCE_PREFIX));
+        let stale=v1.clone();
+        v1.enabled=false;
+        let (v2,_)=upsert_instance(&store,v1).unwrap();
+        assert!(upsert_instance(&store,stale.clone()).is_err());
+        assert!(store.upsert_provider_instance(stale).is_err());
+        assert!(!store.get_provider_instance(&v2.id).unwrap().enabled);
+        store.delete_provider_instance(&v2.id).unwrap();
+        assert!(upsert_instance(&store,v2).is_err());
+    }
+
+    #[test]
     fn sync_legacy_instances_mirrors_and_prunes_api_profiles_idempotently() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("inst.db")).unwrap();
-        let profiles = ProfileStore::open(Some(dir.path())).unwrap();
+        let profiles = ProfileStore::open(None).unwrap();
         let p = profiles
             .upsert(UpsertProfileInput {
                 name: "DeepSeek".into(),

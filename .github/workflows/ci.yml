@@ -41,8 +41,13 @@ jobs:
       - name: Protocol, design & architectural invariants checks
         run: |
           npm run protocol:check
+          npm run e2e:check
           npm run design:check
           npm run invariants:check
+          node --test packages/extension-api/offline.test.mjs apps/native/bi-release.test.mjs apps/native/android/sdk.test.mjs scripts/{package-digests,collect-release,native-isolation}.test.mjs
+
+      - name: Verify reproducible SDK and test extracted desktop dependencies
+        run: python3 scripts/smoke-platform.py
 
       - name: Web typecheck & unit tests
         run: |
@@ -57,7 +62,7 @@ jobs:
   e2e:
     name: Headless E2E (UI & Fullstack)
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,15 +76,49 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
 
+      - name: Private power service dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-daemon python3-dbus python3-gi python3-xlib bubblewrap gir1.2-gtk-3.0 xvfb xauth
+
       - name: Build proverd & web bundle
         run: |
-          cargo build --release --locked --bin proverd
+          cargo build --release --locked --bin proverd --bin prover --bin rover-engine
           npm --prefix apps/web run build
+
+      - name: Exercise Chromium CDP, privacy revocation and PTY recovery
+        timeout-minutes: 4
+        run: |
+          export PRISM_ROVER_BROWSER="$(node -p "require('playwright').chromium.executablePath()")"
+          test -x "$PRISM_ROVER_BROWSER"
+          node scripts/engine-automation.mjs target/release/proverd target/release/rover-engine
+          node scripts/verify-automation-v2.mjs target/release/proverd target/release/rover-engine
 
       - name: Run full E2E suite (ui + fullstack)
         env:
           PROVERD: ${{ github.workspace }}/target/release/proverd
         run: npm run test:e2e
+
+      - name: Verify virtualized history, search, selection and live Markdown
+        run: npm run test:timeline
+
+      - name: Verify local BI service contract and actual CLI MCP callback
+        run: npm run test:bi
+
+      - name: Tab, socket, cancellation, idle and active resource lifetimes
+        env:
+          PRISM_SOAK: ${{ github.event_name == 'schedule' && '1' || '0' }}
+          PRISM_TEST_PYTHON: /usr/bin/python3
+          PROVERD: ${{ github.workspace }}/target/release/proverd
+        run: npm run test:stability
+
+      - name: Two competing upgrade waiters and protected work
+        env:
+          PRISM_UPGRADE_DECISIONS: "1"
+        run: |
+          cp target/release/proverd "$RUNNER_TEMP/old-proverd"
+          ROVER_BUILD=2 cargo build --release --locked --bin proverd
+          node scripts/upgrade-engine.mjs "$RUNNER_TEMP/old-proverd" target/release/proverd
 
       - name: Report aggregate counts only
         if: always()
@@ -109,25 +148,25 @@ jobs:
       - name: WebKitGTK and isolated desktop services
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libgtk-3-dev webkit2gtk-driver xvfb xauth gnome-keyring libsecret-tools dbus-x11
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libgtk-3-dev webkit2gtk-driver xvfb xauth gnome-keyring libsecret-tools dbus-x11 python3-dbus python3-gi python3-xlib
           cargo install tauri-driver --version 2.2.0 --locked
           npm ci
           npm ci --prefix apps/native
       - name: Build desktop with matching sidecars
         run: |
           npm --prefix apps/native run build -- --bundles deb
-          cargo test --manifest-path apps/native/src-tauri/Cargo.toml --lib --locked
+          cargo clippy --manifest-path apps/native/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path apps/native/src-tauri/Cargo.toml --locked
       - name: Real WebView, vault and packaged engine
         run: |
           python3 scripts/smoke-rtc.py
-          node scripts/smoke-engine.mjs apps/native/src-tauri/target/release
-          python3 scripts/smoke-desktop.py apps/native/src-tauri/target/release/prism-rover-native
+          bash scripts/smoke-deb.sh apps/native/src-tauri/target/release
 
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
-      ANDROID_BUILD_TOOLS: 36.0.0
+      ANDROID_BUILD_TOOLS: 36.1.0
       NDK_VERSION: 29.0.14206865
       PYTHONSAFEPATH: "1"
     steps:
@@ -170,4 +209,4 @@ jobs:
           cores: 3
           emulator-options: -no-window -gpu off -feature -Vulkan -no-snapshot -no-audio -no-boot-anim
           disable-animations: true
-          script: bash scripts/ci-android.sh
+          script: PRISM_DISPOSABLE_ANDROID=1 bash scripts/ci-android.sh

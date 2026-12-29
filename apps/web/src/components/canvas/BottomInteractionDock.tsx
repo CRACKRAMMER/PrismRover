@@ -1,593 +1,312 @@
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ComponentProps } from "react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, CornerDownLeft, PenLine, ShieldCheck, TriangleAlert } from "lucide-react";
+import type { PermissionDecision, QuestionItem, Thread } from "@prism-rover/protocol";
 import { Action, Field } from "@/components/ui/Controls";
-import { useEffect, useState, type KeyboardEvent } from "react";
-import {
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  HelpCircle,
-  Send,
-  ShieldAlert,
-  Sparkles,
-  Terminal,
-  X,
-} from "lucide-react";
-import type {
-  PermissionRequest,
-  QuestionRequest,
-  Thread,
-} from "@prism-rover/protocol";
+import { useDecisionScroll } from "./useDecisionScroll";
+import { ExtensionPreview } from "./ExtensionPreview";
 import { ToolSourceBadge } from "@/components/ui/Badges";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { answerPayload, chooseDecision, pickAnswer, writeAnswer } from "./needsYou.logic";
+import { useAttention } from "@/store/attention";
+import { connectedHost } from "@/store/hostStatus.logic";
+import { blankAnswer, useDecisionState, useNeedsYou } from "./useNeedsYou";
 
-// Only handle shortcuts while focus is inside this particular request.
-// Other controls, dialogs and editors keep their own keyboard behavior.
 function handlesShortcut(e: KeyboardEvent<HTMLDivElement>) {
-  return (
-    !e.defaultPrevented &&
-    !e.repeat &&
-    !e.nativeEvent.isComposing &&
-    e.keyCode !== 229 &&
-    !e.metaKey &&
-    !e.ctrlKey &&
-    !e.altKey &&
-    !e.shiftKey &&
+  return !e.defaultPrevented && !e.repeat && !e.nativeEvent.isComposing && e.keyCode !== 229 &&
+    !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey &&
     e.currentTarget.contains(e.target as Node) &&
-    !(e.target as HTMLElement).closest(
-      "input,textarea,select,[contenteditable],fieldset:disabled",
-    )
-  );
-}
-
-function ApprovalSheet({
-  permissions,
-  onJumpOther,
-  otherThreadPerm,
-}: {
-  permissions: PermissionRequest[];
-  otherThreadPerm?: PermissionRequest;
-  onJumpOther?: (threadId: string) => void;
-}) {
-  const t = useT();
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const resolvePermission = useWorkbenchStore((s) => s.resolvePermission);
-  const [idx, setIdx] = useState(0);
-  const [denying, setDenying] = useState(false);
-  const [reason, setReason] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const safeIdx = Math.min(idx, Math.max(0, permissions.length - 1));
-  const current = permissions[safeIdx];
-
-  useEffect(() => {
-    setDenying(false);
-    setReason("");
-  }, [current?.id]);
-
-  const act = async (decision: "allow_once" | "allow_always" | "deny") => {
-    if (!current || busy) return;
-    setBusy(true);
-    try {
-      await resolvePermission(
-        current.id,
-        decision,
-        decision === "deny" ? reason.trim() || undefined : undefined,
-      );
-      setDenying(false);
-      setReason("");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (!current || busy || denying || !handlesShortcut(e)) return;
-    const key = e.key.toLowerCase();
-    if ((current.single&&key==="a")||!["y", "a", "n"].includes(key)) return;
-    e.preventDefault();
-    if (key === "n") setDenying(true);
-    else void act(key === "y" ? "allow_once" : "allow_always");
-  };
-
-  if (!current && otherThreadPerm) {
-    return (
-      <div className="prism-bottom-sheet mx-auto mb-2 hidden w-full max-w-3xl md:flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-[12px]">
-        <div className="flex min-w-0 items-center gap-2">
-          <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--accent-amber)]" />
-          <span className="truncate text-[var(--text-primary)]">
-            {t("dock.approval")}: {otherThreadPerm.title}
-          </span>
-        </div>
-        <Action
-          type="button"
-          onClick={() => onJumpOther?.(otherThreadPerm.threadId)}
-          className="prism-focus shrink-0 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--btn-primary-fg)] hover:opacity-90"
-        >
-          {t("mobile.jump")}
-        </Action>
-      </div>
-    );
-  }
-
-  if (!current) return null;
-
-  return (
-    <div
-      role="region"
-      tabIndex={0}
-      onKeyDown={onKey}
-      key={current.id}
-      aria-label={t("dock.approval")}
-      className="prism-bottom-sheet request-sheet mx-auto w-full max-w-3xl rounded-2xl"
-    >
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-4 py-2.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--accent-amber)]" />
-          <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-            {t("dock.approval")}
-          </span>
-          <ToolSourceBadge source={current.source} />
-          <span className="font-mono-num rounded bg-[var(--bg-surface)] px-1.5 py-px text-[10px] text-[var(--text-muted)]">
-            {current.actionKind}
-          </span>
-        </div>
-
-        {permissions.length > 1 && (
-          <div className="font-mono-num flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-            <Action
-              type="button"
-              aria-label={zh ? "上一项审批" : "Previous approval"}
-              disabled={busy || safeIdx === 0}
-              onClick={() => setIdx((i) => Math.max(0, i - 1))}
-              className="rounded p-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-30"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
-            </Action>
-            <span>
-              {safeIdx + 1} / {permissions.length}
-            </span>
-            <Action
-              type="button"
-              aria-label={zh ? "下一项审批" : "Next approval"}
-              disabled={busy || safeIdx >= permissions.length - 1}
-              onClick={() =>
-                setIdx((i) => Math.min(permissions.length - 1, i + 1))
-              }
-              className="rounded p-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-30"
-            >
-              <ChevronRight className="h-3.5 w-3.5" />
-            </Action>
-          </div>
-        )}
-      </div>
-
-      {/* Body */}
-      <div className="space-y-2.5 px-4 py-3">
-        <p className="text-[13px] font-medium text-[var(--text-primary)]">
-          {current.title}
-        </p>
-        {current.description && current.description !== current.title && (
-          <p className="whitespace-pre-wrap text-[12.5px] text-[var(--text-secondary)]">
-            {current.description}
-          </p>
-        )}
-        {(current.toolName || current.filePath) && (
-          <code className="block text-xs whitespace-pre-wrap">
-            {[current.toolName, current.filePath].filter(Boolean).join(" · ")}
-          </code>
-        )}
-
-        {current.command && (
-          <div className="font-mono-num flex items-center gap-2 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] px-3 py-2 text-[12px] text-[var(--text-primary)]">
-            <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--accent-amber)]" />
-            <span className="select-all whitespace-pre-wrap">
-              $ {current.command}
-            </span>
-          </div>
-        )}
-
-        {current.diffPreview && (
-          <pre className="font-mono-num max-h-36 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 text-[11px] text-[var(--text-secondary)]">
-            {current.diffPreview}
-          </pre>
-        )}
-
-        {denying ? (
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <Field
-              type="text"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === "Enter") void act("deny");
-                if (e.key === "Escape") setDenying(false);
-              }}
-              placeholder={t("timeline.denyReasonPlaceholder")}
-              autoFocus
-              className="prism-focus flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-            />
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Action
-                type="button"
-                disabled={busy}
-                onClick={() => void act("deny")}
-                className="prism-focus rounded-xl bg-[var(--accent-rose)] px-3 py-1.5 text-[12px] font-medium text-white hover:opacity-90 disabled:opacity-50"
-              >
-                {t("timeline.confirmDeny")}
-              </Action>
-              <Action
-                type="button"
-                onClick={() => setDenying(false)}
-                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              >
-                {t("modal.cancel")}
-              </Action>
-            </div>
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Action
-                type="button"
-                disabled={busy}
-                onClick={() => void act("allow_once")}
-                className="prism-focus inline-flex items-center gap-1.5 rounded-xl bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-50"
-              >
-                <Check className="h-3.5 w-3.5" />
-                <span>{t("timeline.allowOnce")}</span>
-                <kbd className="font-mono-num ml-1 hidden rounded bg-white/15 px-1 text-[10px] sm:inline">
-                  Y
-                </kbd>
-              </Action>
-              <Action
-                type="button"
-                hidden={current.single}
-                disabled={busy||current.single}
-                onClick={() => void act("allow_always")}
-                className="prism-focus inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              >
-                <span>{current.toolName?.includes(".")?(zh?"本会话允许":"Allow in this chat"):t("timeline.allowAlways")}</span>
-                <kbd className="font-mono-num hidden rounded border border-[var(--border-subtle)] px-1 text-[10px] text-[var(--text-muted)] sm:inline">
-                  A
-                </kbd>
-              </Action>
-            </div>
-            <Action
-              type="button"
-              disabled={busy}
-              onClick={() => setDenying(true)}
-              className="prism-focus inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-rose)] hover:bg-[var(--accent-rose)]/10 disabled:opacity-50"
-            >
-              <X className="h-3.5 w-3.5" />
-              <span>{t("timeline.deny")}</span>
-              <kbd className="font-mono-num hidden text-[10px] opacity-70 sm:inline">
-                N
-              </kbd>
-            </Action>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function QuestionSheet({ question }: { question: QuestionRequest }) {
-  const t = useT();
-  const cancelTurn=useWorkbenchStore(s=>s.cancelTurn);
-  const answerQuestion = useWorkbenchStore((s) => s.answerQuestion);
-  const [selected, setSelected] = useState<Record<string, string[]>>({});
-  const [customOpen, setCustomOpen] = useState<Record<string, boolean>>({});
-  const [customText, setCustomText] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-
-  const primaryQ = question.questions[0];
-
-  const toggleOption = (qId: string, label: string, multi: boolean) => {
-    if (!multi) {
-      setCustomOpen((prev) => ({ ...prev, [qId]: false }));
-      setCustomText((prev) => ({ ...prev, [qId]: "" }));
-    }
-    if (!multi && question.questions.length === 1) {
-      // Single-question single-select submits immediately with snappy Codex feel.
-      setSelected({ [qId]: [label] });
-      void submitWith({ [qId]: [label] });
-      return;
-    }
-    setSelected((prev) => {
-      const cur = prev[qId] ?? [];
-      if (multi) {
-        return {
-          ...prev,
-          [qId]: cur.includes(label)
-            ? cur.filter((x) => x !== label)
-            : [...cur, label],
-        };
-      }
-      return { ...prev, [qId]: [label] };
-    });
-  };
-
-  const submitWith = async (override?: Record<string, string[]>) => {
-    if (busy) return;
-    const payload: Record<string, string[]> = { ...(override ?? selected) };
-    if (!override) {
-      for (const item of question.questions) {
-        const extra = customText[item.id]?.trim();
-        if (extra) {
-          const cur = payload[item.id] ?? [];
-          payload[item.id] = item.multiSelect ? [...cur, extra] : [extra];
-        }
-      }
-    }
-    if (!question.questions.every((q) => payload[q.id]?.length)) return;
-    setBusy(true);
-    try {
-      await answerQuestion(question.id, payload, false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const dismiss = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      await answerQuestion(question.id, {}, true);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (busy || !handlesShortcut(e)) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      void dismiss();
-      return;
-    }
-    if (question.questions.length !== 1 || !/^[1-9]$/.test(e.key)) return;
-    const option = primaryQ.options[Number(e.key) - 1];
-    if (option) {
-      e.preventDefault();
-      toggleOption(primaryQ.id, option.label, primaryQ.multiSelect);
-    }
-  };
-
-  const complete = question.questions.every(
-    (q) => selected[q.id]?.length || customText[q.id]?.trim(),
-  );
-  const isGrill = question.source === "grill_me";
-
-  return (
-    <div
-      role="region"
-      tabIndex={0}
-      onKeyDown={onKey}
-      key={question.id}
-      aria-label={isGrill ? t("dock.grillMe") : t("dock.question")}
-      className="prism-bottom-sheet request-sheet mx-auto w-full max-w-3xl rounded-2xl"
-    >
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-4 py-2.5">
-        <div className="flex items-center gap-2">
-          {isGrill ? (
-            <Sparkles className="h-4 w-4 text-[var(--accent-violet)]" />
-          ) : (
-            <HelpCircle className="h-4 w-4 text-[var(--accent-sky)]" />
-          )}
-          <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-            {question.title ||
-              (isGrill ? t("dock.grillMe") : t("dock.question"))}
-          </span>
-          {question.totalSteps ? (
-            <span className="font-mono-num rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-px text-[10px] text-[var(--text-secondary)]">
-              {question.stepIndex} / {question.totalSteps}
-            </span>
-          ) : null}
-        </div>
-        <Action type="button" className="ml-auto mr-2 text-xs text-[var(--accent-rose)]" onClick={()=>void cancelTurn().catch(e=>useWorkbenchStore.getState().showToast(String(e),"error"))}>{t("composer.stop")}</Action>
-        <Action
-          type="button"
-          disabled={busy}
-          onClick={() => void dismiss()}
-          className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <span>{t("dock.skip")}</span>
-          <kbd className="font-mono-num hidden text-[10px] sm:inline">Esc</kbd>
-        </Action>
-      </div>
-
-      {/* Question Items */}
-      <div className="space-y-3.5 px-4 py-3">
-        {question.questions.map((item) => {
-          const picked = selected[item.id] ?? [];
-          const showCustom = customOpen[item.id] ?? false;
-          return (
-            <div key={item.id} className="space-y-2">
-              <div>
-                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  {item.prompt}
-                </div>
-                {item.context && (
-                  <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                    {item.context}
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                {item.options.map((opt, idx) => {
-                  const active = picked.includes(opt.label);
-                  // Keep the original answer value. Only the badge should say “Recommended”.
-                  const label = opt.recommended
-                    ? opt.label.replace(/\s*[（(]\s*(?:推荐|recommended)\s*[)）]\s*$/i, "") || opt.label
-                    : opt.label;
-                  return (
-                    <Action
-                      key={opt.id}
-                      type="button"
-                      disabled={busy}
-                      aria-pressed={active}
-                      onClick={() =>
-                        toggleOption(item.id, opt.label, item.multiSelect)
-                      }
-                      className={`prism-focus flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${
-                        active
-                          ? "border-[var(--accent-sky)] bg-[var(--accent-sky)]/10 text-[var(--text-primary)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-                      }`}
-                    >
-                      <span className="font-mono-num mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10.5px] font-medium text-[var(--text-secondary)]">
-                        {active ? (
-                          <Check className="h-3 w-3 text-[var(--accent-sky)]" />
-                        ) : (
-                          idx + 1
-                        )}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-medium">
-                          <span>{label}</span>
-                          {opt.recommended && (
-                            <span className="rounded-full bg-[var(--accent-sky)]/15 px-1.5 py-px text-[10px] font-semibold text-[var(--accent-sky)]">
-                              {t("dock.recommended")}
-                            </span>
-                          )}
-                        </div>
-                        {opt.description && (
-                          <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                            {opt.description}
-                          </div>
-                        )}
-                      </div>
-                    </Action>
-                  );
-                })}
-
-                {/* Built-in "Other / Custom reply" row */}
-                {item.allowCustom !== false && (
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2">
-                    {showCustom ? (
-                      <div className="flex items-center gap-2">
-                        <Field
-                          type="text"
-                          aria-label={item.prompt}
-                          value={customText[item.id] ?? ""}
-                          onChange={(e) =>
-                            setCustomText((prev) => ({
-                              ...prev,
-                              [item.id]: e.target.value,
-                            }))
-                          }
-                          onKeyDown={(e) => {
-                            if (
-                              e.key === "Enter" &&
-                              !e.nativeEvent.isComposing &&
-                              e.keyCode !== 229
-                            )
-                              void submitWith();
-                          }}
-                          placeholder={t("dock.customPlaceholder")}
-                          autoFocus
-                          className="min-w-0 flex-1 bg-transparent text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-                        />
-                        <Action
-                          type="button"
-                          disabled={
-                            busy ||
-                            !complete ||
-                            !(customText[item.id] ?? "").trim()
-                          }
-                          onClick={() => void submitWith()}
-                          className="prism-focus inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--btn-primary-fg)] disabled:opacity-40"
-                        >
-                          <Send className="h-3 w-3" />
-                          <span>{t("dock.submitAnswer")}</span>
-                        </Action>
-                      </div>
-                    ) : (
-                      <Action
-                        type="button"
-                        onClick={() => {
-                          if (!item.multiSelect)
-                            setSelected((prev) => ({ ...prev, [item.id]: [] }));
-                          setCustomOpen((prev) => ({
-                            ...prev,
-                            [item.id]: true,
-                          }));
-                        }}
-                        className="flex w-full items-center gap-2 text-left text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        <span className="font-mono-num flex h-5 w-5 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10.5px]">
-                          +
-                        </span>
-                        <span>{t("dock.otherOption")}</span>
-                      </Action>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Footer Submit (shown for multi-select or multi-question batches) */}
-      {(question.questions.length > 1 || primaryQ?.multiSelect) && (
-        <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2">
-          <Action
-            type="button"
-            disabled={busy || !complete}
-            onClick={() => void submitWith()}
-            className="prism-focus inline-flex items-center gap-1.5 rounded-xl bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-40"
-          >
-            <Send className="h-3 w-3" />
-            <span>{t("dock.submitAnswer")}</span>
-          </Action>
-        </div>
-      )}
-    </div>
-  );
+    !(e.target as HTMLElement).closest("input,textarea,select,[contenteditable],fieldset:disabled");
 }
 
 export function BottomInteractionDock({ thread }: { thread: Thread }) {
-  const permissions = useWorkbenchStore((s) => s.permissions);
-  const questions = useWorkbenchStore((s) => s.questions);
-  const selectThread = useWorkbenchStore((s) => s.selectThread);
+  const entries = useNeedsYou().filter(e => e.owner === thread.id).reverse()
+    .sort((a, b) => Number(a.item.kind === "alert") - Number(b.item.kind === "alert"));
+  const host = useWorkbenchStore(s => s.activeNodeId);
+  const zh = useWorkbenchStore(s => s.locale === "zh");
+  const scope = JSON.stringify([host, thread.id]);
+  const focus = useDecisionState(s => s.focus[scope]);
+  const select = useDecisionState(s => s.select);
+  const active = chooseDecision(entries, focus?.key);
+  const index = active ? entries.indexOf(active) : -1;
+  const collapsed = focus?.key === active?.key && focus?.collapsed;
+  const origin = useWorkbenchStore(s => s.threads.find(t => t.id === active?.item.threadId));
+  const t = useT();
+  useEffect(() => {
+    if (active && active.key !== focus?.key) select(scope, active.key);
+  }, [active?.key, focus?.key, scope, select]);
 
-  const viewOnly = useWorkbenchStore((s) => s.access === "view");
-  const threadPerms = permissions.filter(
-    (p) => p.status === "pending" && p.threadId === thread.id,
+  const card=useRef<HTMLDivElement>(null);
+  const unread=useAttention(s=>!!active && s.items.some(i=>i.key===active.key&&!i.seen));
+  useEffect(()=>{
+    if(!active||!unread||collapsed||!card.current)return;
+    const current=card.current;
+    const seen=()=>{
+      if(document.visibilityState!=="visible"||!current.isConnected)return;
+      const box=current.getBoundingClientRect();
+      if(box.width>0&&box.height>0&&box.top<window.innerHeight&&box.bottom>0)
+        useAttention.getState().seen(active.key);
+    };
+    const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))seen();});
+    observer.observe(current);
+    document.addEventListener("visibilitychange",seen);
+    return ()=>{observer.disconnect();document.removeEventListener("visibilitychange",seen);};
+  },[active?.key,collapsed,unread]);
+  if (!active) return null;
+  const { item, key } = active;
+  const approval = item.kind === "permission";
+  const q = item.kind === "question" ? item.question : null;
+  const Icon = approval ? ShieldCheck : q ? CircleHelp : TriangleAlert;
+  const label = approval ? t("dock.approval") :
+    q ? t(q.source === "grill_me" ? "dock.grillMe" : "dock.question") :
+      zh ? "需要你处理提醒" : "Needs you alert";
+  const title = item.threadId !== thread.id ? origin?.title || label : q?.title || label;
+  const toggle = () => select(scope, key, !collapsed);
+  return (
+    <div className="request-dock" ref={card}>
+      <section className="decision-card" aria-label={label} data-request={item.kind}>
+        <header>
+          <Icon size={16} aria-hidden />
+          <span title={title}>{title}</span>
+          {approval && <ToolSourceBadge source={item.permission.source} />}
+          {q?.totalSteps && q.totalSteps > 1 ? <small>{q.stepIndex} / {q.totalSteps}</small> : null}
+          <div className="decision-controls">
+            {entries.length > 1 && <>
+              <Action aria-label={zh ? "上一个待办" : "Previous request"} disabled={index === 0}
+                onClick={() => select(scope, entries[index - 1].key)}><ChevronLeft size={15}/></Action>
+              <span aria-live="polite">{index + 1} / {entries.length}</span>
+              <Action aria-label={zh ? "下一个待办" : "Next request"} disabled={index === entries.length - 1}
+                onClick={() => select(scope, entries[index + 1].key)}><ChevronRight size={15}/></Action>
+            </>}
+            <Action aria-expanded={!collapsed} aria-label={collapsed
+              ? zh ? "展开待办" : "Expand request"
+              : zh ? "收起待办" : "Collapse request"} onClick={toggle}>
+              {collapsed ? <ChevronUp size={15}/> : <ChevronDown size={15}/>}
+            </Action>
+          </div>
+        </header>
+        {!collapsed && <RequestBody key={key} entry={active} host={host} collapse={toggle} />}
+      </section>
+    </div>
   );
-  const otherPerm = permissions.find(
-    (p) => p.status === "pending" && p.threadId !== thread.id,
-  );
-  const threadQuestion = questions.find(
-    (q) => q.status === "pending" && q.threadId === thread.id,
+}
+
+// Replacing a card detaches its inputs. Restore the range without moving
+// keyboard focus from the composer or bringing up a mobile keyboard.
+function ReplyField({ requestKey, fieldId, ...props }: ComponentProps<typeof Field> & {
+  requestKey: string;
+  fieldId: string;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    const selections = useDecisionState.getState().drafts[requestKey]?.selections;
+    if (selections && Object.hasOwn(selections, fieldId)) {
+      ref.current?.setSelectionRange(...selections[fieldId]);
+    }
+  }, [requestKey, fieldId]);
+  function remember() {
+    const state = useDecisionState.getState();
+    const draft = state.drafts[requestKey];
+    const input = ref.current;
+    if (!draft || !input || input.selectionStart == null || input.selectionEnd == null) return;
+    const { selectionStart: start, selectionEnd: end } = input;
+    const direction = input.selectionDirection ?? "none";
+    const previous = draft.selections?.[fieldId];
+    if (previous?.[0] === start && previous[1] === end && previous[2] === direction) return;
+    state.setDraft(requestKey, {
+      selections: { ...draft.selections, [fieldId]: [start, end, direction] },
+    });
+  }
+  return <Field {...props} ref={ref} onSelect={remember} onBlur={remember} />;
+}
+
+function RequestBody({ entry, host, collapse }: {
+  entry: ReturnType<typeof useNeedsYou>[number];
+  host: string | null;
+  collapse: () => void;
+}) {
+  const { item, key } = entry;
+  const t = useT();
+  const zh = useWorkbenchStore(s => s.locale === "zh");
+  const ownerOnly = item.kind === "permission" && (item.permission.hostOnly ||
+    ["host_automation","plugin_tool","plugin_read"].includes(item.permission.actionKind));
+  const onHost = useWorkbenchStore(s => s.canManageAgents);
+  const readOnly = useWorkbenchStore(s => s.access === "view");
+  const online = useWorkbenchStore(s=>!!connectedHost(s) && !!s.receiptScope);
+  const viewOnly = readOnly || (ownerOnly && !onHost) || (item.kind === "permission" && !!item.permission.redacted);
+  const draft = useDecisionState(s => s.drafts[key] ?? blankAnswer);
+  const setDraft = useDecisionState(s => s.setDraft);
+  const sending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const p = item.kind === "permission" ? item.permission : null;
+  const q = item.kind === "question" ? item.question : null;
+  const archiving = useWorkbenchStore(s => s.desk?.sessions[item.threadId]?.state === "archiving");
+  const localPreview = p && (p.actionKind === "plugin_tool" || p.actionKind === "plugin_read") && p.toolName;
+  const transport = useWorkbenchStore(s=>s.transport);
+  const [preview, setPreview] = useState<{key:string; value?: Record<string,unknown>}>();
+  useEffect(()=>{
+    if (!localPreview || !p || viewOnly) return;
+    let active = true;
+    void transport.call("extension.preview",{permissionId:p.id,threadId:p.threadId})
+      .then(value=>{ if(active) setPreview({key,value}) })
+      .catch(()=>{ if(active) setPreview({key}) });
+    return ()=>{ active=false };
+  },[localPreview, p?.id, p?.threadId, viewOnly, transport, key]);
+  const disclosure = preview?.key===key ? preview.value : undefined;
+  const blocked = Boolean(localPreview && !disclosure);
+  const answers = q && answerPayload(q, draft);
+  const scrolling = useDecisionScroll();
+
+  async function send(act: (s: ReturnType<typeof useWorkbenchStore.getState>) => Promise<void>) {
+    const state = useWorkbenchStore.getState();
+    if (sending.current || !online || state.access === "view" || connectedHost(state) !== host) return;
+    const pending = p ? state.permissions : state.questions;
+    if (!pending.some(i => i.id === item.id && i.threadId === item.threadId &&
+      i.status === "pending" && i.createdAt === item.createdAt)) return;
+    sending.current = true;
+    setBusy(true);
+    try {
+      await act(state);
+    } catch (err) {
+      if (state.transport === useWorkbenchStore.getState().transport) state.showToast(String(err), "error");
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  }
+
+  const approve = (decision: PermissionDecision) => {
+    if (!p || viewOnly || (blocked && decision!=="deny") || ((!onHost || p.single) && decision === "allow_always")) return;
+    void send(s => s.resolvePermission(p.id, decision, decision === "deny" ? draft.reason.trim() || undefined : undefined));
+  };
+  const submit = () => {
+    if (q && answers) void send(s => s.answerQuestion(q.id, answers));
+  };
+  const pick = (question: QuestionItem, label: string) => setDraft(key, pickAnswer(draft, question, label));
+  function onKey(e: KeyboardEvent<HTMLDivElement>) {
+    if (!handlesShortcut(e)) return;
+    if (e.key === "Escape") { e.preventDefault(); collapse(); return; }
+    if (viewOnly || busy) return;
+    if (p && !draft.denying) {
+      const action = e.key.toLowerCase();
+      if (action === "n") setDraft(key, { denying: true });
+      else if (action === "y") approve("allow_once");
+      else if (action === "a" && onHost && !p.single) approve("allow_always");
+      else return;
+      e.preventDefault();
+    }
+    if (q?.questions.length === 1 && /^[1-9]$/.test(e.key)) {
+      const index = Number(e.key) - 1;
+      const option = q.questions[0].options[index];
+      if (option) {
+        e.preventDefault();
+        scrolling.follow(scrolling.ref.current?.querySelectorAll<HTMLElement>(".decision-option")[index]);
+        pick(q.questions[0], option.label);
+      }
+    }
+    if (q && e.key === "Enter" && e.target === e.currentTarget) {
+      e.preventDefault();
+      submit();
+    }
+  }
+
+  const customField = (question: QuestionItem) => (
+    (question.allowCustom !== false || !question.options.length) &&
+      <label className="decision-custom">
+        <PenLine size={14}/>
+        <ReplyField requestKey={key} fieldId={"answer:" + question.id} placeholder={t("dock.customPlaceholder")} aria-label={question.prompt}
+          value={Object.hasOwn(draft.custom, question.id) ? draft.custom[question.id] : ""}
+          onChange={e => setDraft(key, writeAnswer(draft, question, e.target.value))}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+            if (e.key === "Enter") { e.preventDefault(); submit(); }
+          }}
+        />
+      </label>
   );
 
-  if (threadPerms.length > 0) {
-    return (
-      <fieldset className="request-dock" disabled={viewOnly}>
-        <ApprovalSheet permissions={threadPerms} />
+  return (
+    <div className="decision-body" data-questions={q ? true : undefined} tabIndex={0} onKeyDown={onKey} aria-busy={busy}>
+      {!online && <p role="status">{zh?"连接主机后才可提交，未自动发送。":"Reconnect to submit. Nothing was sent."}</p>}
+      <fieldset disabled={viewOnly || busy || !online}>
+        {p && viewOnly && <p role="status">{readOnly
+          ? (zh ? "仅审批人可查看操作详情。" : "Details are only available to an approver.")
+          : ownerOnly ? (zh ? "请在项目所在的主机上查看并确认。" : "Review on the project host.")
+          : (zh ? "正在核对待审批操作…" : "Checking the pending request…")}</p>}
+        {p && !viewOnly && <>
+          {!localPreview && <h4>{p.title}</h4>}
+          {ownerOnly && p.description ? <pre>{p.description}</pre> : !localPreview && p.description && p.description !== p.title && <p>{p.description}</p>}
+          {localPreview && (disclosure ? <ExtensionPreview value={disclosure} zh={zh}/>
+            : <p role="status">{preview?.key===key || viewOnly ? (zh ? "请在项目所在的主机上查看并确认。" : "Review on the project host.") : (zh ? "正在核对本机权限…" : "Checking local permissions…")}</p>)}
+          {!localPreview && (p.toolName || p.filePath) && <code>{[p.toolName, p.filePath].filter(Boolean).join(" · ")}</code>}
+          {!ownerOnly && p.command && <pre>$ {p.command}</pre>}
+          {p.diffPreview && <pre>{p.diffPreview}</pre>}
+          <div className="decision-actions">
+            {draft.denying ? <>
+              <ReplyField requestKey={key} fieldId="reason" value={draft.reason} onChange={e => setDraft(key, {reason: e.target.value})}
+                onKeyDown={e => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+                  if (e.key === "Enter") { e.preventDefault(); approve("deny"); }
+                  if (e.key === "Escape") { e.stopPropagation(); setDraft(key, {denying: false}); }
+                }}
+                placeholder={t("timeline.denyReasonPlaceholder")} aria-label={t("timeline.denyReasonPlaceholder")} autoFocus />
+              <Action onClick={() => setDraft(key, {denying: false})}>{zh ? "取消" : "Cancel"}</Action>
+              <Action className="decision-negative" onClick={() => approve("deny")}>{t("timeline.confirmDeny")}</Action>
+            </> : <>
+              <Action onClick={() => setDraft(key, {denying: true})}>{t("timeline.deny")}</Action>
+              {onHost && !p.single && <Action disabled={blocked} onClick={() => approve("allow_always")}>
+                {p.toolName?.includes(".") ? (zh ? "本会话允许" : "Allow in this chat") : t("timeline.allowAlways")}
+              </Action>}
+              <Action disabled={blocked} className="decision-send" onClick={() => approve("allow_once")}>{t("timeline.allowOnce")}</Action>
+            </>}
+          </div>
+        </>}
+        {q && <>
+          <div className="decision-options" ref={scrolling.ref}>
+            {archiving && q.source === "grill_me" && <p role="status">
+              {zh ? "回答后将继续此会话并取消归档。跳过后，本轮结束时归档。" :
+                "Replying keeps this chat open. Skip to archive when this turn ends."}
+            </p>}
+            {q.questions.map(question => (
+              <div className="decision-question" key={question.id}>
+                <h4>{question.prompt}{question.multiSelect && <small>{zh ? "可多选" : "Choose all that apply"}</small>}</h4>
+                {question.context && question.context !== question.prompt && !(q.questions.length===1 && (q.title===question.context || q.title?.endsWith(" · "+question.context))) && <p>{question.context}</p>}
+                {question.options.map((opt, i) => {
+                  const active = Object.hasOwn(draft.picks, question.id) && draft.picks[question.id].includes(opt.label);
+                  const label = opt.recommended ? opt.label.replace(/\s*[（(]\s*(?:推荐|recommended)\s*[)）]\s*$/i, "") || opt.label : opt.label;
+                  return <Action key={opt.id} aria-pressed={active} className="decision-option" onClick={e => {
+                    scrolling.follow(e.currentTarget);
+                    pick(question, opt.label);
+                  }}>
+                    <kbd>{active ? <Check size={13}/> : i + 1}</kbd>
+                    <span>{label}{opt.recommended && <small>{t("dock.recommended")}</small>}
+                      {opt.description && <span>{opt.description}</span>}
+                    </span>
+                  </Action>;
+                })}
+                {q.questions.length !== 1 && customField(question)}
+              </div>
+            ))}
+          </div>
+          <div className="decision-response">
+            {q.questions.length === 1 && customField(q.questions[0])}
+            <div className="decision-actions">
+              <Action className="decision-stop" onClick={() => void send(s => s.cancelTurn(item.threadId))}>{t("composer.stop")}</Action>
+              <Action onClick={() => void send(s => s.answerQuestion(q.id, {}, true))}>{t("dock.skip")}</Action>
+              <Action disabled={!answers || busy || viewOnly} className="decision-send" onClick={submit}>
+                {t("dock.submitAnswer")}<CornerDownLeft size={13}/>
+              </Action>
+            </div>
+          </div>
+        </>}
+        {item.kind === "alert" && <>
+          <h4>{item.title}</h4>
+          <p>{item.detail}</p>
+          {item.alertKind === "quota_429" && item.threadId === entry.owner &&
+            <div className="decision-actions">
+              <Action onClick={() => useWorkbenchStore.getState().setModal("handoffOpen", true)}>{zh ? "切换助手接力" : "Handoff"}</Action>
+            </div>}
+        </>}
       </fieldset>
-    );
-  }
-  if (threadQuestion) {
-    return (
-      <fieldset className="request-dock" disabled={viewOnly}>
-        <QuestionSheet key={threadQuestion.id} question={threadQuestion} />
-      </fieldset>
-    );
-  }
-  if (otherPerm) {
-    return (
-      <ApprovalSheet
-        permissions={[]}
-        otherThreadPerm={otherPerm}
-        onJumpOther={(tid) => void selectThread(tid)}
-      />
-    );
-  }
-  return null;
+    </div>
+  );
 }

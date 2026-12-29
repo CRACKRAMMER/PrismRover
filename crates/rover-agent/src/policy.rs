@@ -6,6 +6,8 @@ use rover_protocol::PolicyRuleSet;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
+/// Internal ceiling for plans, interviews and consultations. Never a stored user policy.
+pub(crate) const POLICY_READ_ONLY: &str = "read_only_turn";
 pub const POLICY_REQUEST_REVIEW: &str = "request_review";
 pub const POLICY_AUTO: &str = "auto";
 pub const POLICY_TURBO: &str = "turbo";
@@ -90,9 +92,33 @@ pub fn is_gated(policy: &str, action_kind: &str) -> bool {
     }
 }
 
+fn has_short_flag(arg: &str, blocked: &[char]) -> bool {
+    let Some(short) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if short.is_empty() || short.starts_with('-') {
+        return false;
+    }
+    for ch in short.chars() {
+        if blocked.contains(&ch) {
+            return true;
+        }
+        // Short options that consume the remainder of the token as their value
+        // (e.g. `-ePATTERN`, `-gGLOB`, `-tTYPE`, `-A3`). `-r` is intentionally excluded
+        // because it is a boolean flag (`--recursive`) in `grep`.
+        if matches!(
+            ch,
+            'e' | 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd' | 'j' | 'M' | 'E'
+        ) {
+            return false;
+        }
+    }
+    false
+}
+
 pub fn is_safe_readonly_shell(cmd: &str) -> bool {
     let trimmed = cmd.trim();
-    if trimmed.is_empty()
+    if trimmed.is_empty() || trimmed.len()>4096
         || trimmed.chars().any(|c| {
             c.is_control()
                 || matches!(
@@ -108,11 +134,12 @@ pub fn is_safe_readonly_shell(cmd: &str) -> bool {
         return false;
     };
     let args = &tokens[1..];
+    let unquote = |t: &str| -> String { t.chars().filter(|&c| c != '"' && c != '\'').collect() };
 
     // Reject path traversal or reading outside the worktree (absolute paths, ~, ..)
     let has_unsafe_path = |slice: &[&str]| {
         slice.iter().any(|t| {
-            let unq = t.trim_matches(|c| c == '"' || c == '\'');
+            let unq = unquote(t);
             unq.starts_with('/')
                 || unq.starts_with('~')
                 || unq == ".."
@@ -124,15 +151,41 @@ pub fn is_safe_readonly_shell(cmd: &str) -> bool {
 
     match prog {
         "pwd" => args.is_empty(),
-        "ls" | "wc" | "head" | "tail" | "cat" | "rg" | "grep" => {
+        "ls" | "wc" | "head" | "tail" | "cat" => {
             // Disallow output/in-place/file-from flags and external paths.
             if has_unsafe_path(args) {
                 return false;
             }
             !args.iter().any(|a| {
-                matches!(*a, "-f" | "--file" | "-o" | "--output")
-                    || a.starts_with("--file=")
-                    || a.starts_with("--output=")
+                let u = unquote(a);
+                matches!(u.as_str(), "-f" | "--file" | "-o" | "--output")
+                    || u.starts_with("--file=")
+                    || u.starts_with("--output=")
+            })
+        }
+        "rg" | "grep" => {
+            // Disallow preprocessor command execution, archive decompression subprocesses,
+            // output/file-from flags, and external paths.
+            if has_unsafe_path(args) {
+                return false;
+            }
+            !args.iter().any(|a| {
+                let u = unquote(a);
+                matches!(
+                    u.as_str(),
+                    "-f" | "--file"
+                        | "-o"
+                        | "--output"
+                        | "--pre"
+                        | "--pre-glob"
+                        | "-z"
+                        | "--search-zip"
+                ) || u.starts_with("--file=")
+                    || u.starts_with("--output=")
+                    || u.starts_with("--pre=")
+                    || u.starts_with("--pre-glob=")
+                    || u.starts_with("--search-zip=")
+                    || has_short_flag(&u, &['f', 'z'])
             })
         }
         "find" => {
@@ -140,8 +193,9 @@ pub fn is_safe_readonly_shell(cmd: &str) -> bool {
                 return false;
             }
             !args.iter().any(|a| {
+                let u = unquote(a);
                 matches!(
-                    *a,
+                    u.as_str(),
                     "-exec"
                         | "-execdir"
                         | "-ok"
@@ -162,19 +216,34 @@ pub fn is_safe_readonly_shell(cmd: &str) -> bool {
             if has_unsafe_path(rest) {
                 return false;
             }
+            if rest.iter().any(|a| {
+                let u = unquote(a);
+                matches!(
+                    u.as_str(),
+                    "--git-dir" | "--work-tree" | "--exec-path" | "-c"
+                ) || u.starts_with("--git-dir=")
+                    || u.starts_with("--work-tree=")
+                    || u.starts_with("--exec-path=")
+                    || (u.starts_with("-c") && !u.starts_with("--"))
+            }) {
+                return false;
+            }
+            let has_dangerous_diff_flag = |slice: &[&str]| {
+                slice.iter().any(|a| {
+                    let u = unquote(a);
+                    matches!(u.as_str(), "--output" | "--ext-diff" | "--textconv")
+                        || u.starts_with("--output=")
+                })
+            };
             match sub {
-                "status" | "log" | "show" | "rev-parse" | "ls-files" => true,
-                "diff" => !rest.iter().any(|a| {
-                    *a == "--output"
-                        || a.starts_with("--output=")
-                        || *a == "--ext-diff"
-                        || *a == "--textconv"
-                }),
+                "status" | "rev-parse" | "ls-files" => true,
+                "diff" | "log" | "show" => !has_dangerous_diff_flag(rest),
                 "branch" => {
                     // Only allow pure inspection flags on `git branch`; reject delete/rename/force/create.
                     rest.iter().all(|a| {
+                        let u = unquote(a);
                         matches!(
-                            *a,
+                            u.as_str(),
                             "-a" | "--all"
                                 | "-r"
                                 | "--remotes"
@@ -196,6 +265,19 @@ pub fn is_safe_readonly_shell(cmd: &str) -> bool {
     }
 }
 
+/// A wildcard is a convenience for arguments of one command. It must never
+/// silently grant an entire shell script. Exact explicit rules stay usable.
+pub fn explicitly_allowed_shell(command:&str, rules:&PolicyRuleSet)->bool{
+    let command=command.trim();
+    !command.is_empty() && rules.allow_commands.iter().any(|pattern|{
+        let p=pattern.trim();
+        if !p.contains(['*','?']) {return command==p;}
+        !command.chars().any(|c|c.is_control() || matches!(c,
+            ';'|'|'|'&'|'>'|'<'|'~'|'$'|'(' |')'|'\\'|'%'|'^'|'!' |'\u{0060}'))
+            && glob_match(p,command)
+    })
+}
+
 /// Evaluates declarative policy rules (`denyCommands`, `protectedPaths`, `allowCommands`,
 /// `secretScan`) BEFORE falling back to the thread's 3-tier access mode.
 pub fn evaluate_policy(
@@ -206,7 +288,15 @@ pub fn evaluate_policy(
     content_or_diff: &str,
     rules: Option<&PolicyRuleSet>,
 ) -> PolicyDecision {
-    // 1. Secret scanner blocks/escalates credential leaks even in Turbo mode!
+    // A hard denial cannot be converted into an approval by another check.
+    if action_kind == ACTION_SHELL {
+        if let Some(pat) = rules.and_then(|r| r.deny_commands.iter().find(|p|glob_match(p,command.trim()))) {
+            return PolicyDecision::Deny {
+                reason: format!("command blocked by policy denyCommands rule {pat:?}"),
+            };
+        }
+    }
+    // Possible credentials escalate even in Turbo mode.
     let secret_scan_on = rules.map(|r| r.secret_scan).unwrap_or(true);
     if secret_scan_on {
         let hits = scan_for_secrets(content_or_diff);
@@ -219,22 +309,14 @@ pub fn evaluate_policy(
         }
     }
 
-    // 2. Declarative denyCommands always hard-deny (even in Turbo mode).
     if let Some(r) = rules {
-        if action_kind == ACTION_SHELL && !command.trim().is_empty() {
-            for pat in &r.deny_commands {
-                if glob_match(pat, command.trim()) {
-                    return PolicyDecision::Deny {
-                        reason: format!("command blocked by policy denyCommands rule {pat:?}"),
-                    };
-                }
-            }
-        }
         // 3. Protected paths always require explicit approval (even in Auto/Turbo).
         if matches!(action_kind, ACTION_FILE_WRITE | ACTION_FILE_DELETE) && !file_path.is_empty() {
-            let norm_path = file_path.trim().replace('\\', "/");
+            let input = file_path.trim().replace('\\', "/");
+            let norm_path = input.split('/').filter(|s|!matches!(*s, "" | ".")).collect::<Vec<_>>().join("/");
             for pat in &r.protected_paths {
-                if glob_match(pat, &norm_path) {
+                if glob_match(pat, &norm_path) || glob_match(pat, &input)
+                    || (cfg!(any(target_os="macos",windows)) && glob_match(&pat.to_lowercase(), &norm_path.to_lowercase())) {
                     return PolicyDecision::RequireApproval {
                         reason: format!("file {norm_path:?} matches protectedPaths rule {pat:?}"),
                         risk_level: "high".to_string(),
@@ -242,13 +324,8 @@ pub fn evaluate_policy(
                 }
             }
         }
-        // 4. Declarative allowCommands bypass shell approval when matched.
-        if action_kind == ACTION_SHELL && !command.trim().is_empty() {
-            for pat in &r.allow_commands {
-                if glob_match(pat, command.trim()) {
-                    return PolicyDecision::Allow;
-                }
-            }
+        if action_kind == ACTION_SHELL && explicitly_allowed_shell(command, r) {
+            return PolicyDecision::Allow;
         }
     }
 
@@ -271,6 +348,16 @@ pub fn evaluate_policy(
     PolicyDecision::RequireApproval {
         reason: format!("action {action_kind} requires approval under {}", normalize_policy(policy)),
         risk_level: risk.to_string(),
+    }
+}
+
+pub fn redact_verification(report: &mut rover_protocol::VerificationReport) {
+    for check in &mut report.checks {
+        if !scan_for_secrets(&check.output_tail).is_empty() {
+            check.output_tail = "[Output hidden: possible credential]".into();
+        } else {
+            check.output_tail.retain(|c| !c.is_control() || matches!(c,'\n'|'\t'));
+        }
     }
 }
 
@@ -328,6 +415,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_denial_precedes_a_credential_prompt_and_path_aliases_are_reviewed() {
+        let rules=PolicyRuleSet{
+            secret_scan:true,
+            deny_commands:vec!["restricted*".into()],
+            protected_paths:vec!["settings/private.env".into()],
+            allow_commands:vec!["*".into()],
+        };
+        assert!(matches!(
+            evaluate_policy(POLICY_AUTO,ACTION_SHELL,"restricted","","AKIA1234567890ABCDEF",Some(&rules)),
+            PolicyDecision::Deny{..}
+        ));
+        for path in ["settings/private.env","./settings//private.env","settings/./private.env"]{
+            assert!(matches!(
+                evaluate_policy(POLICY_AUTO,ACTION_FILE_WRITE,"",path,"",Some(&rules)),
+                PolicyDecision::RequireApproval{..}
+            ));
+        }
+    }
+
+    #[test]
+    fn wildcard_rules_apply_to_one_command_only() {
+        let rules=PolicyRuleSet{allow_commands:vec!["cargo test*".into(), "make && make check".into()],..Default::default()};
+        assert!(explicitly_allowed_shell("cargo test --lib",&rules));
+        assert!(explicitly_allowed_shell("make && make check",&rules));
+        assert!(!explicitly_allowed_shell("cargo test && echo next",&rules));
+        assert!(!explicitly_allowed_shell("cargo test\nanother",&rules));
+        assert!(!explicitly_allowed_shell("cargo test > log",&rules));
+    }
+
+    #[test]
     fn projects_cannot_relax_the_host_policy() {
         let host = rover_git::PolicyConfig {
             deny_commands: vec!["blocked".into()],
@@ -354,9 +471,15 @@ mod tests {
         for safe in [
             "git status",
             "git diff --stat",
+            "git diff --cached",
             "git log -n 5",
+            "git log -n 5 --oneline",
+            "git show --stat HEAD",
             "git branch --list",
             "rg fn src/",
+            "rg -n foo src/",
+            "rg -i -l -F \"foo\" src/",
+            "rg -tzig fn src/",
             "ls -la",
             "pwd",
             "cat Cargo.toml",
@@ -380,11 +503,39 @@ mod tests {
             "find . -execdir rm {} +",
             "find . -ok rm {} \\;",
             "find . -fprint /tmp/out",
+            "rg --pre sh foo",
+            "rg --pre=sh foo",
+            "rg --pre-glob=* foo",
+            "rg --pre-glob *.txt foo",
+            "rg -z foo",
+            "rg -iz foo",
+            "rg --search-zip foo",
+            "rg -fpatterns.txt foo",
+            "rg -nf patterns.txt foo",
+            "rg \"--pre=sh\" foo",
+            "grep -z foo Cargo.toml",
+            "grep -rf patterns.txt src/",
             "git branch -D main",
             "git branch -d feat",
             "git branch -m a b",
             "git diff --output=/tmp/leak",
             "git diff --ext-diff",
+            "git diff --textconv",
+            "git log -p --ext-diff",
+            "git log --textconv",
+            "git log --output=/tmp/x",
+            "git log --output leak.txt",
+            "git show --textconv HEAD",
+            "git show --ext-diff HEAD",
+            "git show --output=leak.txt HEAD",
+            "git log --git-dir=/tmp/repo",
+            "git log --git-dir repo",
+            "git status --work-tree=/tmp",
+            "git status --work-tree dir",
+            "git status --exec-path=/tmp",
+            "git status --exec-path dir",
+            "git log -c core.pager=sh",
+            "git log -ccore.pager=sh",
             "cat /etc/passwd",
             "cat ~/.ssh/id_ed25519",
             "cat ../secret.env",

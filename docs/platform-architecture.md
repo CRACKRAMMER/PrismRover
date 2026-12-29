@@ -1,5 +1,7 @@
 # PrismRover Platform 架构审查与迁移边界
 
+> 本文保留早期独立产品的历史记录。当前以 [PrismRover 插件开发指南](extension-development.md) 和 [BI 官方服务验收](prismrover-implementation/review/bi-release.md) 为准。
+
 ## 基线
 
 2026-12-20 在实施前获取两端的 origin/main。PrismRover 为 51636bd，BI Harness 为 ce18344。两个仓库均位于 main，无本地改动。PrismDesign 参考版本 fef4f67，产品依赖继续使用已校验的 1.1.0 正式归档。新任务将 BI 产品改造提前到本次交付，保留原有数据格式、专业功能及升级回退路径。

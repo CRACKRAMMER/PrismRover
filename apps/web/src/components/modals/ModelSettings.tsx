@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Trash2, Plus } from "lucide-react";
+import { Trash2, Plus, RefreshCw } from "lucide-react";
 import {
   useConfiguredModels,
   useModelSettings,
@@ -12,6 +12,8 @@ export function ModelSettings() {
   const host = store((s) => s.activeNodeId);
   const agents = store((s) => s.agents).filter((a) => a.supportsModel);
   const profiles = store((s) => s.apiProfiles);
+  const transport = store((s) => s.transport);
+  const showToast = store((s) => s.showToast);
   const current = store(
     (s) => s.threads.find((t) => t.id === s.activeThreadId)?.provider,
   );
@@ -21,14 +23,16 @@ export function ModelSettings() {
     agents.find((a) => a.id === current)?.id ??
     agents[0]?.id ??
     "";
-  const api=agents.some(a=>a.id===provider&&a.protocol==="api");
+  const api = agents.some((a) => a.id === provider && a.protocol === "api");
   const { models, save } = useConfiguredModels(host, provider);
   const [profile, setProfile] = useState("");
-  const profileId =
-    api
-      ? (profiles.find((p) => p.id === profile)?.id ?? profiles[0]?.id)
-      : undefined;
+  const profileId = api
+    ? (profiles.find((p) => p.id === profile)?.id ?? profiles[0]?.id)
+    : undefined;
   const [draft, edit] = useState("");
+  const [detecting, setDetecting] = useState(false);
+  const [detectedModels, setDetectedModels] = useState<string[]>([]);
+  const [detectStatus, setDetectStatus] = useState("");
   const id = draft.trim();
   const duplicate = models.some(
     (m) => m.id === id && m.profileId === profileId,
@@ -40,6 +44,47 @@ export function ModelSettings() {
     !duplicate &&
     !/[\s\x00-\x1f\x7f]/.test(id) &&
     (!api || !!profileId);
+
+  const handleDetectCatalog = async () => {
+    if (detecting || !provider) return;
+    setDetecting(true);
+    setDetectStatus("");
+    try {
+      if (api && profileId) {
+        const res = await transport.call("provider.probeProfileModels", {
+          id: profileId,
+        });
+        const list = res.models ?? [];
+        setDetectedModels(list);
+        setDetectStatus(
+          res.ok
+            ? zh
+              ? `已探测到 ${list.length} 个模型 (${res.rttMs}ms)`
+              : `Detected ${list.length} models (${res.rttMs}ms)`
+            : res.message || (zh ? "未返回模型目录" : "No catalog returned"),
+        );
+      } else {
+        const res = await transport.call("agent.listModels", {
+          provider,
+          refresh: true,
+        });
+        const list = (res.models ?? []).map((m) => m.id).filter(Boolean);
+        setDetectedModels(list);
+        setDetectStatus(
+          zh
+            ? `已刷新目录：发现 ${list.length} 个模型`
+            : `Catalog refreshed: ${list.length} models`,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setDetectStatus(msg);
+      showToast(msg, "error");
+    } finally {
+      setDetecting(false);
+    }
+  };
+
   if (!host || !provider)
     return (
       <p className="wb-note">
@@ -50,11 +95,22 @@ export function ModelSettings() {
     );
   return (
     <section className="desk-pane">
-      <h3>{zh ? "配置模型" : "Configure models"}</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3>{zh ? "手动补充模型 ID" : "Manual Model Overrides"}</h3>
+        <Action
+          type="button"
+          disabled={detecting}
+          onClick={() => void handleDetectCatalog()}
+          className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--accent-sky)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+        >
+          <RefreshCw size={12} className={detecting ? "animate-spin" : ""} />
+          <span>{zh ? "探测 / 刷新目录" : "Detect / Refresh Catalog"}</span>
+        </Action>
+      </div>
       <p>
         {zh
-          ? "为当前主机上的助手补充模型。仅保存在本设备，删除不会更改已有会话，也不会修改助手原生配置。"
-          : "Add models for an agent on this host. Saved on this device only. Removing a model leaves existing chats and agent configuration intact."}
+          ? "仅当上游网关未提供 /models 接口时在此手动补充模型 ID。仅保存在本设备，删除不会更改已有会话。"
+          : "Use only when an upstream gateway omits /models. Saved on this device only; removing leaves existing chats intact."}
       </p>
       <label>
         {zh ? "助手" : "Agent"}
@@ -64,6 +120,8 @@ export function ModelSettings() {
           onChange={(e) => {
             edit("");
             setProfile("");
+            setDetectedModels([]);
+            setDetectStatus("");
             useModelSettings.setState({ provider: e.target.value });
           }}
         >
@@ -80,7 +138,11 @@ export function ModelSettings() {
             {zh ? "API 配置" : "API profile"}
             <Choice
               value={profileId}
-              onChange={(e) => setProfile(e.target.value)}
+              onChange={(e) => {
+                setProfile(e.target.value);
+                setDetectedModels([]);
+                setDetectStatus("");
+              }}
             >
               {profiles.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -90,10 +152,29 @@ export function ModelSettings() {
             </Choice>
           </label>
         ) : (
-          <Action onClick={() => store.getState().setSettingsTab("profiles")}>
+          <Action onClick={() => store.getState().setSettingsTab("models")}>
             {zh ? "添加 API 配置" : "Add API profile"}
           </Action>
         ))}
+      {detectStatus && (
+        <p className="text-[11px] text-[var(--text-secondary)]">
+          {detectStatus}
+        </p>
+      )}
+      {detectedModels.length > 0 && (
+        <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5">
+          {detectedModels.slice(0, 40).map((mid) => (
+            <Action
+              key={mid}
+              type="button"
+              onClick={() => edit(mid)}
+              className="font-mono-num rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {mid}
+            </Action>
+          ))}
+        </div>
+      )}
       <form
         className="flex min-w-0 gap-2"
         onSubmit={(e) => {

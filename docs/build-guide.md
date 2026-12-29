@@ -9,7 +9,7 @@ PrismRover targets **four native client platforms** (**Windows**, **macOS**, **L
 - **Rust stable 1.92+** (`rustup`, `cargo`) — builds the entire 15-crate Rust workspace (`prover`, `proverd`, `prover-coord`, `rover-engine`) and Tauri v2 native shells.
 - **Node.js 22** and **npm 10+** — builds `apps/web` React 19 UI bundle and runs protocol/version/smoke scripts.
 - **Linux desktop build deps**: `webkit2gtk-4.1`, `gtk+-3.0`, `libayatana-appindicator3` (or `libappindicator3`).
-- **Android APK build deps** (optional): JDK 17 or 21, Android SDK 36 (`ANDROID_HOME`), Build Tools 36.0.0, and NDK 29.0.14206865 (`NDK_HOME`).
+- **Android APK build deps** (optional): JDK 17 or 21, Android SDK 36 (`ANDROID_HOME`), Build Tools 36.1.0, and NDK 29.0.14206865 (`NDK_HOME`).
 
 ---
 
@@ -56,18 +56,23 @@ The web, desktop, and Android builds write to separate output directories under 
 # Build Linux .deb and AppImage (invokes apps/native/sidecars.mjs automatically)
 NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1 npm --prefix apps/native run build -- --bundles deb,appimage
 
-# Verify unpacked AppImage binaries & digests
-node scripts/smoke-engine.mjs apps/native/src-tauri/target/release/bundle/appimage/*/usr/bin
-node scripts/package-digests.mjs apps/native/src-tauri/target/release/bundle
+# Verify both packages with matching tools, private WebKit and D-Bus sessions
+bash scripts/smoke-deb.sh apps/native/src-tauri/target/release
+bash scripts/smoke-appimage.sh apps/native/src-tauri/target/release
+node scripts/package-digests.mjs apps/native/src-tauri/target/release/bundle deb,appimage
 ```
 
 ### Windows and macOS on GitHub Actions (Manual Dispatch Only)
 
-`.github/workflows/release.yml` is strictly **`workflow_dispatch`** (pushing `main` or tags never auto-triggers CI). To build Windows NSIS and macOS DMG manually:
+The [CI workflow](../.github/workflows/ci.yml) runs on main pushes, pull requests, a schedule and manual dispatch. The [release build](../.github/workflows/release.yml) requires manual dispatch. It packages the selected commit. Changes present only in a local working tree cannot be verified by that run.
+
+Use a trusted ref containing the reviewed changes and a version matching the native manifest. This example requests Windows x64 NSIS and macOS Intel and Apple silicon disk images.
 
 ```bash
 gh workflow run release.yml --ref main -f version=0.2.0 -f windows_macos_only=true -f build_android=false
 ```
+
+The Windows job installs into a unique runner directory, checks executable architecture, reports the presence of embedded signature metadata and verifies the sidecars. The macOS jobs verify and mount the DMG read-only, then check application version, architecture and signature status. All three run the bundled CLI and host in a private environment. Treat desktop interaction, publisher trust and notarization as separate acceptance items. See the [native test guide](../e2e/README.md#native-checks).
 
 ### Android APK
 

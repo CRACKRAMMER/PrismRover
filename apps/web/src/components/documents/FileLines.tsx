@@ -47,6 +47,7 @@ export function FileLines({
   edit: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const lastScrolledLineRef = useRef<number | null>(null);
   const [height, setHeight] = useState(300);
   useLayoutEffect(() => {
     const el = box.current!;
@@ -55,11 +56,17 @@ export function FileLines({
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => {
-    if (!selected || !box.current) return;
+    if (!selected || !box.current) {
+      lastScrolledLineRef.current = null;
+      return;
+    }
+    if (lastScrolledLineRef.current === selected) return;
+    lastScrolledLineRef.current = selected;
     const el =
       box.current.querySelector<HTMLElement>('[data-slot="viewport"]') ??
       box.current;
-    el.scrollTop = Math.max(0, (selected - 1) * 20 - height / 3);
+    const vh = el.clientHeight || height;
+    el.scrollTop = Math.max(0, (selected - 1) * 20 - vh / 3);
   }, [selected, height, lines.length]);
   function render(line: string, i: number) {
     const num = i + 1;
@@ -67,6 +74,7 @@ export function FileLines({
     return (
       <div
         key={i}
+        aria-current={hi ? 'location' : undefined}
         onDoubleClick={edit}
         className={`flex min-w-max px-2 ${hi ? "bg-[var(--accent-sky)]/15" : "hover:bg-[var(--bg-hover)]/50"}`}
       >

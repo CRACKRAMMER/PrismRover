@@ -1,0 +1,250 @@
+.pair-host,
+.pair-help,
+.pair-identity,
+.pair-host label {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+.pair-host {
+  font-size: 13px;
+  line-height: 1.5;
+  grid-template-columns: minmax(0, 1fr);
+  text-align: start;
+}
+.pair-host strong {
+  font-weight: 600;
+}
+.pair-host header,
+.pair-tools,
+.pair-inline,
+.pair-endpoint,
+.pair-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pair-host p,
+.pair-identity code,
+.pair-host summary,
+.pair-state {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.pair-host summary {
+  cursor: pointer;
+}
+.pair-host header button,
+.pair-device .pair-tools {
+  margin-inline-start: auto;
+}
+.pair-host header button,
+.pair-tools button,
+.pair-inline {
+  padding: 6px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+}
+.pair-host .pair-start {
+  color: var(--btn-primary-fg);
+  background: var(--btn-primary-bg);
+}
+.pair-host .pair-stop,
+.pair-host [role="alert"] {
+  color: var(--accent-rose);
+}
+.pair-state[data-on="true"] {
+  color: var(--accent-emerald);
+}
+.pair-host button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.pair-host .pair-inline {
+  justify-self: start;
+  color: var(--accent-sky);
+}
+.pair-host .pair-inline:hover,
+.pair-tools button:hover {
+  background: var(--bg-elevated);
+}
+.pair-ticket {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  border: 1px solid var(--border-subtle);
+  padding: 14px;
+  border-radius: 14px;
+}
+.pair-qr {
+  padding: 10px;
+  max-width: 100%;
+  border-radius: 8px;
+  background: white;
+  margin-inline: auto;
+  overflow: hidden;
+}
+.pair-qr canvas {
+  display: block;
+  max-width: 100%;
+  width: 224px !important;
+  height: auto !important;
+}
+.pair-help {
+  flex: 1 1 170px;
+  padding-inline-end: 16px;
+}
+.pair-help time {
+  font-variant-numeric: tabular-nums;
+}
+.pair-hide {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-end: 4px;
+  padding: 6px;
+}
+.pair-identity {
+  gap: 1px;
+  overflow-wrap: anywhere;
+}
+.pair-device {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+.pair-host details .pair-tools {
+  margin-top: 8px;
+}
+.pair-endpoint code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pair-client {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 18px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.pair-host code,
+.pair-client code {
+  display: block;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: 12px;
+}
+.pair-client .pair-tools button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+}
+.pair-client summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 12px;
+  margin-block: 4px 8px;
+}
+.pair-client .pair-confirm {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  padding: 7px 14px;
+  border-radius: 9px;
+}
+
+.host-method,
+.host-actions,
+.host-address,
+.host-toggle,
+.host-method button,
+.host-actions button,
+.host-form strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.host-method {
+  gap: 4px;
+  margin-bottom: 18px;
+  background: var(--bg-elevated);
+  border-radius: 12px;
+  padding: 4px;
+}
+.host-method button,
+.host-actions button {
+  min-height: 36px;
+  justify-content: center;
+  font-size: 13px;
+  padding-inline: 12px;
+  border-radius: 9px;
+}
+.host-method button {
+  flex: 1;
+  padding-inline: 4px;
+  color: var(--text-secondary);
+}
+.host-method button[aria-pressed="true"] {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 4px #0001;
+}
+.host-actions {
+  justify-content: flex-end;
+}
+.host-actions button[type="submit"] {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+}
+.host-actions button:disabled,
+.pair-confirm:disabled {
+  opacity: 0.5;
+}
+.host-form,
+.host-form label:not(.host-toggle) {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  font-size: 13px;
+}
+.host-form label:not(.host-toggle) {
+  gap: 6px;
+}
+.host-form label,
+.host-form small {
+  color: var(--text-secondary);
+}
+.host-form small {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.host-form input {
+  width: 100%;
+  min-width: 0;
+  color: var(--text-primary);
+}
+.host-form input[type="checkbox"] {
+  width: auto;
+}
+.host-form code {
+  font-size: 12px;
+  word-break: break-all;
+  user-select: text;
+  background: var(--bg-elevated);
+  padding: 10px;
+  border-radius: 9px;
+}
+.host-form [role="alert"] {
+  color: var(--accent-rose);
+  overflow-wrap: anywhere;
+}
+.host-address > label:first-child {
+  flex: 1;
+}
+.host-address > label:last-child {
+  width: 90px;
+}

@@ -22,7 +22,7 @@ const server = await createServer({
         const thread = {id: "local-test"};
         const message = i => ({id: "e"+i, kind: "user_message", payload: {text: "message-"+i}});
         const call = {id:"tool", kind:"tool_call", payload:{callId:"call", source:"native", toolName:"Example", summary:"Sample tool"}};
-        const result = {id:"result", kind:"tool_result", payload:{callId:"call", ok:true, output:"Sample output"}};
+        const result = {id:"result", kind:"tool_result", payload:{callId:"call", source:"native", toolName:"Example", ok:true, output:"Sample output"}};
         const events = Array.from({length:100}, (_, i)=>message(i));
         function render(withCall=true) {
           const rows = [...events];
@@ -46,7 +46,7 @@ try {
   browser = await chromium.launch();
   const page = await browser.newPage({viewport:{width:600,height:720}});
   const errors = [];
-  page.on("pageerror", error => errors.push(error.message));
+  page.on("pageerror", error => { console.error(error); errors.push(error.message); });
   await page.goto(server.resolvedUrls.local[0]);
   const list = page.locator("#root > div .overflow-y-auto");
   const gap = () => list.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);

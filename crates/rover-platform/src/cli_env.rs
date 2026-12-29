@@ -21,8 +21,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, RwLock};
+#[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PATH_SENTINEL_START: &str = "__PROVER_ENV_PATH_START__";
@@ -32,7 +34,31 @@ const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_millis(4000);
 #[cfg(target_os = "macos")]
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_millis(2000);
 const NVM_ALIAS_CHAIN_LIMIT: usize = 10;
+#[cfg(unix)]
 const SHELL_ENV_CACHE_FILE: &str = "shell_env_cache.json";
+
+pub fn explicit_discovery() -> bool {
+    std::env::var("PRISM_ROVER_CLI_DISCOVERY").as_deref() == Ok("explicit")
+}
+
+fn explicit_binary(bin: &str, configured: &str, home: Option<&Path>) -> CliResolution {
+    let override_used = !configured.is_empty();
+    let candidate = expand_tilde(if override_used { configured } else { bin.trim() }, home);
+    if !candidate.is_absolute() || !is_executable_file(&candidate) {
+        return CliResolution {
+            source: "missing".into(),
+            override_path: configured.to_owned(),
+            diagnostic: "Automatic discovery disabled. Configure an absolute executable path.".into(),
+            ..CliResolution::default()
+        };
+    }
+    CliResolution {
+        path: Some(candidate.to_string_lossy().into_owned()),
+        source: if override_used { "override" } else { "explicit_path" }.into(),
+        override_path: configured.to_owned(),
+        diagnostic: "Explicit executable".into(),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +91,7 @@ pub struct ShellEnvSnapshot {
     pub checked_dirs_count: usize,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DiskShellEnvCache {
@@ -368,9 +395,11 @@ fn candidate_login_shells() -> Vec<String> {
     out
 }
 
+#[cfg(unix)]
 fn read_disk_shell_cache() -> Option<DiskShellEnvCache> {
     let dir = cache_dir_lock().read().ok()?.clone()?;
-    let raw = std::fs::read_to_string(dir.join(SHELL_ENV_CACHE_FILE)).ok()?;
+    rover_crypto::atomic::check_private_dir(&dir).ok()?;
+    let raw = rover_crypto::atomic::read_private(dir.join(SHELL_ENV_CACHE_FILE), 256 * 1024).ok()?;
     let parsed: DiskShellEnvCache = serde_json::from_str(&raw).ok()?;
     if parsed.path.trim().is_empty() {
         return None;
@@ -378,11 +407,19 @@ fn read_disk_shell_cache() -> Option<DiskShellEnvCache> {
     Some(parsed)
 }
 
+#[cfg(unix)]
 fn write_disk_shell_cache(shell: &str, path: &str) {
     let Some(dir) = cache_dir_lock().read().ok().and_then(|g| g.clone()) else {
         return;
     };
-    let _ = std::fs::create_dir_all(&dir);
+    persist_shell_cache(&dir, shell, path)
+}
+
+#[cfg(unix)]
+fn persist_shell_cache(dir: &Path, shell: &str, path: &str) {
+    if rover_crypto::atomic::prepare_private_dir(dir).is_err() || path.len() > 128 * 1024 {
+        return;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -395,10 +432,9 @@ fn write_disk_shell_cache(shell: &str, path: &str) {
     let Ok(bytes) = serde_json::to_vec_pretty(&cache) else {
         return;
     };
-    let tmp = dir.join(format!("{SHELL_ENV_CACHE_FILE}.tmp"));
     let target = dir.join(SHELL_ENV_CACHE_FILE);
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &target);
+    if rover_crypto::atomic::private_entry_exists(&target).is_ok() {
+        let _ = rover_crypto::atomic::replace_private(&target, &bytes);
     }
 }
 
@@ -753,6 +789,7 @@ pub fn package_manager_dirs(home: &Path) -> Vec<PathBuf> {
 
 /// Deterministic Tier-4c: system package manager directories (strictly AFTER version managers).
 pub fn system_cli_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    #[cfg(unix)]
     let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
     {
@@ -778,7 +815,9 @@ pub fn system_cli_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     #[cfg(not(unix))]
     {
         let _ = home;
+        Vec::new()
     }
+    #[cfg(unix)]
     candidates.into_iter().filter(|p| p.is_dir()).collect()
 }
 
@@ -813,6 +852,17 @@ pub fn macos_codex_app_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 
 /// Returns the cached (or freshly probed) cross-platform `ShellEnvSnapshot`.
 pub fn hydrated_env_snapshot(force_refresh: bool) -> ShellEnvSnapshot {
+    // Managed installations and hermetic tests can require explicit providers.
+    // Never probe a login shell, restore an expanded cache, or append system paths.
+    if explicit_discovery() {
+        let inherited_path = std::env::var("PATH").unwrap_or_default();
+        return ShellEnvSnapshot {
+            merged_path: inherited_path.clone(),
+            inherited_path,
+            login_shell_status: "disabled".into(),
+            ..ShellEnvSnapshot::default()
+        };
+    }
     if !force_refresh {
         if let Ok(guard) = env_snapshot_lock().read() {
             if let Some(ref cached) = *guard {
@@ -891,6 +941,34 @@ fn find_in_dirs(dirs: &[PathBuf], candidates: &[String]) -> Option<PathBuf> {
     None
 }
 
+/// An explicit assistant binding is authoritative. Never replace an unavailable
+/// or retired program with a different executable from the user's PATH.
+pub fn resolve_assistant_binary(
+    bin: &str,
+    override_path: Option<&str>,
+    force_refresh: bool,
+) -> CliResolution {
+    use crate::adapter_guard::{protected_binary, BLOCKED};
+    let configured = override_path.unwrap_or("").trim();
+    let blocked = || CliResolution {
+        source: "blocked".into(),
+        diagnostic: BLOCKED.into(),
+        ..CliResolution::default()
+    };
+    if protected_binary(bin) || protected_binary(configured) {
+        return blocked();
+    }
+    let result = if configured.is_empty() {
+        resolve_binary(bin, None, force_refresh)
+    } else {
+        explicit_binary(bin, configured, home_dir().as_deref())
+    };
+    if result.path.as_deref().is_some_and(protected_binary) {
+        return blocked();
+    }
+    result
+}
+
 /// Resolves a CLI binary across all 5 tiers and returns detailed diagnostics.
 pub fn resolve_binary(
     bin: &str,
@@ -899,6 +977,9 @@ pub fn resolve_binary(
 ) -> CliResolution {
     let home = home_dir();
     let trimmed_override = override_path.unwrap_or("").trim();
+    if explicit_discovery() {
+        return explicit_binary(bin, trimmed_override, home.as_deref());
+    }
     let mut override_warning = String::new();
 
     // Tier 0: explicit user override path.
@@ -1088,6 +1169,20 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn shell_cache_publication_is_private_and_isolated() {
+        use std::os::unix::fs::{symlink,PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"preserve").unwrap();
+        symlink(&outside, dir.path().join(format!("{SHELL_ENV_CACHE_FILE}.tmp"))).unwrap();
+        persist_shell_cache(dir.path(), "/bin/sh", "/bin");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"preserve");
+        let cache = dir.path().join(SHELL_ENV_CACHE_FILE);
+        assert_eq!(cache.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
     fn make_exec(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         if let Some(parent) = path.parent() {
@@ -1223,6 +1318,19 @@ mod tests {
         assert!(missing.path.is_none());
         assert!(missing.diagnostic.contains("override not executable"));
         assert!(missing.diagnostic.contains("not found across"));
+        let bound = resolve_assistant_binary(fake_claude.to_str().unwrap(), bad.to_str(), false);
+        assert!(bound.path.is_none(), "never substitute a different assistant for an override");
+        assert_eq!(resolve_assistant_binary("agy", None, false).source, "blocked");
+    }
+
+    #[test]
+    fn explicit_only_never_searches_path_or_falls_back_from_an_invalid_override() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        assert!(explicit_binary("git", "", None).path.is_none());
+        assert!(explicit_binary(exe, "relative", None).path.is_none());
+        assert_eq!(explicit_binary(exe, "", None).path.as_deref(), Some(exe));
+        assert_eq!(explicit_binary("cli", exe, None).source, "override");
     }
 
     #[test]

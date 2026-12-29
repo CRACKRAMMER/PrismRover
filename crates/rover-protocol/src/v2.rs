@@ -30,9 +30,48 @@ pub struct UsageEntry {
     pub turn: i32,
     pub input_tokens: i64,
     pub cached_input_tokens: i64,
+    #[serde(default)]
+    pub cache_creation_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub reasoning_tokens: i64,
     pub estimated_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
+    #[serde(default = "default_usage_source")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo_name: String,
     pub created_at: String,
+}
+
+fn default_usage_source() -> String {
+    "turn".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_hit_rate: f64,
+    pub estimated_cost_usd: f64,
+    pub cache_savings_usd: f64,
+    pub request_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -40,9 +79,17 @@ pub struct UsageEntry {
 pub struct UsageSummary {
     pub total_input_tokens: i64,
     pub total_cached_input_tokens: i64,
+    #[serde(default)]
+    pub total_cache_creation_tokens: i64,
     pub total_output_tokens: i64,
+    #[serde(default)]
+    pub total_reasoning_tokens: i64,
     pub cache_hit_rate: f64,
     pub total_cost_usd: f64,
+    #[serde(default)]
+    pub today_cost_usd: f64,
+    #[serde(default)]
+    pub cache_savings_usd: f64,
     pub daily_budget_usd: Option<f64>,
     pub budget_exceeded: bool,
     pub by_provider: Vec<ProviderUsageBreakdown>,
@@ -54,9 +101,63 @@ pub struct ProviderUsageBreakdown {
     pub provider: String,
     pub input_tokens: i64,
     pub cached_input_tokens: i64,
+    #[serde(default)]
+    pub cache_creation_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub reasoning_tokens: i64,
     pub cache_hit_rate: f64,
     pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub request_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDimensionRow {
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secondary: String,
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_hit_rate: f64,
+    pub estimated_cost_usd: f64,
+    pub request_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSeriesPoint {
+    pub bucket: String,
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub total_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub request_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageAnalyticsResponse {
+    pub range: String,
+    pub bucket: String,
+    pub totals: UsageTotals,
+    pub today: UsageTotals,
+    pub daily_budget_usd: f64,
+    pub budget_exceeded: bool,
+    pub series: Vec<UsageSeriesPoint>,
+    pub by_provider: Vec<UsageDimensionRow>,
+    pub by_model: Vec<UsageDimensionRow>,
+    pub by_repo: Vec<UsageDimensionRow>,
+    pub by_source: Vec<UsageDimensionRow>,
+    pub top_threads: Vec<UsageDimensionRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,6 +196,9 @@ pub struct VerificationReport {
     pub passed: bool,
     pub auto_fix_round: i32,
     pub checks: Vec<VerificationCheckOutcome>,
+    /// Empty for legacy reports and checks that did not run on a stable race candidate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub candidate_revision: String,
     pub created_at: String,
 }
 
@@ -113,6 +217,8 @@ pub struct RacingCandidate {
     pub duration_ms: i64,
     pub estimated_cost_usd: f64,
     pub judge_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub judge_report_id: String,
     pub judge_notes: String,
 }
 
@@ -145,19 +251,38 @@ pub struct DagEdge {
 pub struct RepoMemoryEntry {
     pub id: String,
     pub repo_id: String,
+    #[serde(default)]
+    pub file_name: String,
     /// "decision" | "command" | "pitfall" | "convention"
+    #[serde(default = "memory_category")]
     pub category: String,
     pub title: String,
     pub content: String,
+    #[serde(default, alias = "globs", alias = "path_globs")]
     pub path_globs: Vec<String>,
     pub pinned: bool,
+    #[serde(default = "memory_enabled")]
     pub enabled: bool,
+    #[serde(default)]
     pub updated_at: String,
+    /// Damaged metadata. The file stays on disk, outside the editor and agent context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_invalid: bool,
+    /// Revision of the exact Markdown bytes read on the host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+fn memory_category() -> String { "convention".into() }
+fn memory_enabled() -> bool { true }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct OrchestratorTask {
+    pub repo_id: String,
+    pub summary: String,
+    pub priority: i64,
+    pub revision: i64,
     pub id: String,
     pub owner_id: String, // bot / role / repo id
     pub number: i64,
@@ -171,9 +296,30 @@ pub struct OrchestratorTask {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationTrigger {
+    #[serde(default)]
+    pub instance_id:String,
+    #[serde(default)]
+    pub reasoning_effort:String,
+    #[serde(skip)]
+    pub receiver_digest:String,
+    #[serde(skip)]
+    pub source_cursor:String,
+    #[serde(default)]
+    pub next_due:i64,
+    #[serde(default)]
+    pub created_at:String,
+    /// Opaque host-issued version of the target, definition and enablement.
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub model: String,
     pub id: String,
     pub owner_id: String,
     pub name: String,
@@ -185,6 +331,30 @@ pub struct AutomationTrigger {
     pub max_budget_usd: Option<String>,
     pub last_run_at: String,
     pub last_status: String,
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub worktree_id: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub missed_policy: String,
+    #[serde(default)]
+    pub target_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWebhookConfig {
+    pub trigger_id: String,
+    pub url: String,
+    pub header_name: String,
+    pub secret_fingerprint: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -295,6 +465,8 @@ pub struct DiscoveredContextFile {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInstance {
+    /// Omitted on creation. The host assigns a fresh ID after validation.
+    #[serde(default)]
     pub id: String,
     pub driver: String,
     pub name: String,
@@ -380,6 +552,12 @@ pub struct ExternalCliSessionSummary {
     pub message_count: usize,
     pub updated_at: String,
     pub matched_worktree: bool,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub can_resume: bool,
 }
 
 #[cfg(test)]

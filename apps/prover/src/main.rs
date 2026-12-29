@@ -4,9 +4,7 @@
 //! `race`, `wol`, and `mcp` (reverse local MCP 2025-06-18 stdio server).
 
 use clap::{Parser, Subcommand};
-use futures_util::{SinkExt, StreamExt};
 use rover_agent::{serve_local_mcp_stdio, McpHostBridge};
-use rover_git::default_data_dir;
 use rover_protocol::PROTOCOL_VERSION;
 use rover_ssh::wake_and_wait;
 use serde_json::{json, Value};
@@ -14,7 +12,6 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const COMMIT: &str = match option_env!("PROVER_COMMIT") {
@@ -37,6 +34,8 @@ struct Cli {
 enum Commands {
     /// Print CLI and protocol version metadata
     Version,
+    /// Report whether the historical agy adapter can run, without probing credentials or launching it
+    AuditAgy,
     /// Show running proverd daemon status, node info & telemetry
     Status,
     /// Launch sibling proverd daemon
@@ -58,6 +57,11 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         action: WorktreeCmd,
+    },
+    /// Review and grant or revoke paired access on the host.
+    Device {
+        #[command(subcommand)]
+        action: DeviceCmd,
     },
     /// Manage SSH hosts & Auto-Bootstrap
     Ssh {
@@ -126,96 +130,21 @@ enum WorktreeCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum DeviceCmd {
+    List,
+    View { id: String },
+    Control { id: String },
+    Revoke { id: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum SshCmd {
     List,
-    Connect { target: String },
+    Connect { target: String, #[arg(long)] verify_host_key:Option<String> },
     Bootstrap { target: String },
 }
 
-#[derive(Debug, Clone)]
-struct DaemonEndpoint {
-    ws_url: String,
-    token: String,
-}
-
-fn resolve_daemon(data_dir_override: &str) -> Result<DaemonEndpoint, String> {
-    let dir = if !data_dir_override.is_empty() {
-        PathBuf::from(data_dir_override)
-    } else {
-        default_data_dir("prism-rover")?
-    };
-    let path = dir.join("daemon.json");
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("proverd not running (read {}): {e}", path.display()))?;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("parse daemon.json: {e}"))?;
-    let ws_url = val
-        .get("localWsUrl")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "daemon.json missing localWsUrl".to_string())?
-        .to_string();
-    let token = val
-        .get("authToken")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Ok(DaemonEndpoint { ws_url, token })
-}
-
-async fn daemon_rpc(ep: &DaemonEndpoint, method: &str, params: Value) -> Result<Value, String> {
-    daemon_rpc_timeout(ep, method, params, Duration::from_secs(30)).await
-}
-
-async fn daemon_rpc_timeout(
-    ep: &DaemonEndpoint,
-    method: &str,
-    params: Value,
-    read_timeout: Duration,
-) -> Result<Value, String> {
-    let url = if ep.token.is_empty() {
-        ep.ws_url.clone()
-    } else {
-        format!("{}?token={}", ep.ws_url, ep.token)
-    };
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio_tungstenite::connect_async(&url),
-    )
-    .await
-    .map_err(|_| "connect to proverd timed out".to_string())?
-    .map_err(|e| format!("connect to proverd: {e}"))?;
-
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    })
-    .to_string();
-    ws.send(Message::Text(req.into()))
-        .await
-        .map_err(|e| format!("send rpc: {e}"))?;
-
-    while let Some(Ok(msg)) = tokio::time::timeout(read_timeout, ws.next())
-        .await
-        .map_err(|_| format!("rpc {method} timed out"))?
-    {
-        if let Message::Text(txt) = msg {
-            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                if val.get("id").and_then(Value::as_u64) == Some(1) {
-                    if let Some(err) = val.get("error") {
-                        return Err(err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("rpc error")
-                            .to_string());
-                    }
-                    return Ok(val.get("result").cloned().unwrap_or(Value::Null));
-                }
-            }
-        }
-    }
-    Err("proverd closed connection before replying".into())
-}
+use rover_agent::local_rpc::{resolve_daemon,daemon_rpc,daemon_rpc_timeout,extension_rpc};
 
 struct ProverMcpBridge {
     data_dir: String,
@@ -233,49 +162,44 @@ impl McpHostBridge for ProverMcpBridge {
             let env_wid = std::env::var("PRISM_ROVER_WORKTREE_ID").unwrap_or_default();
             match tool_name {
                 "spawn_worktree_worker" => {
-                    let repo = arguments.get("repoId").and_then(Value::as_str).unwrap_or("");
-                    let name = arguments.get("name").and_then(Value::as_str).unwrap_or("worker");
-                    let prompt = arguments.get("prompt").and_then(Value::as_str).unwrap_or("");
-                    let provider = arguments.get("provider").and_then(Value::as_str).unwrap_or("codex");
-                    let wt = daemon_rpc(
+                    let mut repo = arguments
+                        .get("repoId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if repo.is_empty() && !env_wid.is_empty() {
+                        if let Ok(wts) = daemon_rpc(&ep, "worktree.list", json!({})).await {
+                            if let Some(arr) = wts.get("worktrees").and_then(Value::as_array) {
+                                if let Some(found) = arr
+                                    .iter()
+                                    .find(|w| w.get("id").and_then(Value::as_str) == Some(env_wid.as_str()))
+                                {
+                                    repo = found
+                                        .get("repoId")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                }
+                            }
+                        }
+                    }
+                    if repo.is_empty() {
+                        return Err("spawn_worktree_worker requires repoId (or an active worktree)".into());
+                    }
+                    let mut meta_args = arguments.clone();
+                    if let Some(obj) = meta_args.as_object_mut() {
+                        obj.insert("repoId".into(), json!(repo));
+                    }
+                    daemon_rpc_timeout(
                         &ep,
-                        "worktree.create",
-                        json!({ "repoId": repo, "name": name }),
-                    )
-                    .await?;
-                    let wid = wt.pointer("/worktree/id").and_then(Value::as_str).unwrap_or("");
-                    let th = daemon_rpc(
-                        &ep,
-                        "thread.create",
+                        "rover.metaTool",
                         json!({
-                            "worktreeId": wid,
-                            "title": name,
-                            "provider": provider,
-                            "parentThreadId": env_tid,
+                            "threadId": env_tid,
+                            "tool": "rover_dispatch_worker",
+                            "args": meta_args,
                         }),
-                    )
-                    .await?;
-                    let tid = th.pointer("/thread/id").and_then(Value::as_str).unwrap_or("");
-                    daemon_rpc(&ep, "thread.prompt", json!({ "threadId": tid, "text": prompt })).await
-                }
-                "open_preview" => {
-                    let port = arguments.get("port").and_then(Value::as_u64).unwrap_or(3000);
-                    let label = arguments.get("label").and_then(Value::as_str).unwrap_or("Preview");
-                    daemon_rpc(
-                        &ep,
-                        "port.forward",
-                        json!({ "worktreeId": env_wid, "remotePort": port, "label": label }),
-                    )
-                    .await
-                }
-                "read_repo_memory" => daemon_rpc(&ep, "memory.list", arguments).await,
-                "read_diff_comments" => daemon_rpc(&ep, "needsYou.list", json!({})).await,
-                "create_checkpoint" => {
-                    let summary = arguments.get("summary").and_then(Value::as_str).unwrap_or("MCP checkpoint");
-                    daemon_rpc(
-                        &ep,
-                        "checkpoint.create",
-                        json!({ "threadId": env_tid, "worktreeId": env_wid, "summary": summary }),
+                        Duration::from_secs(300),
                     )
                     .await
                 }
@@ -316,7 +240,7 @@ impl McpHostBridge for ProverMcpBridge {
                         }))
                     }
                 }
-                "browser_use" | "computer_use" => {
+                "browser_use" | "browser_read" | "computer_use" => {
                     let res = daemon_rpc_timeout(
                         &ep,
                         "automation.agentTool",
@@ -353,22 +277,33 @@ impl McpHostBridge for ProverMcpBridge {
                     }
                     Ok(json!({ "output": payload_str }))
                 }
-                "rover_workbench_overview"
+                "agent_list_available" | "agent_invoke" | "agent_send_message" | "agent_wait"
+                | "agent_status" | "agent_cancel" | "swarm_board_read" | "swarm_board_post"
+                | "swarm_task_list" | "swarm_task_claim" | "swarm_task_update"
+                | "swarm_spawn_member" | "swarm_request_merge"
+                | "read_repo_memory"
+                | "read_diff_comments"
+                | "open_preview"
+                | "create_checkpoint"
+                | "rover_workbench_overview"
                 | "rover_list_context"
                 | "rover_search_threads"
                 | "rover_save_memory"
                 | "rover_create_schedule"
                 | "rover_upsert_bot"
                 | "rover_dispatch_worker" => {
+                    let timeout = arguments.get("timeoutSec").and_then(Value::as_u64)
+                        .unwrap_or(300).clamp(10, 600);
                     let res = daemon_rpc_timeout(
                         &ep,
                         "rover.metaTool",
                         json!({
                             "threadId": env_tid,
+                            "worktreeId": env_wid,
                             "tool": tool_name,
                             "args": arguments,
                         }),
-                        Duration::from_secs(300),
+                        Duration::from_secs(timeout + 15),
                     )
                     .await?;
                     let payload_str = res
@@ -380,8 +315,99 @@ impl McpHostBridge for ProverMcpBridge {
                     }
                     Ok(json!({ "output": payload_str }))
                 }
-                other => Err(format!("unknown mcp tool: {other}")),
+                "rover_skill_list"
+                | "rover_skill_read"
+                | "rover_skill_install"
+                | "rover_skill_remove"
+                | "rover_mcp_list"
+                | "rover_mcp_install"
+                | "rover_mcp_remove"
+                | "rover_mcp_call" => {
+                    let res = daemon_rpc_timeout(
+                        &ep,
+                        "hub.agentTool",
+                        json!({
+                            "threadId": env_tid,
+                            "worktreeId": env_wid,
+                            "tool": tool_name,
+                            "arguments": arguments,
+                        }),
+                        Duration::from_secs(300),
+                    )
+                    .await?;
+                    Ok(res.get("output").cloned().unwrap_or(res))
+                }
+                other if other.starts_with("mcp__") => {
+                    let res = daemon_rpc_timeout(
+                        &ep,
+                        "hub.agentTool",
+                        json!({
+                            "threadId": env_tid,
+                            "worktreeId": env_wid,
+                            "tool": other,
+                            "arguments": arguments,
+                        }),
+                        Duration::from_secs(300),
+                    )
+                    .await?;
+                    Ok(res.get("output").cloned().unwrap_or(res))
+                }
+                other => extension_rpc(&ep,Some((other,arguments))).await,
             }
+        })
+    }
+
+    fn extra_tools<'a>(&'a self) -> Pin<Box<dyn Future<Output = Vec<Value>> + Send + 'a>> {
+        Box::pin(async move {
+            let Ok(ep) = resolve_daemon(&self.data_dir) else {
+                return Vec::new();
+            };
+            let env_tid = std::env::var("PRISM_ROVER_THREAD_ID").unwrap_or_default();
+            let env_wid = std::env::var("PRISM_ROVER_WORKTREE_ID").unwrap_or_default();
+            let mut out=extension_rpc(&ep,None).await.ok().and_then(|v|v.as_array().cloned()).unwrap_or_default();
+            let Ok(res) = daemon_rpc_timeout(
+                &ep,
+                "hub.agentTool",
+                json!({
+                    "threadId": env_tid,
+                    "worktreeId": env_wid,
+                    "tool": "rover_mcp_tools",
+                    "arguments": {},
+                }),
+                Duration::from_secs(12),
+            )
+            .await
+            else {
+                return out;
+            };
+            if let Some(arr) = res
+                .pointer("/output/tools")
+                .and_then(Value::as_array)
+            {
+                for t in arr {
+                    let name = t.get("namespacedName").and_then(Value::as_str).unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let server_name = t.get("serverName").and_then(Value::as_str).unwrap_or("");
+                    let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+                    let read_only = t.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+                    let schema = t
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                    out.push(json!({
+                        "name": name,
+                        "description": format!("[PrismRover MCP · {server_name}] {desc}"),
+                        "annotations": { "readOnlyHint": read_only },
+                        "inputSchema": schema,
+                    }));
+                }
+            }
+            if res.pointer("/output/activeSwarm").and_then(Value::as_bool) == Some(true) {
+                out.extend(rover_agent::swarm_mcp_tool_definitions());
+            }
+            out
         })
     }
 }
@@ -412,6 +438,29 @@ async fn run(cli: Cli) -> Result<(), String> {
                 println!("prover {VERSION} (protocol {PROTOCOL_VERSION}, {COMMIT})");
             }
             Ok(())
+        }
+        Commands::AuditAgy => {
+            // No Rust launcher satisfies this adapter's complete safety contract.
+            // Never count PATH detection, another provider's budgets or old logs
+            // as proof. In particular, do not invoke agy, even with --version.
+            if cli.json {
+                println!("{}", json!({
+                    "adapter":"agy","status":"BLOCK","executable":false,
+                    "mode":"offline","runtimeEvidence":"missing","reason":"缺少运行时证据",
+                    "checks":{
+                        "agy.bin_path":null,"officialVersion":null,"environment":null,
+                        "task.timeout_sec":null,"task.max_turns_per_run":null,
+                        "retry.max_attempts":null,"slidingWindow":null,
+                        "rate_limit.max_concurrency":null,"rate_limit.min_interval_ms":null,
+                        "jitter":null,"consecutive429Cooldown":null,
+                        "safety.read_only_default":null,"safety.workdir_allowlist":null
+                    },
+                    "observed":{"exitCodes":null,"retryInterval":null,"peakConcurrency":null,"http429":null}
+                }));
+            } else {
+                println!("BLOCK  agy  缺少运行时证据。当前引擎禁用此适配器，无法核验启动身份、预算、冷却及目录授权。未调用助手或读取登录信息。");
+            }
+            std::process::exit(2)
         }
         Commands::Status => {
             let ep = resolve_daemon(&cli.data_dir)?;
@@ -513,12 +562,33 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
             Ok(())
         }
+        Commands::Device { action } => {
+            let ep = resolve_daemon(&cli.data_dir)?;
+            let edit = match action {
+                DeviceCmd::List => None,
+                DeviceCmd::View{id} => Some((id,"view")),
+                DeviceCmd::Control{id} => Some((id,"control")),
+                DeviceCmd::Revoke{id} => Some((id,"revoke")),
+            };
+            let rows = if let Some((id,access))=edit {
+                daemon_rpc(&ep,"device.setAccess",json!({"id":id,"access":access})).await?
+            } else {
+                daemon_rpc(&ep,"device.list",json!({})).await?["devices"].clone()
+            };
+            println!("{}",serde_json::to_string_pretty(&rows).map_err(|e|e.to_string())?);
+            Ok(())
+        }
         Commands::Ssh { action } => {
             let ep = resolve_daemon(&cli.data_dir)?;
             let out = match action {
                 SshCmd::List => daemon_rpc(&ep, "ssh.listTargets", json!({})).await?,
-                SshCmd::Connect { target } => {
-                    daemon_rpc(&ep, "ssh.connect", json!({ "targetId": target })).await?
+                SshCmd::Connect { target, verify_host_key } => {
+                    let res=daemon_rpc(&ep,"ssh.connect",json!({"targetId":target,
+                        "expectedHostKeySha256":verify_host_key})).await?;
+                    if let Some(key)=res["verifyHostKey"].as_str(){
+                        return Err(format!("Verify the SSH host fingerprint via a trusted channel, then retry with --verify-host-key {key}"));
+                    }
+                    res
                 }
                 SshCmd::Bootstrap { target } => {
                     daemon_rpc(&ep, "ssh.bootstrap", json!({ "targetId": target })).await?

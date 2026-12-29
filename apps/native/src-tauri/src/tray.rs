@@ -4,9 +4,6 @@ pub mod desktop {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use tauri::Wry;
     use tauri::{AppHandle, Emitter, Manager};
-    use tauri_plugin_global_shortcut::{
-        Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
-    };
 
     pub const TRAY_ID: &str = "prismrover-tray";
 
@@ -120,17 +117,6 @@ pub mod desktop {
 
         Ok(())
     }
-    pub fn setup_shortcut(app: &AppHandle) -> Result<(), tauri_plugin_global_shortcut::Error> {
-        // Global shortcut CmdOrControl+Shift+P toggles the PrismRover window.
-        let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyP);
-        app.global_shortcut()
-            .on_shortcut(shortcut, |app, _sc, event| {
-                if event.state() == ShortcutState::Pressed {
-                    toggle_main_window(app, false);
-                }
-            })?;
-        Ok(())
-    }
 
     pub fn update_status(
         app: &AppHandle,
@@ -186,7 +172,7 @@ pub mod desktop {
             &if pending > 0 {
                 format!(
                     "{}   ·   {pending}",
-                    lang("审批与提问", "Approvals and questions")
+                    lang("待处理", "Needs you")
                 )
             } else {
                 lang("暂无待办", "Nothing pending").to_owned()
@@ -209,7 +195,7 @@ pub mod desktop {
         }
         Ok(())
     }
-    fn toggle_main_window(app: &AppHandle, force_show: bool) {
+    pub(crate) fn toggle_main_window(app: &AppHandle, force_show: bool) {
         if let Some(win) = app.get_webview_window("main") {
             let visible = win.is_visible().unwrap_or(false);
             if force_show || !visible {

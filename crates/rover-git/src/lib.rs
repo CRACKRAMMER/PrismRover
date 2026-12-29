@@ -5,15 +5,22 @@
 pub mod checkpoint;
 pub mod checkout_guard;
 pub mod config;
+mod confined;
+pub mod delivery;
+pub use confined::{open as open_regular_file, read as read_regular_file};
+mod file_commit;
+pub use file_commit::save_regular_file;
 pub mod diff_parser;
 pub mod fs;
 pub mod handoff_bundle;
 pub mod manager;
 pub mod memory;
 pub mod review_tour;
+mod shared;
 pub mod shell;
 pub mod space_cleanup;
 pub mod verification;
+pub mod watch_mark;
 #[cfg(test)]
 mod hardening_tests;
 

@@ -1,9 +1,14 @@
+import { useKeyActions } from "@/shortcuts/actions";
+import { useShortcutHint } from "@/shortcuts/bindings";
+import { DocumentRail, RailPicker, useRailOrder, type RailTab } from "./DocumentRail";
 import {useFolders} from "../modals/Folders";
-import {discardExtension} from "@/platform/runtime";
+import {useEditorWidth} from "../layout/WorkspaceSplit";
+import {discardExtension, host, frame} from "@/platform/runtime";
 import {ExtensionDocument} from "@/platform/Outlet";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useSyncExternalStore, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
+  Bot,
   ChevronDown,
   ClipboardList,
   Files,
@@ -14,8 +19,11 @@ import {
   Network,
   Image,
   Maximize2,
+  LockKeyhole,
+  LockKeyholeOpen,
   Minimize2,
   Plus,
+  Puzzle,
   PanelRightClose,
   RotateCcw,
   X,
@@ -28,14 +36,24 @@ import {
   useDocuments,
   type DocumentTab,
 } from "@/store/documents";
+import { WindowDrafts } from "./WindowDrafts";
 import { Action } from "../ui/Controls";
 import { Modal } from "../ui/Modal";
-import { PlanDocument } from "../inspector/PlanPanel";
-import { PortPreview } from "../inspector/PortPreviewPanel";
-import { Browser } from "./Browser";
-import { FileDocument } from "./FileDocument";
 import { image, delimited, excel, leaf } from "./formats";
 import "./documents.css";
+
+const LazyPluginDocument=lazy(()=>import("../plugins/PluginDocument"));
+const LazyDelegationDocument = lazy(() => import("./DelegationDocument"));
+import {PlanDocument} from "../inspector/PlanPanel";
+const LazyPortPreview = lazy(() =>
+  import("../inspector/PortPreviewPanel").then((m) => ({ default: m.PortPreview })),
+);
+const LazyBrowser = lazy(() =>
+  import("./Browser").then((m) => ({ default: m.Browser })),
+);
+const LazyFileDocument = lazy(() =>
+  import("./FileDocument").then((m) => ({ default: m.FileDocument })),
+);
 
 export type TabIconTone = "sky" | "amber" | "emerald" | "violet";
 
@@ -82,6 +100,8 @@ export function FileIcon({ path }: { path: string }) {
   );
 }
 function TabIcon({ tab }: { tab: DocumentTab }) {
+  if(tab.kind==="plugin")return <Puzzle size={15}/>;
+  if (tab.kind === "delegation") return <Bot size={15} />;
   if (tab.kind === "plan") {
     return (
       <SpecialTabBadge tone="violet">
@@ -105,7 +125,8 @@ function TabIcon({ tab }: { tab: DocumentTab }) {
   );
 }
 function tabLabel(tab: DocumentTab) {
-  return tab.kind === "plan" || tab.kind === "port" ? tab.path : leaf(tab.path);
+  if(tab.continuationRevision)return leaf(tab.path)+" · v"+tab.continuationRevision;
+  return tab.kind === "file" || tab.kind === "browser" ? leaf(tab.path) : tab.path;
 }
 export function DocumentStage({
   children,
@@ -137,6 +158,11 @@ export function DocumentStage({
       (!t.folderId || folders.some((w) => w.id === t.folderId)),
   );
   const current = list.find((t) => t.id === active);
+  useSyncExternalStore(host.subscribe, host.snapshot);
+  const professional = panel && current?.kind === "file" && !current.local &&
+    !current.folderId && !current.continuationRevision &&
+    host.contributions("editor", { ...frame(), path: current.path })[0]?.preferredLayout === "wide";
+  const layout = useEditorWidth(professional);
   const toolTabs = openToolTabs ?? [];
   const activeTool = !current
     ? toolTabs.find((tt) => tt.id === activeToolTab)
@@ -145,6 +171,7 @@ export function DocumentStage({
 
   const [full, enlarge] = useState(false),
     [closing, confirm] = useState<DocumentTab>();
+  const [discarding, setDiscarding] = useState(false);
   const [selecting, select] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const addMenuRef = useRef<HTMLDivElement>(null);
@@ -161,10 +188,23 @@ export function DocumentStage({
         setAddMenuOpen(false);
       }
     };
+    const wrap=addMenuRef.current;
+    const items=Array.from(wrap?.querySelectorAll<HTMLButtonElement>("[role=menuitem]:enabled")??[]);
+    items[0]?.focus({preventScroll:true});
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "Escape") {
         e.preventDefault();
         setAddMenuOpen(false);
+        wrap?.querySelector<HTMLButtonElement>("[aria-haspopup=menu]")?.focus();
+      } else if (e.key==="Tab"){
+        setAddMenuOpen(false);
+      } else if(items.length && ["ArrowUp","ArrowDown","Home","End"].includes(e.key)){
+        e.preventDefault();
+        const i=items.indexOf(document.activeElement as HTMLButtonElement);
+        const next=e.key==="Home"?0:e.key==="End"?items.length-1:
+          (i+items.length+(e.key==="ArrowUp"?-1:1))%items.length;
+        items[next]?.focus();
       }
     };
     window.addEventListener("mousedown", onPointerDown);
@@ -179,20 +219,24 @@ export function DocumentStage({
     const stack = s.byScope[scope];
     return stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
   });
+  const reopenHint=useShortcutHint("panel.reopen");
   const closeDocumentTab = (id: string) => {
     const closingTab = useDocuments.getState().tabs.find((d) => d.id === id);
-    if (closingTab && !closingTab.local) {
+    if (closingTab && !closingTab.local && !closingTab.plugin?.temporary) {
       useClosedTabsStore.getState().pushClosed(closingTab.scope, {
         kind: "doc",
         tab: {
           id: closingTab.id,
           scope: closingTab.scope,
           kind: closingTab.kind,
+          plugin:closingTab.plugin,
           path: closingTab.path,
           line: closingTab.line,
           folderId: closingTab.folderId,
           url: closingTab.url,
           threadId: closingTab.threadId,
+          ownerThreadId: closingTab.ownerThreadId,
+          continuationRevision:closingTab.continuationRevision,
           turn: closingTab.turn,
           portId: closingTab.portId,
         },
@@ -217,14 +261,59 @@ export function DocumentStage({
     if (tab.dirty) confirm(tab);
     else closeDocumentTab(tab.id);
   };
+  // The compact layout only contains documents. Keep its order separate so
+  // rotating a tablet does not move every temporarily hidden tool to the end.
+  const rail = useRailOrder((panel ? "panel:" : "compact:") + scope, [
+    ...toolTabs.map((tool):RailTab=>({
+      id:"tool:"+tool.id,
+      active:!current && activeToolTab===tool.id,
+      name:tool.title||tool.label,
+      icon:<SpecialTabBadge tone={tool.tone}>{tool.icon}</SpecialTabBadge>,
+      label:tool.label, badge:tool.badge, live:tool.live,
+      activate:()=>{focus(); onSelectToolTab?.(tool.id);},
+      close:()=>onCloseToolTab?.(tool.id),
+    })),
+    ...list.map((tab):RailTab=>{
+      const folder=folders.find(w=>w.id===tab.folderId);
+      const label=(folder ? folder.name+" / ":"") + (tabLabel(tab) || t("新标签页", "New tab"));
+      return {
+        id:"document:"+tab.id,
+        active:current===tab,
+        name:tab.path||label, label, icon:<TabIcon tab={tab}/>,
+        dirty:tab.dirty, saving:tab.saving,
+        activate:()=>focus(tab.id), close:()=>requestClose(tab),
+      };
+    }),
+  ]);
+  const hasTab=!!current||!!activeTool;
+  useKeyActions(({action})=>{
+    if (!panel || !visible || !stage.current?.getClientRects().length || selecting || closing) return false;
+    switch(action){
+      case "panel.enlarge":
+        if(!hasTab)return false;
+        enlarge(v=>!v);
+        return true;
+      case "panel.close": {
+        const active = rail.sorted.find(item=>item.active);
+        if(!active)return false;
+        rail.close(active);
+        return true;
+      }
+      case "panel.add":
+        if(!availableTools?.length)return false;
+        setAddMenuOpen(v=>!v);
+        return true;
+      default:return false;
+    }
+  });
   useEffect(() => {
     bar.current
       ?.querySelector("[aria-current=true]")
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    if (!current || !visible) enlarge(false);
-  }, [current?.id, visible]);
+    if (!hasTab || !visible) enlarge(false);
+  }, [current?.id, activeTool?.id, hasTab, visible, rail.signature]);
   useEffect(() => {
-    if (!current || !visible) return;
+    if ((!current && !full) || !visible) return;
     const back = (e: Event) => {
       if (e.defaultPrevented || document.querySelector("dialog[open]")) return;
       if (e instanceof KeyboardEvent && (e.key !== "Escape" || e.isComposing))
@@ -243,8 +332,11 @@ export function DocumentStage({
         return;
       }
       if (full) enlarge(false);
-      else if (e instanceof KeyboardEvent) focus();
-      else requestClose(current);
+      else if (e instanceof KeyboardEvent) {
+        if (panel && !activeToolTab) useStore.getState().setInspectorOpen(false);
+        else focus();
+      }
+      else if(current) requestClose(current);
     };
     window.addEventListener("prismrover-back", back);
     window.addEventListener("keydown", back);
@@ -252,14 +344,14 @@ export function DocumentStage({
       window.removeEventListener("prismrover-back", back);
       window.removeEventListener("keydown", back);
     };
-  }, [current, full, visible, panel]);
+  }, [current, full, visible, panel, activeToolTab]);
   if (!panel && list.length === 0) return <>{children}</>;
   return (
     <section
       ref={stage}
       data-panel={panel ? "" : undefined}
       aria-label={t("工作面板", "Workspace panel")}
-      className={"document-stage" + (full && current ? " expanded" : "")}
+      className={"document-stage" + (full && hasTab ? " expanded" : "")}
     >
       <header className="document-rail">
         {tools ??
@@ -274,64 +366,7 @@ export function DocumentStage({
               <span>{t("工作区", "Workspace")}</span>
             </Action>
           ))}
-        <div ref={bar} className="document-tabs" data-pd-no-swipe="">
-          {toolTabs.map((tool) => {
-            const isActive = !current && activeToolTab === tool.id;
-            return (
-              <div key={"tool:" + tool.id} aria-current={isActive}>
-                <Action
-                  title={tool.title || tool.label}
-                  onClick={() => {
-                    focus();
-                    onSelectToolTab?.(tool.id);
-                  }}
-                >
-                  <SpecialTabBadge tone={tool.tone}>
-                    {tool.icon}
-                  </SpecialTabBadge>
-                  {tool.live && (
-                    <i
-                      className="command-live"
-                      aria-label={t("命令执行中", "Running command")}
-                    />
-                  )}
-                  <span>{tool.label}</span>
-                  {!!tool.badge && (
-                    <small className="tool-tab-badge">{tool.badge}</small>
-                  )}
-                </Action>
-                <Action
-                  aria-label={t("关闭 ", "Close ") + tool.label}
-                  onClick={() => onCloseToolTab?.(tool.id)}
-                >
-                  <X size={13} />
-                </Action>
-              </div>
-            );
-          })}
-          {list.map((tab) => {
-            const label =
-              (tab.folderId
-                ? folders.find((w) => w.id === tab.folderId)?.name + " / "
-                : "") + (tabLabel(tab) || t("新标签页", "New tab"));
-            return (
-              <div key={tab.id} aria-current={tab === current}>
-                <Action title={tab.path || label} onClick={() => focus(tab.id)}>
-                  <TabIcon tab={tab} />
-                  <span>{label}</span>
-                  {tab.dirty && <b>●</b>}
-                </Action>
-                <Action
-                  aria-label={t("关闭 ", "Close ") + label}
-                  disabled={tab.saving}
-                  onClick={() => requestClose(tab)}
-                >
-                  <X size={13} />
-                </Action>
-              </div>
-            );
-          })}
-        </div>
+        <DocumentRail key={scope} model={rail} bar={bar} zh={zh} />
         {totalOpenCount > 0 && (
           <div className="compact-tabs">
             <Action
@@ -453,7 +488,7 @@ export function DocumentStage({
                       {t("重新打开已关闭标签", "Reopen closed tab")}
                     </span>
                     <kbd className="font-mono-num ml-auto text-[10px] text-[var(--text-muted)]">
-                      ⌘⇧T
+                      {reopenHint}
                     </kbd>
                   </Action>
                 )}
@@ -479,7 +514,16 @@ export function DocumentStage({
             <FolderOpen size={16} />
           </Action>
         )}
-        {current && (
+        {layout && !full && (
+          <Action
+            aria-pressed={layout.locked}
+            title={layout.locked ? t("解锁工作面板宽度", "Unlock workspace width") : t("锁定工作面板宽度", "Lock workspace width")}
+            onClick={layout.toggle}
+          >
+            {layout.locked ? <LockKeyhole size={15} /> : <LockKeyholeOpen size={15} />}
+          </Action>
+        )}
+        {hasTab && (
           <Action
             title={t("切换专注模式", "Toggle focus")}
             onClick={() => enlarge(!full)}
@@ -502,82 +546,37 @@ export function DocumentStage({
         onClose={() => select(false)}
         maxWidthClass="max-w-md"
       >
-        <div className="tab-picker">
-          {toolTabs.map((tool) => (
-            <div
-              key={"tool:" + tool.id}
-              aria-current={!current && activeToolTab === tool.id}
-            >
-              <Action
-                onClick={() => {
-                  select(false);
-                  focus();
-                  onSelectToolTab?.(tool.id);
-                }}
-              >
-                <SpecialTabBadge tone={tool.tone}>
-                  {tool.icon}
-                </SpecialTabBadge>
-                <span>{tool.label}</span>
-                {!!tool.badge && <b>{tool.badge}</b>}
-              </Action>
-              <Action
-                aria-label={t("关闭 ", "Close ") + tool.label}
-                onClick={() => {
-                  select(false);
-                  onCloseToolTab?.(tool.id);
-                }}
-              >
-                <X size={16} />
-              </Action>
-            </div>
-          ))}
-          {list.map((tab) => {
-            const name = tab.path || t("新标签页", "New tab");
-            return (
-              <div key={tab.id} aria-current={tab === current}>
-                <Action
-                  onClick={() => {
-                    select(false);
-                    focus(tab.id);
-                  }}
-                >
-                  <TabIcon tab={tab} />
-                  <span>{name}</span>
-                  {tab.dirty && <b>{t("未保存", "Unsaved")}</b>}
-                </Action>
-                <Action
-                  disabled={tab.saving}
-                  aria-label={t("关闭 ", "Close ") + name}
-                  onClick={() => {
-                    select(false);
-                    requestClose(tab);
-                  }}
-                >
-                  <X size={16} />
-                </Action>
-              </div>
-            );
-          })}
-        </div>
+        <RailPicker model={rail} zh={zh} dismiss={()=>select(false)} />
       </Modal>
       {!current && children}
       {list.map((tab) =>
-        tab.kind === "browser" || tab.kind === "port" ? (
+        tab.kind === "browser" || tab.kind === "port" || tab.kind==="plugin" ? (
           <div className="doc-viewport" hidden={tab !== current} key={tab.id}>
-            {tab.kind === "port" ? (
-              <PortPreview id={tab.portId!} />
-            ) : (
-              <Browser tab={tab} />
-            )}
+            <Suspense fallback={<div className="doc-empty"><p>…</p></div>}>
+              {tab.kind==="plugin"?<LazyPluginDocument tab={tab}/>:tab.kind === "port" ? (
+                <LazyPortPreview id={tab.portId!} />
+              ) : (
+                <LazyBrowser tab={tab} />
+              )}
+            </Suspense>
           </div>
         ) : tab === current || tab.saving ? (
           <div className="doc-viewport" hidden={tab !== current} key={tab.id}>
-            {tab.kind === "plan" ? (
-              <PlanDocument threadId={tab.threadId!} turn={tab.turn!} />
-            ) : (
-              <ExtensionDocument tab={tab}><FileDocument tab={tab} /></ExtensionDocument>
-            )}
+            <Suspense fallback={<div className="doc-empty"><p>…</p></div>}>
+              {tab.kind === "delegation" ? (
+                <LazyDelegationDocument threadId={tab.threadId!} ownerThreadId={tab.ownerThreadId!} />
+              ) : tab.kind === "plan" ? (
+                <PlanDocument threadId={tab.threadId!} turn={tab.turn!} />
+              ) : (
+                <WindowDrafts tab={tab}>
+                  {tab.continuationRevision || tab.folderId ? (
+                    <LazyFileDocument tab={tab} />
+                  ) : (
+                    <ExtensionDocument tab={tab}><LazyFileDocument tab={tab} /></ExtensionDocument>
+                  )}
+                </WindowDrafts>
+              )}
+            </Suspense>
           </div>
         ) : null,
       )}
@@ -594,11 +593,27 @@ export function DocumentStage({
               {t("取消", "Cancel")}
             </Action>
             <Action
+              disabled={discarding}
               onClick={async () => {
-                const draft=fileDrafts.get(closing.id)?.extension
-                if(draft){
-                  try{await discardExtension(closing.path,draft)}
-                  catch(e){useStore.getState().showToast(String(e),"error");return}
+                const before = fileDrafts.get(closing.id);
+                const docs = useDocuments.getState();
+                if (discarding || !docs.tabs.some(tab => tab.id === closing.id && !tab.saving) ||
+                    closing.scope !== scopeOf(useStore.getState())) return;
+                if (before?.extension) {
+                  setDiscarding(true);
+                  docs.patch(closing.id, {saving:true});
+                  try {
+                    await discardExtension(closing.path, before.extension);
+                    if (scopeOf(useStore.getState()) !== closing.scope ||
+                        fileDrafts.get(closing.id) !== before)
+                      throw Error(t("草稿有新修改，已保留。","Draft changed. New edits were kept."));
+                  } catch (e) {
+                    useStore.getState().showToast(String(e),"error");
+                    return;
+                  } finally {
+                    docs.patch(closing.id, {saving:false});
+                    setDiscarding(false);
+                  }
                 }
                 fileDrafts.delete(closing.id);
                 closeDocumentTab(closing.id);
@@ -609,6 +624,7 @@ export function DocumentStage({
             </Action>
             <Action
               className="doc-accent"
+              disabled={discarding}
               onClick={() => {
                 closeDocumentTab(closing.id);
                 confirm(undefined);

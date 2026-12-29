@@ -1,0 +1,119 @@
+.cli-history .cli-rows {
+  max-height: min(50dvh, 460px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.cli-history .cli-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+.cli-history .cli-row:last-child {
+  padding-bottom: 2px;
+}
+.cli-record {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 230px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.cli-record strong {
+  font-size: 14px;
+  color: var(--text-primary);
+  line-height: 1.44;
+  overflow-wrap: anywhere;
+}
+.cli-meta,
+.cli-meta span,
+.cli-path,
+.cli-actions,
+.cli-history .cli-row button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.cli-meta,
+.cli-path {
+  font-size: 12px;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+}
+.cli-path {
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.cli-path svg {
+  flex-shrink: 0;
+}
+.cli-history .cli-match {
+  color: var(--accent-emerald);
+}
+.cli-actions {
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.cli-history .cli-row button {
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  white-space: normal;
+}
+.cli-history .cli-row .cli-copy {
+  color: var(--accent-sky);
+  background: var(--bg-selected, var(--bg-hover));
+  border-color: transparent;
+  font-weight: 600;
+}
+.cli-history .cli-row .cli-copy:enabled:hover {
+  border-color: currentColor;
+}
+.cli-history button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+@container (max-width: 480px) {
+  .cli-history .cli-actions {
+    width: 100%;
+    justify-content: end;
+  }
+  .history-search.cli-history button,
+  .cli-history .rover-choice [data-selection-trigger] {
+    min-height: 42px;
+    min-width: 42px;
+    padding: 7px 8px;
+  }
+  .cli-history .cli-rows {
+    max-height: none;
+    overflow: visible;
+  }
+  .cli-history .cli-meta {
+    font-size: 12px;
+    gap: 6px 10px;
+  }
+  .cli-history .history-scopes {
+    gap: 4px;
+  }
+  .cli-history .history-scopes > div {
+    gap: 0;
+  }
+}
+@media (max-width: 767px) {
+  .prism-modal:has(.cli-history) > div:first-child > button {
+    min-width: 42px;
+    min-height: 42px;
+  }
+}
+.cli-history .cli-footer {
+  justify-content: space-between;
+  font-size: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.cli-history .cli-footer button {
+  color: var(--accent-sky);
+  font-weight: 550;
+}

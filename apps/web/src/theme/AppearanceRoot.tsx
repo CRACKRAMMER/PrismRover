@@ -30,6 +30,7 @@ export function AppearanceRoot({ children }: { children: ReactNode }) {
     >
       <div
         className="rover-root"
+        data-theme-mode={mode}
         data-design={shared.style}
         data-palette={preset || undefined}
         data-tinted={!!shared.accent || undefined}

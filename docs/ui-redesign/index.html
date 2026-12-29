@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>PrismRover · 工作台设计图册</title>
+<style>
+:root{font:14px/1.65 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#202328;background:#f4f5f7;--dim:#636973;--line:#e5e7eb;--blue:#254fac}
+*{box-sizing:border-box}body,h1,h2,p,figure{margin:0}body{padding:0 28px 20px}header,main{max-width:1460px;margin:auto}
+header{display:flex;align-items:center;gap:12px;min-height:68px;border-bottom:1px solid #dadde2}
+header img{width:23px;height:22px}header strong{font-size:17px;letter-spacing:-.4px}header a{font-size:13px;color:var(--blue);text-decoration:none}
+button{font:inherit;border:0;text-align:left;cursor:pointer;color:inherit;background:none;padding:6px 10px;border-radius:8px;min-height:34px}
+button:hover{background:#e8eaf0}button:focus-visible,a:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+main{display:grid;grid-template-columns:190px minmax(0,1fr);gap:28px;padding:20px 0 0}
+nav{overflow:auto;max-height:calc(100vh - 110px);padding-right:8px;scrollbar-width:thin;scrollbar-color:#c4c8d0 transparent}
+nav h2{font-size:12px;color:var(--dim);letter-spacing:.08em;margin:16px 9px 5px}nav h2:first-child{margin-top:0}
+nav button{display:flex;align-items:center;gap:10px;width:100%;margin:1px 0;color:#363b44}
+nav button span{font:12px ui-monospace,monospace;letter-spacing:0;color:var(--dim)}
+nav [aria-current=page],nav [aria-current=page]:hover{background:#e0e7f6;color:#204691;font-weight:600}
+.flex{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.right{margin-left:auto}.muted{font-size:13px;color:var(--dim)}
+main>section{min-width:0}h1{font-size:22px;line-height:1.35;letter-spacing:-.03em}
+#intro{margin:6px 0 18px;color:var(--dim)}#compare,section button{background:#fff;box-shadow:inset 0 0 0 1px var(--line);padding:5px 13px}
+section button:hover{background:#f8faff}#compare[aria-pressed=true]{background:#202329;color:#fff}
+#compare[hidden]{display:none}figure{display:grid;place-items:center;position:relative;padding:0;margin:0}
+figure a{display:block;max-width:100%;cursor:zoom-in}figure img{display:block;width:auto;height:auto;max-width:100%;max-height:calc(100vh - 230px);object-fit:contain;border-radius:12px;box-shadow:0 0 0 1px #10182a0d,0 10px 30px #10182a0b}
+figcaption{text-align:center;margin-top:15px}aside{display:none}footer{padding:12px 0;color:var(--dim);font-size:12px}
+#menu{display:none}nav button:focus-visible{outline-offset:-2px}
+@media(max-width:860px){body{padding:0 14px 12px}header{min-height:58px}header .muted{display:none}main{display:block;padding:14px 0}nav{display:none}nav.open{display:block;max-height:none}nav.open+section{display:none}#menu{display:block;padding:5px 8px;background:#fff}h1{font-size:19px}#intro{font-size:13px}section .flex{gap:6px}section button,#compare{font-size:13px;padding:6px 10px;min-height:40px}figure img{max-height:none}footer{text-align:center}nav button{height:42px}header{gap:6px}header strong{font-size:15px}header a{font-size:12px}}
+</style>
+<header><svg viewBox="0 0 32 30" width="23" aria-hidden="true"><path fill="#16b7c5" d="M1 28 16 1 13 21Z"/><path fill="#4252bd" d="M1 28 13 21 31 28Z"/><path fill="#75dbff" d="M16 1 13 21 22 14Z"/><path fill="#988aff" d="m13 21 9-7 9 14Z"/><path fill="#536bfa" d="m16 1 6 13 9 14Z"/></svg>
+<strong>PrismRover</strong><span class="muted">工作台设计图册　/　方案评审</span>
+<a class="right" href="README.md">设计说明</a><a href="delivery.md">实施与验收</a><button id="menu" aria-expanded="false">目录</button></header>
+<main>
+<nav aria-label="界面目录" id="nav"></nav>
+<section>
+<div class="flex"><h1 id="name"></h1><span class="muted" id="count"></span>
+<div class="right flex"><button id="compare" aria-pressed="false" hidden>查看现状</button>
+<button id="prev" aria-label="上一张">←</button><button id="next" aria-label="下一张">→</button></div></div>
+<p id="intro" aria-live="polite"></p>
+<figure><a id="zoom" target="_blank" rel="noopener" aria-label="打开原尺寸图像"><img id="shot" alt=""></a><figcaption class="muted" id="note"></figcaption></figure>
+<footer>点击图片查看原尺寸。使用 ← / → 翻页，网址中的定位符可直接打开当前设计。</footer>
+</section>
+</main>
+<script>
+const data=[
+ [
+  "会话",
+  "01-chat",
+  "日常对话",
+  "左侧从新聊天开始，项目行仅留更多和新聊天。会话顶栏常驻总览与面板开关。",
+  "home"
+ ],
+ [
+  "会话",
+  "18-new",
+  "新聊天",
+  "先选项目、写草稿。首次发送才创建会话。空白页去掉重复的工具按钮。",
+  "home"
+ ],
+ [
+  "会话",
+  "29-groups",
+  "项目与分组",
+  "分组是会话的快捷入口。项目仍在原处，换组不会附带对话上下文。"
+ ],
+ [
+  "会话",
+  "07-tools",
+  "工作区总览",
+  "折叠右栏后也不出现旧工具条。查找、终端接续、文件与浏览器从这里打开。",
+  "home"
+ ],
+ [
+  "会话",
+  "08-picker",
+  "选择模型",
+  "停留在另一模型上时只预览。对号仍属于已提交的选择，菜单和输入框留有间距。"
+ ],
+ [
+  "会话",
+  "30-quota",
+  "额度余量",
+  "这里的 62% 代表当前助手的剩余额度。历史费用和累计 Token 独立进入设置。"
+ ],
+ [
+  "设置",
+  "02-general",
+  "通用",
+  "独立全页设置。常用操作保持在一屏左右，每行只做一个决定。",
+  "settings"
+ ],
+ [
+  "设置",
+  "03-look",
+  "外观",
+  "主题看实际界面缩略图。设计语言、颜色、字号和密度分开调整。",
+  "settings"
+ ],
+ [
+  "设置",
+  "05-models",
+  "模型与 API",
+  "配置模型目录和辅助模型，与发现命令行助手分开。聊天中没有手输模型 ID。",
+  "models"
+ ],
+ [
+  "设置",
+  "04-usage",
+  "总用量",
+  "先选时段，再看数据分布。费用为估算值，预算和请求明细按需进入。",
+  "usage"
+ ],
+ [
+  "设置",
+  "28-access",
+  "权限与预算",
+  "主机授权、日常权限与支出限制分开。已经连接并不意味着可以长期授权。"
+ ],
+ [
+  "设置",
+  "16-night",
+  "深色外观",
+  "模式和强调色独立，右侧完整内容可即时预览。",
+  "settings"
+ ],
+ [
+  "审查",
+  "06-review",
+  "并排审查",
+  "从回复末尾进入这一轮的改动。文件按需展开，可以在原始对话继续讨论。"
+ ],
+ [
+  "审查",
+  "26-compact",
+  "中等宽度",
+  "1024 像素下优先保住会话与差异，项目栏暂时收起。"
+ ],
+ [
+  "审查",
+  "17-nightreview",
+  "深色审查",
+  "增删同时使用符号和颜色。用户仍可看到自己正在审查的会话。"
+ ],
+ [
+  "协作",
+  "09-runs",
+  "编排入口",
+  "跨工作流与 Swarm 查看运行记录，待确认的运行直接带回来源。"
+ ],
+ [
+  "协作",
+  "10-choose",
+  "选择编排方式",
+  "先判断有固定步骤还是只有共同目标。角色与触发器单独配置。"
+ ],
+ [
+  "协作",
+  "11-flow",
+  "工作流",
+  "在确认前插入 BI 工具步骤。授权、数据输入与失败处理随步骤配置。"
+ ],
+ [
+  "协作",
+  "12-swarm",
+  "Swarm 协作",
+  "目标、协调者、成员工作区与协作上限都可见。保存草稿不会直接发起调用。"
+ ],
+ [
+  "协作",
+  "13-confirm",
+  "需要你确认",
+  "提问紧邻输入框。补充要求仍可发送，已有草稿不被答案替换。"
+ ],
+ [
+  "协作",
+  "14-child",
+  "子 Agent",
+  "右侧详情只读。在发起委派的会话作答，其他普通会话保持独立。"
+ ],
+ [
+  "插件",
+  "15-bi",
+  "BI 看板",
+  "打开回答引用的看板。保留左侧对话，图表有自己的工具和引用入口。"
+ ],
+ [
+  "插件",
+  "27-studio",
+  "专业编辑",
+  "进入编辑时加宽看板。退出后还原原布局，用户可以在外观设置关闭自动调整。"
+ ],
+ [
+  "移动",
+  "19-phone",
+  "手机会话",
+  "保留会话标题和最少的动作。按用户选择保留额度与助手信息。"
+ ],
+ [
+  "移动",
+  "20-drawer",
+  "项目抽屉",
+  "项目和设置保持桌面顺序。触摸直接可见操作，无需悬停。"
+ ],
+ [
+  "移动",
+  "21-sections",
+  "设置目录",
+  "窄屏先选择类别，避免常驻的窄图标栏。"
+ ],
+ [
+  "移动",
+  "22-preview",
+  "外观详情",
+  "一列设置，顶部可以退回目录，也可以完成并返回会话。"
+ ],
+ [
+  "移动",
+  "23-usage",
+  "手机用量",
+  "查看趋势、切换统计分组，在同一页进入预算。"
+ ],
+ [
+  "移动",
+  "24-review",
+  "手机审查",
+  "全屏查看本轮改动，左上方明确返回会话。"
+ ],
+ [
+  "移动",
+  "25-narrow",
+  "最窄布局",
+  "320 像素时收短次要标签，保留发送、权限和额度。"
+ ]
+];
+const el=id=>document.getElementById(id);
+let n=0,before=false;
+data.forEach(([group,key,name],idx)=>{
+ if(idx===0||group!==data[idx-1][0]){
+  const h=document.createElement('h2');h.textContent=group;el('nav').append(h)
+ }
+ const b=document.createElement('button');
+ b.innerHTML='<span>'+String(idx+1).padStart(2,'0')+'</span>'+name;
+ b.onclick=()=>{showMenu(false);show(idx)};
+ el('nav').append(b)
+});
+function showMenu(on){el('nav').classList.toggle('open',on);el('menu').setAttribute('aria-expanded',String(on))}
+function show(i,original=false){
+ n=(i+data.length)%data.length;
+ const [group,key,name,intro,prev]=data[n];
+ before=Boolean(original&&prev);
+ const path='screens/'+(before?'current-'+prev:key)+'.png';
+ el('name').textContent=name;
+ el('count').textContent=(n+1)+' / '+data.length;
+ el('intro').textContent=before?'当前构建的隔离测试画面。用于比较页面结构和入口位置，示例项目与会话内容不同。':intro;
+ el('compare').hidden=!prev;
+ el('compare').textContent=before?'查看新设计':'查看现状';
+ el('compare').setAttribute('aria-pressed',before?'true':'false');
+ el('shot').alt=name+(before?' · 当前构建':' · 设计稿');
+ el('zoom').href=path;
+ el('shot').onload=()=>{el('note').textContent=(before?'现状截图 · 隔离测试数据':'新设计 · 模拟数据，尚未实装')+'　·　'+el('shot').naturalWidth+' × '+el('shot').naturalHeight};
+ el('shot').src=path;
+ el('nav').querySelectorAll('button').forEach((btn,i)=>{
+  if(i===n){btn.setAttribute('aria-current','page');if(btn.offsetTop-el('nav').scrollTop>el('nav').clientHeight||btn.getBoundingClientRect().top<el('nav').getBoundingClientRect().top)btn.scrollIntoView({block:'nearest'})}
+  else btn.removeAttribute('aria-current')
+ });
+ if(location.hash!=='#'+key)location.hash=key;
+}
+el('menu').onclick=()=>showMenu(!el('nav').classList.contains('open'));
+el('compare').onclick=()=>show(n,!before);
+el('prev').onclick=()=>show(n-1);
+el('next').onclick=()=>show(n+1);
+document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(['ArrowLeft','ArrowRight'].includes(e.key)){showMenu(false);show(n+(e.key==='ArrowRight'?1:-1))}if(e.key==='Escape')showMenu(false)});
+const initial=()=>show(Math.max(0,data.findIndex(d=>d[1]===location.hash.slice(1))));
+window.addEventListener('hashchange',()=>{if(data[n][1]!==location.hash.slice(1))initial()});initial();
+</script>
+</html>

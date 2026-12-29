@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { openLocal } from "../canvas/decisionNavigation";
+import { useNeedsYou } from "../canvas/useNeedsYou";
 import {
   AlertTriangle,
   Bot,
@@ -72,16 +74,13 @@ export function RoleHomePanel() {
     s.threads.find((t) => t.id === s.activeThreadId),
   );
   const threads = useWorkbenchStore((s) => s.threads);
-  const permissions = useWorkbenchStore((s) => s.permissions);
-  const questions = useWorkbenchStore((s) => s.questions);
+  const requests = useNeedsYou();
   const desk = useWorkbenchStore((s) => s.desk);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
-  const resolvePermission = useWorkbenchStore((s) => s.resolvePermission);
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
 
-  const needsYou = useV2Store((s) => s.needsYou);
   const tasks = useV2Store((s) => s.orchestratorTasks);
-  const triggers = useV2Store((s) => s.automationTriggers);
+  const triggers = useV2Store((s) => s.automationTriggers).filter(t=>t.repoId===activeThread?.repoId);
   const refreshNeedsYou = useV2Store((s) => s.refreshNeedsYou);
   const refreshTasks = useV2Store((s) => s.refreshOrchestratorTasks);
   const upsertTask = useV2Store((s) => s.upsertOrchestratorTask);
@@ -95,12 +94,10 @@ export function RoleHomePanel() {
 
   useEffect(() => {
     void refreshNeedsYou();
-    void refreshTasks(roleId || undefined);
-    void refreshTriggers(activeThread?.repoId);
+    void refreshTasks(roleId || undefined,activeThread?.repoId||undefined);
+    void refreshTriggers();
   }, [roleId, activeThread?.repoId, refreshNeedsYou, refreshTasks, refreshTriggers]);
 
-  const pendingPerms = permissions.filter((p) => p.status === "pending");
-  const pendingQuestions = questions.filter((q) => q.status === "pending");
   const workingThreads = threads.filter((t) => t.status === "working");
 
   const needsYouTasks = tasks.filter((t) => t.status === "needs_you");
@@ -108,9 +105,7 @@ export function RoleHomePanel() {
   const plannedTasks = tasks.filter((t) => t.status === "planned");
   const closedTasks = tasks.filter((t) => t.status === "closed");
 
-  const needsCount =
-    pendingPerms.length + pendingQuestions.length + needsYouTasks.length +
-    needsYou.filter((i) => i.kind === "quota_429" || i.kind === "verification_failed").length;
+  const needsCount = requests.length + needsYouTasks.length;
 
   const cycleTaskStatus = (task: OrchestratorTask) => {
     const order: OrchestratorTask["status"][] = [
@@ -134,7 +129,8 @@ export function RoleHomePanel() {
     setAdding(true);
     try {
       const now = new Date().toISOString();
-      await upsertTask({
+      const accepted=await upsertTask({
+        repoId:activeThread?.repoId,
         id: "task_" + Math.random().toString(36).slice(2, 10),
         roleId: roleId || undefined,
         threadId: activeThread?.id,
@@ -145,7 +141,7 @@ export function RoleHomePanel() {
         createdAt: now,
         updatedAt: now,
       });
-      setNewTitle("");
+      if(accepted)setNewTitle(current=>current.trim()===title?"":current);
     } finally {
       setAdding(false);
     }
@@ -176,8 +172,8 @@ export function RoleHomePanel() {
           title={zh ? "刷新状态" : "Refresh"}
           onClick={() => {
             void refreshNeedsYou();
-            void refreshTasks(roleId || undefined);
-            void refreshTriggers(activeThread?.repoId);
+            void refreshTasks(roleId || undefined,activeThread?.repoId||undefined);
+            void refreshTriggers();
           }}
           className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
         >
@@ -192,63 +188,28 @@ export function RoleHomePanel() {
         accent="amber"
         defaultOpen
       >
-        {pendingPerms.map((p) => (
-          <div
-            key={p.id}
-            className="flex flex-col gap-1.5 rounded-lg border border-[var(--accent-amber)]/35 bg-[var(--accent-amber)]/8 px-2.5 py-2"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <Action
-                type="button"
-                onClick={() => void selectThread(p.threadId)}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium text-[var(--text-primary)] hover:underline"
-              >
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--accent-amber)]" />
-                <span className="truncate">{p.title || p.command}</span>
-              </Action>
-              {!viewOnly && (
-                <Action
-                  type="button"
-                  onClick={() => void resolvePermission(p.id, "allow_once")}
-                  className="shrink-0 rounded-md bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--btn-primary-fg)]"
-                >
-                  {zh ? "放行" : "Allow"}
-                </Action>
-              )}
-            </div>
-            {p.command && (
-              <code className="font-mono-num truncate rounded bg-[var(--bg-code)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                $ {p.command}
-              </code>
-            )}
-          </div>
-        ))}
-        {pendingQuestions.map((q) => (
-          <Action
-            key={q.id}
-            type="button"
-            onClick={() => void selectThread(q.threadId)}
-            className="flex w-full items-center gap-2 rounded-lg border border-[var(--accent-violet)]/35 bg-[var(--accent-violet)]/8 px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--accent-violet)]/14"
-          >
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-violet)]" />
-            <span className="truncate text-[var(--text-primary)]">
-              {q.questions[0]?.prompt || q.title}
-            </span>
-          </Action>
-        ))}
-        {needsYou
-          .filter((i) => i.kind === "quota_429" || i.kind === "verification_failed")
-          .map((item) => (
+        {requests.map(({ item, key, owner }) => {
+          const Icon = item.kind === "permission" ? ShieldAlert : item.kind === "question" ? Sparkles : AlertTriangle;
+          const label = item.kind === "permission" && item.permission.redacted
+            ? (zh ? "需要审批" : "Approval required")
+            : item.title;
+          const origin = threads.find(t=>t.id===item.threadId);
+          return (
             <Action
-              key={item.id}
+              key={key}
               type="button"
-              onClick={() => void selectThread(item.threadId)}
-              className="flex w-full items-center gap-2 rounded-lg border border-[var(--accent-rose)]/35 bg-[var(--accent-rose)]/8 px-2.5 py-1.5 text-left text-[12px]"
+              onClick={() => void openLocal(owner, key)}
+              className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
             >
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--accent-rose)]" />
-              <span className="truncate text-[var(--text-primary)]">{item.title}</span>
+              <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--accent-amber)]" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[var(--text-primary)]">{label}</span>
+                {origin && <span className="block truncate text-[var(--text-secondary)]">{origin.title}</span>}
+              </span>
+              <ChevronRight size={14} aria-hidden />
             </Action>
-          ))}
+          );
+        })}
         {needsYouTasks.map((task) => (
           <Action
             key={task.id}

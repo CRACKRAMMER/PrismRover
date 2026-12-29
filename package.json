@@ -15,6 +15,10 @@
     "daemon:build": "cargo build --release --locked --workspace --bins",
     "design:check": "node scripts/check-design.mjs",
     "invariants:check": "node scripts/check-invariants.mjs && node --test scripts/check-invariants.test.mjs",
+    "test:stability": "playwright test -c e2e/perf/playwright.config.ts",
+    "test:timeline": "node scripts/timeline-stress.mjs",
+    "test:bi": "node scripts/smoke-bi.mjs",
+    "e2e:check": "tsc -p e2e/tsconfig.json",
     "test:e2e": "playwright test -c e2e/playwright.config.ts",
     "test:e2e:ui": "playwright test -c e2e/playwright.config.ts --project=ui",
     "test:e2e:fullstack": "playwright test -c e2e/playwright.config.ts --project=fullstack",
@@ -28,6 +32,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
+    "jszip": "3.10.2",
     "playwright": "^1.66.1"
   }
 }

@@ -1,277 +1,435 @@
-import { AutomationButton } from "../Automation";
+import { useRef, useState, type FormEvent } from "react";
+import {
+  ArrowUpRight,
+  Check,
+  ChevronRight,
+  ExternalLink,
+  Globe,
+  LockKeyhole,
+  Network,
+  Plus,
+  Radar,
+  RefreshCw,
+  Square,
+  X,
+} from "lucide-react";
+import type { DiscoveredPort, PortForward } from "@prism-rover/protocol";
 import { Action, Field } from "@/components/ui/Controls";
-import { useEffect, useState, type FormEvent } from "react";
-import { ExternalLink, Globe, Plus, Radar, RefreshCw, Trash2 } from "lucide-react";
 import { platform } from "@/platform";
-import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
-import { useV2Store } from "@/store/useV2Store";
+import {
+  ownsActiveHost,
+  useWorkbenchStore as store,
+} from "@/store/useWorkbenchStore";
+import { inWorkspace, parsePort, portAddress } from "./ports.logic";
+import "./ports.css";
+
+function useHost() {
+  const owner = store(ownsActiveHost);
+  const control = store((s) => s.access === "control");
+  const tree = store((s) => s.activeWorktreeId);
+  const zh = store((s) => s.locale === "zh");
+  const forwards = store((s) => s.portForwards);
+  return {
+    tree,
+    owner,
+    canOpen: owner || control,
+    rows: forwards.filter((row) => inWorkspace(row, tree, owner)),
+    t: (cn: string, en: string) => (zh ? cn : en),
+  };
+}
 
 export function PortPreviewPanel() {
-  const t = useT();
-  const forwards = useWorkbenchStore((s) => s.portForwards);
-  const activePortId = useWorkbenchStore((s) => s.activePortId);
-  const openPreview = useWorkbenchStore((s) => s.openPortPreview);
-  const activeNodeId = useWorkbenchStore((s) => s.activeNodeId);
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
-  const nodes = useWorkbenchStore((s) => s.nodes);
-  const forwardPort = useWorkbenchStore((s) => s.forwardPort);
-  const closePort = useWorkbenchStore((s) => s.closePort);
-
-  const [adding, setAdding] = useState(false);
-  const [remotePort, setRemotePort] = useState("3000");
-  const [localPort, setLocalPort] = useState("");
-  const [label, setLabel] = useState("");
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const discoveredPorts = useV2Store((s) => s.discoveredPorts);
-  const discoverPorts = useV2Store((s) => s.discoverPorts);
-
-  useEffect(() => {
-    void discoverPorts();
-  }, [discoverPorts, activeNodeId]);
-
-  const portForwards = forwards.filter(
-    (p) =>
-      p.status !== "closed" &&
-      (!p.worktreeId || p.worktreeId === activeWorktreeId),
+  const key = store((s) =>
+    JSON.stringify([s.activeNodeId, s.activeWorktreeId]),
   );
-  const activePort =
-    portForwards.find((p) => p.id === activePortId) ?? portForwards[0];
+  return <PortList key={key} />;
+}
 
-  const onSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const rp = Number(remotePort);
-    if (!Number.isFinite(rp) || rp <= 0 || rp > 65535) return;
-    const lp = localPort.trim() ? Number(localPort) : undefined;
-    await forwardPort({
-      targetId: activeNodeId ?? nodes[0]?.id ?? "local",
-      worktreeId: activeWorktreeId ?? undefined,
-      remotePort: rp,
-      localPort: lp && Number.isFinite(lp) ? lp : undefined,
-      label: label.trim() || `Service :${rp}`,
-    });
-    setAdding(false);
-    setLabel("");
-    setLocalPort("");
+function PortList() {
+  const { owner, tree, canOpen, rows, t } = useHost();
+  const transport = store((s) => s.transport);
+  const root = useRef<HTMLElement>(null);
+  const [editing, edit] = useState(false);
+  const [source, setSource] = useState("");
+  const [destination, setDestination] = useState("");
+  const [host, setHost] = useState("127.0.0.1");
+  const [label, name] = useState("");
+  const [shared, share] = useState(false);
+  const [busy, pending] = useState(false);
+  const [error, fail] = useState("");
+  const [stopping, stop] = useState<string>();
+  const [detected, found] = useState<DiscoveredPort[]>();
+  const canShare = !!tree && !destination;
+  const invalid =
+    !parsePort(source) || (!!destination && !parsePort(destination));
+  const run = async (action: () => Promise<void>) => {
+    if (busy || store.getState().transport !== transport) return;
+    pending(true);
+    fail("");
+    try {
+      await action();
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+    } finally {
+      pending(false);
+    }
   };
-
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const remotePort = parsePort(source);
+    if (invalid || !owner || !remotePort) return;
+    void run(async () => {
+      await store
+        .getState()
+        .forwardPort({
+          targetId: "local",
+          worktreeId: tree || undefined,
+          remoteHost: host,
+          remotePort,
+          localPort: parsePort(destination),
+          label: label.trim() || "Port " + remotePort,
+          shareWithDevices: shared && canShare,
+        });
+      edit(false);
+      setSource("");
+      name("");
+      setDestination("");
+      share(false);
+    });
+  };
+  function open(row: PortForward) {
+    if (owner) store.getState().openPortPreview(row.id);
+    else if (canOpen) store.getState().openBrowser(portAddress(row));
+  }
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5">
-        <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
-          <Globe className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
-          <span>{t("inspector.ports")}</span>
-          <span className="font-mono-num rounded bg-[var(--bg-elevated)] px-1.5 py-px text-[10.5px] text-[var(--text-muted)]">
-            {portForwards.length}
-          </span>
-        </div>
-        <Action
-          className="wb-automation-trigger"
-          onClick={() =>
-            useWorkbenchStore.getState().openBrowser(activePort?.proxyUrl)
-          }
-        >
-          <Globe size={14} />
-          {useWorkbenchStore.getState().locale === "zh" ? "浏览器" : "Browser"}
-        </Action>
-        <AutomationButton
-          compact
-          port={activePort?.localPort || activePort?.remotePort}
-        />
-        <Action
-          type="button"
-          onClick={() => setAdding((v) => !v)}
-          className="prism-focus inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-        >
-          <Plus className="h-3 w-3" />
-          <span>{t("ports.forward")}</span>
-        </Action>
-      </div>
-
-      {adding && (
-        <form
-          onSubmit={(e) => void onSubmit(e)}
-          className="grid grid-cols-3 gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5"
-        >
-          <Field
-            type="number"
-            min={1}
-            max={65535}
-            required
-            value={remotePort}
-            onChange={(e) => setRemotePort(e.target.value)}
-            placeholder={t("ports.remotePort")}
-            className="font-mono-num prism-focus rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
-          />
-          <Field
-            type="number"
-            min={1}
-            max={65535}
-            value={localPort}
-            onChange={(e) => setLocalPort(e.target.value)}
-            placeholder={t("ports.localPort")}
-            className="font-mono-num prism-focus rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
-          />
-          <div className="flex gap-1">
-            <Field
-              type="text"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder={t("ports.label")}
-              className="prism-focus min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
-            />
+    <section
+      ref={root}
+      className="port-list"
+      aria-label={t("开发服务", "Development services")}
+    >
+      <header>
+        <Network size={16} />
+        <strong>{t("端口", "Ports")}</strong>
+        <span>{rows.length}</span>
+        <div className="port-tools">
+          {owner && (
             <Action
-              type="submit"
-              className="prism-focus rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)]"
+              type="button"
+              className="port-action"
+              aria-expanded={editing}
+              onClick={() => {
+                if (!editing) {
+                  setHost("127.0.0.1");
+                  share(false);
+                }
+                fail("");
+                edit(!editing);
+                stop(undefined);
+              }}
             >
-              OK
+              {editing ? <X size={14} /> : <Plus size={14} />}
+              {editing ? t("取消", "Cancel") : t("转发端口", "Forward Port")}
             </Action>
+          )}
+          <Action
+            type="button"
+            title={t("刷新列表", "Refresh services")}
+            aria-label={t("刷新列表", "Refresh services")}
+            onClick={() => void store.getState().refreshPorts()}
+          >
+            <RefreshCw size={15} />
+          </Action>
+        </div>
+      </header>
+      {editing && owner && (
+        <form className="port-new" onSubmit={submit}>
+          <div className="port-pair">
+            <label>
+              {t("服务端口", "Service port")}
+              <Field
+                autoFocus
+                inputMode="numeric"
+                aria-label={t("服务端口", "Service port")}
+                placeholder="3000"
+                value={source}
+                onChange={(e) => {
+                  setSource(e.target.value);
+                  setHost("127.0.0.1");
+                }}
+              />
+            </label>
+            <label>
+              {t("映射到本机端口", "Bind local port")}
+              <Field
+                inputMode="numeric"
+                aria-label={t("映射到本机端口", "Bind local port")}
+                placeholder={t("可选", "Optional")}
+                value={destination}
+                onChange={(e) => {
+                  setDestination(e.target.value);
+                  share(false);
+                }}
+              />
+            </label>
           </div>
-        </form>
-      )}
-
-      <div className="min-h-0 flex-1 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 p-1.5">
-        {/* Auto-Discovered Dev Server Ports */}
-        {discoveredPorts.length > 0 && (
-          <div className="mb-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
-            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-              <span className="flex items-center gap-1.5">
-                <Radar className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
-                <span>{zh ? "自动发现的 Dev Server 端口" : "Auto-Discovered Dev Ports"}</span>
-              </span>
+          <label>
+            {t("服务名称", "Service name")}
+            <Field
+              maxLength={72}
+              aria-label={t("服务名称", "Service name")}
+              placeholder={t("例如 前端预览", "e.g. Frontend preview")}
+              value={label}
+              onChange={(e) => name(e.target.value)}
+            />
+          </label>
+          {host !== "127.0.0.1" && <code>{host}</code>}
+          {canShare && (
+            <>
               <Action
                 type="button"
-                title={zh ? "重新探测" : "Re-scan"}
-                onClick={() => void discoverPorts()}
-                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="port-check"
+                role="checkbox"
+                aria-checked={shared}
+                onClick={() => share(!shared)}
               >
-                <RefreshCw className="h-3 w-3" />
+                <i>{shared && <Check size={12} />}</i>
+                {t("与配对设备共享", "Share with paired devices")}
+              </Action>
+              {shared && (
+                <p>
+                  {t(
+                    "查看设备可以看见名称和端口。控制设备还可以直接连接服务。停止转发会关闭共享。",
+                    "Viewers can see the name and port. Controllers can also connect to this service. Stop forwarding to end sharing.",
+                  )}
+                </p>
+              )}
+            </>
+          )}
+          {(source || destination) && invalid && (
+            <p role="alert">
+              {t(
+                "端口请输入 1 到 65535 之间的整数。",
+                "Enter a port number between 1 and 65535.",
+              )}
+            </p>
+          )}
+          <Action
+            className="port-create"
+            type="submit"
+            disabled={busy || invalid}
+          >
+            {t("打开预览", "Open preview")}
+            <ArrowUpRight size={14} />
+          </Action>
+        </form>
+      )}
+      {error && <p role="alert">{error}</p>}
+      {!rows.length && !editing && (
+        <div className="port-empty">
+          <Globe size={22} />
+          <strong>{t("暂无开发服务", "No services yet")}</strong>
+          <p>
+            {owner
+              ? t(
+                  "启动开发服务器后，添加它的端口，就能在新标签中预览。",
+                  "Start a development server, then add its port to preview it in a tab.",
+                )
+              : t(
+                  "主机尚未共享此工作区的端口。",
+                  "No ports have been shared by this host in this workspace.",
+                )}
+          </p>
+        </div>
+      )}
+      {rows.map((row) => (
+        <article key={row.id}>
+          <Action
+            type="button"
+            className="port-row"
+            disabled={!canOpen}
+            onClick={() => open(row)}
+          >
+            <span className="port-dot" />
+            <span className="port-details">
+              <strong>{row.label}</strong>
+              <code>{portAddress(row)}</code>
+            </span>
+            {row.shareWithDevices ? (
+              <Network size={14} aria-label={t("已共享", "Shared")} />
+            ) : (
+              <LockKeyhole size={14} aria-label={t("仅主机", "Host only")} />
+            )}
+            <ChevronRight size={15} />
+          </Action>
+          {owner && (
+            <Action
+              type="button"
+              className="port-stop"
+              title={t("停止转发", "Stop forwarding")}
+              aria-label={t("停止转发 ", "Stop forwarding ") + row.label}
+              onClick={() => stop(stopping === row.id ? undefined : row.id)}
+            >
+              <Square size={12} />
+            </Action>
+          )}
+          {owner && stopping === row.id && (
+            <div className="port-confirm">
+              <p>
+                {t(
+                  "此预览和转发连接将关闭，开发服务仍会运行。",
+                  "The preview and forwarded connections will close. Your development server will keep running.",
+                )}
+              </p>
+              <Action type="button" onClick={() => stop(undefined)}>
+                {t("取消", "Cancel")}
+              </Action>
+              <Action
+                type="button"
+                disabled={busy}
+                className="port-stop"
+                onClick={() =>
+                  void run(async () => {
+                    await store.getState().closePort(row.id);
+                    stop(undefined);
+                  })
+                }
+              >
+                {t("停止转发", "Stop forwarding")}
               </Action>
             </div>
-            <div className="space-y-1">
-              {discoveredPorts.map((dp) => (
-                <div
-                  key={dp.port}
-                  className="flex items-center justify-between gap-2 rounded-md px-1.5 py-1 text-[11.5px] hover:bg-[var(--bg-hover)]"
-                >
-                  <span className="font-mono-num truncate text-[var(--text-primary)]">
-                    :{dp.port} {dp.process ? `(${dp.process})` : ""} · {dp.url}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <Action
-                      type="button"
-                      onClick={() =>
-                        void forwardPort({
-                          targetId: activeNodeId ?? nodes[0]?.id ?? "local",
-                          worktreeId: activeWorktreeId ?? undefined,
-                          remotePort: dp.port,
-                          label: dp.process || `Dev :${dp.port}`,
-                        })
-                      }
-                      className="rounded border border-[var(--accent-sky)]/40 bg-[var(--accent-sky)]/10 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-sky)]"
-                    >
-                      {zh ? "转发预览" : "Forward"}
-                    </Action>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-        {portForwards.length === 0 ? (
-          <div className="p-3 text-center text-[11.5px] text-[var(--text-muted)]">
-            {t("ports.empty")}
-          </div>
-        ) : (
-          <div className="space-y-1">
-            {portForwards.map((pf) => {
-              const selected = activePort?.id === pf.id;
-              const node = nodes.find((n) => n.id === pf.targetId);
-              return (
-                <div
-                  key={pf.id}
-                  className={`flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[11.5px] ${
-                    selected
-                      ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60"
-                  }`}
-                >
-                  <Action
-                    type="button"
-                    onClick={() => openPreview(pf.id)}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                  >
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-emerald)]" />
-                    <span className="font-mono-num shrink-0 text-[var(--accent-sky)]">
-                      :{pf.remotePort} → :{pf.localPort}
-                    </span>
-                    <span className="truncate text-[var(--text-primary)]">
-                      {pf.label ?? pf.proxyUrl}
-                    </span>
-                    {node && (
-                      <span className="font-mono-num hidden truncate text-[10px] text-[var(--text-muted)] sm:inline">
-                        {node.name}
-                      </span>
-                    )}
-                  </Action>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <Action
-                      type="button"
-                      title={t("ports.openExternal")}
-                      onClick={() => void platform.openExternal(pf.proxyUrl)}
-                      className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                    </Action>
-                    <Action
-                      type="button"
-                      title={t("ports.close")}
-                      onClick={() => void closePort(pf.id)}
-                      className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-rose)]"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </Action>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
+          )}
+        </article>
+      ))}
+      {owner && (
+        <section className="port-find">
+          <Action
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const result = await transport.call("port.discover", undefined);
+                found(
+                  result.ports.filter(
+                    (item) => !rows.some((row) => row.remotePort === item.port),
+                  ),
+                );
+              })
+            }
+          >
+            <Radar size={15} />
+            {t("查找本机服务", "Find local services")}
+          </Action>
+          {detected?.length === 0 && (
+            <p>
+              {t("未找到其他回环服务。", "No other loopback services found.")}
+            </p>
+          )}
+          {detected?.map((item) => (
+            <Action
+              key={item.host + ":" + item.port}
+              type="button"
+              className="port-discovered"
+              onClick={() => {
+                setHost(item.host);
+                setDestination("");
+                setSource(String(item.port));
+                name("");
+                share(false);
+                edit(true);
+                root.current?.scrollTo({ top: 0 });
+              }}
+            >
+              <code>
+                {item.host} · {item.port}
+              </code>
+              <span>{item.processName}</span>
+              <Plus size={13} />
+            </Action>
+          ))}
+        </section>
+      )}
+    </section>
   );
 }
 
 export function PortPreview({ id }: { id: string }) {
-  const t = useT();
-  const activePort = useWorkbenchStore((s) =>
-    s.portForwards.find((p) => p.id === id),
-  );
-  return activePort ? (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1 text-[11px]">
-        <span className="font-mono-num truncate text-[var(--text-secondary)]">
-          {activePort.proxyUrl}
-        </span>
-        <Action
-          type="button"
-          onClick={() => void platform.openExternal(activePort.proxyUrl)}
-          className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-sky)] hover:underline"
-        >
-          <ExternalLink className="h-3 w-3" />
-          <span>{t("ports.openExternal")}</span>
-        </Action>
+  const { owner, rows, t, canOpen } = useHost();
+  const port = rows.find((row) => row.id === id);
+  const [revision, bump] = useState(0);
+  const url = port && portAddress(port);
+  const embedded = owner && url?.startsWith("http://127.0.0.1:");
+  if (!url || !port)
+    return (
+      <div className="port-empty">
+        <Network size={20} />
+        {t(
+          "此预览已关闭或不再共享。",
+          "This preview was stopped or is no longer shared.",
+        )}
       </div>
-      <iframe
-        sandbox="allow-forms allow-scripts"
-        referrerPolicy="no-referrer"
-        title={activePort.label ?? `Port ${activePort.remotePort}`}
-        src={activePort.proxyUrl}
-        className="h-full w-full flex-1 border-0 bg-[var(--bg-canvas)]"
-      />
-    </div>
-  ) : (
-    <div className="flex flex-1 items-center justify-center p-6 text-[12px] text-[var(--text-muted)]">
-      {t("ports.empty")}
-    </div>
+    );
+  return (
+    <section className="port-preview">
+      <header>
+        {embedded && (
+          <Action
+            type="button"
+            aria-label={t("刷新预览", "Reload preview")}
+            title={t("刷新预览", "Reload preview")}
+            onClick={() => bump((v) => v + 1)}
+          >
+            <RefreshCw size={14} />
+          </Action>
+        )}
+        <code title={url}>{url}</code>
+        <div className="port-tools">
+          {canOpen && (
+            <Action
+              type="button"
+              title={t("在主机浏览器打开", "Open in host browser")}
+              aria-label={t("在主机浏览器打开", "Open in host browser")}
+              onClick={() => store.getState().openBrowser(url)}
+            >
+              <Globe size={15} />
+            </Action>
+          )}
+          {owner && (
+            <Action
+              type="button"
+              title={t("在系统浏览器打开", "Open externally")}
+              aria-label={t("在系统浏览器打开", "Open externally")}
+              onClick={() =>
+                void platform
+                  .openExternal(url)
+                  .catch((e) => store.getState().showToast(String(e), "error"))
+              }
+            >
+              <ExternalLink size={15} />
+            </Action>
+          )}
+        </div>
+      </header>
+      {embedded ? (
+        <iframe
+          key={revision}
+          title={t("端口预览", "Port preview")}
+          sandbox="allow-forms allow-scripts"
+          referrerPolicy="no-referrer"
+          src={url}
+        />
+      ) : (
+        <div className="port-empty">
+          {canOpen
+            ? t(
+                "请使用主机浏览器查看此服务。",
+                "Use the host browser for this service.",
+              )
+            : t(
+                "需要控制权限才能打开服务。",
+                "Control access is required to open this service.",
+              )}
+        </div>
+      )}
+    </section>
   );
 }

@@ -1,16 +1,25 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   ContextAttachment,
+  RpcParams,
   RpcResult,
   Thread,
 } from "@prism-rover/protocol";
-import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
+import { confirmDeviceExcerpt, sourceConnection } from "@/store/referenceRelay";
+import {
+  initialTransport,
+  useWorkbenchStore as store,
+} from "@/store/useWorkbenchStore";
 import { Action } from "../ui/Controls";
+import { selectionFor } from "./projectReference.logic";
 import { ChevronLeft, X } from "lucide-react";
 
 type Entry = NonNullable<RpcResult<"reference.preview">["messages"]>[number];
-type Props = {
+export type ReferenceProps = {
+  remote?: { id: string; label: string; target: string; destination: string };
   provider: string;
+  threadId?: string;
+  draft?: RpcParams<"reference.authorize">["draft"];
   chat: Thread;
   project: string;
   add: (a: ContextAttachment) => void;
@@ -21,13 +30,29 @@ type Props = {
 export function ProjectReference({
   chat,
   project,
+  remote,
   provider,
+  threadId,
+  draft,
   add,
   close,
   back,
-}: Props) {
+}: ReferenceProps) {
   const zh = store((s) => s.locale === "zh");
   const transport = store((s) => s.transport);
+  const target =
+    store((s) => s.threads.find((t) => t.id === threadId)) ?? draft;
+  const profile = store((s) =>
+    s.apiProfiles.find((p) => p.id === target?.profileId),
+  );
+  const model = target?.model || profile?.model;
+  const recipient = [profile?.name || provider, model]
+    .filter(Boolean)
+    .join(" / ");
+  const scope = useRef("");
+  const canRead =
+    !remote && provider === "api" && !!target?.profileId && !!model;
+  const [explicit, choose] = useState<"read" | "snapshot">();
   const list = useRef<HTMLDivElement>(null);
   const [messages, setMessages] = useState<Entry[]>([]);
   const [selected, select] = useState<string[]>([]);
@@ -36,18 +61,35 @@ export function ProjectReference({
   const [status, setStatus] = useState<"loading" | "ready" | "error">(
     "loading",
   );
+  const [attaching, setAttaching] = useState(false);
+  const [problem, setProblem] = useState(false);
+  const activePanel = useRef(true);
+  useLayoutEffect(() => {
+    activePanel.current = true;
+    return () => {
+      activePanel.current = false;
+    };
+  }, []);
   const [attempt, retry] = useState(0);
   useEffect(() => {
     let active = true;
     setStatus("loading");
-    transport
-      .call("reference.preview", {
+    const load = async () => {
+      const connection = remote
+        ? sourceConnection(initialTransport, remote.id, remote.target)
+        : transport;
+      return connection.call("reference.preview", {
         worktreeId: chat.worktreeId,
         threadId: chat.id,
         before,
-      })
-      .then(({ messages: rows = [] }) => {
+      });
+    };
+    void load()
+      .then(({ messages: rows = [], scope: version }) => {
         if (!active) return;
+        if (remote && (!version || (before && scope.current !== version)))
+          throw new Error("source changed");
+        scope.current = version ?? "";
         const batch = rows.filter((m) => m.text.trim()).reverse();
         setMessages((previous) => (before ? [...batch, ...previous] : batch));
         if (!before)
@@ -63,21 +105,91 @@ export function ProjectReference({
     return () => {
       active = false;
     };
-  }, [chat.id, chat.worktreeId, transport, before, attempt]);
+  }, [
+    chat.id,
+    chat.worktreeId,
+    transport,
+    before,
+    attempt,
+    remote?.id,
+    remote?.target,
+  ]);
 
   useLayoutEffect(() => {
     if (!before && list.current)
       list.current.scrollTop = list.current.scrollHeight;
   }, [messages, before]);
-  const chosen = messages.filter((m) => selected.includes(m.id));
-  // The host reconstructs this snapshot independently using the selected event IDs.
-  const snippet = chosen
-    .map(
-      (m) =>
-        `[${m.turn} · ${m.kind === "user_message" ? "User" : "Assistant"}]\n${m.text}`,
-    )
-    .join("\n\n");
-  const tooLarge = snippet.length > 12000 || chosen.length > 30;
+  const {
+    chosen,
+    preview: snippet,
+    tooLarge,
+    onDemand,
+  } = selectionFor(messages, selected, canRead, explicit);
+  async function confirmSelection() {
+    if (attaching || tooLarge || !chosen.length) return;
+    const selection = {
+      sourceId: chat.worktreeId,
+      sourceThread: chat.id,
+      ...(onDemand && { onDemand: true }),
+      sourceEvents: chosen.map((m) => m.id),
+    };
+    setAttaching(true);
+    setProblem(false);
+    try {
+      if (remote) {
+        const revision = await confirmDeviceExcerpt(
+          initialTransport,
+          transport,
+          remote.id,
+          remote.target,
+          {
+            worktreeId: chat.worktreeId,
+            threadId: chat.id,
+            sourceEvents: selection.sourceEvents,
+            scope: scope.current,
+          },
+          snippet,
+          { threadId, draft },
+        );
+        if (activePanel.current && transport === store.getState().transport) {
+          add({
+            type: "device_excerpt",
+            sourceRevision: revision,
+            label:
+              remote.label + " · " + chat.title + " (" + chosen.length + ")",
+          });
+        }
+        return;
+      }
+      const { revision } = await transport.call("reference.authorize", {
+        ...selection,
+        threadId,
+        draft,
+        confirmed: true,
+        preview: snippet,
+      });
+      if (activePanel.current && transport === store.getState().transport) {
+        add({
+          type: "project",
+          ...selection,
+          sourceRevision: revision,
+          ...(onDemand ? {} : { snippet }),
+          label:
+            project +
+            " · " +
+            chat.title +
+            " (" +
+            chosen.length +
+            ")" +
+            (onDemand ? (zh ? " · 按需" : " · On demand") : ""),
+        });
+      }
+    } catch {
+      if (activePanel.current) setProblem(true);
+    } finally {
+      if (activePanel.current) setAttaching(false);
+    }
+  }
   function recent(count: number) {
     const turns = new Set(
       [...new Set(messages.map((m) => m.turn))].slice(-count),
@@ -124,13 +236,13 @@ export function ProjectReference({
       {(!!messages.length || !!more) && (
         <>
           <div className="ref-tools">
-            <Action onClick={() => recent(1)}>
+            <Action disabled={attaching} onClick={() => recent(1)}>
               {zh ? "最近一轮" : "Last turn"}
             </Action>
-            <Action onClick={() => recent(3)}>
+            <Action disabled={attaching} onClick={() => recent(3)}>
               {zh ? "最近三轮" : "Last 3 turns"}
             </Action>
-            <Action onClick={() => select([])}>
+            <Action disabled={attaching} onClick={() => select([])}>
               {zh ? "清空选择" : "Clear"}
             </Action>
           </div>
@@ -144,6 +256,7 @@ export function ProjectReference({
               <label key={m.id}>
                 <input
                   type="checkbox"
+                  disabled={attaching}
                   checked={selected.includes(m.id)}
                   onChange={(e) =>
                     select(
@@ -169,6 +282,13 @@ export function ProjectReference({
               </label>
             ))}
           </div>
+          {problem && (
+            <p role="alert">
+              {zh
+                ? "无法确认这份快照，请重新选择消息。"
+                : "Could not verify this snapshot. Please reselect the messages."}
+            </p>
+          )}
           {tooLarge && (
             <p role="alert">
               {zh
@@ -176,25 +296,60 @@ export function ProjectReference({
                 : "Select up to 30 messages and 12,000 characters."}
             </p>
           )}
+          {canRead && (
+            <div
+              className="ref-delivery"
+              role="group"
+              aria-label={zh ? "引用方式" : "Reference mode"}
+            >
+              <Action
+                type="button"
+                disabled={attaching}
+                aria-pressed={onDemand}
+                onClick={() => choose("read")}
+              >
+                {zh ? "按需读取" : "On demand"}
+              </Action>
+              <Action
+                type="button"
+                disabled={attaching}
+                aria-pressed={!onDemand}
+                onClick={() => choose("snapshot")}
+              >
+                {zh ? "发送快照" : "Snapshot"}
+              </Action>
+              <small>
+                {onDemand
+                  ? zh
+                    ? "仅本轮可读取所选消息"
+                    : "Selected messages only, this turn"
+                  : zh
+                    ? "所选原文随消息发送"
+                    : "Send selected text with prompt"}
+              </small>
+            </div>
+          )}
+          {remote && (
+            <small className="ref-transfer-note">
+              {zh
+                ? "发送时经此设备转交所选原文并保存在目标会话。两台主机均需在线。"
+                : "Selected text passes through this device when you send. Both hosts must be online. The destination chat keeps a copy."}
+            </small>
+          )}
           <div className="ref-lines">
             <small>
               {zh ? `已选 ${chosen.length} 条` : `${chosen.length} selected`} ·{" "}
-              {zh ? "仅引用所选快照" : "Snapshot only"} → {provider}
+              {!canRead && (zh ? "仅支持快照 · " : "Snapshot only · ")}
+              {remote && remote.label + " → " + remote.destination + " · "}
+              {recipient}
             </small>
             <Action
               data-attach-chat=""
               type="button"
-              disabled={!chosen.length || tooLarge || status !== "ready"}
-              onClick={() => {
-                add({
-                  type: "project",
-                  sourceId: chat.worktreeId,
-                  sourceThread: chat.id,
-                  sourceEvents: chosen.map((m) => m.id),
-                  snippet,
-                  label: `${project} · ${chat.title} (${chosen.length})`,
-                });
-              }}
+              disabled={
+                attaching || !chosen.length || tooLarge || status !== "ready"
+              }
+              onClick={() => void confirmSelection()}
             >
               {zh ? "引用对话" : "Attach chat"}
             </Action>

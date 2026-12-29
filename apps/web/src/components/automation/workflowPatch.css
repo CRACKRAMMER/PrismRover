@@ -1,0 +1,61 @@
+.workflow-studio :is(.flow-run-body, .flow-answer, .flow-preview) {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.workflow-studio .flow-preview {
+  overflow-wrap: anywhere;
+}
+.workflow-studio .flow-commit-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 5px 0;
+  color: var(--text-secondary);
+}
+.workflow-studio .flow-commit-summary code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.workflow-patch {
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-canvas);
+  margin-block: 8px;
+}
+.workflow-patch .review-files {
+  max-height: 138px;
+}
+.workflow-patch-body {
+  max-height: min(36vh, 360px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  font: 12px/1.6 var(--font-mono, monospace);
+}
+.workflow-patch-body header {
+  background: var(--bg-sidebar);
+  color: var(--accent-sky);
+  padding: 4px 8px;
+}
+.workflow-patch-body div[data-kind] {
+  display: grid;
+  grid-template-columns: 1.4em 1fr;
+  padding-inline: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workflow-patch-body div[data-kind] > span:first-child {
+  user-select: none;
+}
+.workflow-patch-body div[data-kind="add"] {
+  background: color-mix(in srgb, var(--accent-emerald) 11%, transparent);
+}
+.workflow-patch-body div[data-kind="add"] > span:first-child {
+  color: var(--accent-emerald);
+}
+.workflow-patch-body div[data-kind="del"] {
+  background: color-mix(in srgb, var(--accent-rose) 10%, transparent);
+}
+.workflow-patch-body div[data-kind="del"] > span:first-child {
+  color: var(--accent-rose);
+}

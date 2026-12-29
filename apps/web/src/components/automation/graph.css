@@ -1,0 +1,283 @@
+.workflow-studio .graph-start,
+.workflow-studio .graph-toggle {
+  margin-top: 14px;
+}
+.graph-switch {
+  display: inline-flex;
+  gap: 2px;
+  border-radius: 10px;
+  padding: 3px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--flow-line);
+}
+.graph-switch button,
+.graph-links button,
+.graph-results button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: none;
+  cursor: pointer;
+  font-size: 12px;
+}
+.graph-switch svg {
+  width: 14px;
+  height: 14px;
+}
+.graph-switch button[aria-pressed="true"] {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px #10243c18;
+}
+.graph-scroll {
+  max-width: 100%;
+  overflow: auto;
+  max-height: min(58vh, 528px);
+  margin-top: 12px;
+  border-radius: 13px;
+  border: 1px solid var(--flow-line);
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--text-secondary) 18%, transparent) 0.8px,
+    transparent 0.9px
+  );
+  background-size: 15px 15px;
+  scrollbar-width: thin;
+}
+.graph-map {
+  position: relative;
+  margin-inline: auto;
+  isolation: isolate;
+}
+.graph-map > svg {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  max-width: none;
+}
+.graph-map path {
+  stroke: color-mix(in srgb, var(--text-secondary) 40%, var(--flow-line));
+  stroke-width: 1.3px;
+}
+.graph-map path[data-active="true"] {
+  stroke: var(--accent-sky);
+  stroke-width: 1.55px;
+}
+.graph-map button {
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px #15243e0c;
+  position: absolute;
+  transform: translateX(-50%);
+  padding: 6px 10px;
+  text-align: start;
+  border: 1px solid var(--flow-line);
+  border-radius: 12px;
+  width: 168px;
+  height: 60px;
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0 5px;
+  align-content: center;
+  color: var(--text-primary);
+}
+.graph-map button:hover,
+.graph-map button[aria-pressed="true"] {
+  border-color: var(--accent-sky);
+}
+.graph-map button[aria-pressed="true"] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-sky) 13%, transparent);
+}
+.graph-map button > span,
+.graph-map button > small,
+.graph-map button > b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.graph-map button > span,
+.workflow-studio .graph-map small {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 18px;
+}
+.graph-map button > small {
+  grid-row: 1;
+  grid-column: 2;
+  color: var(--accent-sky);
+}
+.graph-map strong {
+  margin-inline-end: 5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-sky);
+}
+.graph-map b {
+  font-size: 13px;
+  font-weight: 550;
+  grid-column: 1/-1;
+  margin-top: 2px;
+}
+.graph-map button[data-state="skipped"],
+.graph-results li[data-state="skipped"] {
+  color: var(--text-secondary);
+  border-style: dashed;
+}
+.workflow-studio .flow-steps[data-map="true"] {
+  margin-top: 10px;
+}
+.workflow-studio .graph-results {
+  padding: 12px 14px;
+  border: 1px solid var(--flow-line);
+  border-radius: 12px;
+  margin-top: 10px;
+}
+.workflow-studio .graph-results ol {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  list-style: none;
+}
+.graph-results li {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 0;
+}
+.graph-results li > span {
+  display: flex;
+  align-items: center;
+  color: var(--accent-sky);
+}
+.graph-results li b {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.workflow-studio .graph-input {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.workflow-studio .flow-body .graph-measure input,
+.workflow-studio .flow-body .graph-test input {
+  max-width: 100%;
+}
+.workflow-studio .graph-test {
+  grid-template-columns: 1.4fr 1fr 1fr;
+}
+.graph-links button {
+  border-color: var(--flow-line);
+  padding: 3px 7px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.graph-links button[aria-pressed="true"] {
+  background: var(--flow-tone);
+  color: var(--accent-sky);
+  border-color: transparent;
+}
+.graph-links button:disabled {
+  cursor: default;
+}
+.graph-links button:enabled:hover {
+  border-color: var(--accent-sky);
+}
+.graph-bounds,
+.graph-samples {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.graph-bounds summary,
+.graph-samples summary {
+  cursor: pointer;
+  min-height: 26px;
+  display: list-item;
+  padding-top: 3px;
+}
+.graph-samples {
+  margin-top: 12px;
+}
+.workflow-studio .flow-question,
+.workflow-studio .flow-result {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@container (max-width:480px) {
+  .workflow-studio .graph-test {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .graph-test label:first-child {
+    grid-column: 1/-1;
+  }
+  .graph-scroll {
+    max-height: min(58vh, 440px);
+  }
+  .graph-results li {
+    gap: 3px;
+  }
+}
+
+.graph-duo {
+  min-width: 0;
+}
+.graph-map path[data-skip="true"] {
+  stroke: var(--text-secondary);
+  stroke-dasharray: 3 5;
+  opacity: 0.55;
+}
+.graph-map button[data-state="skipped"] small {
+  color: var(--text-secondary);
+}
+@container (min-width:620px) {
+  .graph-duo[data-split="true"] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .graph-duo[data-split="true"] .graph-results {
+    margin-top: 12px;
+    max-height: min(58vh, 528px);
+    overflow: auto;
+  }
+  .graph-duo[data-split="true"] .graph-results li {
+    padding: 9px 0;
+    border-bottom: 1px solid var(--flow-line);
+  }
+  .graph-duo[data-split="true"] .graph-results li:last-child {
+    border: 0;
+  }
+}
+
+.graph-results li > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.graph-results .graph-disclosure {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.graph-results .graph-disclosure summary {
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.graph-results .graph-disclosure p {
+  white-space: pre-wrap;
+  margin-block: 4px;
+  padding: 6px 8px;
+  background: var(--bg-canvas);
+  border-radius: 6px;
+}
+

@@ -19,6 +19,8 @@ const env = {
   SHELL:"/bin/sh",
   TMPDIR: tmpdir(),
   PATH: process.env.PATH,
+  PRISM_ROVER_CLI_DISCOVERY: "explicit",
+  PRISM_ROVER_VAULT_BACKEND: "file-fallback",
   PRISM_ROVER_CONFIG_DIR: join(home, "config"),
   PRISM_ROVER_DATA_DIR: join(home, "data"),
 };
@@ -125,17 +127,17 @@ try {
     });
   }
   const { providers } = await call("agent.listProviders");
-  assert(!providers.some((a) => a.id === "gemini"));
+  assert(!providers.some((a) => ["gemini", "gemini_cli"].includes(a.id)));
   const agy = providers.find((a) => a.id === "agy");
-  assert(agy?.readOnly && !agy.supportsMcp && !agy.available);
-  if (agy.path) assert.equal(agy.blockedReason, "allowlist");
+  assert(!agy || (agy.readOnly && !agy.supportsMcp && !agy.available));
+  if (agy?.path) assert.equal(agy.blockedReason, "allowlist");
   console.log(
     "Detected",
     providers.filter((a) => a.available).map((a) => a.id),
   );
   server = await preview({
     root: resolve("apps/web"),
-    preview: { host: "127.0.0.1", port: 4187 },
+    preview: { host: "127.0.0.1", port: 0 },
     logLevel: "error",
   });
   browser = await chromium.launch({ headless: true });
@@ -150,7 +152,7 @@ try {
     await page.addInitScript(({ localHttpUrl, authToken }) => {
       localStorage.setItem("prismrover.locale", "en");
       localStorage.setItem("prismrover.secure.live_primary_url", localHttpUrl);
-      localStorage.setItem("prismrover.secure.token.primary", authToken);
+      localStorage.setItem("prismrover.secure.token.primary", JSON.stringify({ url: localHttpUrl, token: authToken }));
     }, runtime);
     try {
       await page.goto(
@@ -197,7 +199,7 @@ try {
         );
         await snap(name);
       }
-      if (agy.path)
+      if (agy?.path)
         await dialog.getByText(/No workspaces authorized/).waitFor();
       await click("Add agent");
       await dialog
@@ -614,7 +616,7 @@ try {
             await dialog.waitFor({ state: "hidden" });
             await page.setViewportSize({ width: 1280, height: 800 });
           }
-          await edit("job.delete", { id: job.id });
+          await edit("job.delete", { id: job.id, expectedRevision: job.revision });
         }
         await edit("archive");
         assert.equal(
@@ -690,7 +692,7 @@ try {
   await foldersPage.addInitScript(({ localHttpUrl, authToken }) => {
     localStorage.setItem("prismrover.locale", "en");
     localStorage.setItem("prismrover.secure.live_primary_url", localHttpUrl);
-    localStorage.setItem("prismrover.secure.token.primary", authToken);
+    localStorage.setItem("prismrover.secure.token.primary", JSON.stringify({ url: localHttpUrl, token: authToken }));
   }, runtime);
   await foldersPage.goto(
     server.resolvedUrls.local[0] +

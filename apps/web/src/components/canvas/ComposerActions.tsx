@@ -2,6 +2,9 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Plus,
+  Archive,
+  BookmarkPlus,
+  MonitorSmartphone,
   Paperclip,
   FolderOpen,
   Lightbulb,
@@ -28,14 +31,23 @@ export type Tool =
   | "workbench"
   | "extensions"
   | "schedules";
+export type DraftTools = {
+  save?: () => void;
+  open: () => void;
+  count: number;
+};
 export function ComposerActions({
   disabled,
   plan,
   select,
+  continueHere,
+  drafts,
   commands,
 }: {
   disabled: boolean;
   plan: boolean;
+  continueHere?: (anchor:HTMLElement)=>void;
+  drafts?: DraftTools;
   commands: AgentCommandItem[];
   select: (item: Tool | AgentCommandItem) => void;
 }) {
@@ -80,6 +92,7 @@ export function ComposerActions({
       <Action
         type="button"
         className="compose-add"
+        data-stashed={drafts?.count || undefined}
         disabled={disabled}
         aria-expanded={!!menu}
         aria-label={label}
@@ -125,6 +138,9 @@ export function ComposerActions({
               "",
               keys.project,
             )}
+            {continueHere && <Action className="model-row" type="button" onClick={()=>{
+               show(null);continueHere(menu.anchor);
+            }}><MonitorSmartphone size={16}/><span>{zh?"跨设备接续":"Continue on another device"}</span></Action>}
             {row(
               "plan",
               Lightbulb,
@@ -138,6 +154,25 @@ export function ComposerActions({
               zh ? "仅规划下一条消息" : "Plan the next message",
               "",
               zh ? "规划下一条消息" : "Plan next message",
+            )}
+            {drafts?.save && (
+              <Action className="model-row" type="button" onClick={() => {
+                show(null);
+                drafts.save?.();
+              }}>
+                <BookmarkPlus size={16} />
+                <span>{zh ? "暂存当前草稿" : "Stash draft"}</span>
+              </Action>
+            )}
+            {!!drafts?.count && (
+              <Action className="model-row" type="button" onClick={() => {
+                show(null);
+                drafts.open();
+              }}>
+                <Archive size={16} />
+                <span>{zh ? "暂存草稿" : "Stashed drafts"}</span>
+                <small>{drafts.count}</small>
+              </Action>
             )}
             <header>{zh ? "指令" : "Commands"}</header>
             {row(

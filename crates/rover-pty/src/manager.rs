@@ -56,8 +56,29 @@ pub struct CreateOptions {
     pub rows: u16,
 }
 
+type DirectoryReservation = Arc<dyn Fn(&str) -> PtyResult<Box<dyn Send>> + Send + Sync>;
+
+/// A shell can already be live when opening its writer or allocating the
+/// reader thread fails. Keep ownership until the reaper actually starts.
+struct StartingChild(Option<Box<dyn portable_pty::Child + Send + Sync>>);
+
+impl StartingChild {
+    fn take(&mut self)->Box<dyn portable_pty::Child+Send+Sync>{
+        self.0.take().expect("reader takes ownership once")
+    }
+}
+impl Drop for StartingChild {
+    fn drop(&mut self){
+        if let Some(mut child)=self.0.take(){
+            let _=child.kill();
+            let _=child.wait();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PtyCallbacks {
+    pub reserve_directory: Option<DirectoryReservation>,
     pub on_create: Option<Arc<dyn Fn(PtySession) + Send + Sync>>,
     pub on_exit: Option<Arc<dyn Fn(PtySession, ExitEvent) + Send + Sync>>,
 }
@@ -372,6 +393,7 @@ impl PtyManager {
             opts.title.clone()
         };
 
+        let directory=self.callbacks.reserve_directory.as_ref().map(|reserve|reserve(&cwd)).transpose()?;
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -397,12 +419,13 @@ impl PtyManager {
             cmd.env(k, v);
         }
 
-        let mut child = pair
+        let child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| PtyError::Io(format!("spawn pty {shell:?}: {e}")))?;
         let pid = child.process_id().unwrap_or(0) as i32;
         let killer = child.clone_killer();
+        let mut pending=StartingChild(Some(child));
         drop(pair.slave);
 
         let reader = pair
@@ -469,6 +492,7 @@ impl PtyManager {
         std::thread::Builder::new()
             .name(format!("pty-read-{id}"))
             .spawn(move || {
+                let mut child=pending.take();
                 pump_reader(reader, &h_clone.ring, &h_clone.notify);
                 let (code, sig) = match child.wait() {
                     Ok(status) => (
@@ -477,6 +501,7 @@ impl PtyManager {
                     ),
                     Err(_) => (-1, String::new()),
                 };
+                drop(directory);
                 let (final_meta, ev) = h_clone.finish(code, sig);
                 if let Some(map) = sessions.upgrade() {
                     trim_exited(&map);
@@ -485,7 +510,10 @@ impl PtyManager {
                     cb(final_meta, ev);
                 }
             })
-            .map_err(|e| PtyError::Io(format!("spawn pty reader thread: {e}")))?;
+            .map_err(|e| {
+                self.close_failed_launch(&handle);
+                PtyError::Io(format!("spawn pty reader thread: {e}"))
+            })?;
 
         Ok(handle)
     }
@@ -502,7 +530,9 @@ impl PtyManager {
         } else {
             opts.id.clone()
         };
-        let reader = custom.take_reader()?;
+        let reader = custom.take_reader().inspect_err(|_| {
+            let _ = custom.kill();
+        })?;
         let meta = PtySession {
             internal_mirror: opts.internal,
             id: id.clone(),
@@ -576,9 +606,19 @@ impl PtyManager {
                     cb(final_meta, ev);
                 }
             })
-            .map_err(|e| PtyError::Io(format!("spawn custom pty thread: {e}")))?;
+            .map_err(|e| {
+                let _=handle.kill();
+                self.close_failed_launch(&handle);
+                PtyError::Io(format!("spawn custom pty thread: {e}"))
+            })?;
 
         Ok(handle)
+    }
+
+    fn close_failed_launch(&self,handle:&PtySessionHandle){
+        let (meta,event)=handle.finish(-1,"reader unavailable".to_owned());
+        self.sessions.write().expect("pty manager lock poisoned").remove(handle.id());
+        if let Some(cb)=&self.callbacks.on_exit {cb(meta,event);}
     }
 
     pub fn get(&self, id: &str) -> PtyResult<Arc<PtySessionHandle>> {
@@ -723,12 +763,12 @@ fn now_utc() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn drains_final_bytes_and_bounds_retired_sessions() {
         let manager = PtyManager::new(4096, "/bin/sh".into(), PtyCallbacks::default());
@@ -760,7 +800,6 @@ mod tests {
         assert_eq!(manager.active_count(), 0);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn live_pty_streams_replays_resizes_and_exits_cleanly() {
         let mgr = PtyManager::new(64 * 1024, "/bin/sh".to_string(), PtyCallbacks::default());

@@ -1,0 +1,110 @@
+.rover-root .overview-trigger {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 8px;
+  min-height: 30px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.overview-trigger:hover,
+.overview-trigger[aria-expanded="true"] {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.workspace-overview {
+  z-index: 80;
+  position: fixed;
+  width: 300px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  border-radius: 15px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow:
+    0 8px 28px #0c122114,
+    0 2px 6px #0c12210c;
+}
+.workspace-overview .model-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  min-height: 35px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.workspace-overview .model-row > span {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.workspace-overview .model-row svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+.workspace-overview .model-row:is(:hover, :focus-visible) {
+  background: var(--bg-hover);
+}
+.workspace-overview .model-row small,
+.overview-heading {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.workspace-overview .model-row small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 45%;
+}
+.overview-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  font-weight: 500;
+}
+.overview-heading small {
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--bg-hover);
+}
+.overview-section {
+  margin-top: 5px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 5px;
+}
+.workspace-overview strong {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.workspace-overview strong b {
+  font-weight: 500;
+  color: var(--accent-emerald);
+}
+.workspace-overview strong i {
+  font-style: normal;
+  font-weight: 500;
+  color: var(--accent-rose);
+}
+.workspace-overview .overview-all {
+  padding-inline-start: 36px;
+  color: var(--text-secondary);
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .workspace-overview .model-row {
+    min-height: 44px;
+    font-size: 14px;
+  }
+  .rover-root .overview-trigger {
+    min-height: 42px;
+    min-width: 42px;
+  }
+}

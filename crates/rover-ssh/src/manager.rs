@@ -8,7 +8,7 @@ use crate::config_parser::{
     CONFIG_TARGET_ID_PREFIX,
 };
 use crate::known_hosts::{
-    check_known_host, default_known_hosts_path, record_known_host, HostKeyPolicy, KnownHostStatus,
+    check_known_host, default_known_hosts_path, HostKeyPolicy, KnownHostStatus,
 };
 use crate::ports::{PortForwardManager, PREVIEW_PATH_PREFIX};
 use chrono::Utc;
@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex};
 
@@ -39,6 +39,8 @@ pub enum SshError {
     InvalidParams(String),
     #[error("ssh: auth failed: {0}")]
     Auth(String),
+    #[error("ssh: host key confirmation required: {0}")]
+    ConfirmKey(String),
     #[error("ssh: host key mismatch for {host} (line {line}): {expected}")]
     HostKeyMismatch {
         host: String,
@@ -87,55 +89,44 @@ pub enum RemoteServiceAction {
     Clean,
 }
 
-struct ClientHandler {
-    host: String,
-    port: u16,
-    policy: HostKeyPolicy,
-    known_hosts_path: Option<PathBuf>,
-}
-
-impl client::Handler for ClientHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
-    ) -> Result<bool, Self::Error> {
-        if self.policy == HostKeyPolicy::InsecureIgnore {
-            return Ok(true);
-        }
-        let Ok(openssh) = server_public_key.to_openssh() else {
-            return Ok(false);
-        };
-        let mut parts = openssh.split_whitespace();
-        let (Some(ktype), Some(kdata)) = (parts.next(), parts.next()) else {
-            return Ok(false);
-        };
-        let Some(kh_path) = self
-            .known_hosts_path
-            .clone()
-            .or_else(default_known_hosts_path)
-        else {
-            return Ok(self.policy == HostKeyPolicy::AcceptNew);
-        };
-
-        match check_known_host(&kh_path, &self.host, self.port, ktype, kdata) {
-            Ok(KnownHostStatus::Matched) => Ok(true),
-            Ok(KnownHostStatus::Unknown) => {
-                if self.policy == HostKeyPolicy::Strict {
-                    return Ok(false);
-                }
-                let _ = record_known_host(&kh_path, &self.host, self.port, ktype, kdata);
-                Ok(true)
-            }
-            Ok(KnownHostStatus::Mismatch { .. }) | Err(_) => Ok(false),
-        }
-    }
-}
+mod bootstrap;
+mod trust;
+use trust::{ClientHandler, VerifiedKey};
 
 struct PooledSession {
     handle: Arc<Handle<ClientHandler>>,
+    config: HostConfig,
+    key: VerifiedKey,
     rtt_ms: i64,
+    connection_id: String,
+}
+
+fn validate_endpoint(target: &SshTargetConfig) -> SshResult<()> {
+    if target.id.starts_with(CONFIG_TARGET_ID_PREFIX) && target.source != "ssh_config" {
+        return Err(SshError::InvalidParams("reserved SSH target".into()));
+    }
+    if !crate::known_hosts::valid_host(&target.hostname)
+        || !crate::known_hosts::valid_host(&target.host)
+        || !(1..=65535).contains(&target.port)
+        || target.user.is_empty()
+        || target.user.len() > 256
+        || target.user.contains(char::is_whitespace)
+        || target.name.len() > 256
+        || [
+            &target.user,
+            &target.name,
+            &target.identity_file,
+            &target.proxy_jump,
+        ]
+        .iter()
+        .any(|s| s.len() > 4096 || s.contains(char::is_control))
+        || (!target.proxy_jump.is_empty() && !crate::known_hosts::valid_host(&target.proxy_jump))
+    {
+        return Err(SshError::InvalidParams(
+            "invalid SSH endpoint or jump alias".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub struct SshManager {
@@ -144,6 +135,7 @@ pub struct SshManager {
     ports: Arc<PortForwardManager>,
     config_path: Option<PathBuf>,
     pool: Mutex<HashMap<String, PooledSession>>,
+    deployment: Mutex<()>,
 }
 
 impl SshManager {
@@ -159,6 +151,7 @@ impl SshManager {
             ports,
             config_path,
             pool: Mutex::new(HashMap::new()),
+            deployment: Mutex::new(()),
         }
     }
 
@@ -182,7 +175,11 @@ impl SshManager {
             let t = hc.to_target_config();
             by_id.insert(t.id.clone(), t);
         }
-        if let Ok(saved) = self.store.list_ssh_targets() {
+        let saved = self
+            .store
+            .list_ssh_targets()
+            .map_err(|e| SshError::Transport(e.to_string()))?;
+        {
             for t in saved {
                 by_id.insert(t.id.clone(), t);
             }
@@ -192,8 +189,12 @@ impl SshManager {
             .into_values()
             .map(|mut t| {
                 if let Some(sess) = pool.get(&t.id) {
-                    if !sess.handle.is_closed() {
-                        t.status = "connected".to_string();
+                    if !sess.handle.is_closed()
+                        && sess.config.hostname == t.hostname
+                        && sess.config.user == t.user
+                        && i32::from(sess.config.port) == t.port
+                    {
+                        t.status = "online".to_string();
                         t.rtt_ms = sess.rtt_ms;
                     }
                 }
@@ -204,9 +205,11 @@ impl SshManager {
         Ok(out)
     }
 
-    pub fn upsert_target(&self, mut target: SshTargetConfig) -> SshResult<SshTargetConfig> {
+    fn normalize_manual(mut target: SshTargetConfig) -> SshResult<SshTargetConfig> {
         if target.host.trim().is_empty() && target.hostname.trim().is_empty() {
-            return Err(SshError::InvalidParams("host or hostname is required".into()));
+            return Err(SshError::InvalidParams(
+                "host or hostname is required".into(),
+            ));
         }
         if target.id.is_empty() {
             target.id = format!("ssh_{}", rand_hex(6));
@@ -221,13 +224,34 @@ impl SshManager {
         if target.hostname.is_empty() {
             target.hostname = target.host.clone();
         }
-        if target.port <= 0 {
+        if target.host.is_empty() {
+            target.host = target.hostname.clone();
+        }
+        if !target.id.starts_with("ssh_")
+            || target.id.len() > 96
+            || !target
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        {
+            return Err(SshError::InvalidParams("invalid SSH target id".into()));
+        }
+        target.source = "manual".into();
+        target.status = "offline".into();
+        target.rtt_ms = 0;
+        if target.port == 0 {
             target.port = 22;
         }
+        validate_endpoint(&target)?;
         if target.remote_bin_path.is_empty() {
             target.remote_bin_path = "~/.prover/bin/proverd".to_string();
         }
         target.updated_at = Utc::now().to_rfc3339();
+        Ok(target)
+    }
+
+    pub fn upsert_target(&self, target: SshTargetConfig) -> SshResult<SshTargetConfig> {
+        let target = Self::normalize_manual(target)?;
         self.store
             .upsert_ssh_target(target.clone())
             .map_err(|e| SshError::Transport(e.to_string()))?;
@@ -242,7 +266,8 @@ impl SshManager {
     }
 
     pub async fn disconnect(&self, id: &str) {
-        if let Some(sess) = self.pool.lock().await.remove(id) {
+        let previous = self.pool.lock().await.remove(id);
+        if let Some(sess) = previous {
             let _ = sess
                 .handle
                 .disconnect(Disconnect::ByApplication, "closed", "en")
@@ -250,49 +275,131 @@ impl SshManager {
         }
     }
 
-    pub async fn resolve_target(&self, id_or_host: &str) -> SshResult<(SshTargetConfig, HostConfig)> {
-        let cfg = self.load_ssh_config();
+    pub async fn resolve_target(
+        &self,
+        id_or_host: &str,
+    ) -> SshResult<(SshTargetConfig, HostConfig)> {
         let targets = self.list_targets().await?;
-        if let Some(t) = targets
-            .into_iter()
-            .find(|t| t.id == id_or_host || t.host == id_or_host || t.name == id_or_host)
-        {
-            let alias = t
-                .id
-                .strip_prefix(CONFIG_TARGET_ID_PREFIX)
-                .unwrap_or(&t.host);
-            let mut hc = cfg.resolve(alias);
-            if !t.hostname.is_empty() {
-                hc.hostname = t.hostname.clone();
+        let by_id = targets.iter().find(|t| t.id == id_or_host);
+        let mut names = targets
+            .iter()
+            .filter(|t| t.host == id_or_host || t.name == id_or_host);
+        if let Some(t) = by_id.or_else(|| names.next()).cloned() {
+            if by_id.is_none() && names.next().is_some() {
+                return Err(SshError::InvalidParams(
+                    "ambiguous SSH alias, use target id".into(),
+                ));
             }
-            if !t.user.is_empty() {
-                hc.user = t.user.clone();
-            }
-            if t.port > 0 {
-                hc.port = t.port as u16;
-            }
-            if !t.identity_file.is_empty() && !hc.identity_files.contains(&t.identity_file) {
-                hc.identity_files.insert(0, t.identity_file.clone());
-            }
-            if !t.proxy_jump.is_empty() {
-                hc.proxy_jump = t.proxy_jump.clone();
-            }
+            let hc = self.target_config(&t)?;
             return Ok((t, hc));
         }
         Err(SshError::NotFound(id_or_host.to_string()))
     }
 
+    fn target_config(&self, t: &SshTargetConfig) -> SshResult<HostConfig> {
+        let cfg = self.load_ssh_config();
+        validate_endpoint(t)?;
+        let alias =
+            t.id.strip_prefix(CONFIG_TARGET_ID_PREFIX)
+                .unwrap_or(&t.host);
+        let mut hc = cfg.resolve(alias);
+        if !t.hostname.is_empty() {
+            hc.hostname = t.hostname.clone();
+        }
+        if !t.user.is_empty() {
+            hc.user = t.user.clone();
+        }
+        if t.port > 0 {
+            hc.port = t.port as u16;
+        }
+        if !t.identity_file.is_empty() && t.source == "manual" {
+            let identity = crate::config_parser::expand_tilde(
+                &t.identity_file,
+                &home_dir().ok_or_else(|| SshError::Auth("missing home".into()))?,
+            );
+            if !identity.is_absolute() {
+                return Err(SshError::InvalidParams(
+                    "absolute identity path required".into(),
+                ));
+            }
+            hc.identity_files = vec![identity.to_string_lossy().into_owned()];
+        }
+        if !t.proxy_jump.is_empty() {
+            hc.proxy_jump = t.proxy_jump.clone();
+        }
+        Ok(hc)
+    }
+
     /// Connects (or reuses a live pooled connection) to an SSH target, supporting `ProxyJump`.
     pub async fn connect(&self, target_id: &str) -> SshResult<SshTargetConfig> {
-        let (mut target, hc) = self.resolve_target(target_id).await?;
+        self.connect_verified(target_id, None)
+            .await
+            .map(|(target, _)| target)
+    }
+
+    pub async fn connect_verified(
+        &self,
+        target_id: &str,
+        confirmation: Option<&str>,
+    ) -> SshResult<(SshTargetConfig, String)> {
+        let (target, hc) = self.resolve_target(target_id).await?;
+        self.connect_target(target, hc, confirmation).await
+    }
+
+    /// Never persist a provisional target if its host key or credentials fail.
+    pub async fn connect_manual(
+        &self,
+        mut target: SshTargetConfig,
+        confirmation: Option<&str>,
+    ) -> SshResult<(SshTargetConfig, String)> {
+        target.id.clear();
+        let target = Self::normalize_manual(target)?;
+        let hc = self.target_config(&target)?;
+        let existing = self
+            .store
+            .list_ssh_targets()
+            .map_err(|e| SshError::Transport(e.to_string()))?
+            .into_iter()
+            .find(|old| {
+                old.host == target.host
+                    && old.hostname == target.hostname
+                    && old.user == target.user
+                    && old.port == target.port
+                    && old.identity_file == target.identity_file
+                    && old.proxy_jump == target.proxy_jump
+            });
+        if let Some(existing) = existing {
+            return self.connect_target(existing, hc, confirmation).await;
+        }
+        let (online, connection) = self.connect_target(target, hc, confirmation).await?;
+        if let Err(e) = self.store.upsert_ssh_target(online.clone()) {
+            self.disconnect(&online.id).await;
+            return Err(SshError::Transport(e.to_string()));
+        }
+        Ok((online, connection))
+    }
+
+    async fn connect_target(
+        &self,
+        mut target: SshTargetConfig,
+        hc: HostConfig,
+        confirmation: Option<&str>,
+    ) -> SshResult<(SshTargetConfig, String)> {
         let started = Instant::now();
-        let handle = self.get_or_connect_handle(&target.id, &hc, 0).await?;
+        let handle = self
+            .connect_handle(&target.id, &hc, 0, confirmation)
+            .await?;
         let rtt_ms = started.elapsed().as_millis() as i64;
-        target.status = "connected".to_string();
+        target.status = "online".to_string();
         target.rtt_ms = rtt_ms;
 
-        // Probe OS/Arch & remote proverd version cleanly.
-        if let Ok(out) = self.exec_on_handle(&handle, "uname -s && uname -m").await {
+        // Interactive-only accounts may not support an exec channel.
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.exec_on_handle(&handle, "uname -s && uname -m"),
+        )
+        .await
+        {
             let mut lines = out.lines();
             if let Some(os) = lines.next() {
                 target.remote_os = os.trim().to_ascii_lowercase();
@@ -301,7 +408,14 @@ impl SshManager {
                 target.remote_arch = normalize_arch(arch.trim());
             }
         }
-        Ok(target)
+        let pool = self.pool.lock().await;
+        let connection_id = pool
+            .get(&target.id)
+            .filter(|s| Arc::ptr_eq(&handle, &s.handle))
+            .ok_or_else(|| SshError::Transport("SSH target changed".into()))?
+            .connection_id
+            .clone();
+        Ok((target, connection_id))
     }
 
     async fn get_or_connect_handle(
@@ -310,13 +424,43 @@ impl SshManager {
         hc: &HostConfig,
         depth: usize,
     ) -> SshResult<Arc<Handle<ClientHandler>>> {
-        if depth > 4 {
-            return Err(SshError::Transport("ProxyJump nested too deeply".into()));
+        self.connect_handle(pool_key, hc, depth, None).await
+    }
+
+    async fn connect_handle(
+        &self,
+        pool_key: &str,
+        hc: &HostConfig,
+        depth: usize,
+        confirmation: Option<&str>,
+    ) -> SshResult<Arc<Handle<ClientHandler>>> {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.establish(pool_key, hc, depth, confirmation),
+        )
+        .await
+        .map_err(|_| SshError::Transport("SSH connection timeout".into()))?
+    }
+
+    async fn establish(
+        &self,
+        pool_key: &str,
+        hc: &HostConfig,
+        depth: usize,
+        confirmation: Option<&str>,
+    ) -> SshResult<Arc<Handle<ClientHandler>>> {
+        if depth > 4
+            || (!hc.proxy_jump.is_empty() && !crate::known_hosts::valid_host(&hc.proxy_jump))
+        {
+            return Err(SshError::Transport(
+                "use one verified ProxyJump alias per host".into(),
+            ));
         }
+        let handler = ClientHandler::new(hc, self.store.clone(), confirmation, depth != 0)?;
         {
             let pool = self.pool.lock().await;
             if let Some(sess) = pool.get(pool_key) {
-                if !sess.handle.is_closed() {
+                if !sess.handle.is_closed() && &sess.config == hc && handler.recheck(&sess.key) {
                     return Ok(sess.handle.clone());
                 }
             }
@@ -329,17 +473,7 @@ impl SshManager {
             keepalive_max: 3,
             ..Default::default()
         });
-        let handler = ClientHandler {
-            host: if hc.hostname.is_empty() {
-                hc.alias.clone()
-            } else {
-                hc.hostname.clone()
-            },
-            port: if hc.port == 0 { 22 } else { hc.port },
-            policy: HostKeyPolicy::from_ssh_config(&hc.strict_host_key_checking),
-            known_hosts_path: hc.user_known_hosts_files.first().map(PathBuf::from),
-        };
-
+        let trust = handler.clone();
         let mut handle = if !hc.proxy_jump.trim().is_empty() {
             let jump_alias = hc
                 .proxy_jump
@@ -349,9 +483,12 @@ impl SshManager {
                 .trim()
                 .to_string();
             let jump_hc = self.load_ssh_config().resolve(&jump_alias);
-            let jump_handle =
-                Box::pin(self.get_or_connect_handle(&format!("jump:{jump_alias}"), &jump_hc, depth + 1))
-                    .await?;
+            let jump_handle = Box::pin(self.get_or_connect_handle(
+                &format!("jump:{jump_alias}"),
+                &jump_hc,
+                depth + 1,
+            ))
+            .await?;
             let dest_host = if hc.hostname.is_empty() {
                 hc.alias.clone()
             } else {
@@ -364,13 +501,14 @@ impl SshManager {
                 .map_err(|e| SshError::Transport(format!("ProxyJump tunnel failed: {e}")))?;
             client::connect_stream(ssh_cfg, channel.into_stream(), handler)
                 .await
-                .map_err(|e| SshError::Transport(format!("SSH handshake over ProxyJump: {e}")))?
+                .map_err(|e| trust.failure(e))?
         } else {
             client::connect(ssh_cfg, hc.address(), handler)
                 .await
-                .map_err(|e| SshError::Transport(format!("SSH connect {}: {e}", hc.address())))?
+                .map_err(|e| trust.failure(e))?
         };
 
+        let key = trust.finish()?;
         authenticate_handle(&mut handle, hc).await?;
 
         let arc = Arc::new(handle);
@@ -379,6 +517,9 @@ impl SshManager {
             pool_key.to_string(),
             PooledSession {
                 handle: arc.clone(),
+                config: hc.clone(),
+                key,
+                connection_id: rand_hex(16),
                 rtt_ms,
             },
         );
@@ -396,6 +537,12 @@ impl SshManager {
         handle: &Handle<ClientHandler>,
         command: &str,
     ) -> SshResult<String> {
+        tokio::time::timeout(Duration::from_secs(15), Self::read_command(handle, command))
+            .await
+            .map_err(|_| SshError::Transport("remote command timed out".into()))?
+    }
+
+    async fn read_command(handle: &Handle<ClientHandler>, command: &str) -> SshResult<String> {
         let mut channel = handle
             .channel_open_session()
             .await
@@ -409,185 +556,27 @@ impl SshManager {
         let mut exit_code: Option<u32> = None;
         while let Some(msg) = channel.wait().await {
             match msg {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }
+                    if stdout.len() + stderr.len() + data.len() > 1024 * 1024 =>
+                {
+                    return Err(SshError::Transport("remote output exceeded 1 MiB".into()))
+                }
                 ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
-                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::Close => break,
+                ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => {
+                    return Err(SshError::Transport("remote command failed".into()))
+                }
                 _ => {}
             }
         }
-        if let Some(code) = exit_code {
-            if code != 0 {
-                let err_txt = String::from_utf8_lossy(&stderr).trim().to_string();
-                let out_txt = String::from_utf8_lossy(&stdout).trim().to_string();
-                let detail = if !err_txt.is_empty() { err_txt } else { out_txt };
-                return Err(SshError::Transport(format!(
-                    "remote command exited {code}: {detail}"
-                )));
-            }
+        match exit_code {
+            Some(0) => {}
+            Some(code) => return Err(SshError::Transport(format!("remote command exited {code}"))),
+            None => return Err(SshError::Transport("missing remote exit status".into())),
         }
         Ok(String::from_utf8_lossy(&stdout).into_owned())
-    }
-
-    /// Auto-Bootstrap: probes remote OS/Arch, checks `~/.prover/bin/proverd`, uploads
-    /// binary via SFTP when missing (or `force_upgrade`), and starts managed `proverd`.
-    pub async fn bootstrap(&self, opts: BootstrapOptions) -> SshResult<BootstrapResult> {
-        let (target, hc) = self.resolve_target(&opts.target_id).await?;
-        let handle = self.get_or_connect_handle(&target.id, &hc, 0).await?;
-
-        let uname = self.exec_on_handle(&handle, "uname -s && uname -m").await?;
-        let mut lines = uname.lines();
-        let remote_os = lines.next().unwrap_or("linux").trim().to_ascii_lowercase();
-        let remote_arch = normalize_arch(lines.next().unwrap_or("x86_64").trim());
-
-        let raw_bin = if target.remote_bin_path.trim().is_empty() {
-            "~/.prover/bin/proverd"
-        } else {
-            target.remote_bin_path.trim()
-        };
-        let (is_abs, bin_rel, sftp_path) = sanitize_remote_bin_path(raw_bin)?;
-        let remote_bin_expr = if is_abs {
-            shell_quote(&bin_rel)
-        } else {
-            format!("\"$HOME\"/{}", shell_quote(&bin_rel))
-        };
-        let remote_tmp_expr = if is_abs {
-            shell_quote(&format!("{bin_rel}.tmp"))
-        } else {
-            format!("\"$HOME\"/{}", shell_quote(&format!("{bin_rel}.tmp")))
-        };
-        let remote_parent_expr = if is_abs {
-            let parent = PathBuf::from(&bin_rel)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/".to_string());
-            shell_quote(&parent)
-        } else {
-            let parent = PathBuf::from(&bin_rel)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if parent.is_empty() {
-                "\"$HOME\"".to_string()
-            } else {
-                format!("\"$HOME\"/{}", shell_quote(&parent))
-            }
-        };
-
-        let existing_ver = self
-            .exec_on_handle(
-                &handle,
-                &format!("{remote_bin_expr} --version 2>/dev/null || true"),
-            )
-            .await
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-
-        let mut uploaded = false;
-        if existing_ver.is_empty() || opts.force_upgrade {
-            let local_bin = if !opts.local_binary_path.is_empty() {
-                PathBuf::from(&opts.local_binary_path)
-            } else {
-                std::env::current_exe()
-                    .map_err(|e| SshError::Bootstrap(format!("locate local proverd: {e}")))?
-            };
-            let bytes = std::fs::read(&local_bin)
-                .map_err(|e| SshError::Bootstrap(format!("read {}: {e}", local_bin.display())))?;
-
-            let _ = self
-                .exec_on_handle(&handle, &format!("mkdir -p {remote_parent_expr}"))
-                .await?;
-            let channel = handle
-                .channel_open_session()
-                .await
-                .map_err(|e| SshError::Bootstrap(format!("open sftp channel: {e}")))?;
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|e| SshError::Bootstrap(format!("request sftp subsystem: {e}")))?;
-            let sftp = SftpSession::new(channel.into_stream())
-                .await
-                .map_err(|e| SshError::Bootstrap(format!("init sftp session: {e}")))?;
-            let tmp_remote = format!("{sftp_path}.tmp");
-            let mut file = sftp
-                .create(&tmp_remote)
-                .await
-                .map_err(|e| SshError::Bootstrap(format!("sftp create {tmp_remote}: {e}")))?;
-            file.write_all(&bytes)
-                .await
-                .map_err(|e| SshError::Bootstrap(format!("sftp write: {e}")))?;
-            file.shutdown()
-                .await
-                .map_err(|e| SshError::Bootstrap(format!("sftp flush: {e}")))?;
-            let _ = sftp.close().await;
-
-            self.exec_on_handle(
-                &handle,
-                &format!("chmod 0700 {remote_tmp_expr} && mv -f {remote_tmp_expr} {remote_bin_expr}"),
-            )
-            .await?;
-            uploaded = true;
-        }
-
-        let port = if opts.remote_port == 0 {
-            7420
-        } else {
-            opts.remote_port
-        };
-        let start_cmd = format!(
-            "mkdir -p \"$HOME/.prover/logs\" && nohup {remote_bin_expr} --listen 127.0.0.1:{port} > \"$HOME/.prover/logs/proverd.log\" 2>&1 < /dev/null & echo $! > \"$HOME/.prover/proverd.pid\""
-        );
-        self.exec_on_handle(&handle, &start_cmd).await?;
-        let remote_version = self
-            .exec_on_handle(
-                &handle,
-                &format!("{remote_bin_expr} --version 2>/dev/null || echo installed"),
-            )
-            .await
-            .unwrap_or_else(|_| "installed".to_string())
-            .trim()
-            .to_string();
-
-        Ok(BootstrapResult {
-            target_id: target.id,
-            remote_os,
-            remote_arch,
-            remote_bin_path: if is_abs {
-                bin_rel
-            } else {
-                format!("~/{bin_rel}")
-            },
-            remote_version,
-            uploaded,
-            started: true,
-            status: "running".to_string(),
-        })
-    }
-
-    pub async fn remote_service(
-        &self,
-        target_id: &str,
-        action: RemoteServiceAction,
-    ) -> SshResult<String> {
-        let cmd = match action {
-            RemoteServiceAction::Status => {
-                "if [ -f \"$HOME/.prover/proverd.pid\" ] && kill -0 \"$(cat $HOME/.prover/proverd.pid)\" 2>/dev/null; then echo running; else echo stopped; fi"
-            }
-            RemoteServiceAction::Start => {
-                "nohup \"$HOME/.prover/bin/proverd\" --listen 127.0.0.1:7420 > \"$HOME/.prover/logs/proverd.log\" 2>&1 < /dev/null & echo $! > \"$HOME/.prover/proverd.pid\" && echo started"
-            }
-            RemoteServiceAction::Stop => {
-                "if [ -f \"$HOME/.prover/proverd.pid\" ]; then kill \"$(cat $HOME/.prover/proverd.pid)\" 2>/dev/null || true; rm -f \"$HOME/.prover/proverd.pid\"; fi; echo stopped"
-            }
-            RemoteServiceAction::Upgrade => {
-                "if [ -f \"$HOME/.prover/proverd.pid\" ]; then kill \"$(cat $HOME/.prover/proverd.pid)\" 2>/dev/null || true; fi; echo ready_for_upgrade"
-            }
-            RemoteServiceAction::Clean => {
-                "if [ -f \"$HOME/.prover/proverd.pid\" ]; then kill \"$(cat $HOME/.prover/proverd.pid)\" 2>/dev/null || true; fi; rm -rf \"$HOME/.prover\"; echo cleaned"
-            }
-        };
-        self.exec(target_id, cmd).await
     }
 
     /// Opens an interactive SSH PTY session bridged directly into `PtyManager`'s
@@ -599,68 +588,103 @@ impl SshManager {
         cols: u16,
         rows: u16,
     ) -> SshResult<Arc<PtySessionHandle>> {
-        let (target, hc) = self.resolve_target(target_id).await?;
-        let handle = self.get_or_connect_handle(&target.id, &hc, 0).await?;
-        let mut channel = handle
-            .channel_open_session()
+        self.open_pty_bound(target_id, worktree_id, cols, rows, None)
             .await
-            .map_err(|e| SshError::Transport(format!("open ssh pty channel: {e}")))?;
+    }
+
+    pub async fn open_pty_bound(
+        &self,
+        target_id: &str,
+        worktree_id: &str,
+        cols: u16,
+        rows: u16,
+        connection_id: Option<&str>,
+    ) -> SshResult<Arc<PtySessionHandle>> {
+        let (target, hc) = self.resolve_target(target_id).await?;
         let cols = if cols == 0 { 120 } else { cols };
         let rows = if rows == 0 { 36 } else { rows };
-        channel
-            .request_pty(false, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
-            .await
-            .map_err(|e| SshError::Transport(format!("request ssh pty: {e}")))?;
-        channel
-            .request_shell(false)
-            .await
-            .map_err(|e| SshError::Transport(format!("request ssh shell: {e}")))?;
+        if rows > 1000 || cols > 1000 {
+            return Err(SshError::InvalidParams("invalid terminal size".into()));
+        }
+        let handle = if let Some(id) = connection_id {
+            let pool = self.pool.lock().await;
+            let existing = pool
+                .get(&target.id)
+                .filter(|s| s.connection_id == id && s.config == hc && !s.handle.is_closed())
+                .ok_or_else(|| SshError::Transport("SSH connection changed".into()))?;
+            if !ClientHandler::new(&hc, self.store.clone(), None, false)?.recheck(&existing.key) {
+                return Err(SshError::Auth("host key changed".into()));
+            }
+            existing.handle.clone()
+        } else {
+            self.get_or_connect_handle(&target.id, &hc, 0).await?
+        };
+        let mut channel = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|e| SshError::Transport(format!("open ssh pty channel: {e}")))?;
+            channel
+                .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
+                .await
+                .map_err(|e| SshError::Transport(format!("request ssh pty: {e}")))?;
+            expect_success(&mut channel).await?;
+            channel
+                .request_shell(true)
+                .await
+                .map_err(|e| SshError::Transport(format!("request ssh shell: {e}")))?;
+            expect_success(&mut channel).await?;
+            Ok::<_, SshError>(channel)
+        })
+        .await
+        .map_err(|_| SshError::Transport("SSH terminal timed out".into()))??;
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SshPtyCmd>(128);
-        let (pipe_tx, pipe_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let exit_state = Arc::new(StdMutex::new((0i32, String::new())));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SshPtyCmd>(32);
+        let (pipe_tx, pipe_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (stop, mut stopped) = watch::channel(false);
+        let exit_state = Arc::new(StdMutex::new((-1i32, String::from("disconnected"))));
         let exit_clone = exit_state.clone();
-
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    msg = channel.wait() => {
-                        match msg {
-                            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                                if pipe_tx.send(data.to_vec()).is_err() {
+            // Cancellation is separate from the command queue and can interrupt
+            // writes blocked by the peer's SSH window.
+            let pump = async {
+                let mut eof_at = None;
+                loop {
+                    tokio::select! {
+                        _ = async {if let Some(at)=eof_at {tokio::time::sleep_until(at).await}else{std::future::pending::<()>().await}} => break,
+                        msg = channel.wait() => {
+                            match msg {
+                                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                    if !data.is_empty() && pipe_tx.send(data.to_vec()).await.is_err() {break;}
+                                }
+                                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                                    *exit_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        (exit_status as i32, String::new());
+                                    eof_at.get_or_insert(tokio::time::Instant::now()+Duration::from_secs(5));
+                                }
+                                Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                    *exit_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        (-1, format!("{signal_name:?}"));
                                     break;
                                 }
+                                Some(ChannelMsg::Eof) => {
+                                    eof_at.get_or_insert(tokio::time::Instant::now()+Duration::from_secs(5));
+                                }
+                                Some(ChannelMsg::Failure|ChannelMsg::Close)|None=>break,
+                                _=>{}
                             }
-                            Some(ChannelMsg::ExitStatus { exit_status }) => {
-                                *exit_clone.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    (exit_status as i32, String::new());
-                            }
-                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                                *exit_clone.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    (-1, format!("{signal_name:?}"));
-                            }
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                            _ => {}
                         }
-                    }
-                    cmd = cmd_rx.recv() => {
-                        match cmd {
-                            Some(SshPtyCmd::Input(bytes)) => {
-                                if channel.data(&bytes[..]).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(SshPtyCmd::Resize(c, r)) => {
-                                let _ = channel.window_change(c as u32, r as u32, 0, 0).await;
-                            }
-                            Some(SshPtyCmd::Close) | None => {
-                                let _ = channel.close().await;
-                                break;
-                            }
+                        cmd=cmd_rx.recv()=>match cmd {
+                            Some(SshPtyCmd::Input(bytes))=>if channel.data(&bytes[..]).await.is_err(){break;},
+                            Some(SshPtyCmd::Resize(c,r))=>if channel.window_change(c as u32,r as u32,0,0).await.is_err(){break;},
+                            None=>break,
                         }
                     }
                 }
-            }
+            };
+            tokio::select! { _=stopped.changed()=>{}, _=pump=>{} }
+            drop(pipe_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
         });
 
         let custom = Arc::new(RemoteSshPty {
@@ -670,6 +694,7 @@ impl SshManager {
                 pos: 0,
             }))),
             cmd_tx,
+            stop,
             exit_state,
         });
 
@@ -713,25 +738,15 @@ impl SshManager {
         } else {
             remote_host.trim().to_string()
         };
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        let rhost_bg = rhost.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() { break; }
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((mut inbound, _)) = accepted else { break };
-                        let h = handle.clone();
-                        let rh = rhost_bg.clone();
-                        tokio::spawn(async move {
-                            if let Ok(ch) = h.channel_open_direct_tcpip(rh, remote_port as u32, "127.0.0.1", bound_port as u32).await {
-                                let mut stream = ch.into_stream();
-                                let _ = copy_bidirectional(&mut inbound, &mut stream).await;
-                            }
-                        });
-                    }
+        let stop_tx = crate::ports::start_tunnel(listener, {
+            let remote_host = rhost.clone();
+            move || {
+                let handle = handle.clone();
+                let host = remote_host.clone();
+                async move {
+                    let channel = handle.channel_open_direct_tcpip(host, remote_port as u32,
+                        "127.0.0.1", bound_port as u32).await.ok()?;
+                    Some(channel.into_stream())
                 }
             }
         });
@@ -751,22 +766,33 @@ impl SshManager {
                 label.to_string()
             },
             auto_detected: false,
+            share_with_devices: false,
             status: "active".to_string(),
             created_at: Utc::now().to_rfc3339(),
         };
-        self.ports.register_external_forward(pf.clone(), Some(stop_tx));
+        self.ports
+            .register_external_forward(pf.clone(), Some(stop_tx)).map_err(SshError::Transport)?;
         Ok(pf)
+    }
+}
+
+async fn expect_success(channel: &mut russh::Channel<client::Msg>) -> SshResult<()> {
+    if matches!(channel.wait().await, Some(ChannelMsg::Success)) {
+        Ok(())
+    } else {
+        Err(SshError::Transport(
+            "SSH server refused interactive terminal".into(),
+        ))
     }
 }
 
 enum SshPtyCmd {
     Input(Vec<u8>),
     Resize(u16, u16),
-    Close,
 }
 
 struct ChannelByteReader {
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
     pending: Vec<u8>,
     pos: usize,
 }
@@ -774,12 +800,12 @@ struct ChannelByteReader {
 impl Read for ChannelByteReader {
     fn read(&mut self, mut buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pos >= self.pending.len() {
-            match self.rx.recv() {
-                Ok(chunk) => {
+            match self.rx.blocking_recv() {
+                Some(chunk) => {
                     self.pending = chunk;
                     self.pos = 0;
                 }
-                Err(_) => return Ok(0),
+                None => return Ok(0),
             }
         }
         let avail = &self.pending[self.pos..];
@@ -792,6 +818,7 @@ impl Read for ChannelByteReader {
 struct RemoteSshPty {
     reader: StdMutex<Option<Box<dyn Read + Send>>>,
     cmd_tx: mpsc::Sender<SshPtyCmd>,
+    stop: watch::Sender<bool>,
     exit_state: Arc<StdMutex<(i32, String)>>,
 }
 
@@ -805,18 +832,22 @@ impl CustomPty for RemoteSshPty {
     }
 
     fn write_input(&self, data: &[u8]) -> PtyResult<()> {
+        if data.len() > 1024 * 1024 {
+            return Err(PtyError::Io("SSH input larger than 1 MiB".into()));
+        }
         self.cmd_tx
-            .blocking_send(SshPtyCmd::Input(data.to_vec()))
-            .map_err(|_| PtyError::Io("ssh pty closed".into()))
+            .try_send(SshPtyCmd::Input(data.to_vec()))
+            .map_err(|_| PtyError::Io("ssh pty closed or busy".into()))
     }
 
     fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
-        let _ = self.cmd_tx.try_send(SshPtyCmd::Resize(cols, rows));
-        Ok(())
+        self.cmd_tx
+            .try_send(SshPtyCmd::Resize(cols, rows))
+            .map_err(|_| PtyError::Io("ssh pty closed or busy".into()))
     }
 
     fn kill(&self) -> PtyResult<()> {
-        let _ = self.cmd_tx.try_send(SshPtyCmd::Close);
+        let _ = self.stop.send(true);
         Ok(())
     }
 
@@ -828,12 +859,9 @@ impl CustomPty for RemoteSshPty {
     }
 }
 
-async fn authenticate_handle(
-    handle: &mut Handle<ClientHandler>,
-    hc: &HostConfig,
-) -> SshResult<()> {
+async fn authenticate_handle(handle: &mut Handle<ClientHandler>, hc: &HostConfig) -> SshResult<()> {
     let mut candidate_keys: Vec<PathBuf> = hc.identity_files.iter().map(PathBuf::from).collect();
-    if let Some(home) = home_dir() {
+    if let Some(home) = home_dir().filter(|_| candidate_keys.is_empty()) {
         for default_name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
             let p = home.join(".ssh").join(default_name);
             if p.is_file() && !candidate_keys.contains(&p) {
@@ -842,7 +870,12 @@ async fn authenticate_handle(
         }
     }
 
-    let hash_alg = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+    let hash_alg = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
     for key_path in candidate_keys {
         if !key_path.is_file() {
             continue;
@@ -914,7 +947,7 @@ fn sanitize_remote_bin_path(raw: &str) -> SshResult<(bool, String, String)> {
 mod tests {
     use crate::config_parser::parse_ssh_config;
     use crate::known_hosts::{check_known_host, record_known_host, KnownHostStatus};
-    use crate::ports::{detect_urls_in_output, discover_listening_ports};
+    use crate::ports::detect_urls_in_output;
     use crate::wol::{build_magic_packet, parse_mac_address};
 
     #[test]
@@ -974,13 +1007,12 @@ mod tests {
 
     #[test]
     fn dev_server_url_capture_port_discovery_and_wol_packet() {
-        let log = "  ➜  Local:   http://localhost:5173/\nAPI ready at http://127.0.0.1:8080/health\n";
+        let log =
+            "  ➜  Local:   http://localhost:5173/\nAPI ready at http://127.0.0.1:8080/health\n";
         let urls = detect_urls_in_output(log, "wt_1");
         assert_eq!(urls.len(), 2);
         assert_eq!(urls[0].port, 5173);
         assert_eq!(urls[1].port, 8080);
-
-        let _ = discover_listening_ports(&[7420]);
 
         let mac = parse_mac_address("AA:BB:CC:DD:EE:FF").unwrap();
         let pkt = build_magic_packet(mac);
@@ -994,11 +1026,19 @@ mod tests {
         use super::sanitize_remote_bin_path;
         assert_eq!(
             sanitize_remote_bin_path("~/.prover/bin/proverd").unwrap(),
-            (false, ".prover/bin/proverd".into(), ".prover/bin/proverd".into())
+            (
+                false,
+                ".prover/bin/proverd".into(),
+                ".prover/bin/proverd".into()
+            )
         );
         assert_eq!(
             sanitize_remote_bin_path("/usr/local/bin/proverd").unwrap(),
-            (true, "/usr/local/bin/proverd".into(), "/usr/local/bin/proverd".into())
+            (
+                true,
+                "/usr/local/bin/proverd".into(),
+                "/usr/local/bin/proverd".into()
+            )
         );
         for bad in [
             "",
@@ -1065,9 +1105,10 @@ Active Connections
 
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = upstream_listener.local_addr().unwrap().port();
-        let upstream_app = Router::new().fallback(get(|OriginalUri(uri): OriginalUri| async move {
-            uri.to_string()
-        }));
+        let upstream_app =
+            Router::new().fallback(get(|OriginalUri(uri): OriginalUri| async move {
+                uri.to_string()
+            }));
         tokio::spawn(async move {
             let _ = axum::serve(upstream_listener, upstream_app).await;
         });
@@ -1078,20 +1119,16 @@ Active Connections
             .await
             .unwrap();
         assert!(pf.id.starts_with("pf_"));
-        assert!(pf.proxy_url.contains("?pt="));
-        let ticket = pf
-            .proxy_url
-            .split("?pt=")
-            .nth(1)
-            .expect("preview ticket in proxy_url")
-            .to_string();
+        assert!(!pf.proxy_url.contains("?pt="));
+        let ticket = ports.issue_preview_ticket(&pf.id, 300);
 
         let remote_addr: SocketAddr = "198.51.100.10:50000".parse().unwrap();
         let preview_app = ports
             .clone()
             .router_with_auth(Some(Arc::new(|tok: &str| tok == "valid-bearer")))
             .layer(axum::middleware::from_fn(
-                move |mut req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| async move {
+                move |mut req: axum::http::Request<axum::body::Body>,
+                      next: axum::middleware::Next| async move {
                     req.extensions_mut().insert(ConnectInfo(remote_addr));
                     next.run(req).await
                 },

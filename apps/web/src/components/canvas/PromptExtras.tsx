@@ -1,8 +1,42 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { Editor, Node, type JSONContent } from "@tiptap/core";
-import StarterKit from "@tiptap/starter-kit";
+import { indexCommands } from "@/store/commandCatalog.logic";
+import type { AgentCommandItem } from "@prism-rover/protocol";
+import { Editor, Mark, Node, type JSONContent } from "@tiptap/core";
+import { Blockquote } from "@tiptap/extension-blockquote";
+import { Bold } from "@tiptap/extension-bold";
+import { Code } from "@tiptap/extension-code";
+import { CodeBlock } from "@tiptap/extension-code-block";
+import { Document } from "@tiptap/extension-document";
+import { HardBreak } from "@tiptap/extension-hard-break";
+import { Heading } from "@tiptap/extension-heading";
+import { Italic } from "@tiptap/extension-italic";
+import {
+  BulletList,
+  ListItem,
+  ListKeymap,
+  OrderedList,
+} from "@tiptap/extension-list";
+import { Paragraph } from "@tiptap/extension-paragraph";
+import { Strike } from "@tiptap/extension-strike";
+import { Text } from "@tiptap/extension-text";
+import { UndoRedo } from "@tiptap/extensions";
 import type { ContextAttachment } from "@prism-rover/protocol";
+
+declare module "@tiptap/core" {
+  interface Commands<ReturnType> {
+    link: {
+      setLink: (attributes: {
+        href: string;
+        target?: string | null;
+        rel?: string | null;
+      }) => ReturnType;
+      unsetLink: () => ReturnType;
+    };
+  }
+}
 export type Message = {
+  draftTarget?:import("@/store/draftTarget.logic").DraftTarget;
+  submission?:import("@/store/submission.logic").Submission;
   text: string;
   doc?: JSONContent;
   attachments: ContextAttachment[];
@@ -22,6 +56,7 @@ export const Reference = Node.create({
       kind: { default: "" },
       raw: { default: "" },
       refId: { default: "" },
+      relay: { default: null },
       grill: { default: false },
     };
   },
@@ -29,11 +64,11 @@ export const Reference = Node.create({
     const a = node.attrs;
     const prefixMap: Record<string, string> = {
       terminal: "⌘ ",
+      delegate: "@ ",
       diff_comment: "✎ ",
       thread_ref: "↗ ",
       file: "@ ",
-      skill: "$ ",
-      workbench: "! ",
+
     };
     const prefix = prefixMap[String(a.kind)] ?? "";
     const children: unknown[] = [["span", {}, `${prefix}${a.label}`]];
@@ -44,7 +79,6 @@ export const Reference = Node.create({
           "data-rover-ref-remove": a.refId,
           role: "button",
           "aria-label": `Remove ${a.label}`,
-          style: "margin-left:4px;opacity:0.65;cursor:pointer;",
         },
         "×",
       ]);
@@ -55,7 +89,7 @@ export const Reference = Node.create({
         "data-rover-ref": a.kind,
         "data-id": a.refId,
         contenteditable: "false",
-        title: a.raw || a.label,
+        title: a.refId ? a.label : a.raw || a.label,
       },
       ...children,
     ];
@@ -71,6 +105,93 @@ export function safeLink(url: string): boolean {
   }
 }
 
+// Lightweight link mark without @tiptap/extension-link (avoids bundling linkifyjs).
+export const SafeLink = Mark.create({
+  name: "link",
+  priority: 1000,
+  keepOnSplit: false,
+  inclusive: false,
+  addAttributes() {
+    return {
+      href: {
+        default: null,
+        parseHTML: (el) => {
+          const href = el.getAttribute("href");
+          return href && safeLink(href) ? href : null;
+        },
+      },
+    };
+  },
+  parseHTML() {
+    return [
+      {
+        tag: 'a[href]:not([href *= "javascript:" i])',
+        getAttrs: (dom) => {
+          const href = (dom as HTMLElement).getAttribute("href");
+          return href && safeLink(href) ? { href } : false;
+        },
+      },
+    ];
+  },
+  renderHTML({ HTMLAttributes }) {
+    const href = typeof HTMLAttributes.href === "string" ? HTMLAttributes.href : "";
+    if (!safeLink(href)) {
+      return ["a", { rel: "noopener noreferrer nofollow" }, 0];
+    }
+    return [
+      "a",
+      {
+        ...HTMLAttributes,
+        href,
+        rel: "noopener noreferrer nofollow",
+        target: "_blank",
+      },
+      0,
+    ];
+  },
+  addCommands() {
+    return {
+      setLink:
+        (attributes) =>
+        ({ chain }) => {
+          if (!attributes.href || !safeLink(attributes.href)) return false;
+          return chain()
+            .setMark(this.name, { href: attributes.href })
+            .setMeta("preventAutolink", true)
+            .run();
+        },
+      unsetLink:
+        () =>
+        ({ chain }) =>
+          chain()
+            .unsetMark(this.name, { extendEmptyMarkRange: true })
+            .setMeta("preventAutolink", true)
+            .run(),
+    };
+  },
+});
+
+const COMPOSER_EXTENSIONS = [
+  Document,
+  Paragraph,
+  Text,
+  HardBreak,
+  UndoRedo,
+  Bold,
+  Italic,
+  Strike,
+  Code,
+  CodeBlock,
+  Heading,
+  Blockquote,
+  BulletList,
+  OrderedList,
+  ListItem,
+  ListKeymap,
+  SafeLink,
+  Reference,
+];
+
 export function buildEditor(
   element: HTMLElement,
   doc: JSONContent,
@@ -79,19 +200,7 @@ export function buildEditor(
   return new Editor({
     element,
     content: doc,
-    extensions: [
-      StarterKit.configure({
-        link: {
-          openOnClick: false,
-          autolink: false,
-          linkOnPaste: false,
-          isAllowedUri: safeLink,
-        },
-        underline: false,
-        horizontalRule: false,
-      }),
-      Reference,
-    ],
+    extensions: COMPOSER_EXTENSIONS,
     editable: !disabled,
     injectCSS: false,
     enableInputRules: true,
@@ -100,17 +209,17 @@ export function buildEditor(
 }
 export function documentOf(value: Message): JSONContent {
   if (value.doc) return value.doc;
-  const lines = value.text.split("\n").map((l) => ({
-    type: "paragraph",
-    content: l ? [{ type: "text", text: l } as JSONContent] : [],
-  }));
-  for (const a of value.attachments) {
-    if (a.refId)
-      lines.at(-1)!.content.push({
-        type: "roverRef",
-        attrs: { refId: a.refId, kind: a.type, label: a.label },
-      });
-  }
+  const restored = restoreMessage(value).doc!;
+  // Legacy draft records have attachments without a corresponding token.
+  // Rebuild tokens that already exist in their original document positions.
+  const missing = value.attachments.filter(a => a.refId && !value.text.includes("[[ref:" + a.refId + "]]"));
+  if (!missing.length) return restored;
+  const lines = restored.content ?? [];
+  const last = lines.at(-1);
+  const paragraph:JSONContent = last?.type === "paragraph" ? last : {type:"paragraph"};
+  if (paragraph !== last) lines.push(paragraph);
+  paragraph.content ??= [];
+  for (const a of missing) paragraph.content.push(token(a.label,a.type,"",a.refId));
   return { type: "doc", content: lines };
 }
 export function serialize(
@@ -124,6 +233,7 @@ export function serialize(
     if (node.type === "roverRef" && a) {
       if (a.grill) grillMe = true;
       if (a.refId) {
+        if (a.kind === "delegate") return "[[to:" + a.refId + "]]";
         const file = files.get(a.refId);
         if (file) attachments.push(file);
         return "[[ref:" + a.refId + "]]";
@@ -188,29 +298,34 @@ export const token = (
   raw: string,
   refId = "",
   grill = false,
-) => ({ type: "roverRef", attrs: { label, kind, raw, refId, grill } });
+  relay?: import("@prism-rover/protocol").DelegationRoute,
+) => ({ type: "roverRef", attrs: { label, kind, raw, refId, grill, ...(relay ? {relay} : {}) } });
 export const newRef = () =>
   Array.from(crypto.getRandomValues(new Uint32Array(3)), (n) =>
     n.toString(36),
   ).join("");
 
-// Rebuild references in place from the persisted wire text. Never append a
+// Rebuild references & rich blocks in place from the persisted wire text. Never append a
 // second copy of a file or turn a literal path into an agent command.
-export function restoreMessage(value: Message): Message {
+export function restoreMessage(value: Message, commands?: readonly AgentCommandItem[]): Message {
+  const catalogue = commands && indexCommands(commands);
   const refs = new Map(value.attachments.map((a) => [a.refId, a]));
-  const content = value.text.split("\n").map((line) => {
-    const heading = line.match(/^(#{1,6}) /);
-    const body = heading ? line.slice(heading[0].length) : line;
+
+  function parseInline(body: string): JSONContent[] {
     const parts: JSONContent[] = [];
     function append(text: string, marks: JSONContent["marks"] = []) {
       let end = 0;
       const pattern =
-        /\[\[ref:([a-z0-9]+)\]\]|[^\s\w]grill-me(?=\s|$)|\$[a-zA-Z_][\w.:-]*(?=\s|$)/gu;
+        /\[\[ref:([a-z0-9]+)\]\]|[^\s\w]grill-me(?=\s|$)|[$/][a-zA-Z_][\w.:-]*(?=\s|$)/gu;
       for (const match of text.matchAll(pattern)) {
         const raw = match[0];
         const file = refs.get(match[1]);
         const grill = value.grillMe && raw.endsWith("grill-me");
-        if (!file && !grill && !raw.startsWith("$")) continue;
+        const boundary = match.index === 0 || /[\s\p{Script=Han}，。；：、（(]/u.test(text[match.index - 1]);
+        const plain = !marks.some(m => m.type === "code" || m.type === "link");
+        const skill = plain && boundary && raw.startsWith("$") && !/^\$[A-Z_][A-Z_\d]*$/.test(raw);
+        const command = plain && boundary && raw.startsWith("/") ? catalogue?.get(raw) : undefined;
+        if (!file && !grill && !skill && !command) continue;
         if (match.index > end)
           parts.push({
             type: "text",
@@ -221,8 +336,8 @@ export function restoreMessage(value: Message): Message {
           file
             ? token(file.label, file.type, raw, file.refId)
             : token(
-                grill ? "Grill-Me" : raw.slice(1),
-                grill ? "workbench" : "skill",
+                grill ? "Grill-Me" : command?.serverName || raw.slice(1),
+                grill ? "workbench" : command?.category ?? "skill",
                 raw,
                 "",
                 !!grill,
@@ -233,9 +348,9 @@ export function restoreMessage(value: Message): Message {
       if (end < text.length)
         parts.push({ type: "text", text: text.slice(end), marks });
     }
-    // Only convert the formatting the composer can reproduce. Preserve raw
+    // Only convert inline formatting the composer can reproduce. Preserve raw
     // paths, HTML, unrecognised syntax and attachment positions verbatim.
-    const parsed = /[*]|\]\(/.test(body) ? fromMarkdown(body) : null;
+    const parsed = /[*`~]|\]\(/.test(body) ? fromMarkdown(body) : null;
     const paragraph = parsed?.children[0];
     if (paragraph?.type === "paragraph" && parsed?.children.length === 1) {
       type InlineNodes = typeof paragraph.children;
@@ -249,6 +364,12 @@ export function restoreMessage(value: Message): Message {
               ...marks,
               { type: node.type === "strong" ? "bold" : "italic" },
             ]);
+          } else if (node.type === "inlineCode") {
+            parts.push({
+              type: "text",
+              text: node.value,
+              marks: [...marks, { type: "code" }],
+            });
           } else if (node.type === "link" && safeLink(node.url)) {
             walk(node.children, [
               ...marks,
@@ -270,9 +391,93 @@ export function restoreMessage(value: Message): Message {
       walk(paragraph.children);
       append(body.slice(paragraph.position!.end.offset!));
     } else append(body);
-    return heading
-      ? { type: "heading", attrs: { level: heading[1].length }, content: parts }
-      : { type: "paragraph", content: parts };
-  });
+    return parts;
+  }
+
+  const rawLines = value.text.split("\n");
+  const content: JSONContent[] = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = rawLines[i];
+
+    // Fenced code block: ```lang ... ```
+    const fenceOpen = line.match(/^```([\w+-]*)\s*$/);
+    if (fenceOpen) {
+      let endIdx = -1;
+      for (let j = i + 1; j < rawLines.length; j++) {
+        if (/^```\s*$/.test(rawLines[j])) {
+          endIdx = j;
+          break;
+        }
+      }
+      if (endIdx !== -1) {
+        const codeBody = rawLines.slice(i + 1, endIdx).join("\n");
+        content.push({
+          type: "codeBlock",
+          attrs: { language: fenceOpen[1] || null },
+          content: codeBody ? [{ type: "text", text: codeBody }] : [],
+        });
+        i = endIdx + 1;
+        continue;
+      }
+    }
+
+    // Consecutive bullet list items: `- item` or `* item`
+    if (/^[-*] /.test(line)) {
+      const items: JSONContent[] = [];
+      while (i < rawLines.length && /^[-*] /.test(rawLines[i])) {
+        items.push({
+          type: "listItem",
+          content: [{ type: "paragraph", content: parseInline(rawLines[i].slice(2)) }],
+        });
+        i++;
+      }
+      content.push({ type: "bulletList", content: items });
+      continue;
+    }
+
+    // Consecutive ordered list items: `1. item`
+    const ordMatch = line.match(/^(\d+)\. /);
+    if (ordMatch) {
+      const start = Number(ordMatch[1]) || 1;
+      const items: JSONContent[] = [];
+      while (i < rawLines.length) {
+        const m = rawLines[i].match(/^\d+\. /);
+        if (!m) break;
+        items.push({
+          type: "listItem",
+          content: [{ type: "paragraph", content: parseInline(rawLines[i].slice(m[0].length)) }],
+        });
+        i++;
+      }
+      content.push({ type: "orderedList", attrs: { start }, content: items });
+      continue;
+    }
+
+    // Consecutive blockquote lines: `> quote`
+    if (/^> ?/.test(line)) {
+      const quoteParas: JSONContent[] = [];
+      while (i < rawLines.length && /^> ?/.test(rawLines[i])) {
+        const qLine = rawLines[i].replace(/^> ?/, "");
+        quoteParas.push({ type: "paragraph", content: parseInline(qLine) });
+        i++;
+      }
+      content.push({ type: "blockquote", content: quoteParas });
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,6}) /);
+    if (heading) {
+      content.push({
+        type: "heading",
+        attrs: { level: heading[1].length },
+        content: parseInline(line.slice(heading[0].length)),
+      });
+    } else {
+      content.push({ type: "paragraph", content: parseInline(line) });
+    }
+    i++;
+  }
+
   return { ...value, doc: { type: "doc", content } };
 }

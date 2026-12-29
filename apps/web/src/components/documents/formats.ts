@@ -16,7 +16,7 @@ export function address(raw: string) {
   const url = new URL(
     /^https?:\/\//i.test(input)
       ? input
-      : /^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(input)
+      : /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(input)
         ? "http://" + input
         : "https://" + input,
   );
@@ -29,7 +29,7 @@ export function address(raw: string) {
     !(
       url.protocol === "https:" ||
       (url.protocol === "http:" &&
-        ["127.0.0.1", "localhost"].includes(url.hostname))
+        ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
     )
   )
     throw Error("URL");

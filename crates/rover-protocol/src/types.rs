@@ -224,6 +224,14 @@ pub struct SyncHelloResult {
     pub latest_event_id: i64,
     pub missed_events: Vec<StoredEvent>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_through: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_required: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +248,14 @@ pub struct SyncReplayResult {
     pub events: Vec<StoredEvent>,
     pub latest_event_id: i64,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_through: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_required: Option<bool>,
 }
 
 // ============================================================================
@@ -247,7 +263,7 @@ pub struct SyncReplayResult {
 // ============================================================================
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct SshTargetConfig {
     pub id: String,
     pub name: String,
@@ -296,6 +312,9 @@ pub struct PortForward {
     pub label: String,
     #[serde(default)]
     pub auto_detected: bool,
+    /// The owner opted into raw access for paired control devices.
+    #[serde(default)]
+    pub share_with_devices: bool,
     pub status: String,
     pub created_at: String,
 }
@@ -534,6 +553,16 @@ pub struct PtyExitNotification {
 // Threads, Events, Permissions, Questions, API Profiles & Git Diff
 // ============================================================================
 
+/// Runtime role ids are <mode>:<parent>[:<display role>]. Match the
+/// entire parent segment, even if the optional name itself contains colons.
+pub fn delegation_role_for(role_id: &str, parent: &str) -> bool {
+    !parent.is_empty()
+        && role_id
+            .strip_prefix("consult:")
+            .or_else(|| role_id.strip_prefix("delegate:"))
+            .is_some_and(|role| role.split(':').next() == Some(parent))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
@@ -577,8 +606,39 @@ pub struct Thread {
     pub output_tokens: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lifecycle: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub title_locked: bool,
+    // Organization is independent from the agent's runtime and lifecycle.
+    #[serde(default)]
+    pub marked_done: bool,
+    #[serde(default)]
+    pub done_revision: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub state_version: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub forked_turn: i32,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMark {
+    pub thread_id: String,
+    pub marked_done: bool,
+    pub done_revision: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionCommit {
+    pub thread_id: String,
+    pub worktree_id: String,
+    pub turn: i32,
+    pub state_version: i64,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -655,7 +715,9 @@ pub struct QuestionItem {
     #[serde(default)]
     pub multi_select: bool,
     pub options: Vec<QuestionOption>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    // The UI accepts custom answers for old requests that omit this field.
+    // Explicit false must survive serialization for closed choice lists.
+    #[serde(default)]
     pub allow_custom: bool,
 }
 
@@ -681,7 +743,7 @@ pub struct QuestionRequest {
     pub answered_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiProfile {
     pub id: String,
@@ -694,6 +756,14 @@ pub struct ApiProfile {
     pub max_tokens: i32,
     pub context_window: i32,
     pub cli_passthrough: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_price_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_price_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_price_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_multiplier: Option<f64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -704,6 +774,9 @@ pub struct GitFileStatus {
     pub path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub old_path: String,
+    /// The two porcelain conflict flags, only for unmerged entries.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub conflict: String,
     pub index_status: String,
     pub worktree_status: String,
     pub staged: bool,
@@ -718,6 +791,8 @@ pub struct GitFileStatus {
 pub struct GitStatusResult {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub index_tree: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detached: bool,
     pub worktree_id: String,
     pub branch: String,
     pub head_sha: String,
@@ -769,6 +844,13 @@ pub struct ImageDiffPayload {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitFileDiff {
+    /// Omitted for an inline patch. A deferred entry may be read by path.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub counts_unknown: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub review_revision: String,
     pub path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub old_path: String,
@@ -784,6 +866,25 @@ pub struct GitFileDiff {
     pub image_diff: Option<ImageDiffPayload>,
 }
 
+/// Identity of a reviewed Git index. Identical content on another branch
+/// or on a newer parent requires a separate human decision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitReview {
+    pub branch: String,
+    pub head_sha: String,
+    pub index_tree: String,
+}
+
+impl CommitReview {
+    pub fn matches(&self, status: &GitStatusResult) -> bool {
+        !status.detached && !status.branch.is_empty() && status.branch == self.branch
+            && status.head_sha == self.head_sha && !status.index_tree.is_empty()
+            && status.index_tree == self.index_tree && status.files.iter().any(|f| f.staged)
+            && !status.files.iter().any(|f| !f.conflict.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffResult {
@@ -794,6 +895,17 @@ pub struct GitDiffResult {
     pub files: Vec<GitFileDiff>,
     pub total_additions: i32,
     pub total_deletions: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub channels: Vec<String>,
+    pub allowed_in_read_only: bool,
+    pub requires_host_approval: bool,
+    pub scope: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -827,6 +939,8 @@ pub struct InlineReference {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextAttachment {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_demand: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<InlineReference>,
     #[serde(default, skip_serializing_if = "String::is_empty")]

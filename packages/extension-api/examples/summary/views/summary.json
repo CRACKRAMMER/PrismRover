@@ -1,0 +1,22 @@
+{
+  "title": "Weekly summary",
+  "description": "Choose an audience and describe the question. Nothing leaves this panel until you insert a draft.",
+  "fields": [
+    {
+      "id": "audience",
+      "kind": "choice",
+      "label": "Audience",
+      "options": [
+        "Sales",
+        "Finance",
+        "Leadership"
+      ]
+    },
+    {
+      "id": "question",
+      "kind": "multiline",
+      "label": "Focus"
+    }
+  ],
+  "template": "Prepare a weekly summary for {{audience}}.\nFocus on {{question}}."
+}

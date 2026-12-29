@@ -1,6 +1,6 @@
 // Collect verified local packages without changing Tauri or CI output paths.
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import {
   copyFile,
   mkdir,
@@ -8,13 +8,29 @@ import {
   readdir,
   rename,
   rm,
-  stat,
+  lstat,
+  realpath,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const { version } = JSON.parse(await readFile("package.json", "utf8"));
 const native = "apps/native/src-tauri";
+const config = JSON.parse(
+  await readFile(join(native, "tauri.conf.json"), "utf8"),
+);
+if (
+  version !== config.version ||
+  !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version)
+)
+  throw Error("Workspace and native release versions must match");
+
+async function regular(path) {
+  const info = await lstat(path);
+  if (!info.isFile() || !info.size || (await realpath(path)) !== resolve(path))
+    throw Error("Expected an unlinked, nonempty package file");
+}
+
 const bundle = `${native}/target/release/bundle`;
 const apk = `${native}/gen/android/app/build/outputs/apk/universal/release`;
 const targets = {
@@ -32,57 +48,110 @@ for (const target of new Set(process.argv.slice(2))) {
   if (!Object.hasOwn(targets, target))
     throw new Error("Expected linux or android");
   if (target === "android") {
-    const meta = JSON.parse(
-      await readFile(join(apk, "output-metadata.json"), "utf8"),
-    );
+    const metadata = join(apk, "output-metadata.json");
+    await regular(metadata);
+    const meta = JSON.parse(await readFile(metadata, "utf8"));
+    const element = meta.elements?.[0];
     if (
-      !meta.elements.some(
-        (e) =>
-          e.versionName === version &&
-          e.outputFile === "app-universal-release.apk",
-      )
+      !config.identifier ||
+      meta.applicationId !== config.identifier ||
+      meta.variantName !== "universalRelease" ||
+      meta.artifactType?.type !== "APK" ||
+      !Array.isArray(meta.elements) ||
+      meta.elements.length !== 1 ||
+      !Array.isArray(element?.filters) ||
+      element.filters.length ||
+      element.versionName !== version ||
+      element.outputFile !== "app-universal-release.apk"
     )
-      throw new Error("Expected a universal release APK for " + version);
+      throw Error(
+        "Expected a single universal release APK for this product and version",
+      );
   }
   for (const [src, suffix] of targets[target]) {
-    const info = await stat(src);
-    if (!info.isFile() || !info.size)
-      throw new Error("Invalid package: " + src);
+    await regular(src);
     inputs.push([src, `PrismRover-${version}-${suffix}`]);
   }
 }
 
 const out = "releases";
 await mkdir(out, { recursive: true });
-// Stage beside the destination so an interrupted copy leaves the prior file usable.
-async function replace(name, write) {
-  const temp = join(out, `.${name}.${process.pid}.tmp`);
-  try {
-    await write(temp);
-    await rename(temp, join(out, name));
-  } finally {
-    await rm(temp, { force: true });
+if (!(await lstat(out)).isDirectory() || (await realpath(out)) !== resolve(out))
+  throw Error("Expected a local releases directory");
+
+// A collector owns this staging directory exclusively. An interrupted batch
+// leaves its prior copies here for inspection instead of silently resuming.
+const stage = join(out, ".collecting");
+await mkdir(stage, { mode: 0o700 });
+let preserve = false;
+try {
+  const sums = "SHA256SUMS.txt";
+  const updates = new Set(inputs.map(([, name]) => name));
+  const names = new Set(updates);
+  const existing = new Set();
+  for (const e of await readdir(out, { withFileTypes: true })) {
+    const name = e.name;
+    if (
+      name !== sums &&
+      !/^PrismRover-[\w.-]+\.(?:AppImage|deb|apk|dmg|exe)$/.test(name)
+    )
+      continue;
+    await regular(join(out, name));
+    existing.add(name);
+    if (name !== sums) names.add(name);
   }
+  if (!names.size) throw Error("No installers in releases/");
+  for (const [src, name] of inputs) {
+    await copyFile(src, join(stage, name), constants.COPYFILE_EXCL);
+    await regular(join(stage, name));
+  }
+  const lines = [];
+  for (const name of [...names].sort()) {
+    const hash = createHash("sha256");
+    const path = join(updates.has(name) ? stage : out, name);
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+    lines.push(hash.digest("hex") + "  " + name);
+  }
+  await writeFile(join(stage, sums), lines.join("\n") + "\n", { flag: "wx" });
+  // Preflight and back up the entire batch before the first rename. The
+  // checksum list is the last commit marker. Never remove historical files.
+  updates.add(sums);
+  const prior = (name) => join(stage, "prior-" + name);
+  for (const name of updates) {
+    if (existing.has(name))
+      await copyFile(
+        join(out, name),
+        prior(name),
+        constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+      );
+  }
+  const applied = [];
+  try {
+    for (const name of updates) {
+      await rename(join(stage, name), join(out, name));
+      applied.push(name);
+    }
+  } catch (failure) {
+    const errors = [failure];
+    for (const name of applied.reverse()) {
+      try {
+        if (existing.has(name)) await rename(prior(name), join(out, name));
+        else await rm(join(out, name));
+      } catch (error) {
+        preserve = true;
+        errors.push(error);
+      }
+    }
+    if (preserve)
+      throw new AggregateError(
+        errors,
+        "Batch incomplete. Prior files retained in releases/.collecting",
+      );
+    throw failure;
+  }
+  console.log(
+    "releases/ — " + inputs.length + " updated, " + names.size + " installers",
+  );
+} finally {
+  if (!preserve) await rm(stage, { recursive: true, force: true });
 }
-for (const [src, name] of inputs)
-  await replace(name, (tmp) => copyFile(src, tmp));
-const names = (await readdir(out, { withFileTypes: true }))
-  .filter(
-    (e) =>
-      e.isFile() &&
-      /^PrismRover-[\w.-]+\.(?:AppImage|deb|apk|dmg|exe)$/.test(e.name),
-  )
-  .map((e) => e.name)
-  .sort();
-if (!names.length) throw new Error("No installers in releases/");
-const lines = [];
-for (const name of names) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(join(out, name)))
-    hash.update(chunk);
-  lines.push(hash.digest("hex") + "  " + name);
-}
-await replace("SHA256SUMS.txt", (tmp) =>
-  writeFile(tmp, lines.join("\n") + "\n"),
-);
-console.log(`releases/ — ${inputs.length} updated, ${names.length} installers`);

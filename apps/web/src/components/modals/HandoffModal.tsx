@@ -1,8 +1,8 @@
 import { brandName } from "@/platform/workspaces";
 import { agentAvailable } from "@/store/agentAvailability";
 import { useEffect, useState, type FormEvent } from "react";
-import { ArrowRightLeft, Check, Copy, Globe, Settings, Unlock } from "lucide-react";
-import type { PeerThreadHandoffBundle } from "@prism-rover/protocol";
+import { ArrowRightLeft, Check, Globe, Settings } from "lucide-react";
+import {PeerTransfer} from "./PeerTransfer";
 import { ModelField, type Selection } from "@/components/ui/ModelPicker";
 import { Action, TextField } from "@/components/ui/Controls";
 import { Modal } from "@/components/ui/Modal";
@@ -29,16 +29,21 @@ export function HandoffModal() {
   const [model, setModel] = useState<Selection>({});
   const [notes, setNotes] = useState("");
   const [busy, setBusy] = useState(false);
-  const [tab, setTab] = useState<"provider" | "peer">("provider");
-  const [targetNodeName, setTargetNodeName] = useState("");
-  const [exportedBundle, setExportedBundle] = useState<PeerThreadHandoffBundle | null>(null);
-  const [importJson, setImportJson] = useState("");
-  const nodes = useWorkbenchStore((s) => s.nodes);
-  const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
-  const activeRepoId = useWorkbenchStore(
-    (s) => s.worktrees.find((w) => w.id === s.activeWorktreeId)?.repoId ?? s.repos[0]?.id ?? null,
-  );
+  const lease = useWorkbenchStore(s => thread && s.handoffs[thread.id]);
+  const locked = !!lease && lease.state !== "idle";
+  const [chosenTab, setTab] = useState<"provider" | "peer">("provider");
+  const tab = locked ? "peer" : chosenTab;
   const open = handoff && !!thread;
+  const stillWaiting = useWorkbenchStore(s =>
+    s.questions.some(q => q.threadId === thread?.id && q.status === "pending")
+    || s.permissions.some(p => p.threadId === thread?.id && p.status === "pending"));
+  const suggested = useWorkbenchStore(s => {
+    if (!thread || thread.status !== "blocked") return undefined;
+    const last = s.threadEvents[thread.id]?.findLast(e => e.kind === "error");
+    return last?.kind === "error" && last.turn === thread.turnCount && last.payload.quotaExhausted
+      ? s.apiProfiles.find(p => p.id === last.payload.failoverProfileId && p.id !== thread.profileId)
+      : undefined;
+  });
   const selected = id
     ? available.find((a) => a.id === id)
     : (available.find((a) => a.id !== thread?.provider) ?? available[0]);
@@ -53,10 +58,17 @@ export function HandoffModal() {
       setModel({});
       setNotes("");
       setTab("provider");
-      setExportedBundle(null);
-      setImportJson("");
-    } else void store().refreshAgents();
-  }, [open, store, host]);
+    } else {
+      void store().refreshAgents();
+      if (suggested) {
+        setId("api");
+        setModel({ profileId:suggested.id, model:suggested.model });
+      }
+    }
+  }, [open, store, host, thread?.id, suggested?.id, suggested?.model]);
+  useEffect(() => {
+    if (open && locked) setTab("peer");
+  }, [open, locked]);
   if (!open) return null;
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -65,7 +77,7 @@ export function HandoffModal() {
       !selected ||
       busy ||
       thread?.status === "working" ||
-      thread?.status === "blocked"
+      stillWaiting
     )
       return;
     setBusy(true);
@@ -79,6 +91,8 @@ export function HandoffModal() {
           notes.trim() || undefined,
           selected.supportsModel ? model.profileId : undefined,
           model.reasoningEffort,
+          undefined,
+          selected.supportsModel ? model.instanceId : undefined,
         );
     } finally {
       setBusy(false);
@@ -89,11 +103,18 @@ export function HandoffModal() {
       open={open}
       onClose={close}
       title={t("thread.handoffTitle")}
-      subtitle={t("thread.handoffDesc")}
+      subtitle={tab==="provider"?t("thread.handoffDesc"):undefined}
     >
+      {suggested && tab === "provider" && (
+        <p className="mb-3 text-xs text-[var(--text-secondary)]" data-testid="suggested-profile">
+          {zh ? "备用配置建议 " : "Suggested API profile "}<b>{suggested.name}</b>
+          {zh ? "。仅在你确认后切换，已发送的请求不会自动重试。" : ". Confirm to switch. The original request will not be retried."}
+        </p>
+      )}
       <div className="mb-3 flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-xs">
         <Action
           type="button"
+          disabled={busy || locked}
           onClick={() => setTab("provider")}
           className={`flex-1 rounded-md px-2.5 py-1.5 font-medium ${
             tab === "provider"
@@ -105,6 +126,7 @@ export function HandoffModal() {
         </Action>
         <Action
           type="button"
+          disabled={busy}
           onClick={() => setTab("peer")}
           className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium ${
             tab === "peer"
@@ -113,141 +135,12 @@ export function HandoffModal() {
           }`}
         >
           <Globe size={13} />
-          <span>{zh ? "跨宿主机热迁移 (Peer Handoff)" : "Cross-Host Peer Handoff"}</span>
+          <span>{zh ? "跨主机迁移" : "Transfer session"}</span>
         </Action>
       </div>
 
       {tab === "peer" && thread ? (
-        <div className="space-y-3 text-xs">
-          <p className="text-[11.5px] text-[var(--text-muted)]">
-            {zh
-              ? "单活状态机锁定源线程（自动拒绝 .lfsconfig 外部拉取与路径穿越），打包对话历史 + 未提交 Git 补丁包迁往另一台宿主机。"
-              : "Single-Live Lock exports transcript + uncommitted Git patch bundle (blocking .lfsconfig & path traversal) for another host."}
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={targetNodeName}
-              onChange={(e) => setTargetNodeName(e.target.value)}
-              className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs"
-            >
-              <option value="">{zh ? "选择目标节点（或通用导出）" : "Target node (or portable export)"}</option>
-              {nodes
-                .filter((n) => n.id !== host)
-                .map((n) => (
-                  <option key={n.id} value={n.name}>
-                    {n.name} ({n.kind})
-                  </option>
-                ))}
-            </select>
-            <Action
-              type="button"
-              disabled={busy || viewOnly}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const res = await store().transport.call("thread.handoffExport", {
-                    threadId: thread.id,
-                    targetNode: targetNodeName || "remote-peer",
-                    includeGitChanges: true,
-                  });
-                  setExportedBundle(res.bundle);
-                  store().showToast(
-                    zh ? "已锁定源线程并导出校验迁移包" : "Thread locked & handoff bundle exported",
-                    "success",
-                  );
-                } catch (err) {
-                  store().showToast(err instanceof Error ? err.message : String(err), "error");
-                } finally {
-                  setBusy(false);
-                }
-              }}
-              className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-2 text-[var(--btn-primary-fg)] disabled:opacity-50"
-            >
-              {zh ? "锁定并导出迁移包" : "Lock & Export Bundle"}
-            </Action>
-            <Action
-              type="button"
-              disabled={busy || viewOnly}
-              onClick={async () => {
-                await store().transport.call("thread.handoffAbort", { threadId: thread.id });
-                setExportedBundle(null);
-                store().showToast(zh ? "已释放源线程单活锁" : "Released Single-Live lock", "info");
-              }}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-2 text-[var(--text-secondary)]"
-            >
-              <Unlock size={12.5} />
-              <span>{zh ? "释放锁" : "Unlock"}</span>
-            </Action>
-          </div>
-          {exportedBundle && (
-            <div className="space-y-1.5 rounded-lg border border-[var(--accent-emerald)]/40 bg-[var(--accent-emerald)]/8 p-2.5">
-              <div className="flex items-center justify-between font-mono-num text-[11px]">
-                <span>SHA-256: {exportedBundle.checksumSha256.slice(0, 16)}…</span>
-                <Action
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(JSON.stringify(exportedBundle));
-                    store().showToast(zh ? "已复制迁移包 JSON" : "Copied bundle JSON", "success");
-                  }}
-                  className="inline-flex items-center gap-1 text-[var(--accent-sky)] underline"
-                >
-                  <Copy size={11} />
-                  <span>{zh ? "复制迁移包" : "Copy bundle"}</span>
-                </Action>
-              </div>
-              <div className="text-[10.5px] text-[var(--text-muted)]">
-                {zh
-                  ? `含 ${exportedBundle.events.length} 条事件${exportedBundle.gitBundle?.lfsBlocked ? "（已拦截 .lfsconfig）" : ""}`
-                  : `${exportedBundle.events.length} events packaged`}
-              </div>
-            </div>
-          )}
-          <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-            <div className="font-medium text-[var(--text-primary)]">
-              {zh ? "或粘贴来自源宿主机的迁移包 JSON 导入到当前 Worktree" : "Or paste a bundle JSON to import into current worktree"}
-            </div>
-            <TextField
-              rows={3}
-              value={importJson}
-              onChange={(e) => setImportJson(e.target.value)}
-              placeholder='{"bundleVersion":1,...}'
-              className={`${input} font-mono-num`}
-            />
-            <div className="flex justify-end gap-2">
-              <Action type="button" onClick={close}>{t("modal.cancel")}</Action>
-              <Action
-                type="button"
-                disabled={busy || viewOnly || !importJson.trim() || !activeRepoId || !activeWorktreeId}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    const parsed = JSON.parse(importJson) as PeerThreadHandoffBundle;
-                    const res = await store().transport.call("thread.handoffImport", {
-                      repoId: activeRepoId!,
-                      worktreeId: activeWorktreeId!,
-                      bundle: parsed,
-                    });
-                    store().showToast(
-                      zh
-                        ? `已导入线程「${res.thread.title}」(${res.importedEvents} 条事件)`
-                        : `Imported thread "${res.thread.title}"`,
-                      "success",
-                    );
-                    await store().selectThread(res.thread.id);
-                    close();
-                  } catch (err) {
-                    store().showToast(err instanceof Error ? err.message : String(err), "error");
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-                className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[var(--btn-primary-fg)] disabled:opacity-50"
-              >
-                {zh ? "校验并导入本机" : "Verify & Import"}
-              </Action>
-            </div>
-          </div>
-        </div>
+        <PeerTransfer key={host+":"+thread.id} thread={thread} busy={busy} setBusy={setBusy} />
       ) : (
       <form onSubmit={submit} className="text-sm">
         <fieldset className="min-w-0 space-y-4" disabled={busy || viewOnly}>
@@ -359,7 +252,7 @@ export function HandoffModal() {
               busy ||
               viewOnly ||
               thread?.status === "working" ||
-              thread?.status === "blocked"
+              stillWaiting
             }
             className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-2 text-[var(--btn-primary-fg)] disabled:opacity-50"
           >

@@ -18,4 +18,4 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-[BI 验收](bi-harness-integration.md) 给出了真实外部消费者的入口。Rover 的通用仓库不包含该业务插件。
+[BI Harness](../extensions/bi/) 是内置 UI 示例。官方服务按 [BI 验收契约](prismrover-implementation/review/bi-release.md) 单独核验。普通第三方发布者使用 [数据插件 SDK](../packages/extension-api/README.md)，不能注册服务或加载 React 模块。

@@ -1,3 +1,4 @@
+import {useNeedsYou, useInbox} from "../canvas/useNeedsYou";
 import {features} from "@/platform/workspaces";
 import { useDocuments } from "@/store/documents";
 import { Action } from "@/components/ui/Controls";
@@ -13,14 +14,10 @@ export function MobileBottomTabs() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const mobileTab = useWorkbenchStore((s) => s.mobileTab);
   const setMobileTab = useWorkbenchStore((s) => s.setMobileTab);
-  const permissions = useWorkbenchStore((s) => s.permissions);
-  const questions = useWorkbenchStore((s) => s.questions);
+  const {count:pendingCount}=useInbox(useNeedsYou());
   const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
   const gitDiffMap = useWorkbenchStore((s) => s.gitDiff);
 
-  const pendingCount =
-    permissions.filter((p) => p.status === "pending").length +
-    questions.filter((q) => q.status === "pending").length;
   const diffCount = activeWorktreeId
     ? (gitDiffMap[activeWorktreeId]?.files.length ?? 0)
     : 0;
@@ -60,6 +57,7 @@ export function MobileBottomTabs() {
           <Action
             key={tab.id}
             aria-current={active ? "page" : undefined}
+            aria-label={tab.id==="chat"&&pendingCount>0?tab.label+" · "+pendingCount+(zh?" 待处理":" pending"):undefined}
             type="button"
             onClick={() => {
               if (tab.id === "chat") useDocuments.getState().focus();
@@ -76,6 +74,7 @@ export function MobileBottomTabs() {
               <Icon className="h-4 w-4" />
               {tab.badge !== undefined && tab.badge > 0 && (
                 <span
+                  data-testid={tab.id==="chat"?"mobile-pending":undefined}
                   className={`font-mono-num absolute -top-1.5 -right-3 rounded-full px-1 text-[9px] font-bold ${
                     tab.amber
                       ? "bg-[var(--accent-amber)] text-white"

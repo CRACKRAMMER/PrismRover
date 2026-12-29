@@ -3,15 +3,20 @@
 //! preserves running PTYs, in-progress turns, SQLite DB, and API profiles.
 
 use futures_util::{SinkExt, StreamExt};
+use rover_crypto::atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::{File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    handshake::client::Request,
+    http::header::{HeaderValue, AUTHORIZATION},
+    Message,
+};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeInfo {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -43,8 +48,8 @@ pub struct RuntimeInfo {
 }
 
 pub fn read_runtime_info(data_dir: &Path) -> std::io::Result<RuntimeInfo> {
-    let raw = std::fs::read_to_string(data_dir.join("daemon.json"))?;
-    serde_json::from_str(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let raw = atomic::read_runtime(&data_dir.join("daemon.json"))?;
+    serde_json::from_str(&raw).map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
 
 pub fn newer_desktop_build(candidate: &str, current: &str) -> bool {
@@ -57,7 +62,37 @@ pub fn newer_desktop_build(candidate: &str, current: &str) -> bool {
     if current.is_empty() {
         return true;
     }
-    current.parse::<u64>().map(|prev| next > prev).unwrap_or(false)
+    current
+        .parse::<u64>()
+        .map(|prev| next > prev)
+        .unwrap_or(false)
+}
+
+// Validate the descriptor again at the connection boundary. In particular,
+// an upgrader must never place its long-lived owner credential in the URI.
+fn upgrade_request(old: &RuntimeInfo) -> Result<Request, String> {
+    let invalid = || "expected authenticated local desktop".to_owned();
+    let addr: SocketAddr = old.listen_addr.parse().map_err(|_| invalid())?;
+    if !addr.ip().is_loopback()
+        || addr.port() == 0
+        || old.local_ws_url != format!("ws://{addr}/ws")
+        || old.auth_disabled
+        || old.auth_token.trim().is_empty()
+        || !old.direct_only
+        || !old.desktop_managed
+    {
+        return Err(invalid());
+    }
+    let mut req = old
+        .local_ws_url
+        .as_str()
+        .into_client_request()
+        .map_err(|_| invalid())?;
+    let mut credential =
+        HeaderValue::from_str(&format!("Bearer {}", old.auth_token)).map_err(|_| invalid())?;
+    credential.set_sensitive(true);
+    req.headers_mut().insert(AUTHORIZATION, credential);
+    Ok(req)
 }
 
 /// Waits for an older desktop-managed `proverd` instance to become idle, asks it
@@ -81,27 +116,11 @@ pub async fn wait_for_upgrade(
     {
         return Ok(false);
     }
-    let addr: SocketAddr = old
-        .listen_addr
-        .parse()
-        .map_err(|_| "expected authenticated local desktop".to_string())?;
-    if !addr.ip().is_loopback()
-        || old.local_ws_url != format!("ws://{}/ws", old.listen_addr)
-        || old.auth_disabled
-        || old.auth_token.is_empty()
-        || !old.direct_only
-    {
-        return Err("expected authenticated local desktop".into());
-    }
+    upgrade_request(&old)?;
 
     let lock_path = data_dir.join("upgrade.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| format!("open upgrade.lock: {e}"))?;
+    let lock_file =
+        atomic::open_private_lock(&lock_path).map_err(|e| format!("open upgrade.lock: {e}"))?;
     if lock_file.try_lock().is_err() {
         return Ok(false);
     }
@@ -112,7 +131,16 @@ pub async fn wait_for_upgrade(
             Ok(rt) => rt,
             Err(_) => return Ok(false),
         };
-        if current.instance_id != old_instance || current.pid != old.pid {
+        if current.instance_id != old_instance
+            || current.pid != old.pid
+            || current.node_id != old.node_id
+            || current.local_ws_url != old.local_ws_url
+            || current.auth_token != old.auth_token
+            || current.auth_disabled
+            || !current.desktop_managed
+            || !current.direct_only
+            || current.desktop_build != old.desktop_build
+        {
             return Ok(false);
         }
         match check_upgrade_once(&old, quiet >= 2).await {
@@ -147,35 +175,73 @@ enum CheckError {
     Transient,
 }
 
-async fn check_upgrade_once(old: &RuntimeInfo, request_quit: bool) -> Result<(bool, bool), CheckError> {
-    let url = format!("{}?token={}", old.local_ws_url, old.auth_token);
+fn can_check_legacy_waiters(list: &Value) -> bool {
+    list.get("threads")
+        .and_then(Value::as_array)
+        .is_some_and(|threads| {
+            threads.iter().all(|thread| {
+                matches!(
+                    thread.get("status").and_then(Value::as_str),
+                    Some("idle" | "error" | "quota_exhausted" | "blocked")
+                )
+            })
+        })
+}
+
+async fn check_upgrade_once(
+    old: &RuntimeInfo,
+    request_quit: bool,
+) -> Result<(bool, bool), CheckError> {
+    let request = upgrade_request(old).map_err(|_| CheckError::InstanceChanged)?;
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio_tungstenite::connect_async(&url),
+        tokio_tungstenite::connect_async(request),
     )
     .await
     .map_err(|_| CheckError::Transient)?
     .map_err(|_| CheckError::Transient)?;
 
     let status = rpc_call(&mut ws, 1, "engine.status", json!({})).await?;
-    let managed = status.get("managed").and_then(Value::as_bool).unwrap_or(false);
+    let managed = status
+        .get("managed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let inst = status.get("instance").and_then(Value::as_str).unwrap_or("");
     let bld = status.get("build").and_then(Value::as_str).unwrap_or("");
     if !managed || inst != old.instance_id || bld != old.desktop_build {
         return Err(CheckError::InstanceChanged);
     }
     let busy = status.get("busy").and_then(Value::as_bool).unwrap_or(true);
-    let remote = status.get("remote").and_then(Value::as_bool).unwrap_or(false);
+    let remote = status
+        .get("remote")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     if busy || remote {
         return Ok((false, false));
     }
 
-    let threads_res = rpc_call(&mut ws, 2, "thread.list", json!({})).await?;
-    if let Some(threads) = threads_res.get("threads").and_then(Value::as_array) {
-        for th in threads {
-            let st = th.get("status").and_then(Value::as_str).unwrap_or("");
-            if st == "working" || st == "blocked" {
+    // "blocked" can also mean quota/budget exhaustion. Only live waiters
+    // would be lost. Pre-counter builds need the two authoritative lists.
+    match status.get("pendingDecisions") {
+        Some(value) if value.as_u64() != Some(0) => return Ok((false, false)),
+        Some(_) => {}
+        None => {
+            let threads = rpc_call(&mut ws, 2, "thread.list", json!({})).await?;
+            if !can_check_legacy_waiters(&threads) {
                 return Ok((false, false));
+            }
+            for (id, method, key) in [
+                (3, "permission.list", "permissions"),
+                (5, "question.list", "questions"),
+            ] {
+                let pending = rpc_call(&mut ws, id, method, json!({"status":"pending"})).await?;
+                if !pending
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    return Ok((false, false));
+                }
             }
         }
     }
@@ -193,7 +259,10 @@ async fn check_upgrade_once(old: &RuntimeInfo, request_quit: bool) -> Result<(bo
     .await
     {
         Ok(res) => {
-            let accepted = res.get("accepted").and_then(Value::as_bool).unwrap_or(false);
+            let accepted = res
+                .get("accepted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Ok((true, accepted))
         }
         Err(_) => Ok((false, false)),
@@ -215,12 +284,13 @@ async fn rpc_call(
         "params": params,
     })
     .to_string();
-    ws.send(Message::Text(req.into()))
-        .await
-        .map_err(|_| CheckError::Transient)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    tokio::time::timeout_at(deadline, ws.send(Message::Text(req.into())))
+        .await
+        .map_err(|_| CheckError::Transient)?
+        .map_err(|_| CheckError::Transient)?;
     while tokio::time::Instant::now() < deadline {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let msg = tokio::time::timeout_at(deadline, ws.next())
             .await
             .map_err(|_| CheckError::Transient)?;
         let Some(Ok(Message::Text(txt))) = msg else {
@@ -243,14 +313,86 @@ async fn rpc_call(
 async fn wait_for_engine_lock_release(data_dir: &Path) -> Result<bool, String> {
     let lock_path = data_dir.join("engine.lock");
     for _ in 0..100 {
-        if let Ok(f) = File::options().read(true).write(true).open(&lock_path) {
-            if f.try_lock().is_ok() {
-                return Ok(true);
-            }
-        } else {
+        let f = atomic::open_private_lock(&lock_path)
+            .map_err(|e| format!("check desktop engine lock: {e}"))?;
+        if f.try_lock().is_ok() {
             return Ok(true);
         }
+        drop(f);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err("desktop did not release data directory".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upgrade_handshake_uses_only_an_authorization_header() {
+        use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let old: RuntimeInfo = serde_json::from_value(json!({
+            "desktopBuild": "1", "desktopManaged": true, "instanceId": "old",
+            "nodeId": "node", "nodeName": "test", "pid": 10, "startedAt": "now",
+            "listenAddr":addr.to_string(), "directOnly":true,
+            "localHttpUrl":format!("http://{addr}"), "localWsUrl":format!("ws://{addr}/ws"),
+            "authToken": "fake-upgrade"
+        }))
+        .unwrap();
+        let req = upgrade_request(&old).unwrap();
+        assert!(req.headers()[AUTHORIZATION].is_sensitive());
+        let mut invalid = old.clone();
+        invalid.local_ws_url.push_str("?other=1");
+        assert!(upgrade_request(&invalid).is_err());
+        invalid = old.clone();
+        invalid.auth_token.push('\r');
+        assert!(upgrade_request(&invalid).is_err());
+        invalid = old.clone();
+        invalid.listen_addr = "127.0.0.1:0".into();
+        invalid.local_ws_url = "ws://127.0.0.1:0/ws".into();
+        assert!(upgrade_request(&invalid).is_err());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(stream, |req: &Request, res| {
+                assert_eq!(req.uri().path_and_query().unwrap(), "/ws");
+                assert_eq!(req.headers()["authorization"], "Bearer fake-upgrade");
+                Ok(res)
+            })
+            .await
+            .unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                json!({"id":1,"result":{
+                    "instance":"old", "build":"1", "managed":true, "busy":true, "remote":false,
+                }})
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        };
+        let ((), status) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(server, check_upgrade_once(&old, true))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(status, Ok((false, false))));
+    }
+
+    #[test]
+    fn legacy_blocked_requires_live_waiter_checks_and_unknown_activity_fails_closed() {
+        for response in [
+            json!({}),
+            json!({"threads":[{}]}),
+            json!({"threads":[{"status":"working"}]}),
+            json!({"threads":[{"status":"unknown"}]}),
+        ] {
+            assert!(!can_check_legacy_waiters(&response));
+        }
+        assert!(can_check_legacy_waiters(
+            &json!({"threads":[{"status":"blocked"},{"status":"idle"}]})
+        ));
+    }
 }

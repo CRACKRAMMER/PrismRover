@@ -34,16 +34,18 @@ export function ThreadFindBar({
     <div
       role="search"
       aria-label={zh ? "在当前对话中搜索" : "Find in conversation"}
-      className="absolute top-2.5 right-6 z-20 flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs shadow-lg"
+      className="thread-find absolute top-2.5 right-6 z-20 flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs shadow-lg"
     >
       <Search size={13} className="shrink-0 text-[var(--text-muted)]" />
       <Field
         ref={inputRef}
         type="search"
+        aria-label={zh ? "在会话中查找" : "Find in thread"}
         value={query}
         onChange={(e) => onQueryChange(e.target.value)}
         placeholder={zh ? "搜索消息、命令或输出…" : "Find in thread…"}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Escape") {
             e.preventDefault();
             onClose();

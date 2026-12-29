@@ -7,6 +7,7 @@
 //! - Official window screenshot via `/usr/sbin/screencapture -x -o -l <windowID>`
 //! - Password manager blocklist + macOS dangerous key-combo guardrails (`super::safety`).
 
+use super::bridge_io::Helper;
 use super::safety::{check_blocked_key_combo, is_blocked_password_manager};
 use crate::{field, sensitive_field_label};
 use anyhow::{bail, ensure, Context, Result};
@@ -15,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 const JXA_CHECK_TCC: &str = r#"
 ObjC.import('ApplicationServices');
@@ -45,7 +47,22 @@ JSON.stringify(out);
 
 const JXA_INSPECT_AND_ACT: &str = r#"
 function run(argv) {
-  const req = JSON.parse(argv[0]);
+  ObjC.import('Foundation');
+  ObjC.import('CoreGraphics');
+  const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const req = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+  if (req.op === 'probe') return JSON.stringify({echo:req.echo});
+  function pinned() {
+    const opts = $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements;
+    const list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(opts, $.kCGNullWindowID)) || [];
+    const matches = list.filter(w => Number(w.kCGWindowLayer || 0) === 0 &&
+        Number(w.kCGWindowOwnerPID) === req.pid &&
+        String(w.kCGWindowOwnerName || '').trim() === req.owner &&
+        String(w.kCGWindowName || '').trim() === req.title);
+    return matches.length === 1 && Number(matches[0].kCGWindowNumber) === req.windowId;
+  }
+  const changed = JSON.stringify({error:'Target window changed or ambiguous. Refresh the window list.'});
+  if (!req.title || !pinned()) return changed;
   const se = Application('System Events');
   const procs = se.processes.whose({ unixId: req.pid })();
   if (!procs || procs.length === 0) {
@@ -56,11 +73,13 @@ function run(argv) {
   const wins = proc.windows();
   for (let i = 0; i < wins.length; i++) {
     try {
-      const name = String(wins[i].name() || '');
-      if (!req.title || name === req.title) { win = wins[i]; break; }
+      const name = String(wins[i].name() || '').trim();
+      if (name === req.title) {
+        if (win) return changed;
+        win = wins[i];
+      }
     } catch {}
   }
-  if (!win && wins.length > 0) win = wins[0];
   if (!win) {
     return JSON.stringify({ error: 'Window no longer available' });
   }
@@ -74,7 +93,7 @@ function run(argv) {
   let targetEl = null;
 
   function walk(el, path) {
-    if (visited >= 600 || items.length >= 160) return;
+    if (visited >= 600 || items.length >= 160) { sensitive = true; return; }
     visited++;
     let role = '';
     let desc = '';
@@ -86,7 +105,10 @@ function run(argv) {
     try { desc = String(el.description() || ''); } catch {}
     try { enabled = Boolean(el.enabled()); } catch {}
     const label = (title || desc || '').trim().slice(0, 120);
-    const isSecure = role === 'AXSecureTextField' || /password|passwd|passcode|otp|验证码|密码/i.test(label);
+    let subrole = '';
+    try { subrole = String(el.subrole() || ''); } catch {}
+    const isSecure = role === 'AXSecureTextField' || subrole === 'AXSecureTextField' ||
+      /password|passwd|passcode|otp|verification code|pin code|security code|card number|credit card|cvv|cvc|api[ _]key|private key|银行卡|安全码|私钥|验证码|密码/i.test(label);
     if (isSecure) {
       sensitive = true;
       lines.push(role + ' · [REDACTED]');
@@ -109,11 +131,14 @@ function run(argv) {
     }
     let children = [];
     try { children = el.uiElements(); } catch {}
-    for (let i = 0; i < children.length && visited < 600; i++) {
+    for (let i = 0; i < children.length; i++) {
+      if (visited >= 600 || items.length >= 160) { sensitive = true; return; }
       walk(children[i], path + '/' + i);
     }
   }
   walk(win, '0');
+  if (sensitive) return JSON.stringify({sensitive:true});
+  if (!pinned() || String(win.name() || '').trim() !== req.title) return changed;
 
   if (req.op === 'click') {
     if (sensitive) return JSON.stringify({ sensitive: true });
@@ -121,9 +146,7 @@ function run(argv) {
     try {
       targetEl.el.actions.byName('AXPress').perform();
     } catch (e) {
-      try { targetEl.el.click(); } catch (e2) {
-        return JSON.stringify({ error: 'AXPress failed: ' + String(e2) });
-      }
+      return JSON.stringify({error:'AXPress not confirmed. Check the window before retrying.'});
     }
   } else if (req.op === 'fill') {
     if (sensitive) return JSON.stringify({ sensitive: true });
@@ -131,25 +154,10 @@ function run(argv) {
     try {
       targetEl.el.value = String(req.text || '');
     } catch (e) {
-      return JSON.stringify({ error: 'AXSetValue failed: ' + String(e) });
-    }
-  } else if (req.op === 'press_key') {
-    if (sensitive) return JSON.stringify({ sensitive: true });
-    const k = String(req.key || '');
-    const mods = req.modifiers || [];
-    const using = [];
-    for (const m of mods) {
-      if (m === 'cmd') using.push('command down');
-      if (m === 'ctrl') using.push('control down');
-      if (m === 'alt') using.push('option down');
-      if (m === 'shift') using.push('shift down');
-    }
-    try {
-      se.keystroke(k, { using });
-    } catch (e) {
-      return JSON.stringify({ error: 'keystroke failed: ' + String(e) });
+      return JSON.stringify({error:'AXSetValue not confirmed. Check the window before retrying.'});
     }
   }
+  if (req.op === 'click' || req.op === 'fill') return JSON.stringify({performed:true, mode:'background'});
 
   return JSON.stringify({
     title: winTitle || req.owner,
@@ -164,21 +172,12 @@ function run(argv) {
 fn run_jxa(script: &str, arg: Option<&str>) -> Result<Value> {
     let mut cmd = Command::new("/usr/bin/osascript");
     cmd.args(["-l", "JavaScript", "-e", script]);
-    if let Some(a) = arg {
-        cmd.arg(a);
-    }
-    let out = cmd
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .output()
-        .context("run osascript JXA")?;
-    ensure!(
-        out.status.success(),
-        "macOS JXA failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut helper = Helper::start(&mut cmd, true)?;
+    let out = helper.call(
+        arg.unwrap_or_default().as_bytes().to_vec(),
+        Duration::from_secs(8),
+    )?;
+    let raw = String::from_utf8_lossy(&out);
     serde_json::from_str(raw.trim()).context("parse macOS JXA JSON")
 }
 
@@ -191,19 +190,22 @@ fn capture_window_png_base64(window_id: u64) -> Option<String> {
         .suffix(".png")
         .tempfile()
         .ok()?;
-    let status = Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o", "-l", &window_id.to_string()])
-        .arg(tmp.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    if !status.success() {
+    let mut cmd = Command::new("/usr/sbin/screencapture");
+    cmd.args(["-x", "-o", "-l", &window_id.to_string()])
+        .arg(tmp.path());
+    let mut capture = Helper::start(&mut cmd, true).ok()?;
+    capture.call(Vec::new(), Duration::from_secs(4)).ok()?;
+    if tmp.as_file().metadata().ok()?.len() > 10 * 1024 * 1024 {
         return None;
     }
-    let bytes = fs::read(tmp.path()).ok()?;
-    if bytes.is_empty() {
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    fs::File::open(tmp.path())
+        .ok()?
+        .take(10 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() > 10 * 1024 * 1024 {
         return None;
     }
     Some(BASE64.encode(bytes))
@@ -255,7 +257,11 @@ pub fn windows() -> Result<Value> {
         } else {
             format!("{owner} — {title}")
         };
-        if owner.to_ascii_lowercase().contains("prismrover")
+        if title.is_empty()
+            || pid <= 0
+            || window_id == 0
+            || title.to_ascii_lowercase().contains("prismrover")
+            || owner.to_ascii_lowercase().contains("prismrover")
             || is_blocked_password_manager(&owner)
             || is_blocked_password_manager(&title)
             || sensitive_field_label(&title)
@@ -288,7 +294,13 @@ impl MacosSession {
         let pin: MacWindowPin =
             serde_json::from_str(target).context("invalid macOS window target id")?;
         ensure!(
-            !is_blocked_password_manager(&pin.owner)
+            pin.pid > 0
+                && pin.window_id > 0
+                && !pin.title.trim().is_empty()
+                && !pin.owner.trim().is_empty()
+                && !pin.owner.to_ascii_lowercase().contains("prismrover")
+                && !pin.title.to_ascii_lowercase().contains("prismrover")
+                && !is_blocked_password_manager(&pin.owner)
                 && !is_blocked_password_manager(&pin.title)
                 && !sensitive_field_label(&pin.title),
             "Protected credential/password-manager window cannot be automated"
@@ -300,7 +312,8 @@ impl MacosSession {
         if op == "scroll" {
             bail!("Scroll is not supported in official macOS background A11y mode");
         }
-        let mut req = json!({
+        let req = json!({
+            "windowId": self.pin.window_id,
             "op": op,
             "pid": self.pin.pid,
             "owner": self.pin.owner,
@@ -317,32 +330,27 @@ impl MacosSession {
             if let Err(reason) = check_blocked_key_combo("macos", combo) {
                 bail!("{reason}");
             }
-            let parts: Vec<String> = combo
-                .split('+')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let key = parts.last().cloned().unwrap_or_default();
-            let mods: Vec<&str> = parts[..parts.len().saturating_sub(1)]
-                .iter()
-                .filter_map(|m| match m.as_str() {
-                    "cmd" | "command" | "meta" | "super" => Some("cmd"),
-                    "ctrl" | "control" => Some("ctrl"),
-                    "alt" | "option" => Some("alt"),
-                    "shift" => Some("shift"),
-                    _ => None,
-                })
-                .collect();
-            req["key"] = json!(key);
-            req["modifiers"] = json!(mods);
+            bail!("Global keystrokes are unavailable in background mode. Use a specific control.");
         }
 
         let mut out = run_jxa(JXA_INSPECT_AND_ACT, Some(&req.to_string()))?;
         if let Some(err) = out.get("error").and_then(Value::as_str) {
             bail!("{err}");
         }
-        if out["sensitive"] != true {
+        if out["sensitive"] == true {
+            return Ok(json!({"sensitive":true}));
+        }
+        if out["performed"] != true {
             if let Some(png_b64) = capture_window_png_base64(self.pin.window_id) {
+                // A capture is asynchronous. Confirm the same owner and title
+                // are still bound to this window number before releasing it.
+                let expected = serde_json::to_value(&self.pin)?;
+                ensure!(
+                    run_jxa(JXA_LIST_WINDOWS, None)?
+                        .as_array()
+                        .is_some_and(|entries| entries.contains(&expected)),
+                    "Target window changed"
+                );
                 if op == "visual_snapshot" {
                     out["imageBase64"] = json!(png_b64);
                     out["format"] = json!("png");
@@ -352,5 +360,16 @@ impl MacosSession {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn probe_reads_private_stdin_without_accessing_desktop() {
+        let request = json!({"op":"probe","echo":"回归\"\n🪐"});
+        let reply = run_jxa(JXA_INSPECT_AND_ACT, Some(&request.to_string())).unwrap();
+        assert_eq!(reply["echo"], request["echo"]);
     }
 }

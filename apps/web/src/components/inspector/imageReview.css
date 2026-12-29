@@ -1,0 +1,68 @@
+.review-image {
+  padding: 12px;
+  font: 12px/1.5 var(--font-sans, sans-serif);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.review-image header,
+.review-image figcaption {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.review-image button {
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 5px 9px;
+  background: var(--bg-canvas);
+}
+.review-side {
+  display: flex;
+  gap: 8px;
+}
+.review-side figure {
+  min-width: 0;
+  flex: 1;
+}
+.review-image img {
+  display: block;
+  width: 100%;
+  max-height: min(44vh, 440px);
+  object-fit: contain;
+}
+.review-swipe {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  background: var(--bg-canvas);
+  min-height: 72px;
+}
+.review-swipe > div {
+  grid-area: 1/1;
+  display: grid;
+  place-items: center;
+  background: var(--bg-canvas);
+}
+.review-swipe > i {
+  position: absolute;
+  pointer-events: none;
+  inset-block: 0;
+  width: 2px;
+  background: var(--accent-sky);
+}
+.review-swipe > input[type="range"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ew-resize;
+}
+.review-swipe:focus-within {
+  outline: 2px solid var(--accent-sky);
+  outline-offset: 2px;
+}

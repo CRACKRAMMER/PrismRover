@@ -6,15 +6,15 @@
 //! root before reading any transcript file.
 
 use crate::manager::{AgentError, AgentManager, AgentResult};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use rand::RngCore;
 use rover_platform::cli_env::home_dir;
 use rover_protocol::{ExternalCliSessionSummary, HistoryMessage, Thread};
 use serde_json::Value;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+mod transcript;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
+use transcript::Snapshot;
 
 const MAX_SCAN_FILES_PER_PROVIDER: usize = 250;
 const MAX_IMPORTED_MESSAGES: usize = 200;
@@ -29,10 +29,8 @@ pub fn admit_transcript_path(root: &Path, candidate: &Path) -> Result<PathBuf, S
     {
         return Err("transcript path contains parent traversal (`..`)".into());
     }
-    let canon_root = std::fs::canonicalize(root)
-        .map_err(|e| format!("session root unavailable ({}): {e}", root.display()))?;
-    let canon_candidate = std::fs::canonicalize(candidate)
-        .map_err(|e| format!("transcript path unavailable ({}): {e}", candidate.display()))?;
+    let canon_root = std::fs::canonicalize(root).map_err(|_| "session root unavailable")?;
+    let canon_candidate = std::fs::canonicalize(candidate).map_err(|_| "transcript unavailable")?;
     if !canon_candidate.starts_with(&canon_root) {
         return Err("transcript path escapes allowed CLI session root".into());
     }
@@ -50,7 +48,7 @@ pub fn admit_transcript_path(root: &Path, candidate: &Path) -> Result<PathBuf, S
     Ok(canon_candidate)
 }
 
-fn codex_sessions_roots() -> Vec<PathBuf> {
+pub(crate) fn codex_sessions_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(custom) = std::env::var("CODEX_HOME") {
         let trimmed = custom.trim();
@@ -67,7 +65,7 @@ fn codex_sessions_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn claude_projects_roots() -> Vec<PathBuf> {
+pub(crate) fn claude_projects_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR") {
         let trimmed = custom.trim();
@@ -84,66 +82,146 @@ fn claude_projects_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn collect_jsonl_files(root: &Path, max_depth: usize, max_files: usize) -> Vec<(PathBuf, u128)> {
-    let mut out = Vec::new();
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        depth: usize,
-        max_depth: usize,
-        max_files: usize,
-        out: &mut Vec<(PathBuf, u128)>,
-    ) {
-        if depth > max_depth || out.len() >= max_files {
-            return;
+/// Fast, non-parsing catalog for both Vault refresh and the import picker.
+/// The opaque key includes the file and generation, not just the CLI ID.
+/// Copies of the same session in different roots cannot evict each other.
+pub(crate) struct Source {
+    pub provider: &'static str,
+    root: PathBuf,
+    pub path: PathBuf,
+    pub generation: String,
+    pub modified_ns: u128,
+    pub size_bytes: i64,
+}
+
+impl Source {
+    pub(crate) fn admit(provider: &'static str, root: &Path, path: &Path) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let path = admit_transcript_path(root, path).ok()?;
+        let info = path.symlink_metadata().ok()?;
+        if !info.is_file() {
+            return None;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+        let modified_ns = info
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        let size_bytes = i64::try_from(info.len()).ok()?;
+        let mut digest = Sha256::new();
+        digest.update(path.to_str()?.as_bytes());
+        digest.update(modified_ns.to_le_bytes());
+        digest.update(size_bytes.to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            digest.update(info.dev().to_le_bytes());
+            digest.update(info.ino().to_le_bytes());
+            digest.update(info.ctime().to_le_bytes());
+            digest.update(info.ctime_nsec().to_le_bytes());
+        }
+        let generation = format!("cli:{provider}:{:x}", digest.finalize());
+        Some(Self {
+            provider,
+            root: root.into(),
+            path,
+            generation,
+            modified_ns,
+            size_bytes,
+        })
+    }
+
+    pub(crate) fn read(&self) -> Option<ParsedExternalSession> {
+        let snapshot = read_snapshot(&self.root, &self.path).ok()?;
+        let after = Self::admit(self.provider, &self.root, &self.path)?;
+        if self.generation != after.generation {
+            return None;
+        }
+        let parsed = snapshot.parse(self.provider, &self.path).ok()?;
+        (!parsed.messages.is_empty()).then_some(parsed)
+    }
+}
+
+pub(crate) fn sources(
+    provider: &'static str,
+    roots: &[PathBuf],
+    deadline: Option<Instant>,
+) -> Option<Vec<Source>> {
+    let depth = if provider == "codex" { 6 } else { 4 };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        let Ok(canonical) = root.canonicalize() else {
+            continue;
         };
-        for entry in entries.flatten() {
-            if out.len() >= max_files {
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let mut dirs = vec![(root.clone(), 0)];
+        let mut remaining = 25_000;
+        while let Some((dir, d)) = dirs.pop() {
+            if remaining == 0 {
                 break;
             }
-            let p = entry.path();
-            let Ok(ft) = entry.file_type() else {
+            if deadline.is_some_and(|t| Instant::now() >= t) {
+                return None;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                walk(root, &p, depth + 1, max_depth, max_files, out);
-            } else if ft.is_file() {
-                if let Ok(admitted) = admit_transcript_path(root, &p) {
-                    let mtime = entry
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    out.push((admitted, mtime));
+            for entry in entries.flatten() {
+                if remaining == 0 {
+                    break;
+                }
+                remaining -= 1;
+                if deadline.is_some_and(|t| Instant::now() >= t) {
+                    return None;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if ft.is_dir() && d < depth {
+                    dirs.push((path, d + 1));
+                } else if ft.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("jsonl"))
+                {
+                    if let Some(item) = Source::admit(provider, root, &path) {
+                        out.push(item);
+                    }
                 }
             }
         }
     }
-    if root.is_dir() {
-        walk(root, root, 0, max_depth, max_files, &mut out);
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.1));
-    out
+    out.sort_unstable_by(|a, b| {
+        b.modified_ns
+            .cmp(&a.modified_ns)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out.truncate(MAX_SCAN_FILES_PER_PROVIDER);
+    Some(out)
 }
 
 fn extract_text_content(val: &Value) -> String {
     if let Some(s) = val.as_str() {
-        return s.trim().to_string();
+        return s.to_string();
     }
     if let Some(arr) = val.as_array() {
         let mut parts = Vec::new();
         for item in arr {
+            if item
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| !matches!(kind, "text" | "input_text" | "output_text"))
+            {
+                continue;
+            }
             if let Some(s) = item.as_str() {
                 if !s.trim().is_empty() {
-                    parts.push(s.trim().to_string());
+                    parts.push(s.to_string());
                 }
             } else if let Some(t) = item
                 .get("text")
@@ -151,9 +229,8 @@ fn extract_text_content(val: &Value) -> String {
                 .or_else(|| item.get("output_text"))
                 .and_then(Value::as_str)
             {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    parts.push(trimmed.to_string());
+                if !t.trim().is_empty() {
+                    parts.push(t.to_string());
                 }
             }
         }
@@ -166,7 +243,7 @@ fn clip_str(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
+    let mut end = max_bytes.saturating_sub('…'.len_utf8());
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
@@ -182,17 +259,9 @@ pub struct ParsedExternalSession {
     pub title: String,
     pub updated_at: String,
     pub messages: Vec<HistoryMessage>,
-}
-
-fn file_mtime_iso(path: &Path) -> String {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|t| {
-            let dt: DateTime<Utc> = t.into();
-            dt.to_rfc3339()
-        })
-        .unwrap_or_else(|| Utc::now().to_rfc3339())
+    pub revision: String,
+    pub truncated: bool,
+    native_id: bool,
 }
 
 fn fallback_session_id_from_path(path: &Path) -> String {
@@ -202,234 +271,32 @@ fn fallback_session_id_from_path(path: &Path) -> String {
         .to_string()
 }
 
-fn push_normalized_message(out: &mut Vec<HistoryMessage>, role: &str, raw_text: String) {
-    let trimmed = raw_text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let clipped = clip_str(trimmed, MAX_MESSAGE_BYTES);
-    if let Some(last) = out.last_mut() {
-        if last.role == role {
-            if last.text.len() + clipped.len() + 2 <= MAX_MESSAGE_BYTES {
-                last.text.push_str("\n\n");
-                last.text.push_str(&clipped);
-            }
-            return;
-        }
-    }
-    if out.len() < MAX_IMPORTED_MESSAGES {
-        out.push(HistoryMessage {
-            role: role.to_string(),
-            text: clipped,
-        });
-    }
+fn read_snapshot(root: &Path, path: &Path) -> Result<Snapshot, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| "session directory unavailable")?;
+    let rel = path
+        .strip_prefix(&root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or("invalid transcript path")?;
+    let file =
+        rover_git::open_regular_file(&root, rel).map_err(|_| "cannot read local transcript")?;
+    Snapshot::read(file)
 }
 
-/// Parses a Codex JSONL rollout transcript into normalized metadata + messages.
+fn parse_file(provider: &str, path: &Path) -> Result<ParsedExternalSession, String> {
+    let root = path.parent().ok_or("invalid transcript path")?;
+    let approved = admit_transcript_path(root, path)?;
+    read_snapshot(root, &approved)?.parse(provider, &approved)
+}
+
 pub fn parse_codex_jsonl(path: &Path) -> Result<ParsedExternalSession, String> {
-    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut session_id = String::new();
-    let mut cwd = String::new();
-    let mut model = String::new();
-    let mut updated_at = String::new();
-    let mut messages: Vec<HistoryMessage> = Vec::new();
-
-    for line in reader.lines().take(20_000).flatten() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(ts) = val.get("timestamp").and_then(Value::as_str) {
-            if !ts.is_empty() {
-                updated_at = ts.to_string();
-            }
-        }
-        let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let payload = val.get("payload").unwrap_or(&val);
-
-        if kind == "session_meta" || val.get("id").is_some() && session_id.is_empty() {
-            if session_id.is_empty() {
-                if let Some(id) = payload
-                    .get("id")
-                    .or_else(|| payload.get("session_id"))
-                    .or_else(|| val.get("id"))
-                    .and_then(Value::as_str)
-                {
-                    if !id.trim().is_empty() {
-                        session_id = id.trim().to_string();
-                    }
-                }
-            }
-            if cwd.is_empty() {
-                if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
-                    cwd = c.trim().to_string();
-                }
-            }
-            if model.is_empty() {
-                if let Some(m) = payload
-                    .get("model")
-                    .or_else(|| payload.get("model_name"))
-                    .and_then(Value::as_str)
-                {
-                    model = m.trim().to_string();
-                }
-            }
-        }
-
-        if kind == "turn_context" && model.is_empty() {
-            if let Some(m) = payload.get("model").and_then(Value::as_str) {
-                model = m.trim().to_string();
-            }
-            if cwd.is_empty() {
-                if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
-                    cwd = c.trim().to_string();
-                }
-            }
-        }
-
-        // Standard Codex rollout format (`response_item` with role user/assistant, or `event_msg`).
-        if kind == "response_item" || kind == "message" {
-            let role = payload
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if role == "user" || role == "assistant" {
-                let text = payload
-                    .get("content")
-                    .map(extract_text_content)
-                    .unwrap_or_default();
-                push_normalized_message(&mut messages, role, text);
-            }
-        } else if kind == "event_msg" {
-            let ev_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-            if ev_type == "user_message" {
-                let text = payload
-                    .get("message")
-                    .or_else(|| payload.get("text"))
-                    .map(extract_text_content)
-                    .unwrap_or_default();
-                push_normalized_message(&mut messages, "user", text);
-            } else if ev_type == "agent_message" {
-                let text = payload
-                    .get("message")
-                    .or_else(|| payload.get("text"))
-                    .map(extract_text_content)
-                    .unwrap_or_default();
-                push_normalized_message(&mut messages, "assistant", text);
-            }
-        }
-    }
-
-    if session_id.is_empty() {
-        session_id = fallback_session_id_from_path(path);
-    }
-    if updated_at.is_empty() {
-        updated_at = file_mtime_iso(path);
-    }
-    let title = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| first_line_title(&m.text, "Codex CLI Session"))
-        .unwrap_or_else(|| format!("Codex · {}", session_id.chars().take(12).collect::<String>()));
-
-    Ok(ParsedExternalSession {
-        provider: "codex".into(),
-        session_id,
-        cwd,
-        model,
-        title,
-        updated_at,
-        messages,
-    })
+    parse_file("codex", path)
 }
 
-/// Parses a Claude Code project JSONL transcript into normalized metadata + messages.
 pub fn parse_claude_jsonl(path: &Path) -> Result<ParsedExternalSession, String> {
-    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut session_id = String::new();
-    let mut cwd = String::new();
-    let mut model = String::new();
-    let mut updated_at = String::new();
-    let mut messages: Vec<HistoryMessage> = Vec::new();
-
-    for line in reader.lines().take(20_000).flatten() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if session_id.is_empty() {
-            if let Some(id) = val.get("sessionId").and_then(Value::as_str) {
-                if !id.trim().is_empty() {
-                    session_id = id.trim().to_string();
-                }
-            }
-        }
-        if cwd.is_empty() {
-            if let Some(c) = val.get("cwd").and_then(Value::as_str) {
-                cwd = c.trim().to_string();
-            }
-        }
-        if let Some(ts) = val.get("timestamp").and_then(Value::as_str) {
-            if !ts.is_empty() {
-                updated_at = ts.to_string();
-            }
-        }
-
-        let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let msg = val.get("message");
-        if model.is_empty() {
-            if let Some(m) = msg
-                .and_then(|m| m.get("model"))
-                .and_then(Value::as_str)
-            {
-                model = m.trim().to_string();
-            }
-        }
-        if kind == "user" || kind == "assistant" {
-            let role = msg
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str)
-                .unwrap_or(kind);
-            if role == "user" || role == "assistant" {
-                let text = msg
-                    .and_then(|m| m.get("content"))
-                    .or_else(|| val.get("content"))
-                    .map(extract_text_content)
-                    .unwrap_or_default();
-                push_normalized_message(&mut messages, role, text);
-            }
-        }
-    }
-
-    if session_id.is_empty() {
-        session_id = fallback_session_id_from_path(path);
-    }
-    if updated_at.is_empty() {
-        updated_at = file_mtime_iso(path);
-    }
-    let title = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| first_line_title(&m.text, "Claude CLI Session"))
-        .unwrap_or_else(|| format!("Claude · {}", session_id.chars().take(12).collect::<String>()));
-
-    Ok(ParsedExternalSession {
-        provider: "claude_code".into(),
-        session_id,
-        cwd,
-        model,
-        title,
-        updated_at,
-        messages,
-    })
+    parse_file("claude_code", path)
 }
 
 fn first_line_title(text: &str, fallback: &str) -> String {
@@ -447,12 +314,130 @@ fn first_line_title(text: &str, fallback: &str) -> String {
 }
 
 fn paths_match_worktree(cwd: &str, worktree_path: &str) -> bool {
-    let a = cwd.trim().trim_end_matches(['/', '\\']);
-    let b = worktree_path.trim().trim_end_matches(['/', '\\']);
-    if a.is_empty() || b.is_empty() {
-        return false;
+    let cwd = Path::new(cwd);
+    let worktree = Path::new(worktree_path);
+    cwd.is_absolute()
+        && worktree.is_absolute()
+        && !cwd.components().any(|c| matches!(c, Component::ParentDir))
+        && cwd.starts_with(worktree)
+}
+
+impl ParsedExternalSession {
+    fn can_resume(&self, worktree: &str) -> bool {
+        self.native_id
+            && paths_match_worktree(&self.cwd, worktree)
+            && Path::new(&self.cwd) == Path::new(worktree)
     }
-    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+/// A directory with many 100 MiB logs should not require gigabytes of
+/// reads on each filter change. Limit opens, bytes *and* returned items.
+const MAX_PAGE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_PAGE_OPENS: usize = 100;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub sessions: Vec<ExternalCliSessionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub skipped: usize,
+    pub catalog_limited: bool,
+}
+
+fn history_page(
+    codex_roots: &[PathBuf],
+    claude_roots: &[PathBuf],
+    worktree: Option<&str>,
+    filter: Option<&str>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<HistoryPage, &'static str> {
+    use sha2::{Digest, Sha256};
+    let provider_filter = filter.unwrap_or_default();
+    if !matches!(provider_filter, "" | "codex" | "claude_code")
+        || worktree.is_some_and(|scope| scope.len() > 4096)
+        || cursor.is_some_and(|c| c.len() != 64)
+    {
+        return Err("invalid history parameters; refresh and try again");
+    }
+    let mut candidates = Vec::new();
+    let mut catalog_limited = false;
+    for (provider, roots) in [("codex", codex_roots), ("claude_code", claude_roots)] {
+        if provider_filter.is_empty() || provider_filter == provider {
+            let files = sources(provider, roots, None).unwrap_or_default();
+            catalog_limited |= files.len() == MAX_SCAN_FILES_PER_PROVIDER;
+            candidates.extend(files);
+        }
+    }
+    candidates.sort_by_key(|file| std::cmp::Reverse(file.modified_ns));
+
+    // Bind continuation to the ordered, already inspected prefix. Adding or
+    // moving a newer log must not skip items, reuse stale summaries or let
+    // a cursor address an arbitrary path. Never accept a client file offset.
+    let mut prefix = Sha256::new();
+    prefix.update(provider_filter.as_bytes());
+    prefix.update([0]);
+    prefix.update(worktree.unwrap_or_default().as_bytes());
+    let mut files = candidates.into_iter().peekable();
+    if let Some(cursor) = cursor {
+        loop {
+            let file = files
+                .next()
+                .ok_or("history changed; refresh and try again")?;
+            prefix.update(file.generation.as_bytes());
+            if hex::encode(prefix.clone().finalize()) == cursor {
+                break;
+            }
+        }
+    }
+
+    let cap = if (1..=100).contains(&limit) {
+        limit
+    } else {
+        40
+    };
+    let mut left = MAX_PAGE_BYTES;
+    let mut sessions = Vec::new();
+    let mut skipped = 0;
+    let mut next_cursor = None;
+    while let Some(source) = files.peek() {
+        let cost = transcript::MAX_SNAPSHOT.min(source.size_bytes as u64);
+        if sessions.len() >= cap || sessions.len() + skipped >= MAX_PAGE_OPENS || cost > left {
+            next_cursor = Some(hex::encode(prefix.finalize()));
+            break;
+        }
+        left -= cost;
+        prefix.update(source.generation.as_bytes());
+        let Some(source) = files.next() else { break };
+        let Some(parsed) = source.read() else {
+            skipped += 1;
+            continue;
+        };
+        let matched_worktree = worktree.is_some_and(|wp| paths_match_worktree(&parsed.cwd, wp));
+        let can_resume = worktree.is_some_and(|wp| parsed.can_resume(wp));
+        sessions.push(ExternalCliSessionSummary {
+            provider: source.provider.into(),
+            external_session_id: parsed.session_id,
+            file_path: source.path.to_string_lossy().into_owned(),
+            cwd: parsed.cwd,
+            title: parsed.title,
+            model: parsed.model,
+            message_count: parsed.messages.len(),
+            updated_at: parsed.updated_at,
+            matched_worktree,
+            revision: parsed.revision,
+            can_resume,
+            truncated: parsed.truncated,
+        });
+    }
+    sessions.sort_by_key(|item| !item.matched_worktree);
+    Ok(HistoryPage {
+        sessions,
+        next_cursor,
+        skipped,
+        catalog_limited,
+    })
 }
 
 pub fn list_external_sessions_in_roots(
@@ -462,168 +447,136 @@ pub fn list_external_sessions_in_roots(
     provider_filter: Option<&str>,
     limit: usize,
 ) -> Vec<ExternalCliSessionSummary> {
-    let want_codex = provider_filter
-        .map(|p| p.is_empty() || p == "codex")
-        .unwrap_or(true);
-    let want_claude = provider_filter
-        .map(|p| p.is_empty() || p == "claude_code")
-        .unwrap_or(true);
-    let cap = if limit == 0 || limit > 100 { 40 } else { limit };
-    let mut results = Vec::new();
-
-    if want_codex {
-        for root in codex_roots {
-            for (path, _) in collect_jsonl_files(root, 6, MAX_SCAN_FILES_PER_PROVIDER) {
-                if let Ok(parsed) = parse_codex_jsonl(&path) {
-                    if parsed.messages.is_empty() {
-                        continue;
-                    }
-                    let matched = worktree_path
-                        .map(|wp| paths_match_worktree(&parsed.cwd, wp))
-                        .unwrap_or(false);
-                    results.push(ExternalCliSessionSummary {
-                        provider: "codex".into(),
-                        external_session_id: parsed.session_id,
-                        file_path: path.to_string_lossy().into_owned(),
-                        cwd: parsed.cwd,
-                        title: parsed.title,
-                        model: parsed.model,
-                        message_count: parsed.messages.len(),
-                        updated_at: parsed.updated_at,
-                        matched_worktree: matched,
-                    });
-                }
-            }
-        }
-    }
-
-    if want_claude {
-        for root in claude_roots {
-            for (path, _) in collect_jsonl_files(root, 4, MAX_SCAN_FILES_PER_PROVIDER) {
-                if let Ok(parsed) = parse_claude_jsonl(&path) {
-                    if parsed.messages.is_empty() {
-                        continue;
-                    }
-                    let matched = worktree_path
-                        .map(|wp| paths_match_worktree(&parsed.cwd, wp))
-                        .unwrap_or(false);
-                    results.push(ExternalCliSessionSummary {
-                        provider: "claude_code".into(),
-                        external_session_id: parsed.session_id,
-                        file_path: path.to_string_lossy().into_owned(),
-                        cwd: parsed.cwd,
-                        title: parsed.title,
-                        model: parsed.model,
-                        message_count: parsed.messages.len(),
-                        updated_at: parsed.updated_at,
-                        matched_worktree: matched,
-                    });
-                }
-            }
-        }
-    }
-
-    results.sort_by(|a, b| {
-        b.matched_worktree
-            .cmp(&a.matched_worktree)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
-    results.truncate(cap);
-    results
+    history_page(
+        codex_roots,
+        claude_roots,
+        worktree_path,
+        provider_filter,
+        limit,
+        None,
+    )
+    .map(|page| page.sessions)
+    .unwrap_or_default()
 }
 
 pub fn list_external_sessions(
     worktree_path: Option<&str>,
     provider_filter: Option<&str>,
     limit: usize,
-) -> Vec<ExternalCliSessionSummary> {
-    list_external_sessions_in_roots(
+    cursor: Option<&str>,
+) -> Result<HistoryPage, &'static str> {
+    history_page(
         &codex_sessions_roots(),
         &claude_projects_roots(),
         worktree_path,
         provider_filter,
         limit,
+        cursor,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn adopt_external_session_with_roots(
+#[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AdoptionMode {
+    Copy,
+    Resume,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Adoption {
+    pub provider: String,
+    pub external_session_id: String,
+    pub file_path: Option<String>,
+    pub worktree_id: String,
+    pub title: Option<String>,
+    pub expected_revision: String,
+    pub mode: AdoptionMode,
+}
+
+pub fn adopt_external_session(
     agent: &AgentManager,
-    provider: &str,
-    external_session_id: &str,
-    file_path: Option<&str>,
-    worktree_id: &str,
-    title_override: Option<&str>,
+    request: Adoption,
+) -> AgentResult<(Thread, usize)> {
+    adopt_external_session_with_roots(
+        agent,
+        request,
+        &codex_sessions_roots(),
+        &claude_projects_roots(),
+    )
+}
+
+fn adopt_external_session_with_roots(
+    agent: &AgentManager,
+    request: Adoption,
     codex_roots: &[PathBuf],
     claude_roots: &[PathBuf],
 ) -> AgentResult<(Thread, usize)> {
-    let prov = provider.trim();
-    if prov != "codex" && prov != "claude_code" {
-        return Err(AgentError::InvalidParams(format!(
-            "unsupported external session provider: {prov}"
-        )));
+    let prov = request.provider.as_str();
+    let roots = match prov {
+        "codex" => codex_roots,
+        "claude_code" => claude_roots,
+        _ => return Err(AgentError::InvalidParams("unsupported CLI provider".into())),
+    };
+    let invalid = || {
+        AgentError::InvalidParams(
+            "transcript changed or unavailable; refresh and select it again".into(),
+        )
+    };
+    if request.expected_revision.len() != 64 || request.external_session_id.trim().is_empty() {
+        return Err(invalid());
     }
     let wt = agent
         .git
-        .get_worktree(worktree_id)
-        .map_err(|e| AgentError::NotFound(e.to_string()))?;
-
-    let roots = if prov == "codex" {
-        codex_roots
-    } else {
-        claude_roots
-    };
-
-    let admitted_path = if let Some(fp) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let candidate = PathBuf::from(fp);
-        let mut ok_path = None;
-        let mut last_err = "no allowed CLI session root exists".to_string();
-        for root in roots {
-            match admit_transcript_path(root, &candidate) {
-                Ok(p) => {
-                    ok_path = Some(p);
-                    break;
-                }
-                Err(e) => last_err = e,
+        .get_worktree(&request.worktree_id)
+        .map_err(|_| AgentError::NotFound("target workspace unavailable".into()))?;
+    if wt.status != "ready" || wt.target_id != "local" || !Path::new(&wt.path).is_dir() {
+        return Err(AgentError::InvalidParams(
+            "select an available local workspace for CLI history".into(),
+        ));
+    }
+    let selected = match request.file_path {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let indexed =
+                list_external_sessions_in_roots(codex_roots, claude_roots, None, Some(prov), 100);
+            let mut matches = indexed
+                .into_iter()
+                .filter(|s| s.external_session_id == request.external_session_id);
+            let first = matches.next().ok_or_else(invalid)?;
+            if matches.next().is_some() {
+                return Err(invalid());
             }
+            PathBuf::from(first.file_path)
         }
-        ok_path.ok_or(AgentError::InvalidParams(last_err))?
-    } else {
-        let all = list_external_sessions_in_roots(codex_roots, claude_roots, None, Some(prov), 100);
-        let found = all
-            .into_iter()
-            .find(|s| s.external_session_id == external_session_id.trim())
-            .ok_or_else(|| {
-                AgentError::NotFound(format!(
-                    "external {prov} session {} not found",
-                    external_session_id
-                ))
-            })?;
-        PathBuf::from(found.file_path)
     };
-
-    let parsed = if prov == "codex" {
-        parse_codex_jsonl(&admitted_path).map_err(AgentError::Internal)?
-    } else {
-        parse_claude_jsonl(&admitted_path).map_err(AgentError::Internal)?
-    };
-
-    // Ensure conversation begins with user and ends with assistant for import_conversation.
-    let mut normalized = parsed.messages;
-    if let Some(first_user) = normalized.iter().position(|m| m.role == "user") {
-        if first_user > 0 {
-            normalized.drain(0..first_user);
-        }
-    } else {
-        normalized.clear();
+    let (root, path) = roots
+        .iter()
+        .find_map(|root| {
+            admit_transcript_path(root, &selected)
+                .ok()
+                .map(|path| (root, path))
+        })
+        .ok_or_else(invalid)?;
+    let snapshot = read_snapshot(root, &path).map_err(|_| invalid())?;
+    if snapshot.revision != request.expected_revision {
+        return Err(invalid());
     }
-    if normalized.last().map(|m| m.role.as_str()) == Some("user") {
-        normalized.push(HistoryMessage {
-            role: "assistant".into(),
-            text: "(Adopted mid-turn from local CLI session — continue below.)".into(),
-        });
+    let parsed = snapshot.parse(prov, &path).map_err(|_| invalid())?;
+    if parsed.session_id != request.external_session_id || parsed.messages.is_empty() {
+        return Err(invalid());
     }
-
+    let resume = request.mode == AdoptionMode::Resume;
+    if resume && !parsed.can_resume(&wt.path) {
+        return Err(AgentError::InvalidParams(
+            "resume requires the original workspace; import a copy instead".into(),
+        ));
+    }
+    let normalized = parsed.messages;
+    let title_override = request.title.as_deref();
+    if title_override.is_some_and(|t| t.len() > 512 || t.chars().any(char::is_control)) {
+        return Err(AgentError::InvalidParams("invalid session title".into()));
+    }
     let mut id_bytes = [0u8; 6];
     rand::thread_rng().fill_bytes(&mut id_bytes);
     let now = Utc::now().to_rfc3339();
@@ -644,12 +597,12 @@ pub fn adopt_external_session_with_roots(
         status: "idle".to_string(),
         view_mode: "chat".to_string(),
         policy: "auto".to_string(),
-        codex_thread_id: if prov == "codex" {
+        codex_thread_id: if resume && prov == "codex" {
             parsed.session_id.clone()
         } else {
             String::new()
         },
-        claude_session_id: if prov == "claude_code" {
+        claude_session_id: if resume && prov == "claude_code" {
             parsed.session_id.clone()
         } else {
             String::new()
@@ -661,35 +614,11 @@ pub fn adopt_external_session_with_roots(
     };
 
     let imported_count = normalized.len();
-    if !normalized.is_empty() {
-        agent
-            .store
-            .import_conversation(&mut th, &normalized)
-            .map_err(AgentError::Store)?;
-    } else {
-        agent.store.upsert_thread(th.clone())?;
-    }
+    agent
+        .store
+        .import_cli_conversation(&mut th, &normalized)
+        .map_err(AgentError::Store)?;
     Ok((th, imported_count))
-}
-
-pub fn adopt_external_session(
-    agent: &AgentManager,
-    provider: &str,
-    external_session_id: &str,
-    file_path: Option<&str>,
-    worktree_id: &str,
-    title_override: Option<&str>,
-) -> AgentResult<(Thread, usize)> {
-    adopt_external_session_with_roots(
-        agent,
-        provider,
-        external_session_id,
-        file_path,
-        worktree_id,
-        title_override,
-        &codex_sessions_roots(),
-        &claude_projects_roots(),
-    )
 }
 
 #[cfg(test)]
@@ -783,8 +712,12 @@ mod tests {
         );
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|s| s.matched_worktree));
-        assert!(listed.iter().any(|s| s.external_session_id == "codex_sess_001"));
-        assert!(listed.iter().any(|s| s.external_session_id == "claude_sess_002"));
+        assert!(listed
+            .iter()
+            .any(|s| s.external_session_id == "codex_sess_001"));
+        assert!(listed
+            .iter()
+            .any(|s| s.external_session_id == "claude_sess_002"));
 
         // Adopt both into a live AgentManager + SQLite store.
         let store = Arc::new(Store::open(dir.path().join("adopt.db")).unwrap());
@@ -798,7 +731,11 @@ mod tests {
             Product::embedded_prism_rover(),
             None,
         ));
-        let pty = Arc::new(PtyManager::new(65536, String::new(), PtyCallbacks::default()));
+        let pty = Arc::new(PtyManager::new(
+            65536,
+            String::new(),
+            PtyCallbacks::default(),
+        ));
         let mgr = AgentManager::new(
             store.clone(),
             profiles,
@@ -829,33 +766,35 @@ mod tests {
             })
             .unwrap();
 
-        let (codex_th, n1) = adopt_external_session_with_roots(
-            &mgr,
-            "codex",
-            "codex_sess_001",
-            None,
-            "wt_1",
-            None,
-            std::slice::from_ref(&codex_root),
-            std::slice::from_ref(&claude_root),
-        )
-        .unwrap();
+        let adopt = |provider: &str, title: Option<String>| {
+            let item = listed.iter().find(|s| s.provider == provider).unwrap();
+            let request = Adoption {
+                provider: provider.into(),
+                external_session_id: item.external_session_id.clone(),
+                file_path: None,
+                worktree_id: "wt_1".into(),
+                title,
+                expected_revision: item.revision.clone(),
+                mode: AdoptionMode::Resume,
+            };
+            adopt_external_session_with_roots(
+                &mgr,
+                request,
+                std::slice::from_ref(&codex_root),
+                std::slice::from_ref(&claude_root),
+            )
+        };
+        let (codex_th, n1) = adopt("codex", None).unwrap();
+        assert!(adopt("codex", None).is_err());
         assert_eq!(n1, 2);
         assert_eq!(codex_th.codex_thread_id, "codex_sess_001");
         assert_eq!(codex_th.adopted_source, "codex:codex_sess_001");
-        assert_eq!(store.list_thread_events(&codex_th.id, 0, 20).unwrap().len(), 2);
+        assert_eq!(
+            store.list_thread_events(&codex_th.id, 0, 20).unwrap().len(),
+            2
+        );
 
-        let (claude_th, n2) = adopt_external_session_with_roots(
-            &mgr,
-            "claude_code",
-            "claude_sess_002",
-            None,
-            "wt_1",
-            Some("SQLite Audit"),
-            std::slice::from_ref(&codex_root),
-            std::slice::from_ref(&claude_root),
-        )
-        .unwrap();
+        let (claude_th, n2) = adopt("claude_code", Some("SQLite Audit".into())).unwrap();
         assert_eq!(n2, 2);
         assert_eq!(claude_th.title, "SQLite Audit");
         assert_eq!(claude_th.claude_session_id, "claude_sess_002");

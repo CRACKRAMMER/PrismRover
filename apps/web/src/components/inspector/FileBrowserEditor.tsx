@@ -173,6 +173,7 @@ function FolderTree({
         <div key={e.path}>
           <Action
             style={{ paddingInlineStart: 10 + depth * 14 }}
+            data-file-entry={!e.isDir?"true":undefined}
             aria-expanded={e.isDir ? isOpen : undefined}
             aria-current={
               active ===

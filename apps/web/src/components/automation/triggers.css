@@ -1,0 +1,270 @@
+.trigger-panel {
+  --trigger-edge: var(--border-subtle);
+  container-type: inline-size;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.trigger-panel :where(header, h3),
+.trigger-title,
+.trigger-actions,
+.trigger-presets {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+}
+.trigger-panel > header,
+.trigger-actions,
+.trigger-presets {
+  flex-wrap: wrap;
+}
+.trigger-panel > header {
+  justify-content: space-between;
+  padding-bottom: 8px;
+}
+.trigger-panel h3,
+.trigger-title strong {
+  font-weight: 600;
+}
+.trigger-panel :where(p, small, code, summary) {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.trigger-panel small,
+.trigger-panel summary,
+.trigger-presets {
+  font-size: 12px;
+}
+.trigger-panel summary {
+  cursor: pointer;
+  padding-block: 4px;
+}
+.trigger-panel summary svg {
+  display: inline;
+  vertical-align: -2px;
+  margin-right: 5px;
+}
+.trigger-row {
+  padding-block: 14px;
+  border-top: 1px solid var(--trigger-edge);
+  line-height: 1.5;
+}
+.trigger-title {
+  margin-bottom: 5px;
+}
+.trigger-title > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+.trigger-title strong {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.trigger-row[data-state="active"] .trigger-title small {
+  color: var(--accent-emerald, var(--text-secondary));
+}
+.trigger-row[data-state="review"] .trigger-title small,
+.trigger-panel [role="alert"] {
+  color: var(--accent-amber);
+}
+.trigger-empty {
+  padding: 16px;
+  background: var(--bg-surface);
+  border: 1px dashed var(--trigger-edge);
+  border-radius: 12px;
+  text-align: center;
+}
+.trigger-actions {
+  margin-top: 6px;
+  justify-content: flex-end;
+}
+.trigger-actions button {
+  max-width: 100%;
+  white-space: normal;
+}
+.trigger-presets button {
+  padding: 4px 8px;
+  border-radius: 7px;
+}
+.trigger-presets button:hover,
+.trigger-presets button[aria-pressed="true"] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.trigger-editor {
+  margin-block: 8px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--trigger-edge);
+  background: var(--bg-surface);
+  padding: 16px;
+}
+.trigger-editor fieldset,
+.trigger-editor label,
+.trigger-pair,
+.trigger-webhook[open],
+.trigger-secret {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 10px;
+}
+.trigger-editor label {
+  font-size: 13px;
+  gap: 5px;
+}
+.trigger-editor label > span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.trigger-editor legend {
+  font-weight: 600;
+  padding-bottom: 10px;
+}
+.trigger-editor :where(input, textarea) {
+  width: 100%;
+  min-width: 0;
+}
+.trigger-pair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.trigger-webhook[open] {
+  gap: 5px;
+  padding-block: 5px;
+}
+.trigger-secret,
+.trigger-prompt {
+  white-space: pre-wrap;
+  padding: 8px;
+  max-height: 180px;
+  overflow: auto;
+  background: var(--bg-hover);
+  border-radius: 8px;
+}
+.trigger-secret code {
+  user-select: all;
+}
+@container (max-width: 520px) {
+  .trigger-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .trigger-editor {
+    padding: 10px;
+  }
+  .trigger-actions {
+    gap: 4px;
+  }
+  .trigger-actions button,
+  .trigger-presets button {
+    min-height: 36px;
+  }
+}
+
+.trigger-editor :is(input, textarea, [data-selection-trigger]) {
+  min-height: 34px;
+  max-width: 100%;
+  padding: 6px 10px;
+  line-height: 1.5;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  color: var(--text-primary);
+}
+.trigger-editor :is(input, textarea, [data-selection-trigger]):focus-visible {
+  outline: 2px solid var(--accent-sky);
+  outline-offset: 1px;
+}
+.trigger-editor textarea {
+  resize: vertical;
+}
+.trigger-editor label > span {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.trigger-editor [role="alert"] {
+  color: var(--accent-rose);
+}
+.trigger-editor .rover-choice {
+  width: 100%;
+}
+.trigger-panel > header button,
+.trigger-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 13px;
+  padding: 6px 10px;
+  min-height: 32px;
+  line-height: 1.45;
+  border-radius: 9px;
+}
+.trigger-panel > header button {
+  border: 1px solid var(--trigger-edge);
+  background: var(--bg-surface);
+}
+.trigger-actions button:is(:hover, :focus-visible),
+.trigger-panel > header button:hover {
+  background: var(--bg-hover);
+}
+.trigger-panel button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.trigger-actions button[type="submit"],
+.trigger-actions button[type="submit"]:hover {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  padding-inline: 14px;
+}
+.trigger-presets button {
+  background: var(--bg-canvas);
+  border: 1px solid var(--trigger-edge);
+  color: var(--text-secondary);
+}
+.trigger-panel button:not(:disabled) {
+  cursor: pointer;
+}
+.trigger-presets button[aria-pressed="true"] {
+  border-color: var(--accent-sky);
+}
+.trigger-editor .trigger-actions {
+  border-top: 1px solid var(--trigger-edge);
+  padding-top: 12px;
+}
+
+.trigger-destination {
+  display: grid;
+  gap: 3px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.trigger-destination strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.trigger-budget {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  overflow-wrap: anywhere;
+}
+.trigger-budget > label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.trigger-budget input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--accent-sky);
+}

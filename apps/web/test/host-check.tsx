@@ -2,6 +2,7 @@ import { platform } from "../src/platform";
 import { preflight } from "../src/components/documents/formats";
 import { createRoot } from "react-dom/client";
 import { TerminalView } from "../src/components/pty/TerminalView";
+import { WindowDrafts } from "../src/components/documents/WindowDrafts";
 import { FileDocument } from "../src/components/documents/FileDocument";
 import { useDocuments, scopeOf } from "../src/store/documents";
 import { useWorkbenchStore as store } from "../src/store/useWorkbenchStore";
@@ -39,7 +40,7 @@ const transport = {
   async call(name, args) {
     if (name === "pty.attach") {
       data.attaches.push(args.sinceSeq);
-      return { seq: 5, snapshotBase64: btoa("hello"), controlling: true };
+      return { seq: 5, snapshotBase64: btoa("hello"), controlling: true, controlEpoch: 1 };
     }
     if (name === "pty.input") data.inputs.push(args.data);
     if (name === "pty.detach") data.detached++;
@@ -81,7 +82,7 @@ const item = {
 useDocuments.getState().open(item);
 function Doc() {
   const tab = useDocuments((s) => s.tabs[0]);
-  return <FileDocument tab={tab} />;
+  return <WindowDrafts tab={tab}><FileDocument tab={tab} /></WindowDrafts>;
 }
 const root = createRoot(document.querySelector("#root"));
 root.render(<TerminalView sessionId="local" />);
@@ -96,7 +97,8 @@ Object.assign(window, {
         ? "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2wMkAAAAASUVORK5CYII="
         : "test";
     disk.encoding = encoding;
-    root.render(<FileDocument key={id} tab={{ ...item, id, path }} />);
+    const tab = { ...item, id, path };
+    root.render(<WindowDrafts key={id} tab={tab}><FileDocument tab={tab} /></WindowDrafts>);
   },
   stage() {
     root.render(<Doc />);

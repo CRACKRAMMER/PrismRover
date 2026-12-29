@@ -79,7 +79,7 @@ async fn main() {
     )
     .unwrap();
     engine.set_include_loopback(true).await;
-    let coord = CoordClient::new(url.clone(), device.device_id.clone(), host);
+    let coord = CoordClient::new(url.clone(), device.device_id.clone(), host).expect("loopback coordinator");
     let (_tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move { coord.run_signaling_loop(engine, rx).await.unwrap() });
     tokio::time::timeout(std::time::Duration::from_secs(8), async {

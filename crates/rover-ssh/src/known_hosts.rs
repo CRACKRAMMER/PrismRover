@@ -7,17 +7,17 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKeyPolicy {
-    AcceptNew,
+    Confirm,
     Strict,
-    InsecureIgnore,
 }
 
 impl HostKeyPolicy {
+    /// This client always requires either a matching known key or a
+    /// confirmation. In particular "no" must not disable host verification.
     pub fn from_ssh_config(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "yes" => Self::Strict,
-            "no" | "off" => Self::InsecureIgnore,
-            _ => Self::AcceptNew,
+            "" | "ask" | "accept-new" | "no" | "off" => Self::Confirm,
+            _ => Self::Strict,
         }
     }
 }
@@ -49,44 +49,56 @@ pub fn check_known_host(
     key_type: &str,
     key_base64: &str,
 ) -> Result<KnownHostStatus, String> {
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() || m.len() > 16 * 1024 * 1024 => {
+            return Err("invalid known_hosts file".into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.is_symlink() => {
+            return Err("broken known_hosts link".into())
+        }
+        _ => {}
+    }
     let raw = match std::fs::read_to_string(path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(KnownHostStatus::Unknown),
         Err(e) => return Err(format!("read known_hosts {}: {e}", path.display())),
     };
     let target = format_host_token(host, port);
-    let mut saw_host_mismatch: Option<(String, usize)> = None;
-
+    let mut mismatch = None;
+    let mut matched = false;
     for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('@') {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        if first.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(hosts_col) = parts.next() else {
-            continue;
+        let (marker, patterns) = if first.starts_with('@') {
+            (first, parts.next().ok_or("missing known_hosts pattern")?)
+        } else {
+            ("", first)
         };
-        let Some(ktype) = parts.next() else {
-            continue;
-        };
-        let Some(kdata) = parts.next() else {
-            continue;
-        };
-        if !host_column_matches(hosts_col, &target) {
+        if !host_column_matches(patterns, &target) {
             continue;
         }
-        if ktype == key_type && kdata == key_base64 {
-            return Ok(KnownHostStatus::Matched);
+        let kind = parts.next().ok_or("missing known_hosts key type")?;
+        let data = parts.next().ok_or("missing known_hosts key")?;
+        // A revoked key wins even if a matching entry appeared earlier.
+        if marker == "@revoked" && data == key_base64 {
+            return Err("revoked SSH host key".into());
         }
-        if ktype == key_type && saw_host_mismatch.is_none() {
-            saw_host_mismatch = Some((format!("{ktype} {kdata}"), idx + 1));
+        if marker.is_empty() && kind == key_type && data == key_base64 {
+            matched = true;
+        } else if mismatch.is_none() {
+            mismatch = Some(KnownHostStatus::Mismatch {
+                expected_key: format!("{kind} {data}"),
+                line: idx + 1,
+            });
         }
     }
-
-    if let Some((expected_key, line)) = saw_host_mismatch {
-        Ok(KnownHostStatus::Mismatch { expected_key, line })
+    if matched {
+        Ok(KnownHostStatus::Matched)
     } else {
-        Ok(KnownHostStatus::Unknown)
+        Ok(mismatch.unwrap_or(KnownHostStatus::Unknown))
     }
 }
 
@@ -98,42 +110,94 @@ pub fn record_known_host(
     key_type: &str,
     key_base64: &str,
 ) -> Result<(), String> {
+    if !valid_host(host)
+        || [key_type, key_base64]
+            .iter()
+            .any(|s| s.is_empty() || s.contains(char::is_whitespace))
+    {
+        return Err("invalid SSH host key".into());
+    }
+    if path.is_symlink() {
+        return Err("refusing to append to a symbolic link".into());
+    }
+    match check_known_host(path, host, port, key_type, key_base64)? {
+        KnownHostStatus::Matched => return Ok(()),
+        KnownHostStatus::Mismatch { .. } => return Err("host key changed".into()),
+        KnownHostStatus::Unknown => {}
+    }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create ssh dir: {e}"))?;
+        let mut dirs = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
         }
+        dirs.recursive(true)
+            .create(parent)
+            .map_err(|e| format!("create ssh dir: {e}"))?;
     }
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("open known_hosts: {e}"))?;
+    if file.metadata().is_ok_and(|m| m.len() > 0) {
+        writeln!(file).map_err(|e| format!("write known_hosts: {e}"))?;
+    }
     let token = format_host_token(host, port);
     writeln!(file, "{token} {key_type} {key_base64}")
         .map_err(|e| format!("write known_hosts: {e}"))?;
     Ok(())
 }
 
+pub(crate) fn valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !ip.is_unspecified();
+    }
+    !host.starts_with(['-', '.'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
 fn host_column_matches(hosts_col: &str, target: &str) -> bool {
-    for pattern in hosts_col.split(',') {
-        if let Some(hashed) = pattern.strip_prefix("|1|") {
-            if let Some((salt_b64, hash_b64)) = hashed.split_once('|') {
-                if let (Ok(salt), Ok(expected)) = (STANDARD.decode(salt_b64), STANDARD.decode(hash_b64))
+    let mut matched = false;
+    for raw in hosts_col.split(',') {
+        let pattern = raw.strip_prefix('!').unwrap_or(raw);
+        let hit = if let Some(hashed) = pattern.strip_prefix("|1|") {
+            hashed.split_once('|').is_some_and(|(salt_b64, hash_b64)| {
+                if let (Ok(salt), Ok(expected)) =
+                    (STANDARD.decode(salt_b64), STANDARD.decode(hash_b64))
                 {
-                    if hmac_sha1(&salt, target.as_bytes()).as_slice() == expected.as_slice() {
-                        return true;
-                    }
+                    hmac_sha1(&salt, target.as_bytes()).as_slice() == expected.as_slice()
+                } else {
+                    false
                 }
+            })
+        } else {
+            crate::config_parser::wildcard_match(
+                &pattern.to_ascii_lowercase(),
+                &target.to_ascii_lowercase(),
+            )
+        };
+        if hit {
+            if raw.starts_with('!') {
+                return false;
             }
-        } else if pattern.eq_ignore_ascii_case(target) {
-            return true;
+            matched = true;
         }
     }
-    false
+    matched
 }
 
 /// Pure-Rust HMAC-SHA1 strictly for verifying OpenSSH `|1|salt|hash` known_hosts entries.
@@ -211,4 +275,51 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revocations_override_matches_and_unknown_algorithms_do_not_reset_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_hosts");
+        std::fs::write(
+            &file,
+            "server ssh-ed25519 original\n@revoked * ssh-ed25519 original\n",
+        )
+        .unwrap();
+        assert!(check_known_host(&file, "server", 22, "ssh-ed25519", "original").is_err());
+        assert!(matches!(
+            check_known_host(&file, "server", 22, "ssh-rsa", "different").unwrap(),
+            KnownHostStatus::Mismatch { .. }
+        ));
+        assert!(record_known_host(&file, "server", 22, "ssh-rsa", "different").is_err());
+        assert!(record_known_host(&file, "host\nbad", 22, "ssh-rsa", "other").is_err());
+        assert!(!host_column_matches("*,!server", "server"));
+        assert_eq!(
+            HostKeyPolicy::from_ssh_config("off"),
+            HostKeyPolicy::Confirm
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_never_chmods_existing_directories_or_appends_through_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir(&host_dir).unwrap();
+        std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let file = host_dir.join("known_hosts");
+        record_known_host(&file, "server", 22, "ssh-ed25519", "fixture").unwrap();
+        assert_eq!(
+            std::fs::metadata(&host_dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        let link = host_dir.join("other");
+        symlink(&file, &link).unwrap();
+        assert!(record_known_host(&link, "test", 22, "ssh-ed25519", "fixture").is_err());
+    }
 }

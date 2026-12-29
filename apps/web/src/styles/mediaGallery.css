@@ -1,0 +1,43 @@
+/* Inline media shares the execution timeline's left edge and spacing. */
+.activity-media { min-width: 0; margin-block: 8px; }
+.activity-media .media-toggle,
+.media-viewer > div,
+.media-playback > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.activity-media .media-toggle { min-height: 32px; border: 0; padding: 0 3px; background: none; }
+.media-toggle:hover { color: var(--text-primary); }
+.activity-media-body { border-inline-start: 1px solid var(--border-subtle); margin-inline-start: 10px; padding-inline-start: 16px; }
+.media-strip { min-width: 0; display: flex; gap: 7px; overflow-x: auto; padding: 4px; scroll-snap-type: x proximity; }
+.media-thumb { position: relative; flex: none; max-width: 100%; scroll-snap-align: start; }
+.media-thumb button {
+  display: block; cursor: zoom-in;
+  border: 1px solid var(--border-subtle); background: var(--bg-sidebar);
+  overflow: hidden; border-radius: 12px; max-width: 100%;
+}
+.media-thumb img { display: block; min-width: 88px; height: 108px; object-fit: contain; max-width: min(100%, 340px); }
+.media-thumb:only-child img { height: auto; max-height: 230px; min-height: 86px; max-width: min(100%, 440px); }
+.media-download, .media-viewer button { display: inline-flex; justify-content: center; align-items: center; width: 32px; height: 32px; flex: none; border-radius: 50%; }
+.media-thumb .media-download {
+  position: absolute; top: 5px; inset-inline-end: 5px;
+  color: var(--text-primary); background: var(--bg-surface);
+  box-shadow: 0 1px 6px rgb(0 0 0 / .12);
+}
+@media (hover: hover) and (pointer: fine) {
+  .media-thumb:not(:hover):not(:focus-within) .media-download { opacity: 0; pointer-events: none; }
+}
+.media-download:hover, .media-viewer button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.media-playback { width: min(100%, 540px); margin-block: 8px; }
+.media-playback audio, .media-playback video { width: 100%; max-height: 360px; border-radius: 8px; }
+.media-playback span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.media-playback .media-download { margin-inline-start: auto; }
+.media-viewer img { max-width: 100%; max-height: 68dvh; object-fit: contain; margin-inline: auto; }
+.media-viewer > div { justify-content: center; margin-top: 10px; font-variant-numeric: tabular-nums; }
+@media (pointer: coarse) {
+  .media-download, .media-viewer button, .activity-media .media-toggle { min-height: 42px; min-width: 42px; }
+}
+

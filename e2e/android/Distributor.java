@@ -38,6 +38,12 @@ public final class Distributor extends BroadcastReceiver {
             String host = intent.getStringExtra("host");
             if (host == null || !host.matches("[a-zA-Z0-9_-]+")) return;
             String data = "{\"device_id\":\"" + host + "\",\"event_type\":\"approval_waiting\",\"ts\":\"2026-01-01T00:00:00Z\"}";
+            // Only on the dedicated offline test distributor. A payload with
+            // business fields must not produce a notification or poison dedup.
+            String sample = intent.getStringExtra("sample");
+            if ("extra".equals(sample)) data = data.substring(0, data.length() - 1) + ",\"thread\":\"unexpected\"}";
+            if ("malformed".equals(sample)) data = data.replace("2026-01-01T00:00:00Z", "invalid");
+            if ("next".equals(sample)) data = data.replace("00:00:00Z", "00:01:00Z");
             reply.putExtra("bytesMessage", data.getBytes(StandardCharsets.UTF_8));
         }
         context.sendBroadcast(reply);

@@ -4,6 +4,10 @@
 //! `device_ed25519.key` + `dtls_cert.pem`/`dtls_key.pem`) and four-platform
 //! Tauri native clients (`DeviceVault::open_client`).
 
+mod pins;
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+mod native;
+
 use crate::atomic;
 use crate::ed25519_auth::sign_device_request;
 use crate::tls_pin::{build_server_tls_config, format_cert_fingerprint, normalize_fingerprint};
@@ -83,15 +87,19 @@ pub fn set_process_external_kek(key: [u8; 32], backend: VaultSecurityBackend) {
 
 /// Inspects the active or configured vault encryption backend for diagnostics (`agent.probeDoctor`).
 pub fn detect_vault_backend(dir: &Path) -> VaultSecurityBackend {
+    let enc_path = dir.join("secrets.enc.json");
+    match atomic::read_private(&enc_path, RECORD_LIMIT) {
+        Ok(raw) => {
+            return serde_json::from_str::<EncryptedSecretsEnvelope>(&raw)
+                .map(|env| VaultSecurityBackend::from_str_lossy(&env.backend))
+                .unwrap_or(VaultSecurityBackend::SessionOnly);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return VaultSecurityBackend::SessionOnly,
+    }
     if let Ok(guard) = PROCESS_EXTERNAL_KEK.read() {
         if let Some((_, backend)) = *guard {
             return backend;
-        }
-    }
-    let enc_path = dir.join("secrets.enc.json");
-    if let Ok(raw) = fs::read_to_string(&enc_path) {
-        if let Ok(env) = serde_json::from_str::<EncryptedSecretsEnvelope>(&raw) {
-            return VaultSecurityBackend::from_str_lossy(&env.backend);
         }
     }
     if std::env::var("PRISM_ROVER_VAULT_BACKEND")
@@ -102,21 +110,14 @@ pub fn detect_vault_backend(dir: &Path) -> VaultSecurityBackend {
         return VaultSecurityBackend::FileFallback;
     }
     #[cfg(target_os = "macos")]
-    {
-        if Path::new("/usr/bin/security").is_file() {
-            return VaultSecurityBackend::Keychain;
-        }
-    }
+    { VaultSecurityBackend::Keychain }
     #[cfg(target_os = "windows")]
-    {
-        return VaultSecurityBackend::Dpapi;
-    }
+    { VaultSecurityBackend::Dpapi }
     #[cfg(target_os = "linux")]
-    {
-        if linux_secret_tool_available() {
-            return VaultSecurityBackend::SecretService;
-        }
+    if linux_secret_tool().is_some() {
+        return VaultSecurityBackend::SecretService;
     }
+    #[cfg(not(any(target_os="windows",target_os="macos")))]
     VaultSecurityBackend::SessionOnly
 }
 
@@ -159,16 +160,23 @@ pub struct DeviceVault {
     active_backend: Arc<RwLock<Option<VaultSecurityBackend>>>,
 }
 
+const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
+const KEY_LIMIT: u64 = 64 * 1024;
+
+fn has_record(path: impl AsRef<Path>) -> Result<bool, String> {
+    atomic::private_entry_exists(path.as_ref()).map_err(|e| format!("check private vault entry: {e}"))
+}
+
 const NO_KEYRING: &str = "OS credential store unavailable";
 
 impl DeviceVault {
     pub fn allow_file_storage(&self) -> Result<(), String> {
         let _lock = self.lock()?;
-        if self.secrets_enc_path().exists() {
+        if has_record(self.secrets_enc_path())? {
             return Err("existing vault cannot be downgraded".into());
         }
         let mut session = self.session.write().map_err(|_| "session lock")?;
-        let mut map = if self.secrets_path().exists() {
+        let mut map = if has_record(self.secrets_path())? {
             self.read_map(&self.secrets_path())?
         } else {
             HashMap::new()
@@ -219,13 +227,7 @@ impl DeviceVault {
         common_name: String,
         strict_meta: bool,
     ) -> Result<Self, String> {
-        fs::create_dir_all(&dir).map_err(|e| format!("create vault dir: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("protect vault dir: {e}"))?;
-        }
+        atomic::prepare_private_dir(&dir).map_err(|e| format!("prepare vault directory: {e}"))?;
         Ok(Self {
             dir,
             product_id,
@@ -247,8 +249,10 @@ impl DeviceVault {
         if let Ok(mut g) = self.external_kek.write() {
             *g = Some((key, backend));
         }
-        if let Ok(mut b) = self.active_backend.write() {
-            *b = Some(backend);
+        if matches!(has_record(self.secrets_enc_path()), Ok(false)) {
+            if let Ok(mut b) = self.active_backend.write() {
+                *b = Some(backend);
+            }
         }
     }
 
@@ -258,6 +262,9 @@ impl DeviceVault {
             if let Some(b) = *g {
                 return b;
             }
+        }
+        if !matches!(has_record(self.secrets_enc_path()), Ok(false)) {
+            return detect_vault_backend(&self.dir);
         }
         if let Ok(g) = self.external_kek.read() {
             if let Some((_, b)) = *g {
@@ -270,12 +277,8 @@ impl DeviceVault {
     // Each operating-system handle holds the lock until dropped. Covers both
     // concurrent launches and concurrent calls within a single process.
     fn lock(&self) -> Result<fs::File, String> {
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.dir.join(".vault.lock"))
+        atomic::check_private_dir(&self.dir).map_err(|e| format!("check vault directory: {e}"))?;
+        let lock = atomic::open_private_lock(&self.dir.join(".vault.lock"))
             .map_err(|e| format!("open vault lock: {e}"))?;
         #[cfg(target_os = "android")]
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
@@ -311,6 +314,10 @@ impl DeviceVault {
     }
 
     fn write_secure_file(path: &Path, content: &[u8]) -> Result<(), String> {
+        has_record(path)?;
+        if content.len() as u64 > RECORD_LIMIT {
+            return Err("Vault record exceeds 16 MiB.".into());
+        }
         atomic::replace_private(path, content)
             .map_err(|e| format!("save {}: {e}", path.display()))
     }
@@ -320,7 +327,7 @@ impl DeviceVault {
     /// so upgrading Go `proverd` to Rust preserves the exact device Ed25519 identity.
     pub fn load_or_create_signing_key(&self) -> Result<SigningKey, String> {
         let _g = self.lock()?;
-        match fs::read_to_string(self.ed25519_path()) {
+        match atomic::read_private(self.ed25519_path(), KEY_LIMIT) {
             Ok(raw) => {
                 let trimmed = raw.trim();
                 let decoded = URL_SAFE_NO_PAD
@@ -366,12 +373,19 @@ impl DeviceVault {
     fn ensure_dtls_cert_locked(&self) -> Result<CertMetadata, String> {
         let incomplete =
             "Incomplete device certificate. Restore the backup or rotate the certificate.";
-        match fs::read_to_string(self.dtls_meta_path()) {
+        match atomic::read_private(self.dtls_meta_path(), KEY_LIMIT) {
             Ok(raw) => {
                 let meta: CertMetadata = serde_json::from_str(&raw).map_err(|_| incomplete)?;
-                if normalize_fingerprint(&meta.dtls_fingerprint).is_empty()
-                    || !self.dtls_cert_path().is_file()
-                    || !self.dtls_key_path().is_file()
+                // A crash between separate PEM and metadata renames must
+                // not make the host advertise a stale certificate pin.
+                let cert_pem = atomic::read_private(self.dtls_cert_path(), KEY_LIMIT)
+                    .map_err(|_| incomplete)?;
+                let key_pem = atomic::read_private(self.dtls_key_path(), KEY_LIMIT)
+                    .map_err(|_| incomplete)?;
+                let cert = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+                    .map_err(|_| incomplete)?;
+                if normalize_fingerprint(&meta.dtls_fingerprint) != format_cert_fingerprint(cert.as_ref())
+                    || build_server_tls_config(&cert_pem, &key_pem).is_err()
                 {
                     return Err(incomplete.into());
                 }
@@ -380,13 +394,13 @@ impl DeviceVault {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let has_cert = self.dtls_cert_path().is_file();
-                let has_key = self.dtls_key_path().is_file();
+                let has_cert = has_record(self.dtls_cert_path())?;
+                let has_key = has_record(self.dtls_key_path())?;
                 if has_cert && has_key && !self.strict_meta {
                     // Adopt existing Go proverd PEM pair while preserving exact SHA-256 fingerprint!
-                    let cert_pem = fs::read_to_string(self.dtls_cert_path())
+                    let cert_pem = atomic::read_private(self.dtls_cert_path(), KEY_LIMIT)
                         .map_err(|e| format!("read adopted cert: {e}"))?;
-                    let key_pem = fs::read_to_string(self.dtls_key_path())
+                    let key_pem = atomic::read_private(self.dtls_key_path(), KEY_LIMIT)
                         .map_err(|e| format!("read adopted key: {e}"))?;
                     // Validate both PEMs parse cleanly into a usable ServerConfig.
                     build_server_tls_config(&cert_pem, &key_pem)?;
@@ -401,7 +415,7 @@ impl DeviceVault {
                     Self::write_secure_file(&self.dtls_meta_path(), &meta_raw)?;
                     return Ok(meta);
                 }
-                if self.dtls_key_path().exists() || self.dtls_cert_path().exists() {
+                if has_cert || has_key {
                     return Err(incomplete.into());
                 }
             }
@@ -420,6 +434,10 @@ impl DeviceVault {
     }
 
     fn rotate_cert_locked(&self) -> Result<CertMetadata, String> {
+        // Reject unsafe entries before changing any member of the set.
+        for path in [self.dtls_cert_path(), self.dtls_key_path(), self.dtls_meta_path()] {
+            has_record(path)?;
+        }
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| format!("generate ecdsa p256 key: {e}"))?;
         let san = if self.strict_meta {
@@ -473,10 +491,10 @@ impl DeviceVault {
     pub fn cert_and_key_pem(&self) -> Result<(String, String, DateTime<Utc>), String> {
         let _g = self.lock()?;
         let meta = self.ensure_dtls_cert_locked()?;
-        let cert_pem = fs::read_to_string(self.dtls_cert_path())
+        let cert_pem = atomic::read_private(self.dtls_cert_path(), KEY_LIMIT)
             .map_err(|e| format!("read cert pem: {e}"))?;
         let key_pem =
-            fs::read_to_string(self.dtls_key_path()).map_err(|e| format!("read key pem: {e}"))?;
+            atomic::read_private(self.dtls_key_path(), KEY_LIMIT).map_err(|e| format!("read key pem: {e}"))?;
         Ok((cert_pem, key_pem, meta.expires_at))
     }
 
@@ -514,6 +532,17 @@ impl DeviceVault {
         Ok(map.get(key).cloned())
     }
 
+    /// Use this for migrations and settings that publish a durable pointer.
+    /// The session fallback cannot be used to replace the last persistent copy.
+    pub fn secret_set_persistent(&self, key: &str, value: &str) -> Result<(), String> {
+        let _g = self.lock()?;
+        let mut map = self.read_secrets_locked()?;
+        map.insert(key.to_owned(), value.to_owned());
+        self.write_secrets_locked(&map)?;
+        self.session.write().map_err(|_| "session lock")?.remove(key);
+        Ok(())
+    }
+
     pub fn secret_set(&self, key: &str, value: &str) -> Result<(), String> {
         let _g = self.lock()?;
         let mut map = self.read_secrets_locked()?;
@@ -521,8 +550,8 @@ impl DeviceVault {
         match self.write_secrets_locked(&map) {
             Err(e)
                 if e == NO_KEYRING
-                    && !self.secrets_enc_path().exists()
-                    && !self.secrets_path().exists() =>
+                    && !has_record(self.secrets_enc_path())?
+                    && !has_record(self.secrets_path())? =>
             {
                 self.session
                     .write()
@@ -562,40 +591,37 @@ impl DeviceVault {
 
     fn read_secrets_locked(&self) -> Result<HashMap<String, String>, String> {
         let enc_path = self.secrets_enc_path();
-        if enc_path.is_file() {
-            let raw = fs::read_to_string(&enc_path)
+        if has_record(&enc_path)? {
+            let raw = atomic::read_private(&enc_path, RECORD_LIMIT)
                 .map_err(|e| format!("read {}: {e}", enc_path.display()))?;
             let env: EncryptedSecretsEnvelope = serde_json::from_str(&raw)
-                .map_err(|e| format!("parse {}: {e}", enc_path.display()))?;
+                .map_err(|_| "Invalid vault envelope.")?;
             if env.version != 2 {
                 return Err(format!("unsupported vault envelope version: {}", env.version));
             }
-            if env.backend == "file-fallback" && !self.file_kek_path().is_file() {
+            if env.backend == "file-fallback" && !has_record(self.file_kek_path())? {
                 return Err("existing vault key missing".into());
             }
-            let prefer_file_kek = env.backend == VaultSecurityBackend::FileFallback.as_str()
-                && self.file_kek_path().is_file();
+            let prefer_file_kek = env.backend == VaultSecurityBackend::FileFallback.as_str();
             let (kek, backend) = self.resolve_kek_locked(prefer_file_kek)?;
+            if backend.as_str() != env.backend {
+                return Err("configured vault backend unavailable".into());
+            }
+            let plaintext = decrypt_secrets_envelope(&kek, &self.secrets_aad(), &env)?;
             if let Ok(mut b) = self.active_backend.write() {
                 *b = Some(backend);
             }
-            let plaintext = decrypt_secrets_envelope(&kek, &self.secrets_aad(), &env)?;
             let map: HashMap<String, String> = serde_json::from_slice(&plaintext)
-                .map_err(|e| format!("parse decrypted secrets: {e}"))?;
-            // If a legacy plaintext file somehow lingers beside the encrypted vault, wipe it.
-            let legacy = self.secrets_path();
-            if legacy.is_file() {
-                scrub_and_remove(&legacy);
-            }
+                .map_err(|_| "Invalid private records.")?;
+            self.finish_legacy_migration(&map)?;
             return Ok(map);
         }
 
         // Transparently migrate legacy plaintext `secrets.json` -> v2 AES-256-GCM envelope.
         let legacy = self.secrets_path();
-        if legacy.is_file() {
+        if has_record(&legacy)? {
             let map = self.read_map(&legacy)?;
             self.write_secrets_locked(&map)?;
-            scrub_and_remove(&legacy);
             return Ok(map);
         }
 
@@ -603,14 +629,15 @@ impl DeviceVault {
     }
 
     fn write_secrets_locked(&self, map: &HashMap<String, String>) -> Result<(), String> {
-        let prefer_file_kek = self.secrets_enc_path().is_file()
-            && fs::read_to_string(self.secrets_enc_path())
-                .ok()
-                .and_then(|raw| serde_json::from_str::<EncryptedSecretsEnvelope>(&raw).ok())
-                .is_some_and(|env| {
-                    env.backend == VaultSecurityBackend::FileFallback.as_str()
-                        && self.file_kek_path().is_file()
-                });
+        let prefer_file_kek = if has_record(self.secrets_enc_path())? {
+            let raw = atomic::read_private(self.secrets_enc_path(), RECORD_LIMIT)
+                .map_err(|_| "Cannot read the existing vault.")?;
+            let envelope: EncryptedSecretsEnvelope = serde_json::from_str(&raw)
+                .map_err(|_| "Invalid vault envelope.")?;
+            envelope.backend == VaultSecurityBackend::FileFallback.as_str()
+        } else {
+            false
+        };
         let (kek, backend) = self.resolve_kek_locked(prefer_file_kek)?;
         self.persist_envelope(map, kek, backend)
     }
@@ -621,24 +648,48 @@ impl DeviceVault {
         kek: [u8; 32],
         backend: VaultSecurityBackend,
     ) -> Result<(), String> {
-        if let Ok(mut b) = self.active_backend.write() {
-            *b = Some(backend);
+        if backend == VaultSecurityBackend::SessionOnly {
+            return Err(NO_KEYRING.into());
         }
-        let plaintext = serde_json::to_vec(map).map_err(|e| e.to_string())?;
+        let plaintext = serde_json::to_vec(map).map_err(|_| "Invalid vault data.")?;
+        if plaintext.len() as u64 > RECORD_LIMIT {
+            return Err("Vault record exceeds 16 MiB.".into());
+        }
         let env = encrypt_secrets_envelope(&kek, backend, &self.secrets_aad(), &plaintext)?;
         let encoded = serde_json::to_vec_pretty(&env).map_err(|e| e.to_string())?;
         Self::write_secure_file(&self.secrets_enc_path(), &encoded)?;
-        let legacy = self.secrets_path();
-        if legacy.is_file() {
-            scrub_and_remove(&legacy);
+        if let Ok(mut b) = self.active_backend.write() {
+            *b = Some(backend);
         }
-        Ok(())
+        self.finish_legacy_migration(map)
+    }
+
+    fn finish_legacy_migration(&self, saved: &HashMap<String, String>) -> Result<(), String> {
+        let legacy = self.secrets_path();
+        if !has_record(&legacy)? {
+            return Ok(());
+        }
+        let records = self.read_map(&legacy)?;
+        if records.iter().any(|(k, v)| saved.get(k) != Some(v)) {
+            return Err("Legacy credentials differ from the encrypted vault. Both files have been preserved for recovery.".into());
+        }
+        // Never truncate a path during cleanup. Unlink only the redundant
+        // entry. Overwriting in place cannot guarantee secure erasure on SSDs.
+        fs::remove_file(legacy).map_err(|_| "Credentials saved, but the legacy file could not be removed.".into())
     }
 
     fn resolve_kek_locked(
         &self,
         prefer_file_kek: bool,
     ) -> Result<([u8; 32], VaultSecurityBackend), String> {
+        // A previously consented file-backed vault must remain readable
+        // after a hardware key becomes available. Never rotate a missing key.
+        if prefer_file_kek {
+            let bytes = atomic::read_private(self.file_kek_path(), KEY_LIMIT)
+                .ok().and_then(|s|decode_kek_b64(s.trim()))
+                .ok_or_else(|| "existing vault key unavailable".to_string())?;
+            return Ok((bytes,VaultSecurityBackend::FileFallback));
+        }
         if let Ok(g) = self.external_kek.read() {
             if let Some((k, b)) = *g {
                 return Ok((k, b));
@@ -649,38 +700,38 @@ impl DeviceVault {
                 return Ok((k, b));
             }
         }
-        if prefer_file_kek {
-            return self.load_or_create_file_kek_locked();
-        }
-        if cfg!(test)
-            || !self.secrets_enc_path().exists()
-                && std::env::var("PRISM_ROVER_VAULT_BACKEND").ok().as_deref()
-                    == Some("file-fallback")
+        let create = !has_record(self.secrets_enc_path())?;
+        if create && (cfg!(test)
+            || std::env::var("PRISM_ROVER_VAULT_BACKEND").ok().as_deref()==Some("file-fallback"))
         {
             return self.load_or_create_file_kek_locked();
         }
 
+        if cfg!(test) {
+            return Err(NO_KEYRING.into());
+        }
         let service = format!("com.crackrammer.{}.vault", self.product_id);
         let account = vault_scope_account(&self.dir);
 
         #[cfg(target_os = "macos")]
         if let Some(kek) =
-            macos_keychain_load_or_create(&service, &account, !self.secrets_enc_path().exists())
+            native::keychain(&service, &account, create)
         {
             return Ok((kek, VaultSecurityBackend::Keychain));
         }
 
         #[cfg(target_os = "windows")]
-        if let Some(kek) = windows_dpapi_load_or_create(&self.dir.join("vault.kek.dpapi")) {
+        if let Some(kek) = native::dpapi(&self.dir.join("vault.kek.dpapi"), create) {
             return Ok((kek, VaultSecurityBackend::Dpapi));
         }
 
         #[cfg(target_os = "linux")]
-        if linux_secret_tool_available() {
+        if let Some(tool) = linux_secret_tool() {
             if let Some(kek) = linux_secret_service_load_or_create(
+                &tool,
                 &service,
                 &account,
-                !self.secrets_enc_path().exists(),
+                create,
             ) {
                 return Ok((kek, VaultSecurityBackend::SecretService));
             }
@@ -692,7 +743,7 @@ impl DeviceVault {
 
     fn load_or_create_file_kek_locked(&self) -> Result<([u8; 32], VaultSecurityBackend), String> {
         let path = self.file_kek_path();
-        match fs::read_to_string(&path) {
+        match atomic::read_private(&path, KEY_LIMIT) {
             Ok(raw) => {
                 let bytes = decode_kek_b64(raw.trim())
                     .ok_or_else(|| format!("invalid vault KEK in {}", path.display()))?;
@@ -709,27 +760,10 @@ impl DeviceVault {
         }
     }
 
-    pub fn pin_host(&self, host_id: &str, fingerprint: &str) -> Result<String, String> {
-        let norm = normalize_fingerprint(fingerprint);
-        if norm.is_empty() {
-            return Err("invalid SHA-256 certificate fingerprint".to_string());
-        }
-        let _g = self.lock()?;
-        let mut map = self.read_map(&self.pins_path())?;
-        map.insert(host_id.to_string(), norm.clone());
-        self.write_map(&self.pins_path(), &map)?;
-        Ok(norm)
-    }
-
-    pub fn list_pinned_hosts(&self) -> Result<HashMap<String, String>, String> {
-        let _g = self.lock()?;
-        self.read_map(&self.pins_path())
-    }
-
     fn read_map(&self, path: &Path) -> Result<HashMap<String, String>, String> {
-        match fs::read_to_string(path) {
+        match atomic::read_private(path, RECORD_LIMIT) {
             Ok(raw) => {
-                serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+                serde_json::from_str(&raw).map_err(|_| "Invalid private records.".to_string())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
             Err(e) => Err(format!("read {}: {e}", path.display())),
@@ -792,16 +826,6 @@ fn decrypt_secrets_envelope(
     Ok(plain.to_vec())
 }
 
-fn scrub_and_remove(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        let zeros = vec![0u8; (meta.len() as usize).min(1024 * 1024)];
-        if !zeros.is_empty() {
-            let _ = fs::write(path, &zeros);
-        }
-    }
-    let _ = fs::remove_file(path);
-}
-
 fn decode_kek_b64(raw: &str) -> Option<[u8; 32]> {
     let decoded = URL_SAFE_NO_PAD
         .decode(raw)
@@ -817,117 +841,28 @@ fn vault_scope_account(dir: &Path) -> String {
     hex::encode(&digest[..8])
 }
 
-#[cfg(target_os = "macos")]
-fn macos_keychain_load_or_create(service: &str, account: &str, create: bool) -> Option<[u8; 32]> {
-    use std::process::Command;
-    let out = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        let raw = String::from_utf8_lossy(&out.stdout);
-        if let Some(kek) = decode_kek_b64(raw.trim()) {
-            return Some(kek);
-        }
-    }
-    if !create {
-        return None;
-    }
-    let mut kek = [0u8; 32];
-    OsRng.fill_bytes(&mut kek);
-    let b64 = URL_SAFE_NO_PAD.encode(kek);
-    let add = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            service,
-            "-a",
-            account,
-            "-w",
-            &b64,
-        ])
-        .output()
-        .ok()?;
-    if add.status.success() {
-        Some(kek)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_dpapi_load_or_create(dpapi_path: &Path) -> Option<[u8; 32]> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    if let Ok(raw_b64) = fs::read_to_string(dpapi_path) {
-        let script = r#"
-Add-Type -AssemblyName System.Security
-$b64 = [Console]::In.ReadToEnd().Trim()
-$enc = [Convert]::FromBase64String($b64)
-$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-[Console]::Out.Write([Convert]::ToBase64String($plain))
-"#;
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(raw_b64.trim().as_bytes());
-        }
-        let out = child.wait_with_output().ok()?;
-        if out.status.success() {
-            if let Some(kek) = decode_kek_b64(String::from_utf8_lossy(&out.stdout).trim()) {
-                return Some(kek);
-            }
-        }
-    }
-
-    let mut kek = [0u8; 32];
-    OsRng.fill_bytes(&mut kek);
-    let plain_b64 = STANDARD.encode(kek);
-    let script = r#"
-Add-Type -AssemblyName System.Security
-$b64 = [Console]::In.ReadToEnd().Trim()
-$raw = [Convert]::FromBase64String($b64)
-$enc = [System.Security.Cryptography.ProtectedData]::Protect($raw, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-[Console]::Out.Write([Convert]::ToBase64String($enc))
-"#;
-    let mut child = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(plain_b64.as_bytes());
-    }
-    let out = child.wait_with_output().ok()?;
-    if out.status.success() {
-        let protected = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !protected.is_empty()
-            && atomic::replace_private(dpapi_path, format!("{protected}\n").as_bytes()).is_ok()
-        {
-            return Some(kek);
-        }
-    }
-    None
-}
-
 #[cfg(target_os = "linux")]
-fn linux_secret_tool_available() -> bool {
+fn linux_secret_tool() -> Option<PathBuf> {
     let has_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
     let has_gui = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     if !has_bus || !has_gui {
-        return false;
+        return None;
     }
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&paths).any(|d| d.join("secret-tool").is_file())
+    // Ignore project shims, relative entries and user-writable bins. Resolve
+    // the same system helper once for both lookup and store.
+    let paths = std::env::var_os("PATH")?;
+    let trusted = ["/usr/bin", "/bin", "/run/current-system/sw/bin"];
+    std::env::split_paths(&paths).find_map(|dir| {
+        if !trusted.iter().any(|d| dir == Path::new(d)) {
+            return None;
+        }
+        let tool = dir.join("secret-tool").canonicalize().ok()?;
+        use std::os::unix::fs::MetadataExt;
+        let meta = tool.metadata().ok()?;
+        (meta.is_file() && meta.uid()==0 && meta.mode() & 0o022 == 0 &&
+            meta.mode() & 0o111 != 0).then_some(tool)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -944,7 +879,7 @@ fn run_with_timeout(
         Stdio::null()
     })
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     if let Some(data) = stdin_payload {
         if let Some(mut stdin) = child.stdin.take() {
@@ -963,34 +898,37 @@ fn run_with_timeout(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            },
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_secret_service_load_or_create(
+    tool: &Path,
     service: &str,
     account: &str,
     create: bool,
 ) -> Option<[u8; 32]> {
-    let mut lookup = std::process::Command::new("secret-tool");
+    let mut lookup = std::process::Command::new(tool);
     lookup.args(["lookup", "service", service, "account", account]);
-    if let Some(out) = run_with_timeout(lookup, None, std::time::Duration::from_secs(2)) {
-        if out.status.success() {
-            if let Some(kek) = decode_kek_b64(String::from_utf8_lossy(&out.stdout).trim()) {
-                return Some(kek);
-            }
-        }
+    let out=run_with_timeout(lookup, None, std::time::Duration::from_secs(2))?;
+    if out.status.success() {
+        return decode_kek_b64(std::str::from_utf8(&out.stdout).ok()?.trim());
     }
-
-    if !create {
+    // Only a definite miss may create an item. A locked service, timeout
+    // or malformed existing value must not overwrite a persistent secret.
+    if !create || out.status.code()!=Some(1) || !out.stderr.is_empty() {
         return None;
     }
     let mut kek = [0u8; 32];
     OsRng.fill_bytes(&mut kek);
     let b64 = URL_SAFE_NO_PAD.encode(kek);
-    let mut store = std::process::Command::new("secret-tool");
+    let mut store = std::process::Command::new(tool);
     store.args([
         "store",
         "--label=PrismRover Vault KEK",
@@ -1015,6 +953,16 @@ fn linux_secret_service_load_or_create(
 mod tests {
     use super::*;
     use crate::ed25519_auth::verify_device_signature;
+
+    #[test]
+    fn saved_pin_cannot_be_overwritten_by_reconnect_or_an_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DeviceVault::open_client(dir.path().to_owned(), "prism-rover", "PrismRover").unwrap();
+        let old = vault.pin_host("https://HOST.test:443/", &"AB".repeat(32)).unwrap();
+        assert_eq!(vault.pin_host("wss://host.test/ws", &"ab".repeat(32)).unwrap(), old);
+        assert!(vault.pin_host("wss://host.test/ws", &"12".repeat(32)).is_err());
+        assert_eq!(vault.list_pinned_hosts().unwrap().len(), 1);
+    }
 
     #[test]
     fn malformed_device_identity_is_preserved_for_recovery() {
@@ -1182,6 +1130,39 @@ mod tests {
     }
 
     #[test]
+    fn explicit_file_storage_remains_readable_after_android_keystore_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || DeviceVault::open_client(dir.path().to_owned(), "prism-rover", "PrismRover").unwrap();
+        let vault = open();
+        vault.allow_file_storage().unwrap();
+        vault.secret_set_persistent("k","old").unwrap();
+        let reopened = open();
+        reopened.set_external_kek([0x43;32], VaultSecurityBackend::AndroidKeystore);
+        assert_eq!(reopened.security_backend(), VaultSecurityBackend::FileFallback);
+        assert_eq!(reopened.secret_get("k").unwrap().as_deref(),Some("old"));
+        reopened.secret_set_persistent("k","updated").unwrap();
+        assert_eq!(open().secret_get("k").unwrap().as_deref(),Some("updated"));
+        fs::remove_file(vault.file_kek_path()).unwrap();
+        assert!(reopened.secret_set("k","do not write").is_err());
+        assert!(!vault.file_kek_path().exists());
+    }
+
+    #[test]
+    fn unavailable_android_storage_never_replaces_a_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || DeviceVault::open_client(dir.path().to_owned(), "prism-rover", "PrismRover").unwrap();
+        let vault = open();
+        vault.set_external_kek([0x44;32], VaultSecurityBackend::AndroidKeystore);
+        vault.secret_set_persistent("k","original").unwrap();
+        let original=fs::read(vault.secrets_enc_path()).unwrap();
+        let lost = open();
+        assert!(lost.secret_set("k","retry").is_err());
+        assert!(!lost.file_kek_path().exists());
+        assert!(lost.allow_file_storage().is_err());
+        assert_eq!(fs::read(lost.secrets_enc_path()).unwrap(),original);
+    }
+
+    #[test]
     fn external_android_keystore_kek_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let vault =
@@ -1201,5 +1182,100 @@ mod tests {
             vault.secret_get("k").unwrap().as_deref(),
             Some("android-secret")
         );
+    }
+}
+
+#[cfg(test)]
+mod credential_entry_tests {
+    use super::*;
+
+    #[test]
+    fn certificate_inventory_must_match_the_served_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DeviceVault::open_host(dir.path().join("host"), "test").unwrap();
+        let other = DeviceVault::open_host(dir.path().join("other"), "test").unwrap();
+        vault.identity_summary().unwrap();
+        other.identity_summary().unwrap();
+        fs::copy(other.dtls_cert_path(), vault.dtls_cert_path()).unwrap();
+        fs::copy(other.dtls_key_path(), vault.dtls_key_path()).unwrap();
+        assert!(vault.identity_summary().is_err());
+        assert!(vault.cert_and_key_pem().is_err());
+        assert!(vault.rotate_dtls_cert().is_ok());
+    }
+
+    #[test]
+    fn divergent_legacy_records_survive_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DeviceVault::open_host(dir.path().to_owned(), "test").unwrap();
+        vault.secret_set("fixture", "one").unwrap();
+        let old = br#"{"unmigrated":"another"}"#;
+        fs::write(vault.secrets_path(), old).unwrap();
+        assert!(vault.secret_get("fixture").is_err());
+        assert_eq!(fs::read(vault.secrets_path()).unwrap(), old);
+        fs::write(vault.secrets_path(), br#"{"fixture":"one"}"#).unwrap();
+        assert_eq!(vault.secret_get("fixture").unwrap().as_deref(), Some("one"));
+        assert!(!vault.secrets_path().exists());
+    }
+
+    #[test]
+    fn directory_in_place_of_an_envelope_is_not_a_new_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DeviceVault::open_host(dir.path().to_owned(), "test").unwrap();
+        fs::create_dir(vault.secrets_enc_path()).unwrap();
+        assert!(vault.secret_get("example").is_err());
+        assert!(!vault.file_kek_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_override_cannot_chmod_a_link_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o750)).unwrap();
+        let link = dir.path().join("config");
+        symlink(&other, &link).unwrap();
+        assert!(DeviceVault::open_host(link, "test").is_err());
+        assert_eq!(fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o750);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_cleanup_cannot_mutate_another_file() {
+        for hard_link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let vault = DeviceVault::open_host(dir.path().join("vault"), "test").unwrap();
+            vault.secret_set("fixture", "one").unwrap();
+            let other = dir.path().join("other");
+            fs::write(&other, b"keep this file").unwrap();
+            if hard_link {
+                fs::hard_link(&other, vault.secrets_path()).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&other, vault.secrets_path()).unwrap();
+            }
+            let result = vault.secret_get("fixture");
+            assert_eq!(fs::read(&other).unwrap(), b"keep this file");
+            assert!(result.is_err());
+            assert!(vault.secrets_path().symlink_metadata().is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_links_cannot_be_silently_replaced() {
+        for target in ["device_ed25519.key", "secrets.enc.json", "dtls_cert.pem", ".vault.lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            let vault = DeviceVault::open_host(dir.path().to_owned(), "test").unwrap();
+            let path = dir.path().join(target);
+            std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+            match target {
+                "secrets.enc.json" => assert!(vault.secret_set("fixture", "one").is_err()),
+                "dtls_cert.pem" => assert!(vault.cert_and_key_pem().is_err()),
+                _ => assert!(vault.load_or_create_signing_key().is_err()),
+            }
+            assert!(path.is_symlink());
+            assert!(!dir.path().join("missing").exists());
+        }
     }
 }

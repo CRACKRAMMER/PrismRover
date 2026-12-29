@@ -48,7 +48,7 @@ export function NetworkDiagnosticsModal() {
     >
       {native && <section className="space-y-2 px-3 py-2 text-xs">
         {native.integrations && <div>{[["托盘","Tray",native.integrations.tray],["全局快捷键","Shortcut",native.integrations.shortcut]].map(([cn,en,ok]) =>
-          <span key={String(en)} className="mr-4">{zh ? cn : en} · {ok ? "✓" : zh ? "不可用" : "Unavailable"}</span>)}</div>}
+          <span key={String(en)} className="mr-4">{zh ? cn : en} · {ok ? "✓" : en==="Shortcut" ? (zh ? "未启用" : "Inactive") : zh ? "不可用" : "Unavailable"}</span>)}</div>}
         <div>{zh ? "客户端凭据存储" : "Client credential storage"} · {native.storage}</div>
         {native.integrations && native.storage==="session-only" && <>
           <p>{zh ? "系统密钥环不可用。新凭据默认仅本次有效。启用文件存储会将密钥与加密文件保存在本机同一目录。" : "Only this session is retained. File storage keeps the key beside the encrypted file on this device."}</p>

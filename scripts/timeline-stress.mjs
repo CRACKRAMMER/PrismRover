@@ -1,12 +1,13 @@
-// Run at repo root with PLAYWRIGHT_PATH pointing to Playwright. No host is contacted.
+// Quick regression by default. --soak gives one warm-up then five 60s
+// measurements per viewport. Build and preview an isolated component entry.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build, preview } from "vite";
+import { chromium } from "playwright";
 
-const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_PATH || "playwright");
+const soak = process.argv.includes("--soak");
 const root = resolve("apps/web");
 const outDir = await mkdtemp(join(tmpdir(), "rover-stress-"));
 let browser, server;
@@ -15,99 +16,139 @@ try {
     root,
     logLevel: "error",
     build: { outDir },
-    plugins: [{
-      name: "timeline-stress",
-      enforce: "pre",
-      load(id) {
-        if (id !== resolve(root, "src/main.tsx")) return;
-        return `
-          import { createRoot } from "react-dom/client";
-          import { flushSync } from "react-dom";
-          import { EventTimeline } from "./components/canvas/EventTimeline";
-          import { useWorkbenchStore as store } from "./store/useWorkbenchStore";
-          import { AppearanceRoot } from "./theme/AppearanceRoot";
-          import "./styles/index.css";
-          const root = createRoot(document.getElementById("root"));
-          const thread = {id:"test",provider:"codex"};
-          const message = i => ({id:"e"+i, kind:i%2?"assistant_message":"user_message",
-            payload:{text:"message-"+i+" " + "多行消息 example ".repeat(i%9+1)}});
-          let rows = [];
-          window.start = count => {
-            rows = Array.from({length:count}, (_,i)=>message(i));
-            rows.splice(count/2, 0,
-              {id:"tool",kind:"tool_call",payload:{callId:"call",source:"native",toolName:"Read",summary:"Sample tool"}},
-              {id:"result",kind:"tool_result",payload:{callId:"call",ok:true,output:"Tool output"}});
-            store.setState({threadEvents:{test:rows}});
-            flushSync(()=>root.render(<AppearanceRoot><div style={{height:520,display:"flex",flexDirection:"column"}}>
-              <EventTimeline thread={thread}/>
-            </div></AppearanceRoot>));
-          };
-          window.append = () => {
-            rows = [...rows, message(rows.length)];
-            flushSync(()=>store.setState({threadEvents:{test:rows}}));
-          };
-          window.stream = i => flushSync(()=>store.setState({
-            streamingDeltas:{test:{answer:"增量内容 ".repeat(i*20), "call-1":"internal-tool-chunk"}}
-          }));
-        `;
+    plugins: [
+      {
+        name: "timeline-stress",
+        enforce: "pre",
+        load(id) {
+          if (id === resolve(root, "src/main.tsx"))
+            return readFile("e2e/perf/timeline.jsx", "utf8");
+        },
       },
-    }],
+    ],
   });
-  server = await preview({ root, configFile: false, build: { outDir }, preview: { host:"127.0.0.1", port:0 } });
+  server = await preview({
+    root,
+    configFile: false,
+    build: { outDir },
+    preview: { host: "127.0.0.1", port: 0 },
+  });
+  const url = server.resolvedUrls.local[0];
   browser = await chromium.launch();
   for (const width of [1366, 390]) {
-    const page = await browser.newPage({ viewport:{ width, height:820 } });
-    const errors = [];
-    page.on("pageerror", e => errors.push(e.message));
-    await page.routeWebSocket(/.*/, socket => socket.close());
-    await page.goto(server.resolvedUrls.local[0]);
-    const result = await page.evaluate(async () => {
-      const wait = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
-      const count = 10000;
-      const start = performance.now();
-      window.start(count);
-      const view = document.querySelector("#root .overflow-y-auto");
-      const gap = () => view.scrollHeight - view.clientHeight - view.scrollTop;
-      const initialGap = gap();
-      const initialMs = Math.round(performance.now() - start);
-      const initialHeight = view.scrollHeight;
-      const messages = view.firstElementChild.children.length;
-      await wait();
-      const samples = [];
-      let maxGap = initialGap;
-      for (let i = 1; i <= 20; i++) {
-        const t = performance.now();
-        window.stream(i);
-        maxGap = Math.max(maxGap, gap());
-        samples.push(performance.now() - t);
-        await wait();
+    for (let trial = soak ? 0 : 1; trial <= (soak ? 5 : 1); trial++) {
+      const page = await browser.newPage({ viewport: { width, height: 820 } });
+      const session = await page.context().newCDPSession(page);
+      await session.send("Performance.enable");
+      const metrics = async () => {
+        const { metrics } = await session.send("Performance.getMetrics");
+        return Object.fromEntries(
+          metrics.map(({ name, value }) => [name, value]),
+        );
+      };
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      await page.route("**/*", (r) =>
+        r.request().url().startsWith(url) ? r.continue() : r.abort(),
+      );
+      await page.routeWebSocket(/.*/, (socket) => socket.close());
+      await page.goto(url);
+      assert.deepEqual(errors, []);
+      const before = await metrics();
+      const start = await page.evaluate(() => window.start());
+      const editor = page.locator(".prompt-box [contenteditable=true]");
+      await editor.click();
+      for (let step = 0; step < 20; step++) {
+        await page.keyboard.insertText("写");
+        await page.waitForFunction(
+          (n) => window.inputSamples.length >= n,
+          step + 1,
+          { timeout: 2000 },
+        );
       }
-      window.append();
-      maxGap = Math.max(maxGap, gap());
-      await wait();
-      const button = view.querySelector("button[aria-expanded]");
-      button.scrollIntoView({block:"center"});
-      await wait();
-      button.click();
-      await wait();
-      const before = button.getBoundingClientRect().top;
-      window.append();
-      window.stream(21);
-      await wait();
-      const drift = button.getBoundingClientRect().top - before;
-      const expanded = button.getAttribute("aria-expanded") === "true" && view.querySelector("pre")?.textContent === "Tool output";
-      const tail = view.querySelector(".streaming-reply .chat-reply")?.textContent;
-      const streamed = view.scrollHeight > initialHeight && tail?.trimEnd() === "增量内容 ".repeat(420).trimEnd()
-        && !view.textContent.includes("internal-tool-chunk");
-      samples.sort((a,b) => a-b);
-      const percentile = p => +samples[Math.ceil(samples.length*p)-1].toFixed(1);
-      return { messages, initialMs, updates:samples.length, medianMs:percentile(.5), p95Ms:percentile(.95), maxGap, drift, expanded, streamed };
-    });
-    console.log(JSON.stringify({browser:browser.version(),width,...result}));
-    assert.deepEqual(errors, []);
-    assert.equal(result.messages, 10001);
-    assert.ok(result.maxGap <= 2 && Math.abs(result.drift) <= 1 && result.expanded && result.streamed);
-    await page.close();
+      assert.equal(await editor.textContent(), "写".repeat(20));
+      const history = await page.evaluate(
+        (seconds) => window.readHistory(seconds),
+        soak && trial > 0 ? 60 : 1,
+      );
+      assert.equal(history.inputToPaintMs.n, 20);
+      await page.keyboard.press("Control+f");
+      const input = page
+        .locator(
+          '[aria-label="Find in conversation"],[aria-label="在当前对话中搜索"]',
+        )
+        .locator("input");
+      const target = page
+        .locator('[data-turn-key="turn-93"] .chat-call')
+        .nth(9);
+      await input.fill("contents of src/entry-93-10.ts");
+      await target.waitFor({ state: "visible", timeout: 3000 });
+      await page.waitForFunction(
+        () => {
+          const row = document.querySelectorAll(
+            '[data-turn-key="turn-93"] .chat-call',
+          )[9];
+          const view = document.querySelector("[data-timeline-for]");
+          if (!row || !view) return false;
+          const r = row.getBoundingClientRect(),
+            v = view.getBoundingClientRect();
+          return r.bottom > v.top && r.top < v.bottom;
+        },
+        null,
+        { timeout: 3000 },
+      );
+      for (let i = 0; i < 40; i++) {
+        const turn = ((i * 41) % 250) + 1;
+        await input.fill("Task " + turn + " —");
+        await page
+          .locator('[data-turn-key="turn-' + turn + '"] .sent-prompt')
+          .waitFor({ state: "attached", timeout: 3000 });
+      }
+      const after = await metrics();
+      const finish = await page.evaluate(() => window.finish());
+      await session.send("HeapProfiler.collectGarbage");
+      const stable = await metrics();
+      const values = (m) => ({
+        heapMiB: +(m.JSHeapUsedSize / 1048576).toFixed(1),
+        nodes: m.Nodes,
+        listeners: m.JSEventListeners,
+      });
+      const revisits = [];
+      for (let n = 0; n < 6; n++) {
+        await page.evaluate(() => window.revisit());
+        await session.send("HeapProfiler.collectGarbage");
+        revisits.push(values(await metrics()));
+      }
+      console.log(
+        JSON.stringify({
+          browser: browser.version(),
+          width,
+          trial,
+          ...start,
+          ...history,
+          ...finish,
+          layouts: after.LayoutCount - before.LayoutCount,
+          styles: after.RecalcStyleCount - before.RecalcStyleCount,
+          baseline: values(before),
+          loaded: values(after),
+          unmounted: values(stable),
+          revisits,
+        }),
+      );
+      // Compare like-for-like after the first remount, not with an empty
+      // document. The React root, shared CSS and browser runtime stay loaded.
+      const first = revisits[0];
+      for (const row of revisits.slice(1)) {
+        assert.ok(
+          row.listeners <= first.listeners + 5,
+          "retained timeline listeners",
+        );
+        assert.ok(row.nodes <= first.nodes + 64, "retained timeline nodes");
+        assert.ok(row.heapMiB <= first.heapMiB + 2, "retained timeline heap");
+      }
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
   }
 } finally {
   await browser?.close();

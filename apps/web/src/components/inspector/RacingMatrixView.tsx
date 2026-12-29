@@ -1,18 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  CheckCircle2,
-  Crown,
   Loader2,
   Play,
   Plus,
   RefreshCw,
-  Scale,
   Trash2,
   Trophy,
-  XCircle,
 } from "lucide-react";
-import { Checkbox, Tag } from "@crackrammer/prism-design-react";
-import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
+import { Delivery, SnapshotFiles, useSnapshot } from "./Delivery";
+import { Action, Choice, TextField } from "@/components/ui/Controls";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { useV2Store } from "@/store/useV2Store";
 import { formatApiModelLabel } from "@/components/ui/modelPickerFormat";
@@ -34,6 +30,11 @@ let slotCounter = 0;
 const nextSlotId = () => `slot_${++slotCounter}`;
 
 export function RacingMatrixView() {
+  const key=useWorkbenchStore(s=>JSON.stringify([s.activeNodeId,s.activeWorktreeId]));
+  return <RacingWorkspace key={key}/>;
+}
+
+function RacingWorkspace() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const transport = useWorkbenchStore((s) => s.transport);
   const agents = useWorkbenchStore((s) => s.agents);
@@ -41,28 +42,26 @@ export function RacingMatrixView() {
   const activeWorktree = useWorkbenchStore((s) =>
     s.worktrees.find((w) => w.id === s.activeWorktreeId),
   );
-  const selectThread = useWorkbenchStore((s) => s.selectThread);
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
 
-  const sessions = useV2Store((s) => s.racingSessions);
+  const sessions = useV2Store((s) => s.racingSessions).filter(s=>s.repoId===activeWorktree?.repoId);
+  const origin=useSnapshot(viewOnly?undefined:activeWorktree);
   const activeId = useV2Store((s) => s.activeRacingId);
   const setActiveId = useV2Store((s) => s.setActiveRacingId);
   const refreshSessions = useV2Store((s) => s.refreshRacingSessions);
   const startRacing = useV2Store((s) => s.startRacing);
-  const judgeRacing = useV2Store((s) => s.judgeRacing);
-  const adoptRacing = useV2Store((s) => s.adoptRacing);
   const starting = useV2Store((s) => !!s.loading.racing);
-  const judging = useV2Store((s) => !!s.loading.judge);
 
   const providerOptions = useMemo(() => {
     const list: Array<{ id: string; label: string; available: boolean }> = [];
     for (const a of agents) {
+      if (a.id==="shell") continue;
       const fallbackLabel =
         a.label || (a as { name?: string }).name || a.id;
       list.push({
         id: a.id,
         label: a.id === "api" ? (zh ? "API 端点" : "API Profiles") : fallbackLabel,
-        available: a.available ?? true,
+        available: a.id==="api"?apiProfiles.length>0:(a.available ?? true),
       });
     }
     if (!list.some((p) => p.id === "api") && apiProfiles.length > 0) {
@@ -82,8 +81,6 @@ export function RacingMatrixView() {
   }, [agents, apiProfiles, zh]);
 
   const [prompt, setPrompt] = useState("");
-  const [baseBranch, setBaseBranch] = useState(activeWorktree?.branch || "main");
-  const [cleanupLosers, setCleanupLosers] = useState(true);
   const [modelsByProvider, setModelsByProvider] = useState<
     Record<string, ModelOption[]>
   >({});
@@ -96,23 +93,20 @@ export function RacingMatrixView() {
     void refreshSessions();
   }, [refreshSessions]);
 
-  useEffect(() => {
-    if (activeWorktree?.branch) setBaseBranch(activeWorktree.branch);
-  }, [activeWorktree?.branch]);
-
   // Seed default slots to available providers once agent catalog loads.
   useEffect(() => {
-    if (agents.length === 0) return;
+    if (agents.length === 0 && apiProfiles.length===0) return;
     const avail = providerOptions.filter((p) => p.available);
-    const pool = avail.length > 0 ? avail : providerOptions;
+    if (!avail.length) return;
+    const pool = avail;
     setSlots((prev) =>
       prev.map((slot, idx) => {
-        if (providerOptions.some((p) => p.id === slot.provider)) return slot;
+        if (pool.some(p=>p.id===slot.provider) && (slot.provider!=="api"||apiProfiles.some(p=>p.id===slot.profileId))) return slot;
         const pick = pool[idx % pool.length];
         return {
           ...slot,
           provider: pick.id,
-          model: "",
+          model: pick.id==="api"?(apiProfiles[0]?.model??""):"",
           profileId:
             pick.id === "api" ? (apiProfiles[0]?.id ?? "") : "",
         };
@@ -219,18 +213,18 @@ export function RacingMatrixView() {
       model: s.model || undefined,
       profileId: s.profileId || undefined,
     }));
-    await startRacing({
+    if(!origin.snapshot || !origin.ready) return;
+    const started=await startRacing({
       repoId: activeWorktree.repoId,
-      baseBranch: baseBranch.trim() || "main",
+      sourceWorktreeId: activeWorktree.id,
+      snapshotStamp: origin.snapshot.stamp,
+      includePaths: origin.paths,
       prompt: prompt.trim(),
       candidates,
     });
-    setPrompt("");
+    if(started && started.status!=="partial") setPrompt(previous=>previous===prompt?"":previous);
   };
-
-  const providerLabel = (id: string) =>
-    providerOptions.find((p) => p.id === id)?.label ?? id;
-
+  const valid=slots.every(s=>providerOptions.find(p=>p.id===s.provider)?.available&&(s.provider!=="api"||apiProfiles.some(p=>p.id===s.profileId)));
   return (
     <div className="flex h-full flex-col overflow-y-auto px-3 py-2.5 text-[12px] space-y-3">
       <div className="flex items-center justify-between gap-2">
@@ -238,8 +232,8 @@ export function RacingMatrixView() {
           <Trophy className="h-4 w-4 text-[var(--accent-amber)]" />
           <span>
             {zh
-              ? "多 Agent 并行竞速与自动评审"
-              : "Parallel Agent Racing & Auto Judge"}
+              ? "并行方案与审查"
+              : "Parallel review"}
           </span>
         </div>
         <Action
@@ -259,16 +253,7 @@ export function RacingMatrixView() {
       {!viewOnly && activeWorktree && (
         <section className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] text-[var(--text-muted)]">
-                {zh ? "基线分支" : "Base branch"}
-              </span>
-              <Field
-                value={baseBranch}
-                onChange={(e) => setBaseBranch(e.target.value)}
-                className="font-mono-num w-36 text-[11.5px]"
-              />
-            </div>
+            <SnapshotFiles draft={origin} zh={zh}/>
             <Action
               type="button"
               disabled={slots.length >= 6}
@@ -276,7 +261,7 @@ export function RacingMatrixView() {
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
             >
               <Plus className="h-3 w-3" />
-              <span>{zh ? "添加参赛位" : "Add slot"}</span>
+              <span>{zh ? "添加方案" : "Add slot"}</span>
             </Action>
           </div>
 
@@ -286,7 +271,7 @@ export function RacingMatrixView() {
             onChange={(e) => setPrompt(e.target.value)}
             placeholder={
               zh
-                ? "输入同一任务提示词，将在隔离 Worktree 中并发派发给下方各参赛 Agent / 模型…"
+                ? "描述任务，各助手将在独立副本中执行…"
                 : "Enter one task prompt to race simultaneously across isolated worktrees…"
             }
             className="w-full text-[12px]"
@@ -295,7 +280,7 @@ export function RacingMatrixView() {
           <div className="space-y-1.5">
             <div className="text-[11px] font-medium text-[var(--text-muted)]">
               {zh
-                ? "参赛席位（支持不同引擎，或同一引擎不同模型同台竞速）"
+                ? "为每个方案选择助手和模型"
                 : "Contestants (mix engines or compare models from the same engine)"}
             </div>
             {slots.map((slot, index) => {
@@ -327,7 +312,7 @@ export function RacingMatrixView() {
                     className="min-w-[125px] flex-1 text-[11.5px]"
                   >
                     {providerOptions.map((p) => (
-                      <option key={p.id} value={p.id}>
+                      <option key={p.id} value={p.id} disabled={!p.available}>
                         {p.label}
                         {!p.available ? (zh ? " (未安装)" : " (unavailable)") : ""}
                       </option>
@@ -354,7 +339,7 @@ export function RacingMatrixView() {
                         });
                       }
                     }}
-                    className="font-mono-num min-w-[140px] flex-[1.3] text-[11.5px]"
+                    className="font-mono-num min-w-0 flex-[1.3] text-[11.5px]"
                   >
                     {slot.provider !== "api" && (
                       <option value="">
@@ -387,8 +372,8 @@ export function RacingMatrixView() {
                     type="button"
                     disabled={slots.length <= 2}
                     onClick={() => removeSlot(slot.slotId)}
-                    title={zh ? "移除参赛位" : "Remove slot"}
-                    aria-label={zh ? "移除参赛位" : "Remove slot"}
+                    title={zh ? "移除方案" : "Remove slot"}
+                    aria-label={zh ? "移除方案" : "Remove slot"}
                     className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-rose)] disabled:opacity-30"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -401,12 +386,12 @@ export function RacingMatrixView() {
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span className="text-[11px] text-[var(--text-muted)]">
               {zh
-                ? `已配置 ${slots.length} 个参赛位（至少 2 个）`
+                ? `${slots.length} 个独立副本`
                 : `${slots.length} contestants configured (min 2)`}
             </span>
             <Action
               type="button"
-              disabled={starting || !prompt.trim() || slots.length < 2}
+              disabled={starting || !valid || !origin.ready || !prompt.trim() || slots.length < 2}
               onClick={() => void handleLaunch()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] disabled:opacity-40"
             >
@@ -415,7 +400,7 @@ export function RacingMatrixView() {
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              <span>{zh ? "启动并行竞速" : "Launch Race"}</span>
+              <span>{zh ? "并行执行" : "Launch Race"}</span>
             </Action>
           </div>
         </section>
@@ -441,152 +426,12 @@ export function RacingMatrixView() {
         </div>
       )}
 
-      {/* Comparison Matrix */}
       {activeSession ? (
-        <section className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="truncate font-medium text-[var(--text-primary)]">
-                {activeSession.prompt}
-              </div>
-              <div className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
-                base: {activeSession.baseBranch} · status: {activeSession.status}
-              </div>
-            </div>
-            {!viewOnly && (
-              <div className="flex items-center gap-1.5">
-                <Action
-                  type="button"
-                  disabled={judging}
-                  onClick={() => void judgeRacing(activeSession.id)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-violet)]/40 bg-[var(--accent-violet)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--accent-violet)] hover:bg-[var(--accent-violet)]/18"
-                >
-                  <Scale className="h-3.5 w-3.5" />
-                  <span>
-                    {judging
-                      ? zh
-                        ? "评审中…"
-                        : "Judging…"
-                      : zh
-                        ? "自动评审"
-                        : "Auto Judge"}
-                  </span>
-                </Action>
-              </div>
-            )}
-          </div>
-
-          {activeSession.judgeSummary && (
-            <div className="rounded-lg border border-[var(--accent-violet)]/30 bg-[var(--accent-violet)]/8 px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]">
-              {activeSession.judgeSummary}
-            </div>
-          )}
-
-          <div className="space-y-1.5">
-            {activeSession.candidates.map((cand) => {
-              const isWinner = activeSession.winnerThreadId === cand.threadId;
-              return (
-                <div
-                  key={cand.threadId}
-                  className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2 ${
-                    isWinner
-                      ? "border-[var(--accent-amber)]/50 bg-[var(--accent-amber)]/10"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
-                  }`}
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex items-center gap-1.5">
-                      {isWinner && (
-                        <Crown className="h-3.5 w-3.5 text-[var(--accent-amber)]" />
-                      )}
-                      <Action
-                        type="button"
-                        onClick={() => void selectThread(cand.threadId)}
-                        className="font-semibold text-[var(--text-primary)] hover:underline"
-                      >
-                        {providerLabel(cand.provider)}{" "}
-                        {cand.model ? `(${cand.model})` : ""}
-                      </Action>
-                      <Tag
-                        color={cand.status === "idle" ? "success" : "primary"}
-                      >
-                        {cand.status}
-                      </Tag>
-                    </div>
-                    <div className="font-mono-num flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
-                      <span>
-                        <span className="text-[var(--accent-emerald)]">
-                          +{cand.additions}
-                        </span>{" "}
-                        <span className="text-[var(--accent-rose)]">
-                          −{cand.deletions}
-                        </span>
-                      </span>
-                      {cand.verificationPassed !== undefined && (
-                        <span className="inline-flex items-center gap-0.5">
-                          {cand.verificationPassed ? (
-                            <CheckCircle2 className="h-3 w-3 text-[var(--accent-emerald)]" />
-                          ) : (
-                            <XCircle className="h-3 w-3 text-[var(--accent-rose)]" />
-                          )}
-                          <span>{zh ? "门禁" : "Gates"}</span>
-                        </span>
-                      )}
-                      {cand.judgeScore !== undefined && (
-                        <span className="font-semibold text-[var(--accent-amber)]">
-                          {zh ? "评分" : "Score"}: {cand.judgeScore.toFixed(1)}
-                        </span>
-                      )}
-                      {cand.estimatedCostUsd !== undefined &&
-                        cand.estimatedCostUsd > 0 && (
-                          <span>${cand.estimatedCostUsd.toFixed(4)}</span>
-                        )}
-                    </div>
-                    {cand.judgeNotes && (
-                      <div className="text-[11px] text-[var(--text-secondary)]">
-                        {cand.judgeNotes}
-                      </div>
-                    )}
-                  </div>
-                  {!viewOnly && activeSession.status !== "adopted" && (
-                    <Action
-                      type="button"
-                      onClick={() =>
-                        void adoptRacing(
-                          activeSession.id,
-                          cand.threadId,
-                          cleanupLosers,
-                        )
-                      }
-                      className="shrink-0 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)]"
-                    >
-                      {zh ? "采纳此方案" : "Adopt Winner"}
-                    </Action>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-
-          {!viewOnly && activeSession.status !== "adopted" && (
-            <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
-              <Checkbox
-                wrapLabel={false}
-                checked={cleanupLosers}
-                onChange={(e) => setCleanupLosers(e.target.checked)}
-              />
-              <span>
-                {zh
-                  ? "采纳胜出者后自动清理其余竞速工作树"
-                  : "Clean up non-winning worktrees on adopt"}
-              </span>
-            </label>
-          )}
-        </section>
+        <Delivery key={activeSession.id} session={activeSession}/>
       ) : (
         <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-[12px] text-[var(--text-muted)]">
           {zh
-            ? "尚未发起并行竞速。配置 2 个以上参赛席位并输入任务即可同台竞技。"
+            ? "选择助手并输入任务后，可在此比较修改。"
             : "No racing sessions yet. Configure 2+ contestants above to race in parallel worktrees."}
         </div>
       )}

@@ -1,0 +1,16 @@
+.terminal-actions{font-size:11.5px;display:flex;flex-direction:column;max-height:min(260px,35vh);flex-shrink:0;min-width:0;line-height:1.5;background:var(--bg-surface);border-bottom:1px solid var(--border-subtle);color:var(--text-secondary)}
+.terminal-actions :is(.term-tools,footer){display:flex;align-items:center;gap:4px;padding:2px 8px}
+.terminal-actions button{display:inline-flex;align-items:center;gap:5px;padding:5px;justify-content:center;border-radius:7px;min-height:26px;flex-shrink:0}
+.terminal-actions button:disabled{opacity:.5}
+.terminal-actions button:is(:hover,[aria-expanded=true],[aria-pressed=true]):enabled{background:var(--bg-hover);color:var(--text-primary)}
+.terminal-actions .term-stop:hover:enabled{color:var(--accent-rose);background:color-mix(in srgb,var(--accent-rose) 12%,transparent)}
+.terminal-actions span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-primary);text-align:start}
+.terminal-actions small{font-size:inherit}
+.terminal-actions .live{color:var(--accent-emerald)}
+.terminal-actions .term-restore{color:var(--accent-sky);margin-right:6px}
+.term-confirm,.term-hidden{min-height:0;overflow-y:auto;border-top:1px solid var(--border-subtle);padding:6px 10px}
+.term-confirm pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 var(--font-mono,monospace);margin-block:6px;color:var(--text-primary);background:var(--bg-elevated);padding:8px;border-radius:6px}
+.term-confirm footer{justify-content:end}
+.term-hidden button{width:100%;text-align:start}
+@media(pointer:coarse){.terminal-actions button{min-width:36px;min-height:38px}}
+

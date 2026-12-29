@@ -1,5 +1,19 @@
 // Tauri generates gen/android locally on every clean CI build.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+
+import { configureSdk, configureLibraries, configureBackup, backupRules } from "./sdk.mjs";
+const root = new URL("../src-tauri/gen/android/build.gradle.kts", import.meta.url);
+if (existsSync(root)) {
+  const template = readFileSync(root, "utf8");
+  const prepared = configureLibraries(template);
+  if (prepared !== template) writeFileSync(root, prepared);
+}
+const gradle = new URL("../src-tauri/gen/android/app/build.gradle.kts", import.meta.url);
+if (existsSync(gradle)) {
+  const template = readFileSync(gradle, "utf8");
+  const app = configureSdk(template);
+  if (template !== app) writeFileSync(gradle, app);
+}
 
 const activity = new URL(
   "../src-tauri/gen/android/app/src/main/java/com/crackrammer/prismrover/MainActivity.kt",
@@ -18,7 +32,10 @@ const manifestUrl = new URL(
   import.meta.url,
 );
 if (existsSync(manifestUrl)) {
-  let manifest = readFileSync(manifestUrl, "utf8");
+  let manifest = configureBackup(readFileSync(manifestUrl, "utf8"));
+  const xml=new URL("res/xml/", manifestUrl);
+  mkdirSync(xml,{recursive:true});
+  writeFileSync(new URL("rover_data_extraction.xml",xml),backupRules);
   const requiredPerms = [
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',

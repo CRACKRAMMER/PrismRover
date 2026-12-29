@@ -71,12 +71,8 @@ export function projectList(
   };
 }
 
-export function isVirtualThread(th: Pick<Thread, "id" | "worktreeId" | "roleId">): boolean {
-  return (
-    th.id === "rover_main" ||
-    th.worktreeId === "wt_rover_main" ||
-    Boolean(th.roleId?.startsWith("bot:"))
-  );
+export function isVirtualThread(th: Pick<Thread, "id" | "worktreeId" | "repoId">): boolean {
+  return !th.repoId && (th.worktreeId === "wt_rover_main" || (th.id === "rover_main" && !th.worktreeId));
 }
 
 export function projectItems(

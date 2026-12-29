@@ -28,3 +28,8 @@ url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Test-only, loopback-only SSH peer. No command interpreter or user keyring.
+[[example]]
+name = "fake_ssh"
+path = "../../e2e/fixtures/fakeSshServer.rs"

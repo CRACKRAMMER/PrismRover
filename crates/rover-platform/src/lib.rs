@@ -4,15 +4,20 @@
 //!
 //! Shared identically by PrismRover and derived products such as BI Harness.
 
+pub mod adapter_guard;
 pub mod cli_env;
+pub mod package;
+pub mod process;
 pub mod schema;
 pub mod service;
+
+pub use service::{ServiceDataBinding, SERVICE_DATA_BINDING_SCHEMA_VERSION};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -121,6 +126,8 @@ pub struct Tool {
     #[serde(default)]
     pub agent: bool,
     #[serde(default)]
+    pub workflow: bool,
+    #[serde(default)]
     pub write: bool,
     #[serde(default)]
     pub approval_fields: Vec<String>,
@@ -133,6 +140,7 @@ pub struct Tool {
 }
 
 impl Tool {
+    pub fn revision(&self)->u64{ self.revision }
     pub fn wire_name(&self) -> String {
         self.id.replace('.', "__")
     }
@@ -155,6 +163,39 @@ pub struct Scope {
     pub thread: String,
     pub root: String,
     pub context: Option<Snapshot>,
+}
+
+/// Stable, path- and binary-independent storage identity for plugin/service data.
+///
+/// Passed alongside [`Scope`] so persistent plugin data directories depend strictly on
+/// stable identifiers (`project_id`, fallback `scope.workspace`, optional `dataset_id`)
+/// rather than binary SHA-256 hashes or mutable filesystem paths (`scope.root`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_id: Option<String>,
+}
+
+impl DataIdentity {
+    pub fn project(project_id: impl Into<String>) -> Self {
+        Self {
+            project_id: Some(project_id.into()),
+            dataset_id: None,
+        }
+    }
+
+    pub fn project_dataset(
+        project_id: impl Into<String>,
+        dataset_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_id: Some(project_id.into()),
+            dataset_id: Some(dataset_id.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -197,7 +238,9 @@ impl Product {
     pub fn from_json(raw: &str) -> PlatformResult<Self> {
         let p: Product = serde_json::from_str(raw)
             .map_err(|e| PlatformError::Invalid(format!("invalid product profile: {e}")))?;
-        if p.product_id.trim().is_empty() {
+        if p.product_id.len()>96 || p.product_id.starts_with('.') || p.product_id.contains("..")
+            || !p.product_id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !p.product_id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'|b'.')) {
             return Err(PlatformError::Invalid("missing productId".to_string()));
         }
         Ok(p)
@@ -274,6 +317,7 @@ impl Product {
 struct RegistryInner {
     tools: HashMap<String, Tool>,
     disabled: HashSet<String>,
+    changes:HashMap<String,tokio::sync::watch::Sender<u64>>,
     next_rev: u64,
 }
 
@@ -293,6 +337,7 @@ impl Registry {
             inner: RwLock::new(RegistryInner {
                 tools: HashMap::new(),
                 disabled: HashSet::new(),
+                changes: HashMap::new(),
                 next_rev: 1,
             }),
         }
@@ -314,7 +359,7 @@ impl Registry {
             || tool.timeout_sec > 60
             || !risk_ok
             || tool.write != (tool.risk != "read")
-            || (!tool.agent && !tool.ui)
+            || (!tool.agent && !tool.ui && !tool.workflow)
         {
             return Err(PlatformError::Invalid(format!(
                 "invalid tool declaration: {}",
@@ -332,24 +377,31 @@ impl Registry {
         }
         tool.revision = guard.next_rev;
         guard.next_rev += 1;
+        guard.changes.insert(tool.id.clone(), tokio::sync::watch::channel(tool.revision).0);
         guard.tools.insert(tool.id.clone(), tool);
         Ok(())
     }
 
     pub fn unregister(&self, id: &str) {
         let mut guard = self.inner.write().expect("registry lock poisoned");
+        guard.changes.remove(id);
         guard.tools.remove(id);
         guard.disabled.remove(id);
     }
 
     pub fn enable(&self, id: &str, on: bool) {
         let mut guard = self.inner.write().expect("registry lock poisoned");
-        if guard.tools.contains_key(id) {
+        if guard.tools.contains_key(id) && on == guard.disabled.contains(id) {
             if on {
                 guard.disabled.remove(id);
             } else {
                 guard.disabled.insert(id.to_string());
             }
+            // An off/on cycle invalidates leases even if the schema did not change.
+            let revision = guard.next_rev;
+            guard.next_rev += 1;
+            if let Some(tool) = guard.tools.get_mut(id) {tool.revision=revision;}
+            if let Some(signal)=guard.changes.get(id){signal.send_replace(revision);}
         }
     }
 
@@ -359,6 +411,14 @@ impl Registry {
             return None;
         }
         guard.tools.get(id).cloned()
+    }
+
+    fn lease(&self,tool:&Tool)-> PlatformResult<tokio::sync::watch::Receiver<u64>>{
+        let state=self.inner.read().map_err(|_|PlatformError::Closed)?;
+        if state.disabled.contains(&tool.id)||state.tools.get(&tool.id).is_none_or(|active|active.revision!=tool.revision){
+            return Err(PlatformError::ToolUnavailable)
+        }
+        state.changes.get(&tool.id).map(|tx|tx.subscribe()).ok_or(PlatformError::ToolUnavailable)
     }
 
     pub fn list_for_profile(&self, profile: &Profile) -> Vec<Tool> {
@@ -398,7 +458,7 @@ impl Host {
             if services.contains_key(&s.id)
                 || !TOOL_ID_RE.is_match(&s.id)
                 || !BINARY_NAME_RE.is_match(&s.binary)
-                || s.sha256.len() != 64
+                || s.sha256.len() != 64 || !s.sha256.bytes().all(|c|c.is_ascii_hexdigit())
                 || (s.protocol != "rpc1" && s.protocol != "mcp")
             {
                 return Err(PlatformError::Invalid(format!("invalid service: {}", s.id)));
@@ -464,6 +524,38 @@ impl Host {
         F: FnOnce(&Tool) -> Fut,
         Fut: std::future::Future<Output = PlatformResult<()>>,
     {
+        self.execute_with_identity(scope, &DataIdentity::default(), tool, args, authorize)
+            .await
+    }
+
+    /// Like [`Host::execute`], with an explicit stable [`DataIdentity`] (`project_id` / `dataset_id`).
+    pub async fn execute_with_identity<F, Fut>(
+        &self,
+        scope: &Scope,
+        identity: &DataIdentity,
+        tool: &Tool,
+        args: &Map<String, Value>,
+        authorize: F,
+    ) -> PlatformResult<Value>
+    where
+        F: FnOnce(&Tool) -> Fut,
+        Fut: std::future::Future<Output = PlatformResult<()>>,
+    {
+        // The caller may hold a stale or mutated clone. Authorize and invoke
+        // only the registration looked up by the host.
+        let registered = self.registry.lookup(&tool.id)
+            .filter(|current|current.revision==tool.revision)
+            .ok_or(PlatformError::ToolUnavailable)?;
+        let tool=&registered;
+        if scope.context.as_ref().is_some_and(|snapshot|
+            scope.thread.is_empty() || snapshot.thread_id!=scope.thread || snapshot.workspace_id!=scope.workspace ||
+            snapshot.values.is_empty() || snapshot.values.iter().any(|(key,v)| !self.product.contexts.contains(key) || !v.is_object()) ||
+            serde_json::to_vec(snapshot).map_or(true,|data|data.len()>16_384)) {
+            return Err(PlatformError::Invalid("invalid tool context".into()));
+        }
+        if serde_json::to_vec(args).map_or(true,|data|data.len()>1_048_576){
+            return Err(PlatformError::Invalid("tool input too large".into()));
+        }
         let Some(schema) = &tool.compiled_schema else {
             return Err(PlatformError::Invalid("invalid execution scope".to_string()));
         };
@@ -478,15 +570,15 @@ impl Host {
             )));
         }
 
-        authorize(tool).await?;
-
-        // Re-check after authorization: a disabled or replaced tool never inherits an earlier grant.
-        let Some(active) = self.registry.lookup(&tool.id) else {
-            return Err(PlatformError::ToolUnavailable);
-        };
-        if active.revision != tool.revision {
-            return Err(PlatformError::ToolUnavailable);
+        let mut lease=self.registry.lease(tool)?;
+        tokio::select!{
+            biased;
+            _=lease.changed()=>return Err(PlatformError::ToolUnavailable),
+            result=authorize(tool)=>result?,
         }
+        // Reacquire under the registry lock after waiting, including ABA
+        // disable/enable and replacement while the approval was visible.
+        let mut lease=self.registry.lease(tool)?;
 
         let svc = self
             .services
@@ -497,12 +589,18 @@ impl Host {
         } else {
             tool.timeout_sec as u64
         };
-        self.pool
-            .invoke(scope, svc, &tool.method, args, Duration::from_secs(timeout_sec))
-            .await
+        tokio::select!{
+            biased;
+            _=lease.changed()=>Err(PlatformError::ToolUnavailable),
+            result=self.pool.invoke_with_identity(scope,identity,svc,&tool.method,args,Duration::from_secs(timeout_sec))=>{
+                self.registry.lease(tool)?;
+                result
+            }
+        }
     }
 
-    pub async fn invoke_service(
+    #[cfg(all(unix, test))]
+    async fn invoke_service(
         &self,
         scope: &Scope,
         svc: &Service,
@@ -510,6 +608,83 @@ impl Host {
         args: &Map<String, Value>,
         timeout: Duration,
     ) -> PlatformResult<Value> {
-        self.pool.invoke(scope, svc, method, args, timeout).await
+        self.pool
+            .invoke_with_identity(scope, &DataIdentity::default(), svc, method, args, timeout)
+            .await
+    }
+
+    /// Invokes a verified extension service with an explicit stable [`DataIdentity`]
+    /// so persistent plugin storage is decoupled from binary SHA-256 and directory paths.
+    #[cfg(all(unix, test))]
+    async fn invoke_service_with_identity(
+        &self,
+        scope: &Scope,
+        identity: &DataIdentity,
+        svc: &Service,
+        method: &str,
+        args: &Map<String, Value>,
+        timeout: Duration,
+    ) -> PlatformResult<Value> {
+        self.pool
+            .invoke_with_identity(scope, identity, svc, method, args, timeout)
+            .await
+    }
+
+    /// Computes the deterministic persistent data directory for a service and stable identity.
+    pub fn resolve_data_dir(
+        &self,
+        service_id: &str,
+        scope: &Scope,
+        identity: Option<&DataIdentity>,
+    ) -> PlatformResult<PathBuf> {
+        self.pool.resolve_stable_data_dir(service_id, scope, identity)
+    }
+
+    /// Reads the `binding.json` metadata for a service's stable project (and optional dataset), if present.
+    pub fn read_data_binding(
+        &self,
+        service_id: &str,
+        stable_project_id: &str,
+        dataset_id: Option<&str>,
+    ) -> PlatformResult<Option<ServiceDataBinding>> {
+        self.pool
+            .read_data_binding(service_id, stable_project_id, dataset_id)
+    }
+
+    /// Verifies that `binding.json` for the given service and scope matches the expected
+    /// project identity, schema version, and root path (failing closed on mismatch).
+    pub fn verify_data_binding(
+        &self,
+        service_id: &str,
+        scope: &Scope,
+        identity: Option<&DataIdentity>,
+    ) -> PlatformResult<ServiceDataBinding> {
+        self.pool.verify_data_binding(service_id, scope, identity)
+    }
+
+    /// Explicitly relocates a project's persistent plugin data binding (`last_root` in `binding.json`)
+    /// from `old_project_id_or_root` to `new_root` while keeping the exact same `stable_data_dir`.
+    pub async fn relocate_project_data(
+        &self,
+        service_id: &str,
+        old_project_id_or_root: &str,
+        new_root: &str,
+    ) -> PlatformResult<ServiceDataBinding> {
+        self.pool
+            .relocate_project_data(service_id, old_project_id_or_root, new_root)
+            .await
+    }
+
+    /// Explicitly binds/migrates a legacy `services/<hash>` directory into the stable
+    /// `plugin-data/<service>/<sha256(project_id)>` layout and writes `binding.json`.
+    pub fn migrate_legacy_data_dir(
+        &self,
+        legacy_dir: &Path,
+        svc: &Service,
+        scope: &Scope,
+        identity: Option<&DataIdentity>,
+    ) -> PlatformResult<ServiceDataBinding> {
+        self.pool
+            .migrate_legacy_data_dir(legacy_dir, svc, scope, identity)
     }
 }

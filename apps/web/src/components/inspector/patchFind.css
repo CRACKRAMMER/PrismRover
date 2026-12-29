@@ -1,0 +1,78 @@
+.patch-search-open,
+.patch-find button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 26px;
+  min-width: 26px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+.patch-search-open:is(:hover, [aria-expanded="true"]),
+.patch-find button:enabled:hover {
+  background: var(--bg-hover);
+  color: var(--accent-sky);
+}
+.patch-find {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 8px;
+  border-block-end: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+.patch-find label {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  border-radius: 8px;
+  padding-inline: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+.patch-find label:focus-within {
+  border-color: var(--accent-sky);
+}
+.rover-root .patch-find label input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  font-size: 12px;
+  padding: 5px 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  outline: none;
+  color: var(--text-primary);
+}
+.patch-find span {
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.patch-find button:disabled {
+  opacity: 0.45;
+}
+.patch-review mark[data-match] {
+  background: color-mix(in srgb, var(--accent-amber) 28%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+.patch-review mark[data-match="current"] {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  scroll-margin: 28px;
+}
+.patch-review span:has(> mark[data-match="current"]) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .patch-search-open,
+  .patch-find button {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}

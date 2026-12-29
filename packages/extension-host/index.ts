@@ -10,6 +10,8 @@ import {
   type Surface,
 } from "@prism-rover/extension-api";
 
+import { checkedSelection, snapshot } from "./context.logic";
+
 function compatible(version: string, range: string) {
   const valid = /^\d+\.\d+\.\d+$/;
   if (!valid.test(version)) return false;
@@ -227,34 +229,35 @@ export class ExtensionHost {
     });
   }
   capture(frame: Frame, references: readonly { workspaceId: string; key: string; value: State }[] = []) {
+    if (!references.length) return;
     const grouped = new Map<string, State[]>();
     for (const ref of references) {
       if (!frame.workspace || frame.readOnly || ref.workspaceId !== frame.workspace.id ||
           !this.providers.has(ref.key)) throw Error("Reference unavailable in this workspace");
       const items = grouped.get(ref.key) ?? [];
-      items.push(ref.value);
+      const selected = snapshot(ref.value);
+      if (!selected || typeof selected !== "object" || Array.isArray(selected)) {
+        throw Error("Reference unavailable");
+      }
+      items.push(selected);
       grouped.set(ref.key, items);
     }
-    if (!frame.workspace || frame.readOnly || !this.providers.size) return;
+    if (!frame.workspace || frame.readOnly || !grouped.size) return;
     const values: Record<string, State> = {};
-    for (const [key, provider] of this.providers) {
-      const data = provider(frame, grouped.get(key) ?? []);
-      if (!data && grouped.has(key)) throw Error("Reference unavailable");
-      if (data) values[key] = data;
+    // P1-28: Invoke ONLY explicitly referenced context providers; NEVER invoke unreferenced ambient providers.
+    for (const [key, items] of grouped) {
+      const provider = this.providers.get(key);
+      if (!provider) throw Error("Reference unavailable in this workspace");
+      // Keep a pristine comparison and do not lend another adapter the caller's
+      // workspace, thread or mutable chip values.
+      const data = provider(structuredClone(frame), structuredClone(items));
+      values[key] = checkedSelection(data, items);
     }
-    if (!Object.keys(values).length) return;
-    const raw = JSON.stringify({
+    return snapshot({
       workspaceId: frame.workspace.id,
       threadId: frame.threadId,
       values,
     });
-    if (new TextEncoder().encode(raw).length > 16384)
-      throw Error("Extension context exceeds 16 KiB");
-    return JSON.parse(raw) as {
-      workspaceId: string;
-      threadId?: string;
-      values: Record<string, State>;
-    };
   }
   deactivate(id: string) {
     const r = this.entries.get(id);

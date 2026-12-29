@@ -48,52 +48,93 @@ export function ComputerUsePiP({ inline = false }: { inline?: boolean }) {
   const [paused, setPaused] = useState(false);
   const [snap, setSnap] = useState<AutomationSnapshot>({});
   const [busy, setBusy] = useState(false);
+  const session=useRef("");
+  const generation=useRef(0);
+  const flight=useRef(false);
   const lastRev = useRef<number | undefined>(undefined);
 
   const pollStatus = useCallback(async () => {
-    if (!canControl) return;
+    if (!canControl || flight.current || document.hidden) return;
+    const current=generation.current;
+    flight.current=true;
     try {
       const st = await transport.call(
         "automation.run",
         { op: "status" },
         { timeoutMs: 5000 },
       );
-      const isComputer = !!st.active && st.kind === "computer";
+      if(current!==generation.current)return;
+      const isComputer=!!st.active&&!!st.sessionId&&st.kind==="computer";
+      if(session.current!==st.sessionId){
+         session.current=isComputer?st.sessionId!:"";
+         lastRev.current=undefined;
+         setSnap({});
+      }
       setActive(isComputer);
       setPaused(!!st.paused);
-      if (!isComputer) {
+      if (!isComputer||st.paused||st.sensitive) {
         lastRev.current = undefined;
         setSnap({});
         return;
       }
       if (st.revision !== undefined && st.revision !== lastRev.current) {
-        lastRev.current = st.revision;
         const next = await transport.call(
           "automation.run",
-          { op: "inspect" },
+          { op: "inspect",sessionId:st.sessionId },
           { timeoutMs: 8000 },
         );
+        if(current!==generation.current)return;
+        lastRev.current=st.revision;
         setSnap(next);
       }
     } catch {
-      setActive(false);
+      if(current===generation.current)setActive(false);
+    } finally{
+      if(current===generation.current)flight.current=false;
     }
   }, [canControl, transport]);
+
+  useEffect(()=>{
+    generation.current++;
+    flight.current=false;
+    session.current="";
+    lastRev.current=undefined;
+    setSnap({});
+    setActive(false);
+    return ()=>{generation.current++;};
+  },[transport,canControl]);
 
   // Listen for live frames & poll gently when Computer Use is enabled or active.
   useEffect(() => {
     if (!canControl) return;
+    let rafId: number | null = null;
+    let pendingFrame: { image: string; format: "jpeg" | "png" } | null = null;
     const unsubFrame = transport.on("automation.frame", (frame) => {
-      if (frame?.image) {
+      if (!active||frame?.kind!=="computer"||frame.sessionId!==session.current) {
+        return;
+      }
+      if (!frame?.image) return;
+      pendingFrame = {
+        image: frame.image,
+        format: frame.format ?? "jpeg",
+      };
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const next = pendingFrame;
+        pendingFrame = null;
+        if (!next) return;
         setSnap((prev) => ({
           ...prev,
-          image: frame.image,
-          imageFormat: frame.format ?? "jpeg",
+          image: next.image,
+          imageFormat: next.format,
         }));
-      }
+      });
     });
     if (!computerUseEnabled && !active && !inline) {
       return () => {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        pendingFrame = null;
         unsubFrame();
       };
     }
@@ -101,6 +142,8 @@ export function ComputerUsePiP({ inline = false }: { inline?: boolean }) {
     const timer = setInterval(() => void pollStatus(), active ? 1000 : 3500);
     return () => {
       clearInterval(timer);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      pendingFrame = null;
       unsubFrame();
     };
   }, [canControl, computerUseEnabled, active, inline, transport, pollStatus]);
@@ -108,7 +151,11 @@ export function ComputerUsePiP({ inline = false }: { inline?: boolean }) {
   const sendOp = async (op: "pause" | "resume" | "stop") => {
     setBusy(true);
     try {
-      await transport.call("automation.run", { op }, { timeoutMs: 10000 });
+      const id=session.current;
+      if(!id)return;
+      await transport.call("automation.run", { op,sessionId:id }, { timeoutMs: 10000 });
+      if(id!==session.current||useWorkbenchStore.getState().transport!==transport)return;
+      lastRev.current=undefined;
       if (op === "stop") {
         setActive(false);
         setPinned(false);
@@ -117,7 +164,8 @@ export function ComputerUsePiP({ inline = false }: { inline?: boolean }) {
         setPaused(op === "pause");
       }
     } catch {
-      /* ignore */
+      useWorkbenchStore.getState().showToast(zh?"会话状态已变化，请刷新重试":"Session changed. Refresh and try again.","error");
+      void pollStatus();
     } finally {
       setBusy(false);
     }

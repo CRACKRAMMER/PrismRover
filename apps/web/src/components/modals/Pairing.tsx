@@ -1,233 +1,302 @@
+import { Camera, ImagePlus, ShieldAlert } from "lucide-react";
 import { Action, Field } from "@/components/ui/Controls";
-import { useEffect, useState } from "react";
-import type { RpcResult } from "@prism-rover/protocol";
-import { initialTransport, useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { useRef, useState } from "react";
+import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { platform } from "@/platform";
-import { parseInvite, redeem, remember } from "@/transport/pairing";
-
-export function ManageDevices() {
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const url = useWorkbenchStore((s) => s.coordUrl);
-  const [token, setToken] = useState("");
-  const [coordinated, setCoordinated] = useState(false);
-  const [invite, setInvite] = useState<RpcResult<"device.invite">>();
-  const [devices, setDevices] = useState<RpcResult<"device.list">["devices"]>([]);
-  const [error, setError] = useState("");
-  const nodeId = initialTransport.localId;
-  useEffect(() => {
-    if (!nodeId) return;
-    let stopped = false;
-    const refresh = async () => {
-      try {
-        const { devices } = await initialTransport.call("device.list", undefined, { nodeId });
-        if (!stopped) {
-          setDevices(devices);
-          if (devices.some((d) => d.access === "pending")) setInvite(undefined);
-        }
-      } catch (e) {
-        if (!stopped) setError(String(e));
-      }
-    };
-    void refresh();
-    const timer = setInterval(refresh, 1800);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [nodeId]);
-  if (!nodeId) return null;
-  return (
-    <div className="space-y-2 text-xs">
-      {url && (
-        <div className="flex gap-2">
-          <Field
-            className="min-w-0 flex-1"
-            type="password"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="prover-coord host token"
-          />
-          <Action
-            disabled={coordinated}
-            onClick={async () => {
-              try {
-                await initialTransport.call("engine.coordinate", { url, token }, { nodeId });
-                setToken("");
-                setCoordinated(true);
-                setInvite(undefined);
-                setError("");
-              } catch (e) {
-                setError(String(e));
-              }
-            }}
-          >
-            {coordinated ? "WebRTC ✓" : zh ? "启用 WebRTC" : "Enable WebRTC"}
-          </Action>
-        </div>
-      )}
-      <Action
-        className="text-[var(--accent-sky)]"
-        onClick={async () => {
-          try {
-            setError("");
-            setInvite(await initialTransport.call("device.invite", undefined, { nodeId }));
-          } catch (e) {
-            setError(String(e));
-          }
-        }}
-      >
-        {zh ? "生成一次性配对码 · 5 分钟有效" : "New invitation · valid for 5 minutes"}
-      </Action>
-      {invite && (
-        <div className="space-y-2">
-          <img className="mx-auto w-64" src={invite.image} alt="Pairing QR" />
-          <Field className="w-full" readOnly onFocus={(e) => e.target.select()} value={invite.code} />
-        </div>
-      )}
-      {devices.map((d) => (
-        <div key={d.id} className="flex flex-wrap gap-3 rounded bg-[var(--bg-elevated)] p-2">
-          <span className="mr-auto">
-            {d.name} · {d.id.slice(-6)} · {d.access}
-          </span>
-          {(["view", "control", "revoke"] as const).map((access, i) => (
-            <Action
-              key={access}
-              className="text-[var(--accent-sky)] disabled:opacity-40"
-              disabled={access === d.access}
-              onClick={async () => {
-                try {
-                  setError("");
-                  await initialTransport.call("device.setAccess", { id: d.id, access }, { nodeId });
-                  setDevices((await initialTransport.call("device.list", undefined, { nodeId })).devices);
-                } catch (e) {
-                  setError(String(e));
-                }
-              }}
-            >
-              {zh ? ["只读", "控制", "撤销"][i] : access}
-            </Action>
-          ))}
-        </div>
-      ))}
-      {error && <p role="alert">{error}</p>}
-    </div>
-  );
-}
+import {
+  PairingError,
+  parseInvite,
+  replacedPin,
+  redeem,
+  remember,
+} from "@/transport/pairing";
+import "./hostDevices.css";
 
 async function readQR(file: File) {
+  if (
+    file.size > 16 * 1024 * 1024 ||
+    !/^(image\/(?:png|jpeg|webp|bmp))$/i.test(file.type)
+  )
+    throw new PairingError(
+      "请选择 16 MB 以内的图片 / Choose a PNG, JPEG, WebP or BMP up to 16 MB",
+    );
   const { default: jsQR } = await import("jsqr");
   const bitmap = await createImageBitmap(file);
-  const canvas = document.createElement("canvas");
-  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
-  canvas.width = bitmap.width * scale;
-  canvas.height = bitmap.height * scale;
-  const ctx = canvas.getContext("2d")!;
-  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
-  const code = jsQR(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
-  if (!code) throw new Error("未识别二维码 / QR not found");
-  return code.data;
+  try {
+    const canvas = document.createElement("canvas");
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    canvas.width = bitmap.width * scale;
+    canvas.height = bitmap.height * scale;
+    const ctx = canvas.getContext("2d")!;
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const code = jsQR(
+      ctx.getImageData(0, 0, canvas.width, canvas.height).data,
+      canvas.width,
+      canvas.height,
+    );
+    if (!code) throw new PairingError("未识别二维码 / QR not found");
+    return code.data;
+  } finally {
+    bitmap.close();
+  }
 }
 
-export function PairDevice({ close, name }: { close: () => void; name: string }) {
+export function PairDevice({
+  close,
+  name,
+  onBusy,
+}: {
+  close: () => void;
+  name: string;
+  onBusy: (busy: boolean) => void;
+}) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const t = (cn: string, en: string) => (zh ? cn : en);
   const [coordToken, setCoordToken] = useState("");
   const [code, setCode] = useState("");
+  const [change, verify] = useState<{
+    text: string;
+    host: string;
+    before: string;
+    after: string;
+  }>();
   const [pending, setPending] = useState<Awaited<ReturnType<typeof redeem>>>();
-  const [busy, setBusy] = useState(false);
+  const [busy, markBusy] = useState(false);
+  const setBusy = (state: boolean) => {
+    markBusy(state);
+    onBusy(state);
+  };
   const [error, setError] = useState("");
-  const pair = async (input: string | File) => {
+  const guard = useRef(false);
+  const chooser = useRef<HTMLInputElement>(null);
+  const capture = useRef<HTMLInputElement>(null);
+
+  const pair = async (input: string | File, previous?: string) => {
+    if (guard.current) return;
+    guard.current = true;
     setBusy(true);
     setError("");
     try {
       const text = typeof input === "string" ? input : await readQR(input);
-      if (coordToken) {
-        const parsed = parseInvite(text);
-        if (parsed.coordinator?.coordUrl !== useWorkbenchStore.getState().coordUrl.trim().replace(/\/$/, "")) {
-          throw new Error("请先在设置中核对协调服务地址 / Verify the coordinator URL in Settings");
-        }
+      const parsed = parseInvite(text);
+      const before = await replacedPin(parsed);
+      if (before && before !== previous) {
+        verify({ before, after: parsed.fingerprint, host: parsed.host, text });
+        return;
       }
-      setPending(await redeem(text, name || (platform.isMobileOS ? "Android" : "Desktop"), coordToken));
+      const configured = useWorkbenchStore
+        .getState()
+        .coordUrl.trim()
+        .replace(/\/+$/, "");
+      setPending(
+        await redeem(
+          text,
+          name || (platform.isMobileOS ? "Android" : "Desktop"),
+          coordToken.trim(),
+          before,
+          configured,
+        ),
+      );
+      verify(undefined);
       setCoordToken("");
       setCode("");
     } catch (e) {
-      setError(String(e));
+      verify(undefined);
+      setError(
+        e instanceof PairingError
+          ? e.message
+          : t(
+              "无法配对，请检查设备身份和安全存储。",
+              "Pairing failed. Check device identity and secure storage.",
+            ),
+      );
     } finally {
+      guard.current = false;
       setBusy(false);
     }
   };
   const connect = async () => {
-    if (!pending) return;
+    if (!pending || guard.current) return;
+    guard.current = true;
     setBusy(true);
+    setError("");
     try {
       await useWorkbenchStore.getState().addNode(pending.route);
-      await remember(pending.route);
+      try {
+        await remember(pending.route);
+      } catch {
+        useWorkbenchStore
+          .getState()
+          .showToast(
+            t(
+              "已连接，配对信息未保存。下次需要重新配对。",
+              "Connected without saving. Pair again next time.",
+            ),
+            "error",
+          );
+      }
       close();
-    } catch (e) {
-      setError(String(e));
+    } catch {
+      setError(
+        t(
+          "暂时无法连接。请先在主机确认设备尾号并授权，再重试。",
+          "Verify the device suffix on the host and grant access, then retry.",
+        ),
+      );
     } finally {
+      guard.current = false;
       setBusy(false);
     }
   };
+  const picked = (input: HTMLInputElement) => {
+    const file = input.files?.[0];
+    if (file) void pair(file);
+    input.value = "";
+  };
+  const cancel = () => {
+    setPending(undefined);
+    verify(undefined);
+    setCode("");
+    setCoordToken("");
+    setError("");
+  };
   return (
-    <div className="mb-4 space-y-2 rounded-lg border border-[var(--border-subtle)] p-3 text-xs">
-      {pending ? (
+    <section className="pair-client" aria-busy={busy}>
+      {change ? (
         <>
+          <strong className="flex items-center gap-2">
+            <ShieldAlert size={17} />
+            {t("主机证书已变更", "Host certificate changed")}
+          </strong>
           <p>
-            {zh ? "在桌面确认设备尾号后连接" : "Confirm this suffix on the desktop"} · <b>{pending.id.slice(-6)}</b>
+            {change.host} ·{" "}
+            {t(
+              "只在主机的「远程访问」中核对新指纹后继续。",
+              "Compare the new fingerprint with Remote access on the host before continuing.",
+            )}
           </p>
-          <Action disabled={busy} onClick={connect}>
-            {zh ? "已确认，连接" : "Connect after approval"}
-          </Action>
-          <Action className="ml-4" onClick={() => setPending(undefined)}>
-            {zh ? "取消" : "Cancel"}
-          </Action>
-        </>
-      ) : (
-        <>
-          <Field
-            className="w-full"
-            type="password"
-            value={coordToken}
-            onChange={(e) => setCoordToken(e.target.value)}
-            placeholder={zh ? "可选 · 协调服务客户端配对令牌" : "Optional coordinator client pairing token"}
-          />
-          <label className="cursor-pointer text-[var(--accent-sky)]">
-            {zh ? "拍摄或选择配对二维码" : "Capture or select a pairing QR"}
-            <Field
-              hidden
+          <div>
+            {t("旧指纹", "Previous")}
+            <code>{change.before}</code>
+          </div>
+          <div>
+            {t("新指纹", "New")}
+            <code>{change.after}</code>
+          </div>
+          <div className="pair-tools">
+            <Action disabled={busy} onClick={cancel}>
+              {t("取消", "Cancel")}
+            </Action>
+            <Action
               disabled={busy}
-              type="file"
-              accept="image/*"
-              capture="environment"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void pair(file);
-                e.target.value = "";
-              }}
-            />
-          </label>
-          <div className="flex gap-2">
-            <Field
-              className="min-w-0 flex-1"
-              type="password"
-              autoComplete="off"
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              placeholder={zh ? "或粘贴配对码" : "Or paste invitation"}
-            />
-            <Action disabled={!code || busy} onClick={() => void pair(code)}>
-              {zh ? "配对" : "Pair"}
+              onClick={() => void pair(change.text, change.before)}
+            >
+              {t("已核对，重新配对", "Verified, pair again")}
             </Action>
           </div>
         </>
+      ) : pending ? (
+        <>
+          <p>
+            {t(
+              "请在主机核对设备尾号并授权",
+              "Grant access to this device on the host",
+            )}{" "}
+            · <b>{pending.id.slice(-6)}</b>
+          </p>
+          <div className="pair-tools">
+            <Action disabled={busy} onClick={connect}>
+              {t("已确认，连接", "Connect after approval")}
+            </Action>
+            <Action disabled={busy} onClick={cancel}>
+              {t("取消", "Cancel")}
+            </Action>
+          </div>
+        </>
+      ) : (
+        <>
+          <strong>{t("使用主机配对码", "Pair with a host")}</strong>
+          <div className="pair-tools">
+            {platform.isMobileOS && (
+              <>
+                <input
+                  ref={capture}
+                  hidden
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={(e) => picked(e.currentTarget)}
+                />
+                <Action
+                  disabled={busy}
+                  onClick={() => capture.current?.click()}
+                >
+                  <Camera size={15} />
+                  {t("拍摄二维码", "Capture QR")}
+                </Action>
+              </>
+            )}
+            <input
+              ref={chooser}
+              hidden
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/bmp"
+              onChange={(e) => picked(e.currentTarget)}
+            />
+            <Action disabled={busy} onClick={() => chooser.current?.click()}>
+              <ImagePlus size={15} />
+              {t("选择二维码", "Choose QR image")}
+            </Action>
+          </div>
+          <div className="flex items-center gap-2">
+            <Field
+              className="min-w-0 flex-1"
+              type="password"
+              disabled={busy}
+              autoComplete="off"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && code && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void pair(code);
+                }
+              }}
+              placeholder={t("或粘贴配对码", "Or paste invitation")}
+            />
+            <Action
+              className="pair-confirm"
+              aria-label={t("请求配对", "Pair device")}
+              disabled={!code || busy}
+              onClick={() => void pair(code)}
+            >
+              {t("配对", "Pair")}
+            </Action>
+          </div>
+          <details>
+            <summary>
+              {t("可选 · 通过协调服务连接", "Optional coordinator")}
+            </summary>
+            <Field
+              type="password"
+              value={coordToken}
+              disabled={busy}
+              autoComplete="off"
+              onChange={(e) => setCoordToken(e.target.value)}
+              placeholder={t(
+                "协调服务客户端配对令牌",
+                "Coordinator client pairing token",
+              )}
+            />
+          </details>
+        </>
       )}
-      {busy && <span>…</span>}
+      {busy && <span role="status">{t("正在连接…", "Connecting…")}</span>}
       {error && (
         <p role="alert" className="break-words text-red-500">
           {error}
         </p>
       )}
-    </div>
+    </section>
   );
 }

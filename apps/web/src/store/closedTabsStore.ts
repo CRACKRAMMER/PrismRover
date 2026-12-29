@@ -3,7 +3,10 @@ import { create } from "zustand";
 export interface ClosedDocTabSnapshot {
   id: string;
   scope: string;
-  kind: "file" | "browser" | "plan" | "port";
+  kind: "file" | "browser" | "plan" | "port" | "delegation" | "plugin";
+  plugin?:import("@/components/plugins/plugin.logic").PluginTab;
+  ownerThreadId?: string;
+  continuationRevision?: number;
   path: string;
   line?: number;
   folderId?: string;
@@ -39,7 +42,12 @@ export const useClosedTabsStore = create<ClosedTabsState>((set, get) => ({
       const key = entryKey(entry);
       const deduped = prev.filter((item) => entryKey(item) !== key);
       const next = [...deduped, entry].slice(-MAX_CLOSED_PER_SCOPE);
-      return { byScope: { ...s.byScope, [scope]: next } };
+      const byScope = { ...s.byScope };
+      delete byScope[scope];
+      byScope[scope] = next;
+      const scopes = Object.keys(byScope);
+      if (scopes.length > 64) delete byScope[scopes[0]];
+      return { byScope };
     });
   },
   popClosed: (scope) => {

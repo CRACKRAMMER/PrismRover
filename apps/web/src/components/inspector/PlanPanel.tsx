@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { conversationPlans, planTitle, type Plan } from "../canvas/workspaceOverview.logic";
+export { conversationPlans } from "../canvas/workspaceOverview.logic";
 import { Reply } from "../canvas/ChatParts";
 import { Action } from "../ui/Controls";
 import { CheckCircle2, ListChecks } from "lucide-react";
@@ -46,53 +49,6 @@ export function PlanCard({ ev }: { ev: ThreadEvent<"plan"> }) {
   );
 }
 
-type Plan = {
-  turn: number;
-  steps?: ThreadEvent<"plan">;
-  body?: string;
-  bodyId?: string;
-};
-
-// Planning is an input mode, not evidence that a plan was returned. Keep the
-// last step snapshot of each turn alongside any explicitly identified plan.
-export function conversationPlans(events: ThreadEvent[] = []) {
-  const plans = new Map<number, Plan>();
-  for (const ev of events) {
-    const turn = ev.turn;
-    if (ev.kind === "plan" && ev.payload.steps?.some((s) => s.title.trim())) {
-      plans.set(turn, { ...plans.get(turn), turn, steps: ev });
-      continue;
-    }
-    const text =
-      ev.kind === "reasoning" && ev.payload.phase === "plan"
-        ? ev.payload.content
-        : ev.kind === "assistant_message" && ev.payload.isPlan
-          ? ev.payload.text
-          : "";
-    if (text?.trim())
-      plans.set(turn, {
-        ...plans.get(turn),
-        turn,
-        body: text.trim(),
-        bodyId: ev.id,
-      });
-  }
-  return plans;
-}
-
-function planTitle(plan: Plan, zh: boolean) {
-  const name =
-    plan.body
-      ?.split("\n")[0]
-      .replace(/^#+\s*/, "")
-      .trim() || plan.steps?.payload.steps[0]?.title;
-  return (
-    (zh ? "计划 " : "Plan ") +
-    plan.turn +
-    (name ? " · " + name.slice(0, 72) : "")
-  );
-}
-
 export function PlanLink({ plan }: { plan: Plan | undefined }) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   if (!plan) return null;
@@ -118,6 +74,10 @@ export function PlanDocument({
   turn: number;
 }) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
+  const [submitting, setSubmitting] = useState(false);
+  const active = useWorkbenchStore((s) => s.activeThreadId === threadId);
+  const transport = useWorkbenchStore((s) => s.transport);
+  const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const events = useWorkbenchStore((s) => s.threadEvents[threadId]);
   const thread = useWorkbenchStore((s) =>
     s.threads.find((t) => t.id === threadId),
@@ -129,11 +89,62 @@ export function PlanDocument({
         {zh ? "来源计划已不可用。" : "The original plan is unavailable."}
       </p>
     );
+  const latest = thread.turnCount === turn;
+  const canApprove = !viewOnly && plan.body && latest && active;
+  const busy = thread.status !== "idle" || submitting;
+  const approvePlan = async () => {
+    const s = useWorkbenchStore.getState();
+    // Never select asynchronously and send to whichever session won the race.
+    const current = s.threads.find(t => t.id === threadId);
+    const currentPlan = conversationPlans(s.threadEvents[threadId]).get(turn);
+    if (!canApprove || busy || s.transport !== transport || s.activeThreadId !== threadId ||
+        current?.turnCount !== turn || current.status !== "idle" ||
+        currentPlan?.bodyId !== plan.bodyId || currentPlan?.body !== plan.body) return;
+    setSubmitting(true);
+    try {
+      await s.sendPrompt(
+        zh
+          ? "已确认第 " + turn + " 轮实施计划，请开始按步骤执行并验证。"
+          : "Approved the Turn " + turn + " implementation plan. Please execute step by step and verify.",
+        "execute",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
   return (
-    <article className="h-full overflow-auto p-4 space-y-4 wrap-anywhere">
-      <small className="text-[var(--text-muted)]">
-        {thread.title} · {zh ? `第 ${turn} 轮` : `Turn ${turn}`}
-      </small>
+    <article
+      className="h-full overflow-auto p-5 space-y-4 wrap-anywhere"
+      data-testid="plan-document-view"
+    >
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-[var(--accent-sky)]">
+            <ListChecks className="h-3.5 w-3.5" />
+            <span>{plan.body ? (zh ? "实施计划文档" : "Implementation Plan") : (zh ? "执行进度" : "Progress")}</span>
+          </div>
+          <p className="mt-0.5 truncate text-[12px] text-[var(--text-muted)]">
+            {thread.title} · {zh ? `第 ${turn} 轮` : `Turn ${turn}`}
+          </p>
+        </div>
+        {!active && (
+          <Action type="button" onClick={() => {
+            const s = useWorkbenchStore.getState();
+            if (s.transport === transport) void s.selectThread(threadId);
+          }}>{zh ? "返回来源会话" : "Go to conversation"}</Action>
+        )}
+        {canApprove && (
+          <Action
+            type="button"
+            disabled={busy}
+            onClick={() => void approvePlan()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-[12px] font-medium text-[var(--btn-primary-fg)] hover:opacity-90 disabled:opacity-40"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>{zh ? "批准并执行" : "Approve & Execute"}</span>
+          </Action>
+        )}
+      </header>
       {plan.steps && <PlanCard ev={plan.steps} />}
       {plan.body && <Reply text={plan.body} worktreeId={thread.worktreeId} />}
     </article>

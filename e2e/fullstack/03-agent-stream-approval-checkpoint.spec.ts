@@ -91,7 +91,7 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
         authToken: daemon.token,
         locale: "en",
       });
-      await page.goto(`${web.url}/?token=${encodeURIComponent(daemon.token)}`);
+      await page.goto(web.url);
 
       const sendPrompt = async (text: string) => {
         const box = page.locator(".prompt-box [role=textbox]");
@@ -212,7 +212,10 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
       await expect(restoreBtn).toBeVisible();
       await restoreBtn.click();
 
-      const confirmRestoreBtn = page.getByRole("button", { name: "Back up and restore", exact: true });
+      const restoreDialog = page.getByRole("dialog", { name: "Restore files after turn 1?" });
+      const confirmRestoreBtn = restoreDialog.getByRole("button", { name: "Back up and restore", exact: true });
+      const backupRefs = () => repo.git(["for-each-ref", "--format=%(refname)", "refs/prover/backups/"]).trim();
+      expect(backupRefs()).toBe("");
       await expect(confirmRestoreBtn).toBeVisible();
       await confirmRestoreBtn.click();
 
@@ -220,6 +223,9 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
         .poll(() => readFile(join(repo.path, "src/app.ts"), "utf8"))
         .toContain("1.1.0-cp1");
       expect(await readFile(join(repo.path, "src/app.ts"), "utf8")).not.toContain("2.0.0-later");
+      const backup = backupRefs();
+      expect(backup).toMatch(/^refs\/prover\/backups\/[^\s]+$/);
+      expect(repo.git(["show", backup + ":src/app.ts"])).toContain("2.0.0-later");
       expect(repo.logCount()).toBe(1);
 
       // =========================================================================
@@ -232,6 +238,8 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
       await expect(
         page.getByText("FAKE_ACP_STREAM_PART_1 FAKE_ACP_STREAM_PART_2 (hello-acp-stream)"),
       ).toBeVisible();
+
+      await expect(page.locator(".thread-events")).not.toContainText("<prismrover_hub>");
 
       // B2. ACP permission request -> DENY -> acp-marker.txt must NOT be written
       await sendPrompt("[ACP_APPROVE] please deny");
@@ -253,7 +261,10 @@ test.describe("03 · Fake API Profile & ACP Agent Streaming, Approval Gate & Hid
 
       // B4. ACP non-zero exit / JSON-RPC error -> clean error card surfaced
       await sendPrompt("[ACP_ERROR] trigger error");
-      await expect(page.getByText(/FAKE_ACP_SCRIPTED_ERROR/)).toBeVisible();
+      await expect(page.getByText(/ACP request failed.*-32000/)).toBeVisible();
+      await expect(page.getByText(/FAKE_ACP_SCRIPTED_ERROR|PROBE_TOKEN/)).toHaveCount(0);
+      const failed=await daemon.rpcCall("thread.events",{threadId:acpThread.id});
+      expect(JSON.stringify(failed)).not.toMatch(/FAKE_ACP_SCRIPTED_ERROR|PROBE_TOKEN|private\/test-file/);
 
       expect(acpThread.id).toBeTruthy();
       const node = await daemon.rpcCall<{id:string}>("node.info");

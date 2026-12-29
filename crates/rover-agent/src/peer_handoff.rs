@@ -1,24 +1,21 @@
 //! Cross-Host Peer Thread Handoff with Single-Live Lock State Machine
 //! (inspired by T3 Code's `ThreadHandoff.ts`).
 //!
-//! Guarantees that a thread is never actively mutating on two hosts at once:
-//! `Idle -> DrainingTurn (optional) -> LockedReadOnly -> Transferred`
-//! Any failure on the destination host safely aborts and releases the source lock.
+//! A durable source lease protects the export until it is explicitly released.
+//! A portable file is a snapshot; its checksum is not authentication or a
+//! remote commit acknowledgement. No target operation can unlock the source.
 
-use crate::context_engine::build_handoff_summary;
+mod portable;
+use crate::context_engine::l2_build_structured_summary;
 use chrono::Utc;
-use rand::RngCore;
-use rover_git::handoff_bundle::{
-    apply_git_handoff_bundle, export_git_handoff_bundle, ApplyHandoffGitResult,
-    PeerHandoffGitBundle,
-};
+use rover_git::handoff_bundle::{ApplyHandoffGitResult, PeerHandoffGitBundle};
+use rover_git::GitManager;
+use rover_protocol::Worktree;
 use rover_protocol::{Thread, ThreadEvent};
 use rover_store::Store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::RwLock;
+use std::sync::Arc;
 
 pub const PEER_HANDOFF_BUNDLE_VERSION: u32 = 1;
 
@@ -59,25 +56,23 @@ pub struct PeerThreadHandoffBundle {
 pub struct PeerHandoffImportResult {
     pub thread: Thread,
     pub imported_events: usize,
+    pub replayed: bool,
     pub git_applied: Option<ApplyHandoffGitResult>,
 }
 
-/// Manages per-thread Single-Live Lock transitions for cross-host hot migration.
-#[derive(Default)]
 pub struct PeerHandoffCoordinator {
-    locks: RwLock<HashMap<String, ThreadHandoffStatus>>,
+    store: Arc<Store>,
 }
 
 impl PeerHandoffCoordinator {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(store: Arc<Store>) -> Self {
+        Self { store }
     }
 
     /// Returns an error message if `thread_id` is currently read-only due to an
     /// in-flight or completed peer handoff.
     pub fn check_writable(&self, thread_id: &str) -> Result<(), String> {
-        let guard = self.locks.read().expect("handoff locks poisoned");
-        if let Some(st) = guard.get(thread_id) {
+        if let Some((st, _)) = self.current(thread_id)? {
             match st.state {
                 HandoffLockState::Idle => Ok(()),
                 HandoffLockState::DrainingTurn => Err(format!(
@@ -98,111 +93,105 @@ impl PeerHandoffCoordinator {
         }
     }
 
-    pub fn status(&self, thread_id: &str) -> ThreadHandoffStatus {
-        self.locks
-            .read()
-            .expect("handoff locks poisoned")
-            .get(thread_id)
-            .cloned()
+    fn current(&self, thread_id: &str) -> Result<Option<(ThreadHandoffStatus, String)>, String> {
+        self.store
+            .peer_lease(thread_id)
+            .map_err(|e| e.to_string())?
+            .map(|raw| {
+                let status: ThreadHandoffStatus =
+                    serde_json::from_str(&raw).map_err(|_| "Handoff lock unavailable")?;
+                if status.thread_id != thread_id || status.state == HandoffLockState::Idle {
+                    return Err("Invalid source lock".into());
+                }
+                Ok((status, raw))
+            })
+            .transpose()
+    }
+
+    pub fn status(&self, thread_id: &str) -> Result<ThreadHandoffStatus, String> {
+        Ok(self
+            .current(thread_id)?
+            .map(|(st, _)| st)
             .unwrap_or_else(|| ThreadHandoffStatus {
-                thread_id: thread_id.to_string(),
+                thread_id: thread_id.into(),
                 state: HandoffLockState::Idle,
                 target_node: String::new(),
                 locked_at: String::new(),
                 reason: String::new(),
-            })
+            }))
     }
 
-    /// Marks a thread as draining or locked read-only and exports a signed-checksum
-    /// portable bundle containing transcript + safe uncommitted git changes.
-    #[allow(clippy::too_many_arguments)]
+    /// Acquire the source-side lock before reading portable data. Releasing
+    /// a failed export can never clear a later export's lease.
     pub fn export_bundle(
         &self,
-        store: &Store,
         thread_id: &str,
         source_node: &str,
         target_node: &str,
-        worktree_path: Option<&Path>,
+        checkout: Option<(&GitManager, &Worktree)>,
         turn_in_progress: bool,
-        include_git_changes: bool,
     ) -> Result<PeerThreadHandoffBundle, String> {
-        let now = Utc::now().to_rfc3339();
+        if target_node.len() > 512
+            || target_node.chars().any(char::is_control)
+            || source_node.len() > 512
+            || source_node.chars().any(char::is_control)
         {
-            let mut guard = self.locks.write().expect("handoff locks poisoned");
-            if let Some(existing) = guard.get(thread_id) {
-                if existing.state == HandoffLockState::LockedReadOnly {
-                    return Err(format!(
-                        "thread {thread_id} already has an active handoff lock"
-                    ));
-                }
+            return Err("Invalid handoff node".into());
+        }
+        let store = self.store.as_ref();
+        let now = Utc::now().to_rfc3339();
+        let previous = self.current(thread_id)?;
+        if previous
+            .as_ref()
+            .is_some_and(|(st, _)| st.state != HandoffLockState::DrainingTurn)
+        {
+            return Err("The session already has a handoff lock.".into());
+        }
+        let lease = ThreadHandoffStatus {
+            thread_id: thread_id.into(),
+            state: if turn_in_progress {
+                HandoffLockState::DrainingTurn
+            } else {
+                HandoffLockState::LockedReadOnly
+            },
+            target_node: target_node.to_string(),
+            locked_at: now.clone(),
+            reason: if turn_in_progress {
+                "Finish the current turn, then retry the export."
+            } else {
+                "Read-only until resumed on this host."
             }
-            if turn_in_progress {
-                guard.insert(
-                    thread_id.to_string(),
-                    ThreadHandoffStatus {
-                        thread_id: thread_id.to_string(),
-                        state: HandoffLockState::DrainingTurn,
-                        target_node: target_node.to_string(),
-                        locked_at: now,
-                        reason: "waiting for active agent turn to finish before handoff".into(),
-                    },
-                );
-                return Err(
-                    "thread has an active turn; placed in draining_turn lock — retry export once turn finishes"
-                        .into(),
-                );
-            }
-            guard.insert(
-                thread_id.to_string(),
-                ThreadHandoffStatus {
-                    thread_id: thread_id.to_string(),
-                    state: HandoffLockState::LockedReadOnly,
-                    target_node: target_node.to_string(),
-                    locked_at: now.clone(),
-                    reason: format!("exporting peer handoff bundle to {target_node}"),
-                },
+            .into(),
+        };
+        let encoded = serde_json::to_string(&lease).map_err(|e| e.to_string())?;
+        store
+            .change_peer_lease(
+                thread_id,
+                previous.as_ref().map(|(_, raw)| raw.as_str()),
+                Some(&encoded),
+                !turn_in_progress,
+            )
+            .map_err(|e| e.to_string())?;
+        if turn_in_progress {
+            return Err(
+                "draining_turn: finish the current agent turn before retrying the export".into(),
             );
         }
 
         let build_res = (|| -> Result<PeerThreadHandoffBundle, String> {
-            let mut thread = store.get_thread(thread_id).map_err(|e| e.to_string())?;
-            // Strip host-local CLI bindings so destination host starts cleanly from portable summary.
-            thread.codex_thread_id.clear();
-            thread.claude_session_id.clear();
-            thread.status = "idle".into();
-
-            let events = store
-                .list_thread_events(thread_id, 0, 500)
+            let source = store.get_thread(thread_id).map_err(|e| e.to_string())?;
+            if crate::is_delegated_child(&source, &source.parent_thread_id) {
+                return Err("Export the originating conversation instead.".into());
+            }
+            let thread = portable::safe_thread(&source)?;
+            let window = store
+                .chat_window(thread_id, thread.turn_count.saturating_add(1))
                 .map_err(|e| e.to_string())?;
-            let git_bundle = if include_git_changes {
-                if let Some(wt) = worktree_path {
-                    Some(export_git_handoff_bundle(wt)?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let wt_str = worktree_path
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let branch_str = git_bundle
-                .as_ref()
-                .map(|g| g.branch.as_str())
-                .unwrap_or("");
-            let handoff_summary = build_handoff_summary(
-                &thread,
-                &thread.worktree_id,
-                branch_str,
-                &wt_str,
-                &events,
-                None,
-                "",
-                &thread.provider,
-                &format!("Migrated from node `{source_node}` to `{target_node}`"),
-                None,
-            );
-
+            let events = portable::snapshot(window)?;
+            let git_bundle = checkout
+                .map(|(git, wt)| git.export_transfer(wt))
+                .transpose()?;
+            let handoff_summary = l2_build_structured_summary(&thread, &events, None, "");
             let mut bundle = PeerThreadHandoffBundle {
                 bundle_version: PEER_HANDOFF_BUNDLE_VERSION,
                 source_node: source_node.to_string(),
@@ -214,43 +203,62 @@ impl PeerHandoffCoordinator {
                 checksum_sha256: String::new(),
             };
             bundle.checksum_sha256 = compute_bundle_checksum(&bundle)?;
+            portable::checked_entries(&bundle)?;
+            if serde_json::to_vec(&bundle)
+                .map_err(|e| e.to_string())?
+                .len()
+                > 8 * 1024 * 1024
+            {
+                return Err(
+                    "Handoff exceeds 8 MiB. Compact the chat or export without files.".into(),
+                );
+            }
+            if self.status(thread_id)?.locked_at != lease.locked_at {
+                return Err("This export has been cancelled.".into());
+            }
             Ok(bundle)
         })();
 
         if build_res.is_err() {
-            // Release lock automatically if export failed.
-            self.abort_handoff(thread_id);
+            let _ = store.change_peer_lease(thread_id, Some(&encoded), None, false);
         }
         build_res
     }
 
-    pub fn mark_transferred(&self, thread_id: &str) {
-        let mut guard = self.locks.write().expect("handoff locks poisoned");
-        if let Some(st) = guard.get_mut(thread_id) {
-            st.state = HandoffLockState::Transferred;
-            st.reason = format!("transferred to {}", st.target_node);
+    pub fn settle(
+        &self,
+        thread_id: &str,
+        locked_at: &str,
+        mark_transferred: bool,
+    ) -> Result<ThreadHandoffStatus, String> {
+        let Some((mut status, raw)) = self.current(thread_id)? else {
+            return self.status(thread_id);
+        };
+        if status.locked_at != locked_at {
+            return Err("Handoff changed. Refresh before continuing.".into());
         }
-    }
-
-    pub fn abort_handoff(&self, thread_id: &str) -> ThreadHandoffStatus {
-        let mut guard = self.locks.write().expect("handoff locks poisoned");
-        guard.remove(thread_id);
-        ThreadHandoffStatus {
-            thread_id: thread_id.to_string(),
-            state: HandoffLockState::Idle,
-            target_node: String::new(),
-            locked_at: String::new(),
-            reason: "lock released".into(),
-        }
+        let next = if mark_transferred {
+            if status.state == HandoffLockState::DrainingTurn {
+                return Err("Finish exporting this conversation first.".into());
+            }
+            status.state = HandoffLockState::Transferred;
+            status.reason = "Transferred. Resume explicitly to write on this host.".into();
+            Some(serde_json::to_string(&status).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        self.store
+            .change_peer_lease(thread_id, Some(&raw), next.as_deref(), false)
+            .map_err(|e| e.to_string())?;
+        self.status(thread_id)
     }
 
     /// Imports a verified peer handoff bundle onto the destination host.
     pub fn import_bundle(
         &self,
-        store: &Store,
         target_repo_id: &str,
         target_worktree_id: &str,
-        target_worktree_path: Option<&Path>,
+        checkout: Option<(&GitManager, &Worktree)>,
         bundle: &PeerThreadHandoffBundle,
     ) -> Result<PeerHandoffImportResult, String> {
         if bundle.bundle_version != PEER_HANDOFF_BUNDLE_VERSION {
@@ -259,72 +267,93 @@ impl PeerHandoffCoordinator {
                 bundle.bundle_version
             ));
         }
+        if serde_json::to_vec(bundle).map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
+            return Err("Transfer exceeds 8 MiB.".into());
+        }
         let expected = compute_bundle_checksum(bundle)?;
         if expected != bundle.checksum_sha256 {
             return Err("peer handoff bundle checksum mismatch (corrupted or tampered)".into());
         }
 
-        let git_applied = match (&bundle.git_bundle, target_worktree_path) {
-            (Some(gb), Some(wt_path)) => Some(apply_git_handoff_bundle(wt_path, gb)?),
-            _ => None,
+        let mut imported_thread = portable::safe_thread(&bundle.thread)?;
+        let mut entries = portable::checked_entries(bundle)?;
+        let store = self.store.as_ref();
+        // Replay an identical transfer after a dropped acknowledgement without
+        // creating a second working copy or copying another event stream.
+        let new_thread_id = format!(
+            "th_transfer_{}",
+            &hex::encode(Sha256::digest(
+                serde_json::to_vec(&(expected, target_repo_id, target_worktree_id))
+                    .map_err(|_| "Cannot identify transfer.")?
+            ))[..32]
+        );
+        let imported_events = entries.len();
+        let replay = || -> Result<Option<PeerHandoffImportResult>, String> {
+            match store.get_thread(&new_thread_id) {
+                Ok(thread)
+                    if thread.repo_id == target_repo_id
+                        && matches!(thread.lifecycle.as_str(), "" | "active") =>
+                {
+                    Ok(Some(PeerHandoffImportResult {
+                        thread,
+                        imported_events,
+                        replayed: true,
+                        git_applied: None,
+                    }))
+                }
+                Ok(_) => {
+                    Err("This transfer was already imported. Check the archive or trash.".into())
+                }
+                Err(rover_store::StoreError::NotFound) => Ok(None),
+                Err(_) => Err("Cannot verify earlier imports.".into()),
+            }
         };
-
+        if let Some(existing) = replay()? {
+            return Ok(existing);
+        }
+        let staged = match (&bundle.git_bundle, checkout) {
+            (Some(gb), Some((git, wt)))
+                if wt.id == target_worktree_id && wt.repo_id == target_repo_id =>
+            {
+                Some(git.stage_transfer(wt, gb)?)
+            }
+            (Some(_), _) => return Err("Confirm the destination before importing files.".into()),
+            (None, _) => None,
+        };
         let now = Utc::now().to_rfc3339();
-        let new_thread_id = format!("th_{}", rand_hex(6));
-        let mut imported_thread = bundle.thread.clone();
-        imported_thread.id = new_thread_id.clone();
-        imported_thread.repo_id = target_repo_id.to_string();
-        imported_thread.worktree_id = target_worktree_id.to_string();
-        imported_thread.target_id = "local".to_string();
-        imported_thread.status = "idle".to_string();
-        imported_thread.codex_thread_id.clear();
-        imported_thread.claude_session_id.clear();
+        imported_thread.id.clone_from(&new_thread_id);
+        imported_thread.repo_id = target_repo_id.into();
+        imported_thread.worktree_id = staged
+            .as_ref()
+            .map(|s| s.worktree().id.as_str())
+            .unwrap_or(target_worktree_id)
+            .into();
+        imported_thread.target_id = "local".into();
         imported_thread.adopted_source = format!("peer_handoff:{}", bundle.source_node);
         imported_thread.updated_at = now.clone();
-        if imported_thread.created_at.is_empty() {
-            imported_thread.created_at = now.clone();
+        imported_thread.created_at = now.clone();
+        entries.push(ThreadEvent{
+            id:String::new(), event_id:0, thread_id:String::new(),turn:imported_thread.turn_count,
+            kind:"system".into(),payload:serde_json::json!({
+                "message":"Imported conversation. Review access and choose a local assistant before continuing.",
+                "kind":"peer_handoff_imported","sourceNode":bundle.source_node
+            }),timestamp:now
+        });
+        if let Err(err) = store.import_prepared_history(
+            &mut imported_thread,
+            entries,
+            staged.as_ref().map(|s| s.worktree()),
+        ) {
+            if let Some(existing) = replay()? {
+                return Ok(existing);
+            }
+            return Err(err.to_string());
         }
-        store
-            .upsert_thread(imported_thread.clone())
-            .map_err(|e| e.to_string())?;
-
-        let mut seq = store.latest_event_id().unwrap_or(0);
-        let mut imported_events = 0usize;
-        for ev in &bundle.events {
-            seq += 1;
-            let mut cloned = ev.clone();
-            cloned.id = format!("ev_{}", rand_hex(6));
-            cloned.event_id = seq;
-            cloned.thread_id = new_thread_id.clone();
-            store
-                .append_thread_event(cloned)
-                .map_err(|e| e.to_string())?;
-            imported_events += 1;
-        }
-
-        // Append a provenance system event containing the portable handoff summary.
-        seq += 1;
-        store
-            .append_thread_event(ThreadEvent {
-                id: format!("ev_{}", rand_hex(6)),
-                event_id: seq,
-                thread_id: new_thread_id.clone(),
-                turn: imported_thread.turn_count,
-                kind: "system".into(),
-                payload: serde_json::json!({
-                    "message": format!("Migrated from node '{}' via Peer Handoff", bundle.source_node),
-                    "kind": "peer_handoff_imported",
-                    "sourceNode": bundle.source_node,
-                    "summary": bundle.handoff_summary,
-                }),
-                timestamp: now,
-            })
-            .map_err(|e| e.to_string())?;
-
         Ok(PeerHandoffImportResult {
             thread: imported_thread,
             imported_events,
-            git_applied,
+            replayed: false,
+            git_applied: staged.map(|s| s.accept()),
         })
     }
 }
@@ -338,12 +367,6 @@ fn compute_bundle_checksum(bundle: &PeerThreadHandoffBundle) -> Result<String, S
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn rand_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
-    hex::encode(buf)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,8 +374,8 @@ mod tests {
 
     #[test]
     fn single_live_lock_enforces_readonly_checksum_and_clean_abort() {
-        let store_src = Store::open_in_memory().unwrap();
-        let store_dst = Store::open_in_memory().unwrap();
+        let store_src = Arc::new(Store::open_in_memory().unwrap());
+        let store_dst = Arc::new(Store::open_in_memory().unwrap());
         for s in [&store_src, &store_dst] {
             s.upsert_repository(Repository {
                 id: "repo_1".into(),
@@ -381,6 +404,7 @@ mod tests {
                 repo_id: "repo_1".into(),
                 target_id: "local".into(),
                 title: "Peer Migration Demo".into(),
+                turn_count: 1,
                 provider: "codex".into(),
                 model: "gpt-5-codex".into(),
                 status: "idle".into(),
@@ -401,41 +425,55 @@ mod tests {
             })
             .unwrap();
 
-        let coord = PeerHandoffCoordinator::new();
+        let coord = PeerHandoffCoordinator::new(store_src.clone());
 
         // Exporting while turn is active places thread in DrainingTurn and rejects writes.
         let draining_err = coord
-            .export_bundle(&store_src, "th_src", "laptop", "ubuntu-4090", None, true, false)
+            .export_bundle("th_src", "laptop", "ubuntu-4090", None, true)
             .unwrap_err();
         assert!(draining_err.contains("draining_turn"));
-        assert_eq!(coord.status("th_src").state, HandoffLockState::DrainingTurn);
+        assert_eq!(
+            coord.status("th_src").unwrap().state,
+            HandoffLockState::DrainingTurn
+        );
         assert!(coord.check_writable("th_src").is_err());
 
         // Once turn finishes, export succeeds and locks read-only.
         let bundle = coord
-            .export_bundle(&store_src, "th_src", "laptop", "ubuntu-4090", None, false, false)
+            .export_bundle("th_src", "laptop", "ubuntu-4090", None, false)
             .unwrap();
-        assert_eq!(coord.status("th_src").state, HandoffLockState::LockedReadOnly);
+        assert_eq!(
+            coord.status("th_src").unwrap().state,
+            HandoffLockState::LockedReadOnly
+        );
         assert!(coord.check_writable("th_src").is_err());
 
         // Tampered checksum is rejected on destination host.
         let mut tampered = bundle.clone();
         tampered.source_node = "spoofed".into();
-        assert!(coord
-            .import_bundle(&store_dst, "repo_1", "wt_1", None, &tampered)
+        let destination = PeerHandoffCoordinator::new(store_dst.clone());
+        assert!(destination
+            .import_bundle("repo_1", "wt_1", None, &tampered)
             .is_err());
 
         // Valid bundle imports cleanly.
-        let imported = coord
-            .import_bundle(&store_dst, "repo_1", "wt_1", None, &bundle)
+        let imported = destination
+            .import_bundle("repo_1", "wt_1", None, &bundle)
             .unwrap();
         assert_eq!(imported.imported_events, 1);
         assert_eq!(imported.thread.adopted_source, "peer_handoff:laptop");
         assert_ne!(imported.thread.id, "th_src");
 
         // Abort unlocks source back to Idle/writable.
-        coord.abort_handoff("th_src");
-        assert_eq!(coord.status("th_src").state, HandoffLockState::Idle);
+        let lock = coord.status("th_src").unwrap();
+        let after_restart = PeerHandoffCoordinator::new(store_src.clone());
+        assert!(after_restart.check_writable("th_src").is_err());
+        assert!(after_restart.settle("th_src", "stale", false).is_err());
+        coord.settle("th_src", &lock.locked_at, false).unwrap();
+        assert_eq!(
+            coord.status("th_src").unwrap().state,
+            HandoffLockState::Idle
+        );
         assert!(coord.check_writable("th_src").is_ok());
     }
 }

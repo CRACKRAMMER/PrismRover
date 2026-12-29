@@ -1,6 +1,6 @@
 # 独立产品构建
 
-[默认产品](../products/prism-rover/product.json)和 Go 内嵌配置描述 Rover 的开关。SDK 打包时检查产品标识、默认助手、默认空间和开关是否一致。衍生产品从一份受信任的 JSON 同时生成两者。参考 [BI 构建入口](https://github.com/oursecondspace24/bi-harness/tree/main/platform)。
+[默认产品](../products/prism-rover/product.json)和 [Rust 内嵌配置](../crates/rover-platform/product.json)描述 Rover 的开关。SDK 打包时检查产品标识、默认助手、默认空间和开关是否一致。衍生产品从一份受信任的 JSON 同时生成两者。参考 [BI 构建入口](https://github.com/oursecondspace24/bi-harness/tree/main/platform)。
 
 | 字段 | 使用位置 |
 | --- | --- |

@@ -11,7 +11,6 @@ base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
 notify.workspace = true
-process-wrap = { version = "8.2.1", features = ["tokio1"] }
 rand.workspace = true
 regex.workspace = true
 rover-crypto.workspace = true
@@ -25,3 +24,9 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

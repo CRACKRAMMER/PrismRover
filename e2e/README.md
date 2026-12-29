@@ -1,6 +1,8 @@
 # PrismRover End-to-End (E2E) Test Suite
 
-Offline-reproducible, zero-pollution Playwright E2E suite covering both legacy UI browser checks (`e2e/ui`) and full-stack real-`proverd` Golden Journeys (`e2e/fullstack`).
+PrismRover tests use disposable projects and local transports. Install the build dependencies and browser ahead of time. Run the tests with external networking disabled and loopback enabled. Never point the fixtures at a running user daemon, personal device, real profile or paid model.
+
+The [acceptance matrix](../docs/prismrover-implementation/review/acceptance.md) maps behaviors to individual specs, native scripts and Rust tests. For the exact list in this checkout run `npm run test:e2e -- --list`. The BI contract and the resource tests are separate commands.
 
 ## Structure
 
@@ -12,34 +14,51 @@ Offline-reproducible, zero-pollution Playwright E2E suite covering both legacy U
   - `fakeAcpAgent.mjs` — Cross-platform Node ACP JSON-RPC stdio agent injected strictly via `agent.setCliOverride` (no daemon backdoors).
   - `webServer.ts` — Ephemeral Vite preview server and browser console/pageerror guards.
 - `e2e/ui/` — Thin Playwright wrapper around the active standalone UI checks (`scripts/{startup,timeline,editor-host}-browser.mjs`). The 5 pre-v2 scripts (`workbench`, `agents`, `documents`, `extensions`, `codex-chat`) remain in `scripts/` for manual compatibility and have graduated into `e2e/fullstack/05..07`.
-- `e2e/fullstack/` — 7 full-stack Golden Journeys against real `proverd` + real Chromium:
-  - `01-auth-and-reconnect.spec.ts` — Invalid token rejection, first-launch pairing, and auto-reconnect after daemon restart.
-  - `02-worktree-diff-cleanup.spec.ts` — Repository registration, isolated Git worktree, Diff inline comment to Agent, and Fail-Closed dirty worktree cleanup.
-  - `03-agent-stream-approval-checkpoint.spec.ts` — Built-in API SSE streaming + Fake ACP via `cli_overrides`, supervised approval (`deny` / `allow_once`), and hidden checkpoint rollback.
-  - `04-pty-vault-ratelimit.spec.ts` — Built-in PTY terminal command output, `Cmd/Ctrl+K` AI Vault FTS5 search jump, and passive HTTP `429` rate-limit handling with zero infinite retry loop.
-  - `05-documents-revision-and-browser.spec.ts` — UTF-8 BOM CSV spreadsheet & source toggle, code/markdown editing, `expectedRevision` conflict & Save Copy collision protection, built-in Browser preview & `javascript:` guard, and project archive/restore.
-  - `06-workbench-composer-and-browser-use.spec.ts` — Rich formatting toolbar & link sanitization, `@file` mention & Plan mode badge, Browser Use v2 / Computer Use v2 dock, local port preview, and mobile viewport overflow check.
-  - `07-agents-catalog-and-grill-me.spec.ts` — Custom ACP agent CRUD, `api/<name>/<model>` profile switching, multi-file upload & token context meter, structured `/grill-me` `prover-question` card, and Unified/Split turn diff layout toggle.
+- `e2e/fullstack/` runs the built UI against the host. The file numbers stay stable when new cases are added.
+  - 00–14 cover isolation, authentication, editing, review, approvals, streaming, providers and regressions from the initial workbench.
+  - 15–29 cover session interaction, references, groups, MCP, workflow recovery, previews, drafts, extensions and result delivery.
+  - 30–49 cover visual automation, host-only settings, scheduling, remote access, task lifetimes, delegated prompts, keyboard navigation and usage.
+  - 50–69 cover adapters, permissions, terminal and process cleanup, event order, activity history, triggers, worktrees and Git.
+  - 70–88 cover shared charts, mobile navigation, references, source changes, multi-window editing, host transfers, approvals, races and workbooks.
+- `e2e/bi/` uses a private host with a known local service fixture. Tests include inline references, native CLI protocol simulation, denied calls, filters, changed input, approval, export and recovery across a host replacement. See [BI release evidence](../docs/prismrover-implementation/review/bi-release.md) for the separate release requirements.
+- `e2e/perf/` measures mounted rows, interaction latency, tab changes, PTY pressure, process counts, memory and file descriptors. The Linux power test runs a private login service on its own D-Bus.
+- `e2e/desktop/` and `e2e/android/` contain native helpers. A small Chromium viewport exercises responsive behavior only.
 
 ## Prerequisites
 
 ```bash
-npm install
+npm ci
 npm run test:e2e:install
-cargo build --release --locked --bin proverd
+npm run e2e:check
+cargo build --release --locked --bin proverd --bin prover --bin rover-engine
 npm --prefix apps/web run build
 ```
 
 ## Running Tests
 
 ```bash
-# Run all E2E suites (ui + fullstack)
+# Run the UI and full-stack projects
+export PROVERD="$PWD/target/release/proverd"
 npm run test:e2e
+
+# Separate, local BI contract and resource gates
+npm run test:bi
+npm run test:timeline
+npm run test:stability
+
+# Extended runs on an otherwise idle Linux machine
+npm run test:timeline -- --soak
+PRISM_SOAK=1 PRISM_TEST_PYTHON=/usr/bin/python3 npm run test:stability
+
+# Chromium CDP and virtual desktop integration, using only local pages
+export PRISM_ROVER_BROWSER="$(node -p "require('playwright').chromium.executablePath()")"
+node scripts/engine-automation.mjs "$PROVERD" target/release/rover-engine
+node scripts/verify-automation-v2.mjs "$PROVERD" target/release/rover-engine
 
 # Run only legacy UI browser wrappers (startup, timeline, editor-host)
 npm run test:e2e:ui
 
-# Run only full-stack real-proverd Golden Journeys
+# Run the full-stack project
 npm run test:e2e:fullstack
 
 # Run a single spec file
@@ -63,33 +82,35 @@ No automatic retries or network traces are enabled. Treat screenshots and local 
 
 ## Native checks
 
-Use a clean build of the desktop app with matching sidecars. On Linux the WebDriver test needs WebKitWebDriver, tauri-driver, Xvfb, xauth, dbus-run-session, gnome-keyring-daemon and secret-tool. The wrapper creates its own home, runtime, D-Bus and X display. The separate KWin test exercises the tray on a disposable compositor.
+Use a clean build of the desktop app with matching sidecars. On Linux the WebDriver test needs WebKitWebDriver, tauri-driver, Xvfb, xauth, dbus-run-session, gnome-keyring-daemon and secret-tool. The wrapper creates its own home, runtime, D-Bus and X display. The DEB and AppImage checks extract trusted, freshly built packages into private directories. They run the actual executables and WebKit view. The optional `PRISM_TEST_KWIN=1` pass requires a working `kwin_wayland --virtual`. Its native Wayland window test and the separate mock global-shortcut portal test cover different behavior. The virtual display integration also requires Xvfb or KWin with rootful Xwayland, Python GI and GTK 3.
 
 ```bash
-npm --prefix apps/native run build -- --bundles deb,appimage
+NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1 npm --prefix apps/native run build -- --bundles deb,appimage
 cargo test --locked --manifest-path apps/native/src-tauri/Cargo.toml --lib
-node scripts/smoke-engine.mjs apps/native/src-tauri/target/release
 python3 scripts/smoke-rtc.py
-python3 scripts/smoke-desktop.py apps/native/src-tauri/target/release/prism-rover-native
-python3 scripts/linux-window-test.py apps/native/src-tauri/target/release/bundle/appimage/*.AppImage
+bash scripts/smoke-deb.sh apps/native/src-tauri/target/release
+bash scripts/smoke-appimage.sh apps/native/src-tauri/target/release
 ```
 
 Use a disposable x86_64 emulator with a fresh APK, an unlocked screen, and the soft keyboard enabled. Set ANDROID_HOME, JAVA_HOME, ANDROID_SERIAL and PATH for the emulator. The CI workflow shows the test signing steps. The Python interpreter for the journey needs websockets 15–17.
 
 ```bash
 cargo build --release --locked --bin proverd
+export PRISM_DISPOSABLE_ANDROID=1 # Only for a freshly provisioned, single-use emulator
 bash scripts/install-smoke-distributor.sh
 python3 scripts/android-back-test.py
-python3 scripts/smoke-android.py
+python3 scripts/smoke-android.py --adb-reverse
 ```
 
-On a separate fresh disposable emulator, run `python3 scripts/smoke-android.py --no-notifications` to exercise draft rotation, notification permission denial, manual reopen and rejection of an approval request.
+The distributor APK also supplies an offline input method for the first journey. It writes one fixed Chinese phrase to PrismRover through Android composing spans. The script enables it only in the chat step, restores the emulator keyboard, and verifies the committed text on the local model and on re-edit. Do not run these checks concurrently against the same emulator.
 
-The distributor is a test-only APK without network permission. The emulator reaches a temporary local WSS host via 10.0.2.2. A signed coordinator test captures the webhook body independently. No production push provider, FCM delivery, OEM background policy or internet traversal is exercised. Pull requests run the Android build and back-stack checks. Main, manual and scheduled runs also execute the paired journey.
+On a separate fresh disposable emulator with both test packages installed, run `python3 scripts/smoke-android.py --adb-reverse --no-notifications`. This tests refusal of a wrong host pin, pairing with the same invitation and correct pin, separate drafts in two projects containing same-titled chats, a host decision while the keyboard is up, return to the draft, draft rotation, notification denial, manual reopen, approval denial and a cold wake after device revocation. The separate `scripts/smoke-android-vault.sh` needs the disposable signing key and SDK tools prepared by CI.
+
+The distributor is a test-only APK without network permission. With `--adb-reverse` the emulator reaches a private WSS host on an ephemeral loopback mapping. The script removes only that mapping. The fallback for a local emulator with a working virtual network is `10.0.2.2`. A signed coordinator test captures the webhook body independently. No production push provider, FCM delivery, OEM background policy or internet traversal is exercised. Pull requests, main, manual and scheduled runs exercise both notification modes. The CI entry point clears the two disposable apps between runs. Local invocations must not point to developer devices.
 
 ## Adding a New Golden Journey
 
-1. Create `e2e/fullstack/05-your-journey.spec.ts`.
+1. Create `e2e/fullstack/NN-your-journey.spec.ts`.
 2. Reuse `startIsolatedProverd()`, `createTempGitRepo()`, `startWebPreview()`, `startFakeLlmServer()`, and `attachBrowserErrorCollector()` from `e2e/fixtures/`.
 3. Never access `~/.config/prism-rover`, `~/.local/share/prism-rover`, real API keys, or external networks.
 4. Always use `try { ... } finally { await daemon.cleanup(testInfo); }` so processes and temp directories are cleaned up and logs are captured on failure.

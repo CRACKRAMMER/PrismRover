@@ -2,6 +2,8 @@
 @import "@crackrammer/prism-design-react/styles.css";
 @import "tailwindcss";
 @import "./workbench.css";
+@import "./decisions.css";
+@import "./mediaGallery.css";
 
 @theme {
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
@@ -17,32 +19,38 @@
   color-scheme: light dark;
 
   /* Raw Light / Dark palette pairs — T3 Code pure neutral zinc/graphite */
-  --bg-canvas-light: #ffffff;
-  --bg-canvas-dark: #0c0c0e;
+  --bg-canvas-light: #fdfdfd;
+  --bg-canvas-dark: #09090b;
 
-  --bg-sidebar-light: #f8f8f9;
-  --bg-sidebar-dark: #111114;
+  --bg-sidebar-light: #f6f6f8;
+  --bg-sidebar-dark: #101013;
 
   --bg-surface-light: #ffffff;
-  --bg-surface-dark: #161619;
+  --bg-surface-dark: #141418;
 
-  --bg-elevated-light: #f2f2f4;
-  --bg-elevated-dark: #1c1c21;
+  --bg-elevated-light: #f1f1f4;
+  --bg-elevated-dark: #1b1b20;
 
-  --bg-hover-light: #ebebee;
-  --bg-hover-dark: #232329;
+  --bg-row-active-light: #ffffff;
+  --bg-row-active-dark: rgba(255, 255, 255, 0.085);
 
-  --bg-code-light: #f4f4f6;
-  --bg-code-dark: #101013;
+  --message-surface-light: #f0f0f3;
+  --message-surface-dark: #1a1a1f;
 
-  --border-subtle-light: #e4e4e7;
+  --bg-hover-light: rgba(0, 0, 0, 0.042);
+  --bg-hover-dark: rgba(255, 255, 255, 0.06);
+
+  --bg-code-light: #f5f5f7;
+  --bg-code-dark: #111115;
+
+  --border-subtle-light: #e5e5e8;
   --border-subtle-dark: rgba(255, 255, 255, 0.08);
 
   --border-strong-light: #d4d4d8;
   --border-strong-dark: rgba(255, 255, 255, 0.14);
 
   --text-primary-light: #111113;
-  --text-primary-dark: #f4f4f6;
+  --text-primary-dark: #ececef;
 
   --text-secondary-light: #52525b;
   --text-secondary-dark: #a1a1aa;
@@ -53,7 +61,7 @@
   --btn-primary-bg-light: #18181b;
   --btn-primary-bg-dark: #f4f4f6;
   --btn-primary-fg-light: #ffffff;
-  --btn-primary-fg-dark: #0c0c0e;
+  --btn-primary-fg-dark: #09090b;
 
   --accent-sky-light: #0284c7;
   --accent-sky-dark: #38bdf8;
@@ -75,8 +83,8 @@
   --diff-del-bg-light: rgba(244, 63, 94, 0.1);
   --diff-del-bg-dark: rgba(244, 63, 94, 0.12);
 
-  --scrollbar-thumb-light: #d4d4d8;
-  --scrollbar-thumb-dark: #2e2e36;
+  --scrollbar-thumb-light: rgba(0, 0, 0, 0.24);
+  --scrollbar-thumb-dark: rgba(255, 255, 255, 0.28);
 
   --shadow-sheet-light: 0 -8px 30px rgba(17, 17, 19, 0.08), 0 1px 3px rgba(17, 17, 19, 0.06);
   --shadow-sheet-dark: 0 -10px 34px rgba(0, 0, 0, 0.52), 0 1px 4px rgba(0, 0, 0, 0.4);
@@ -92,6 +100,8 @@
   --bg-sidebar: var(--bg-sidebar-light);
   --bg-surface: var(--bg-surface-light);
   --bg-elevated: var(--bg-elevated-light);
+  --bg-row-active: var(--bg-row-active-light);
+  --message-surface: var(--message-surface-light);
   --bg-hover: var(--bg-hover-light);
   --bg-code: var(--bg-code-light);
   --border-subtle: var(--border-subtle-light);
@@ -126,6 +136,8 @@
     --bg-sidebar: light-dark(var(--bg-sidebar-light), var(--bg-sidebar-dark));
     --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
     --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
+    --bg-row-active: light-dark(var(--bg-row-active-light), var(--bg-row-active-dark));
+    --message-surface: light-dark(var(--message-surface-light), var(--message-surface-dark));
     --bg-hover: light-dark(var(--bg-hover-light), var(--bg-hover-dark));
     --bg-code: light-dark(var(--bg-code-light), var(--bg-code-dark));
     --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
@@ -156,6 +168,8 @@
   --bg-sidebar: var(--bg-sidebar-dark);
   --bg-surface: var(--bg-surface-dark);
   --bg-elevated: var(--bg-elevated-dark);
+  --bg-row-active: var(--bg-row-active-dark);
+  --message-surface: var(--message-surface-dark);
   --bg-hover: var(--bg-hover-dark);
   --bg-code: var(--bg-code-dark);
   --border-subtle: var(--border-subtle-dark);
@@ -183,6 +197,8 @@
   --bg-sidebar: var(--bg-sidebar-light);
   --bg-surface: var(--bg-surface-light);
   --bg-elevated: var(--bg-elevated-light);
+  --bg-row-active: var(--bg-row-active-light);
+  --message-surface: var(--message-surface-light);
   --bg-hover: var(--bg-hover-light);
   --bg-code: var(--bg-code-light);
   --border-subtle: var(--border-subtle-light);
@@ -210,6 +226,8 @@
     --bg-sidebar: var(--bg-sidebar-dark);
     --bg-surface: var(--bg-surface-dark);
     --bg-elevated: var(--bg-elevated-dark);
+    --bg-row-active: var(--bg-row-active-dark);
+    --message-surface: var(--message-surface-dark);
     --bg-hover: var(--bg-hover-dark);
     --bg-code: var(--bg-code-dark);
     --border-subtle: var(--border-subtle-dark);
@@ -240,8 +258,8 @@ body,
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.58;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
@@ -278,32 +296,31 @@ body,
   }
 }
 
-/* Bottom-docked Approval & !grill-me sheet slide-up transition */
+/* Bottom-docked Approval, Question & Global Needs You sheet slide-up animation.
+ * Uses keyframes instead of @starting-style so WebKitGTK / Tauri WebViews always
+ * finish deterministically at opacity: 1 without getting stuck hidden. */
+@keyframes prism-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .prism-bottom-sheet {
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-sheet);
   opacity: 1;
-  transition-property: opacity, transform;
-  transition-duration: 0.2s;
-  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
-
-  @starting-style {
-    opacity: 0;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    transform: translateY(0);
-
-    @starting-style {
-      transform: translateY(14px);
-    }
-  }
+  transform: none;
 }
 
-@media (prefers-reduced-motion: reduce) {
+@media (prefers-reduced-motion: no-preference) {
   .prism-bottom-sheet {
-    transition-duration: 0.08s;
+    animation: prism-sheet-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
   }
 }
 
@@ -387,6 +404,7 @@ dialog.prism-modal[open] {
 
 @media (prefers-reduced-motion: reduce) {
   dialog.prism-modal,
+  dialog.cmdk-dialog,
   dialog::backdrop {
     transition-duration: 0.08s;
   }
@@ -433,8 +451,266 @@ dialog.prism-modal[open] {
 }
 .rover-provider, .rover-root { height:100%; min-height:0 }
 .rover-root {
-  font-size:calc(13.5px + var(--rover-font-delta));
+  font-size:calc(12.5px + var(--rover-font-delta));
   --bg-panel: var(--bg-surface);
+}
+.rover-root[data-theme-mode="dark"] { color-scheme: dark; }
+.rover-root[data-theme-mode="light"] { color-scheme: light; }
+.rover-root[data-theme-mode="system"] { color-scheme: light dark; }
+
+/* Centered t3code-inspired Command Palette (<dialog> top-layer) */
+dialog.cmdk-dialog {
+  margin: min(11vh, 96px) auto auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  width: min(560px, calc(100vw - 24px));
+  max-width: min(560px, calc(100vw - 24px));
+  max-height: min(72dvh, 492px);
+  overflow: hidden;
+  box-shadow: 0 22px 54px -12px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(0, 0, 0, 0.04);
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.16s;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  transition-behavior: allow-discrete;
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(-6px) scale(0.985);
+  }
+}
+dialog.cmdk-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  opacity: 1;
+  @starting-style {
+    opacity: 0;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+    @starting-style {
+      transform: translateY(-6px) scale(0.985);
+    }
+  }
+}
+.cmdk-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+}
+.cmdk-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex: none;
+}
+.cmdk-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: none;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.cmdk-input::placeholder {
+  color: var(--text-muted);
+}
+.cmdk-clear-btn {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.cmdk-clear-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.cmdk-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  flex: none;
+}
+.cmdk-list {
+  flex: 1;
+  min-height: 0;
+  /* Quantize list viewport to exact 32px row multiples across all viewport heights */
+  max-height: min(calc(72dvh - 76px), 416px);
+  max-height: round(down, min(calc(72dvh - 76px), 416px), 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  container-type: scroll-state;
+  scroll-padding-block: 0;
+  padding: 0 6px;
+}
+.cmdk-list::before,
+.cmdk-list::after {
+  content: "";
+  display: block;
+  position: sticky;
+  block-size: 10px;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+.cmdk-list::before {
+  inset-block-start: 0;
+  margin-block-end: -10px;
+  background: radial-gradient(farthest-side at 50% 0, rgb(0 0 0 / 0.12), transparent);
+}
+.cmdk-list::after {
+  inset-block-end: 0;
+  margin-block-start: -10px;
+  background: radial-gradient(farthest-side at 50% 100%, rgb(0 0 0 / 0.12), transparent);
+}
+@container scroll-state(scrollable: block-start) {
+  .cmdk-list::before {
+    opacity: 1;
+  }
+}
+@container scroll-state(scrollable: block-end) {
+  .cmdk-list::after {
+    opacity: 1;
+  }
+}
+@supports not (container-type: scroll-state) {
+  @supports (animation-timeline: scroll()) {
+    .cmdk-list::before,
+    .cmdk-list::after {
+      animation: cmdk-scroll-shadow linear both;
+      animation-timeline: scroll();
+    }
+    .cmdk-list::before {
+      animation-range: 0 24px;
+    }
+    .cmdk-list::after {
+      animation-direction: reverse;
+      animation-range: calc(100% - 24px) 100%;
+    }
+  }
+}
+@keyframes cmdk-scroll-shadow {
+  to {
+    opacity: 1;
+  }
+}
+/* Every group top offset + 22px label equals exactly 32px (1 row rhythm) */
+.cmdk-group:first-of-type {
+  padding-top: 10px;
+}
+.cmdk-group:last-of-type {
+  padding-bottom: 10px;
+}
+.cmdk-group + .cmdk-group {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+.cmdk-group-label {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 16px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+.cmdk-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 7px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.1s, color 0.1s;
+}
+.cmdk-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.cmdk-item[data-active],
+.cmdk-item:hover:enabled {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.cmdk-item-icon {
+  flex: none;
+  color: var(--text-muted);
+}
+.cmdk-item[data-active] .cmdk-item-icon {
+  color: var(--text-primary);
+}
+.cmdk-item-title {
+  flex: none;
+  max-width: 56%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.cmdk-item-sub {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.cmdk-empty {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.cmdk-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 30px;
+  padding: 0 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex: none;
+}
+.cmdk-footer kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  margin-right: 2px;
 }
 .rover-root[data-palette] {
   font-family: var(--pd-family, var(--font-sans));
@@ -442,6 +718,8 @@ dialog.prism-modal[open] {
   --bg-sidebar: color-mix(in srgb, var(--pd-surface) 77%,var(--pd-border));
   --bg-surface: var(--pd-surface);
   --bg-elevated: color-mix(in srgb,var(--pd-surface) 94%,var(--pd-text));
+  --bg-row-active: var(--pd-surface);
+  --message-surface: color-mix(in srgb,var(--pd-surface) 91%,var(--pd-text));
   --bg-hover: color-mix(in srgb,var(--pd-surface) 87%,var(--pd-accent));
   --bg-code: color-mix(in srgb,var(--pd-canvas) 90%,var(--pd-border));
   --text-primary: var(--pd-text);
@@ -492,14 +770,16 @@ dialog.prism-modal[open] {
   box-shadow:-12px 0 36px rgba(0,0,0,0.22);
 }
 .rover-root .workspace-split > [data-slot=handle] {
-  width:8px; cursor:col-resize; touch-action:none; position:relative;
+  width:7px; cursor:col-resize; touch-action:none; position:relative;
   background:linear-gradient(to right, transparent 3px,var(--border-subtle) 3px 4px, transparent 4px);
 }
 .rover-root .workspace-split > [data-slot=handle]::after {
-  content:""; position:absolute; top:calc(50% - 18px);left:2px;
-  width:3px;height:36px;background:var(--border-strong);border-radius:2px;
+  content:""; position:absolute; top:calc(50% - 16px);left:2px;
+  width:3px;height:32px;background:var(--border-strong);border-radius:2px;
+  opacity:0; transition:opacity 0.14s, background-color 0.14s;
 }
 .rover-root .workspace-split > [data-slot=handle]:is(:hover,:focus-visible,:active)::after {
+  opacity:1;
   background:var(--accent-sky);
 }
 .workspace-split > [data-slot=second] {min-width:0;min-height:0;display:flex;overflow:hidden}

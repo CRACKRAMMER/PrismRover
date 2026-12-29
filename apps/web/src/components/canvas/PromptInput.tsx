@@ -1,3 +1,6 @@
+import {draftSelections} from "./chatPosition";
+import {relayTargets} from "./delegationRoute.logic";
+import {isDelegatedThread} from "./needsYou.logic";
 import {Outlet} from "@/platform/Outlet";
 import { allowed,activeGit } from "@/platform/workspaces";
 import { createPortal } from "react-dom";
@@ -8,9 +11,27 @@ import {
   useRef,
   useState,
   type ReactNode,
+  Fragment,
 } from "react";
 import type { Editor } from "@tiptap/core";
+import { Selection } from "@tiptap/pm/state";
+import { closeHistory } from "@tiptap/pm/history";
+
+// A click on × is a separate operation even if the file was just attached.
+// The editor's undo stack keeps the refId, so retain its source for the same
+// editor lifetime. serialize() visits only chips still present in the document.
+function removeReference(ed: Editor, refId: string) {
+  if (!ed.isEditable) return;
+  let pos: number | undefined;
+  ed.state.doc.descendants((node, offset) => {
+    if (node.type.name === "roverRef" && node.attrs.refId === refId) pos = offset;
+  });
+  if (pos === undefined) return;
+  ed.view.dispatch(closeHistory(ed.state.tr).delete(pos, pos + 1));
+  ed.view.dispatch(closeHistory(ed.state.tr));
+}
 import {
+  Bot,
   Folder,
   FileText,
   Lightbulb,
@@ -19,6 +40,7 @@ import {
   MessageCircleQuestion,
   MessageSquareDashed,
   MessagesSquare,
+  Server,
   Layers,
   FileDiff,
   ShieldCheck,
@@ -33,18 +55,25 @@ import type {
   AgentCommandItem,
 } from "@prism-rover/protocol";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
+import { useBtwQuickAsk } from "@/store/btwQuickAsk";
 import { Action } from "../ui/Controls";
 import { useKeys, keyCombo } from "../modals/Shortcuts";
 import { promptDraft, useCommands } from "@/store/extensions";
-import { ComposerActions, type Tool } from "./ComposerActions";
+import { ComposerActions, type DraftTools, type Tool } from "./ComposerActions";
 import { WORKBENCH_COMMANDS } from "./workbenchCommands";
 import {
   detectInlineCommandTrigger,
   shouldSubmitOnEnter,
   shouldTriggerHistoryNav,
+  chatMention,
+  type PromptMenuKind,
 } from "./promptInput.logic";
 import { SelectionToolbar } from "./SelectionToolbar";
 import { ProjectReference } from "./ProjectReference";
+import { RemoteConversations } from "./RemoteConversations";
+import { initialTransport } from "@/store/useWorkbenchStore";
+import { trustedSource } from "@/store/referenceRelay";
+import { distinctHost } from "@/store/groups.logic";
 import {
   buildEditor,
   documentOf,
@@ -64,12 +93,17 @@ type Props = {
   toggle: () => void;
   submit: () => void;
   onHistoryNav?: (dir: "up" | "down") => boolean;
-  onStash?: () => void;
+  continueHere?: (anchor:HTMLElement)=>void;
+  drafts?: DraftTools;
   disabled: boolean;
+  sending?: boolean;
   provider: string;
   roleId?: string;
+  draftSelection?: {model?:string; profileId?:string; instanceId?:string};
   worktree: string;
   threadId?: string;
+  startSideChat?: () => void;
+  prediction?: string;
   children: ReactNode;
 };
 const commandHints: Record<string, string> = {
@@ -106,8 +140,9 @@ function liftAtStart(ed: Editor) {
   );
 }
 type Search = {
+  remote?: {id:string;label:string;destination:string};
   chatId?: string;
-  menu: "at" | "workbench" | "agent" | "project";
+  menu: PromptMenuKind;
   query: string;
   from: number;
   to: number;
@@ -120,12 +155,17 @@ export function PromptInput({
   toggle,
   submit,
   onHistoryNav,
-  onStash,
+  continueHere,
+  drafts,
   disabled,
+  sending,
   provider,
   roleId,
+  draftSelection,
   worktree,
   threadId,
+  startSideChat,
+  prediction = "",
   children,
 }: Props) {
   const zh = store((s) => s.locale === "zh"),
@@ -157,33 +197,42 @@ export function PromptInput({
   const target = trees.find((t) => t.id === worktree);
   const threads = store((s) => s.threads);
   const host = store((s) => s.activeNodeId);
+  const draftScope = JSON.stringify([host, worktree, threadId]);
+  const currentDoc=useRef(value.doc);
+  useLayoutEffect(()=>{currentDoc.current=value.doc;},[value.doc]);
+  const nodes = store(s=>s.nodes);
+  const hostName = nodes.find(n => n.id === host)?.name;
+  const others = host && trustedSource(initialTransport,nodes.find(n=>n.id===host))
+    ? nodes.filter(n=>n.id!==host && trustedSource(initialTransport,n)).map(n=>({
+      id:n.id,label:distinctHost(n.id,nodes.map(node=>({nodeId:node.id,name:node.name}))),
+      destination:distinctHost(host,nodes.map(node=>({nodeId:node.id,name:node.name}))),
+    })) : [];
+  const agents = store((s) => s.agents);
+  const profiles = store((s) => s.apiProfiles);
+  const repo = repos.find(r => r.id === target?.repoId);
+  const forge = /(?:^|[/:@])github\.com[/:]/i.test(repo?.remoteUrl ?? "") ? "github"
+    : /(?:^|[/:@])gitlab\.com[/:]/i.test(repo?.remoteUrl ?? "") ? "gitlab" : undefined;
+  const draftTarget = threadId ? undefined : {
+    worktreeId: worktree, provider, roleId, profileId:draftSelection?.profileId,
+    instanceId:draftSelection?.instanceId, model:draftSelection?.model,
+  };
   const chats = useMemo(() => {
     if (!target) return [];
     const projects = new Map(repos.map((r) => [r.id, r.name]));
     const ready = new Map(
       trees
-        .filter((w) => w.repoId !== target.repoId && w.status === "ready")
+        .filter((w) => w.status === "ready")
         .map((w) => [w.id, w]),
     );
     return threads
       .flatMap((chat) => {
         const tree = ready.get(chat.worktreeId);
         const project = tree && projects.get(tree.repoId);
-        if (!tree || !project) return [];
-        const hint = chat.title.endsWith(" · " + tree.branch)
-          ? chat.title
-          : [chat.title, tree.branch].filter(Boolean).join(" · ");
-        return [
-          {
-            chat,
-            project,
-            hint,
-            keywords: (project + " " + hint).toLowerCase(),
-          },
-        ];
-      })
-      .sort((a, b) => b.chat.updatedAt.localeCompare(a.chat.updatedAt));
-  }, [repos, trees, threads, target]);
+        if (!tree || !project || chat.id === threadId || isDelegatedThread(chat) ||
+          (chat.lifecycle && !["active", "archived"].includes(chat.lifecycle))) return [];
+        return [chatMention(chat, project, tree.branch, hostName)];
+      });
+  }, [repos, trees, threads, target, threadId, hostName]);
   const source = search?.chatId
     ? chats.find((c) => c.chat.id === search.chatId)
     : undefined;
@@ -195,7 +244,7 @@ export function PromptInput({
   const git = store(activeGit);
   const work = WORKBENCH_COMMANDS.filter(c=>allowed(c.id,git)).filter(
     (c) =>
-      (threadId ||
+      (threadId || (c.id === "btw" && startSideChat) ||
         [
           "grill-me",
           "settings",
@@ -224,7 +273,7 @@ export function PromptInput({
   );
   useEffect(() => {
     list([]);
-    if (search?.menu !== "at") return;
+    if (search?.menu !== "at" || search.chatId || search.remote) return;
     let active = true;
     const timer = setTimeout(() => {
       void store
@@ -258,7 +307,7 @@ export function PromptInput({
       panel.style.width = box.width + "px";
       panel.style.left = box.left + "px";
       panel.style.maxHeight =
-        Math.max(0, Math.min(search.chatId ? 400 : 320, up ? above : below)) +
+        Math.max(0, Math.min(search.chatId || search.remote ? 400 : 320, up ? above : below)) +
         "px";
       panel.style.top = up ? "auto" : box.bottom + gap + "px";
       panel.style.bottom = up ? innerHeight - box.top + gap + "px" : "auto";
@@ -319,6 +368,25 @@ export function PromptInput({
     replace([token(a.label, a.type, "", id)]);
   }
   function command(c: AgentCommandItem) {
+    if (c.name === "/grill-me") {
+      action("grill-me");
+      return;
+    }
+    if (c.name === "/btw" && (threadId || startSideChat)) {
+      action("btw");
+      return;
+    }
+    if (c.name === "/plan") {
+      const ed = editor.current;
+      if (ed && range.current && range.current.from !== range.current.to) {
+        ed.commands.deleteRange(range.current);
+      }
+      range.current = undefined;
+      show(undefined);
+      if (!plan) toggle();
+      ed?.commands.focus();
+      return;
+    }
     const draft = promptDraft(c);
     if (draft) {
       const ed = editor.current;
@@ -351,12 +419,13 @@ export function PromptInput({
       return;
     }
     if (id === "btw") {
-      const pos = range.current ?? ed.state.selection;
+      if (range.current && range.current.from !== range.current.to) {
+        ed.commands.deleteRange(range.current);
+      }
       range.current = undefined;
-      ed.chain()
-        .focus()
-        .insertContentAt({ from: pos.from, to: pos.to }, { type: "text", text: "/btw " })
-        .run();
+      if (threadId) {
+        useBtwQuickAsk.getState().openDraft(threadId);
+      } else startSideChat?.();
       return;
     }
     if (range.current && range.current.from !== range.current.to)
@@ -416,8 +485,94 @@ export function PromptInput({
   )
     .filter((f) => f.toLowerCase().includes(query))
     .slice(0, 8);
-  const rows =
-    search?.menu === "workbench"
+  // Keep pending insertions bound to this editor, revision and trigger. Never
+  // insert a late response at the new caret or into a different conversation.
+  const resolving = useRef<{from:number;to:number} | undefined>(undefined);
+  async function insertResolved(load: () => Promise<string>) {
+    const ed = editor.current;
+    const at = range.current;
+    if (!at || !ed?.isEditable || resolving.current === at) return;
+    const { transport } = store.getState();
+    resolving.current = at;
+    try {
+      const text = await load();
+      if (ed !== editor.current || ed.isDestroyed || !ed.isEditable || at !== range.current ||
+        transport !== store.getState().transport) return;
+      if (!text.trim() || text.length > 64_000) throw Error("size");
+      show(undefined);
+      range.current = undefined;
+      // Parsed as text nodes, never as arbitrary HTML from a plug-in or PR.
+      const lines = text.replace(/\r\n?/g, "\n").split("\n");
+      const content = lines.flatMap((line,i) => [
+        ...(i ? [{ type:"hardBreak" }] : []),
+        ...(line ? [{type:"text", text:line}] : []),
+      ]);
+      ed.chain().focus().insertContentAt(at, content).run();
+    } catch {
+      if (at === range.current && transport === store.getState().transport) {
+        store.getState().showToast(zh ? "内容不可用或过长，已保留原稿" : "Unavailable or too large. Your draft was kept.", "error");
+      }
+    } finally {
+      if (resolving.current === at) resolving.current = undefined;
+    }
+  }
+  const relayRows = search?.menu==="at" && threadId && !value.text.includes("[[to:")
+    ? relayTargets(threads,threadId).filter(({name})=>name.toLowerCase().includes(query))
+      .slice(0,12).map(({thread,name,route})=>({
+        label:name, hint:[thread.provider,thread.model,zh?"通过当前会话转达":"Forward via this chat"].filter(Boolean).join(" · "),
+        Icon:Bot, section:zh?"转给子 Agent":"Forward to subagent",
+        run:()=>replace([token(name,"delegate","@"+name,newRef(),false,route)])
+      })) : [];
+  const chatRows = search && (search.menu === "project" || search.menu === "at" && keys.project === keys.at)
+    ? chats.filter(c => c.keywords.includes(query)).sort((a,b) => b.recency.localeCompare(a.recency)).slice(0, 24).map(({chat,project,hint}) => ({
+      label: chat.title || project, hint: [project, hostName, hint.slice(chat.title.length).replace(/^ · /,"")].filter(Boolean).join(" · "),
+      Icon: MessagesSquare, section: zh ? "会话" : "Conversations",
+      run: () => show({...search, chatId:chat.id}),
+    })) : [];
+  const remoteRows = search && (search.menu === "project" || search.menu === "at" && keys.project === keys.at)
+    ? others.filter(n=>n.label.toLowerCase().includes(query)).map(remote=>({
+      label:remote.label,hint:zh?"选择来源会话":"Choose a conversation",Icon:Server,
+      section:zh?"其他主机":"Other hosts", run:()=>show({...search,remote})
+    })):[];
+  const modelRows = search?.menu !== "at" || !query ? [] :
+    [...new Set([
+      ...profiles.map(p => p.model),
+      ...agents.flatMap(a => [a.defaultModel, ...a.config?.models ?? []]),
+      ...threads.map(t => t.model),
+    ])].filter((m):m is string => !!m && m.toLowerCase().includes(query)).slice(0, 8)
+      .map(model => ({label:model, hint:zh?"仅引用名称":"Name only", Icon:Layers,
+        section:zh?"模型":"Models", run:() => replace([token(model,"model",model)])}));
+  const rows: {label:string;hint:string;Icon:typeof Folder;section?:string;run:()=>void}[] =
+    search?.menu === "expand" || search?.menu === "skill"
+      ? cmds.filter(c => c.category === "skill" &&
+          (search.menu === "skill" || c.provider === "prismrover" || promptDraft(c)))
+        .map(c => {
+          const id = c.name.replace(/^[/$]/, "");
+          const expand = search.menu === "expand";
+          return {
+            label: (expand ? keys.expand : keys.skill) + id,
+            hint: expand ? (promptDraft(c) ? (zh?"插件模板":"Plugin template") :
+              (zh?"本机技能 · 插入为可编辑正文":"Local skill · insert editable content")) : c.description,
+            Icon: expand ? ScanText : Lightbulb,
+            run: () => {
+              if (!expand) return command(c);
+              void insertResolved(async () => {
+                const text = promptDraft(c);
+                if (text) return text;
+                const {content, skill} = await store.getState().transport.call("skill.read", {id, repoId: target?.repoId});
+                if (skill.id !== id || !skill.enabled) throw Error("disabled");
+                return content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+              });
+            },
+          };
+        })
+      : search?.menu === "pr" && forge
+        ? [{label:keys.pr + query, Icon:FileDiff, hint:zh?"查找并引用合并请求":"Look up pull request",run:()=>void insertResolved(async () => {
+          const {pr} = await store.getState().transport.call("connectors.getPrStatus", {worktreeId:worktree, provider:forge, prNumber:query});
+          if (!pr || String(pr.number)!==query || !/^https:\/\//i.test(pr.url)) throw Error("missing pr");
+          return "#" + query + " " + pr.title + " " + pr.url;
+        })}]
+      : search?.menu === "workbench"
       ? work.map((c) => ({
           label: keys.workbench + c.name,
           hint: zh ? c.descZh : c.descEn,
@@ -426,7 +581,9 @@ export function PromptInput({
         }))
       : search?.menu === "agent"
         ? [
-            ...(threadId && "btw".includes(query)
+            ...((threadId || startSideChat) &&
+            !visible.some((c) => c.name === "/btw") &&
+            "btw".includes(query)
               ? [
                   {
                     label: keys.agent + "btw",
@@ -435,6 +592,25 @@ export function PromptInput({
                       : "Ask an ephemeral side question without polluting main context",
                     Icon: MessageSquareDashed,
                     run: () => action("btw"),
+                  },
+                ]
+              : []),
+            ...(!visible.some((c) => c.name === "/plan") &&
+            "plan".includes(query)
+              ? [
+                  {
+                    label: keys.agent + "plan",
+                    hint: zh
+                      ? "先制定实施计划并自动打开右侧计划页"
+                      : "Enter Plan mode and open a dedicated Plan document tab",
+                    Icon: Lightbulb,
+                    run: () =>
+                      command({
+                        name: "/plan",
+                        provider,
+                        category: "builtin",
+                        description: "Plan mode",
+                      }),
                   },
                 ]
               : []),
@@ -464,15 +640,10 @@ export function PromptInput({
             })),
           ]
         : search?.menu === "project"
-          ? chats
-              .filter((c) => c.keywords.includes(query))
-              .map(({ chat, project, hint }) => ({
-                label: project,
-                hint,
-                Icon: MessagesSquare,
-                run: () => show({ ...search, chatId: chat.id }),
-              }))
+          ? [...chatRows,...remoteRows]
           : [
+              ...relayRows, ...chatRows, ...remoteRows,
+              ...modelRows,
               ...(!query && threadId
                 ? [
                     {
@@ -495,12 +666,14 @@ export function PromptInput({
                 label: path,
                 hint: zh ? "目录" : "Folder",
                 Icon: Folder,
+                section: zh ? "工作区" : "Workspace",
                 run: () => attach({ type: "file", path, label: path }),
               })),
               ...validPaths.map((f) => ({
                 label: f.label ?? f.path,
                 hint: "",
                 Icon: FileText,
+                section: zh ? "工作区" : "Workspace",
                 run: () =>
                   attach({
                     type: "file",
@@ -544,10 +717,11 @@ export function PromptInput({
   useEffect(() => {
     function compose(event:Event) {
       const ed=editor.current;
-      if(event.defaultPrevented || !ed || disabled || !root.current?.getClientRects().length) return;
-      const {text,file,attachment}=(event as CustomEvent<{
-        text?: string; file?: File; attachment?: ContextAttachment;
+      if(event.defaultPrevented || !ed || ed.isDestroyed || !ed.isEditable || disabled || !root.current?.getClientRects().length) return;
+      const {text,file,attachment,threadId:recipient}=(event as CustomEvent<{
+        text?: string; file?: File; attachment?: ContextAttachment; threadId?:string;
       }>).detail;
+      if (recipient && recipient !== threadId) return;
       event.preventDefault();
       if (attachment) {
         range.current = undefined;
@@ -557,9 +731,14 @@ export function PromptInput({
       if(text)ed.chain().focus("end").insertContent({type:"text",text:(ed.isEmpty?"":" ") +text}).run();
       if(file)refs.current([file]);
     }
-    window.addEventListener("rover-compose",compose);
-    return ()=>window.removeEventListener("rover-compose",compose);
-  },[disabled]);
+    window.addEventListener("rover-compose", compose);
+    if (!disabled && threadId && editor.current?.isEditable) {
+      window.dispatchEvent(new CustomEvent("rover-composer-ready", {
+        detail: { threadId, nodeId: host, worktreeId: worktree },
+      }));
+    }
+    return () => window.removeEventListener("rover-compose", compose);
+  },[disabled, threadId, host, worktree]);
   handler.current = (e) => {
     const ed = editor.current;
     if (
@@ -571,6 +750,18 @@ export function PromptInput({
       ed.view.composing
     )
       return false;
+    // ProseMirror treats a DOM jump to position 1 within 200 ms of focus
+    // as a browser reset. Make an explicit Home on the first visual line a
+    // transaction. Wrapped lines, modifiers, selections and IME stay native.
+    if (e.key === "Home" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const {empty, $from} = ed.state.selection;
+      if (empty && $from.depth === 1 && $from.start() === 1) {
+        const start = ed.view.coordsAtPos(1);
+        const caret = ed.view.coordsAtPos($from.pos);
+        if (start.bottom > caret.top && caret.bottom > start.top)
+          return ed.chain().setTextSelection(1).scrollIntoView().run();
+      }
+    }
     // Guard against macOS/Linux CJK IME emitting Enter right after compositionend.
     if (
       e.key === "Enter" &&
@@ -578,16 +769,9 @@ export function PromptInput({
     ) {
       return false;
     }
-    if (
-      onStash &&
-      (e.metaKey || e.ctrlKey) &&
-      e.shiftKey &&
-      e.key.toLowerCase() === "s"
-    ) {
-      e.preventDefault();
-      onStash();
-      return true;
-    }
+    // Modifier sends are dispatched by the active composer only. Never fall
+    // through to the plain Enter path after an unavailable or repeated action.
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey || e.altKey || e.repeat)) return true;
     if (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       // Protect atomic inline chips: if cursor sits right after a roverRef, select it first before deleting.
       const { selection } = ed.state;
@@ -608,13 +792,28 @@ export function PromptInput({
       toggle();
       return true;
     }
+    // Accept gray ghost-text prompt prediction on Tab or ArrowRight when composer is empty.
+    if (
+      !search &&
+      prediction.trim() &&
+      ed.isEmpty &&
+      !e.shiftKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (e.key === "Tab" || e.key === "ArrowRight")
+    ) {
+      e.preventDefault();
+      ed.chain().focus("end").insertContent({ type: "text", text: prediction.trim() }).run();
+      return true;
+    }
     if (search) {
       if (e.key === "Escape") {
         show(undefined);
         range.current = undefined;
         return true;
       }
-      if (source) {
+      if (source || search.remote) {
         if (e.key === "Enter" && !e.shiftKey) {
           if (!e.repeat)
             popup.current
@@ -639,7 +838,7 @@ export function PromptInput({
       if (!e.shiftKey && (e.key === "Enter" || e.key === "Tab")) {
         // Typing a lone currency or heading marker is not an explicit choice.
         if (
-          search.menu === "project" &&
+          (search.menu === "project" || search.menu === "skill" || search.menu === "expand") &&
           search.from !== search.to &&
           !search.query &&
           e.key === "Enter" &&
@@ -647,7 +846,7 @@ export function PromptInput({
         ) {
           show(undefined);
           range.current = undefined;
-          if (keys.project === "#") return ed.commands.splitBlock();
+          if (keys[search.menu] === "#") return ed.commands.splitBlock();
           submit();
           return true;
         }
@@ -708,8 +907,9 @@ export function PromptInput({
       inCodeBlock: ed.isActive("codeBlock"),
       inInlineCode: ed.isActive("code"),
       keys,
+      canLookUpPr: !!forge && git,
       hasMatchingProjectChat: (qLower) =>
-        chats.some((c) => c.keywords.includes(qLower)),
+        chats.some((c) => c.keywords.includes(qLower)) || others.some(n=>n.label.toLowerCase().includes(qLower)),
     });
     if (!hit) {
       range.current = undefined;
@@ -731,20 +931,21 @@ export function PromptInput({
       return;
     }
     if (pos !== undefined) range.current = { from: pos, to: pos };
-    const items = inputs.map((file) => ({ id: newRef(), file }));
+    const items = inputs.map((file) => ({
+      id: newRef(),
+      file,
+      image: provider === "api" &&
+        ["image/png", "image/jpeg", "image/webp"].includes(file.type) &&
+        file.size <= 400000,
+    }));
     for (const { id, file } of items)
       files.current.set(id, { type: "external", label: file.name, refId: id });
-    replace(items.map(({ id, file }) => token(file.name, "external", "", id)));
+    replace(items.map(({ id, file, image }) => token(file.name, image ? "image" : "external", "", id)));
     const ed = editor.current;
-    for (const { id, file } of items)
+    for (const { id, file, image } of items)
       void (async () => {
         try {
-          if (
-            file.type.startsWith("image/") &&
-            provider === "api" &&
-            ["image/png", "image/jpeg", "image/webp"].includes(file.type) &&
-            file.size <= 400000
-          ) {
+          if (image) {
             const bytes = new Uint8Array(await file.arrayBuffer());
             let binary = "";
             for (let i = 0; i < bytes.length; i += 8192)
@@ -799,7 +1000,22 @@ export function PromptInput({
     const ed = buildEditor(root.current!, documentOf(value), disabled);
     editor.current = ed;
     setMounted(ed);
-    if (autoFocus) ed.commands.focus("end");
+    const saved = threadId && value.doc ? draftSelections.get(value.doc) : undefined;
+    if (autoFocus && !disabled) {
+      // Tiptap schedules commands.focus() on the next animation frame. In a
+      // newly mounted draft that can collapse an already selected range,
+      // turning the first replacement into an append (or stealing focus).
+      ed.view.dispatch(ed.state.tr.setSelection(Selection.atEnd(ed.state.doc)));
+      ed.view.focus();
+    }
+    else if (saved && saved.scope === draftScope && saved.to <= ed.state.doc.content.size) {
+      ed.commands.setTextSelection({from:saved.from, to:saved.to});
+      if (!disabled && saved.focus && matchMedia("(pointer:fine)").matches &&
+          !document.querySelector('[role="dialog"]') &&
+          !document.activeElement?.matches("input,textarea,[contenteditable=true]")) {
+        ed.view.focus();
+      }
+    }
     ed.setOptions({
       editorProps: {
         attributes: {
@@ -863,30 +1079,14 @@ export function PromptInput({
           );
           return true;
         },
-        handleClick: (view, _, e) => {
+        handleClick: (_view, _, e) => {
           const targetEl = e.target as HTMLElement;
           const removeId = targetEl.closest<HTMLElement>(
             "[data-rover-ref-remove]",
           )?.dataset.roverRefRemove;
           if (removeId && !disabled) {
             e.preventDefault();
-            let foundPos: number | null = null;
-            let foundSize = 0;
-            view.state.doc.descendants((node, pos) => {
-              if (node.type.name === "roverRef" && node.attrs?.refId === removeId) {
-                foundPos = pos;
-                foundSize = node.nodeSize;
-                return false;
-              }
-              return true;
-            });
-            if (foundPos !== null) {
-              view.dispatch(
-                view.state.tr.delete(foundPos, foundPos + foundSize),
-              );
-              files.current.delete(removeId);
-              changes.current(ed);
-            }
+            removeReference(ed, removeId);
             return true;
           }
           const id = targetEl.closest<HTMLElement>("[data-id]")?.dataset.id;
@@ -906,10 +1106,15 @@ export function PromptInput({
       }
     });
     return () => {
+      const doc=currentDoc.current;
+      if (threadId && doc && !ed.isDestroyed) {
+        const {from,to}=ed.state.selection;
+        draftSelections.set(doc,{scope:draftScope,from,to,focus:ed.isFocused||from!==to});
+      }
       ed.destroy();
       editor.current = null;
     };
-  }, [zh, threadId, worktree]);
+  }, [zh, threadId, worktree, draftScope]);
   useEffect(() => {
     const onRefocus = () => {
       if (!disabled) editor.current?.commands.focus("end");
@@ -917,8 +1122,24 @@ export function PromptInput({
     window.addEventListener("rover-focus-composer", onRefocus);
     return () => window.removeEventListener("rover-focus-composer", onRefocus);
   }, [disabled]);
+  const wasFocusedBeforeDisableRef = useRef(false);
   useLayoutEffect(() => {
-    editor.current?.setEditable(!disabled, false);
+    const ed = editor.current;
+    if (!ed || ed.isDestroyed) return;
+    if (disabled) {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      wasFocusedBeforeDisableRef.current = Boolean(active && root.current?.contains(active));
+      ed.setEditable(false, false);
+    } else {
+      ed.setEditable(true, false);
+      if (wasFocusedBeforeDisableRef.current) {
+        wasFocusedBeforeDisableRef.current = false;
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        if (!active || active === document.body) {
+          ed.commands.focus("end");
+        }
+      }
+    }
   }, [disabled]);
   useLayoutEffect(() => {
     const ed = editor.current;
@@ -938,8 +1159,8 @@ export function PromptInput({
         createPortal(
           <div
             ref={popup}
-            role={source ? "group" : "listbox"}
-            className={source ? "project-reference" : "composer-options"}
+            role={source || search.remote ? "group" : "listbox"}
+            className={source || search.remote ? "project-reference" : "composer-options"}
             aria-label={
               search.menu === "project"
                 ? zh
@@ -955,9 +1176,21 @@ export function PromptInput({
               }
             }}
           >
-            {source ? (
+            {search.remote ? (
+              <RemoteConversations
+                key={JSON.stringify([host,worktree,threadId,draftTarget,search.remote.id])}
+                origin={search.remote} threadId={threadId} draft={draftTarget}
+                provider={provider} add={attach} close={dismiss}
+                back={() => {
+                  show({...search, remote:undefined});
+                  editor.current?.commands.focus();
+                }}
+              />
+            ) : source ? (
               <ProjectReference
-                key={JSON.stringify([host, worktree, source.chat.id])}
+                key={JSON.stringify([host, worktree, threadId, draftTarget, source.chat.id])}
+                threadId={threadId}
+                draft={draftTarget}
                 chat={source.chat}
                 project={source.project}
                 provider={provider}
@@ -974,22 +1207,23 @@ export function PromptInput({
                   <p>
                     {search.menu === "project"
                       ? zh
-                        ? "其他项目暂无可引用的会话"
-                        : "No available chats in other projects"
+                        ? "暂无可引用的其他会话"
+                        : "No other chats available"
                       : zh
                         ? "未找到匹配项"
                         : "No matches"}
                   </p>
                 )}
-                {rows.map(({ label, hint, Icon, run }, i) => (
+                {rows.map(({ label, hint, Icon, run, section }, i) => (
+                  <Fragment key={i}>
+                  {section && rows[i-1]?.section !== section && <div role="presentation" className="choice-section">{section}</div>}
                   <Action
                     type="button"
-                    key={i}
                     id={"rover-option-" + i}
                     role="option"
                     aria-selected={i === idx}
                     aria-label={
-                      search.menu === "project" ? label + " · " + hint : label
+                      Icon === MessagesSquare ? label + " · " + hint : label
                     }
                     onPointerMove={(e) => {
                       if (e.pointerType === "mouse") pick(i);
@@ -1005,26 +1239,61 @@ export function PromptInput({
                     </span>
                     {hint && <small>{hint}</small>}
                   </Action>
+                  </Fragment>
                 ))}
               </>
             )}
           </div>,
           root.current?.closest(".rover-root") ?? document.body,
         )}
-      <div
-        ref={root}
-        className="rich-message"
-        data-empty={!value.text || undefined}
-        data-placeholder={
-          disabled
-            ? zh
-              ? "此设备只有查看权限"
-              : "Read-only"
-            : zh
-              ? `描述任务，${keys.at} 引用文件，${keys.project} 引用其他项目的对话…`
-              : `Describe a task, ${keys.at} files or ${keys.project} project chats…`
-        }
-      />
+      <div className="rich-message-wrap relative">
+        <div
+          ref={root}
+          className="rich-message"
+          data-empty={!value.text || undefined}
+          data-prediction={
+            !disabled && !value.text && !search && prediction.trim()
+              ? "true"
+              : undefined
+          }
+          data-placeholder={
+            disabled && sending
+              ? zh ? "正在发送…" : "Sending…"
+              : disabled
+              ? zh
+                ? "此设备只有查看权限"
+                : "Read-only"
+              : !value.text && !search && prediction.trim()
+                ? prediction.trim()
+                : zh
+                  ? "描述任务，" + keys.at + " 引用文件与会话，" + keys.skill + " 使用技能…"
+                  : "Describe a task, " + keys.at + " files and chats, " + keys.skill + " skills…"
+          }
+        />
+        {!disabled && !value.text && !search && prediction.trim() && (
+          <>
+          <span aria-hidden className="prediction-text">{prediction.trim()}</span>
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="prompt-prediction-ghost"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              editor.current
+                ?.chain()
+                .focus("end")
+                .insertContent({ type: "text", text: prediction.trim() })
+                .run();
+            }}
+            aria-label={(zh ? "采纳建议 " : "Use suggestion ") + prediction.trim()}
+            title={prediction.trim()}
+            className="ghost-tab-hint"
+          >
+            {platform.isMobileOS ? (zh ? "采纳" : "Use") : "Tab"}
+          </button>
+          </>
+        )}
+      </div>
       <input
         type="file"
         hidden
@@ -1050,6 +1319,8 @@ export function PromptInput({
       <Outlet at="composer"/>
       <div className="compose-bar">
         <ComposerActions
+          continueHere={continueHere}
+          drafts={drafts}
           disabled={disabled}
           plan={plan}
           select={tool}
@@ -1066,17 +1337,16 @@ export function PromptInput({
                 src={"data:" + preview.mime + ";base64," + preview.content}
               />
             ) : (
-              <pre>{preview.snippet || preview.path || preview.label}</pre>
+              <pre>{preview.type==="device_excerpt"
+                ? (zh ? "发送前会重新验证两台主机，仅转交确认的消息快照。" : "Both hosts are checked before sending the confirmed snapshot.")
+                : preview.onDemand
+                ? (zh ? "仅允许本轮按需读取已选消息。更换模型、来源变更或授权过期后需要重新选择。" : "Only selected messages can be read this turn. Reselect after a model or source change or grant expiry.")
+                : preview.snippet || preview.path || preview.label}</pre>
             )}
             <Action
               onClick={() => {
                 const ed = editor.current;
-                let pos = -1;
-                ed?.state.doc.descendants((n, i) => {
-                  if (n.attrs.refId === preview.refId) pos = i;
-                });
-                if (pos >= 0)
-                  ed?.commands.deleteRange({ from: pos, to: pos + 1 });
+                if (ed && preview.refId) removeReference(ed, preview.refId);
                 inspect(undefined);
               }}
             >

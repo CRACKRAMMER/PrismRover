@@ -8,12 +8,16 @@ rust-version = "1.92"
 
 [dependencies]
 chrono.workspace = true
+jiff = { version = "0.2.46", default-features = false, features = ["std"] }
+jiff-tzdb = "0.1.8"
 hex.workspace = true
 rand.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rover-agent.workspace = true
 rover-git.workspace = true
 rover-net.workspace = true
+rover-platform.workspace = true
 rover-protocol.workspace = true
 rover-store.workspace = true
 serde.workspace = true

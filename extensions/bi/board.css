@@ -1,0 +1,485 @@
+.bi-board {
+  --ink: var(--text-primary);
+  --muted: var(--text-secondary);
+  --line: var(--border-subtle);
+  --key: var(--accent-sky);
+  --soft: color-mix(in srgb, var(--key) 9%, var(--bg-surface));
+  flex: 1;
+  overflow: auto;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+  padding: 18px;
+  color: var(--ink);
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+.bi-board
+  :is(header, nav, .bi-actions, .bi-card-heading, .bi-status, .bi-legend) {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+.bi-board :is(header, .bi-card-heading, .bi-legend) {
+  justify-content: space-between;
+}
+.bi-board header > div {
+  min-width: 0;
+  flex: 1;
+}
+.bi-board svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.bi-board header > svg {
+  width: 34px;
+  height: 34px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--soft);
+  color: var(--key);
+}
+.bi-board h3,
+.bi-board h4 {
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bi-board h3 {
+  white-space: nowrap;
+  font-size: 16px;
+}
+.bi-board h4 {
+  overflow-wrap: anywhere;
+  font-size: 15px;
+}
+.bi-board small,
+.bi-legend,
+.bi-status {
+  color: var(--muted);
+  font-size: 12px;
+}
+.bi-status {
+  margin: 12px 0 16px;
+  font-variant-numeric: tabular-nums;
+}
+.bi-status small {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 9px;
+}
+.bi-status b {
+  margin-inline-start: auto;
+  color: var(--key);
+  font-weight: 500;
+}
+.bi-board :is(p, aside) {
+  margin: 12px 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.bi-board p[role="alert"],
+.bi-board aside {
+  padding: 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text-secondary) 8%, var(--bg-surface));
+}
+.bi-board p[role="alert"] svg {
+  display: inline;
+  margin-inline-end: 6px;
+}
+.bi-board :is(button, input) {
+  min-height: 32px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font: inherit;
+  padding: 5px 9px;
+}
+.bi-board button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex-shrink: 0;
+  transition: background 0.1s;
+  cursor: pointer;
+}
+.bi-board button:disabled,
+.bi-board input:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.bi-board button:enabled:hover,
+.bi-board button[aria-pressed="true"] {
+  color: var(--key);
+  background: var(--soft);
+}
+.bi-board .bi-mention,
+.bi-board button[aria-pressed="true"] {
+  border-color: transparent;
+  color: var(--key);
+  font-weight: 550;
+}
+.bi-board button.bi-primary {
+  background: var(--key);
+  color: var(--bg-surface);
+  border-color: var(--key);
+  font-weight: 600;
+}
+.bi-board button.bi-primary:enabled:hover {
+  background: color-mix(in srgb, var(--key) 86%, var(--ink));
+  color: var(--bg-surface);
+}
+.bi-board nav {
+  overflow: auto;
+  padding-bottom: 6px;
+  scrollbar-width: thin;
+}
+.bi-board nav button {
+  max-width: min(85%, 240px);
+  justify-content: flex-start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bi-board article {
+  padding: 14px;
+  margin: 6px 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+.bi-graph {
+  margin: 18px 0;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.bi-legend span {
+  overflow-wrap: anywhere;
+}
+.bi-table {
+  overflow: auto;
+  max-height: 270px;
+}
+.bi-table table {
+  width: 100%;
+  font-size: 12px;
+}
+.bi-table :is(td, th) {
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+  padding: 6px;
+  text-align: start;
+}
+.bi-bars {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.bi-bars > div {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(40px, 23%) 1fr minmax(28px, auto);
+  gap: 10px;
+}
+.bi-bars > div > div {
+  background: var(--soft);
+  border-radius: 3px;
+  height: 15px;
+  overflow: hidden;
+}
+.bi-bars i {
+  display: block;
+  height: 100%;
+  background: var(--key);
+  border-radius: 3px;
+}
+.bi-bars i[data-negative="true"] {
+  background: var(--danger, #b74c3a);
+  margin-inline-start: auto;
+}
+.bi-bars :is(b, span) {
+  font-weight: 450;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bi-bars b {
+  text-align: end;
+}
+.bi-board label {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bi-board input {
+  display: block;
+  margin-top: 6px;
+  width: 100%;
+  font-size: 13px;
+}
+.bi-board .bi-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.bi-board footer {
+  margin-top: 14px;
+}
+@container (max-width:300px) {
+  .bi-card-heading {
+    flex-wrap: wrap;
+  }
+  .bi-board article {
+    padding: 10px;
+  }
+}
+
+.bi-board.bi-reference {
+  margin-block-start: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  white-space: normal;
+  max-width: 100%;
+  text-align: start;
+}
+.bi-reference p {
+  margin: 6px 0;
+  color: var(--muted);
+}
+.bi-sql {
+  margin-top: 18px;
+  border-block: 1px solid var(--line);
+  padding-block: 10px;
+}
+.bi-board .bi-sql-toggle {
+  width: 100%;
+  border: none;
+  justify-content: start;
+  color: var(--ink);
+  font-weight: 500;
+}
+.bi-sql-toggle small {
+  margin-inline-start: auto;
+  font-weight: 400;
+}
+.bi-sql-toggle[aria-expanded="false"] svg {
+  transform: rotate(-90deg);
+}
+.bi-sql nav {
+  margin-block-start: 8px;
+}
+.bi-sql textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 94px;
+  max-height: 50vh;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 10px;
+  background: var(--bg-base);
+  font: 13px/1.55 var(--font-mono, monospace);
+  color: var(--ink);
+}
+.bi-sql textarea:focus-visible {
+  outline: 2px solid var(--key);
+  outline-offset: -1px;
+}
+.bi-sql .bi-actions {
+  margin: 8px 0;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.bi-sql .bi-table caption {
+  text-align: start;
+  color: var(--muted);
+  font-size: 12px;
+  padding-block: 4px;
+}
+
+.bi-data .bi-actions {
+  flex-wrap: wrap;
+  justify-content: start;
+  margin: 8px 0;
+}
+.bi-data .bi-actions button[aria-expanded="true"] {
+  color: var(--key);
+  background: var(--soft);
+  border-color: transparent;
+}
+.bi-data {
+  overflow-wrap: anywhere;
+  margin-block-end: 12px;
+}
+.bi-data h4 {
+  margin: 10px 0;
+}
+.bi-data summary {
+  cursor: pointer;
+  font-size: 13px;
+  margin: 8px 0;
+}
+.bi-data details p {
+  font-size: 12px;
+  margin: 3px 0 3px 18px;
+  color: var(--muted);
+}
+.bi-data > article {
+  background: var(--bg-base);
+}
+.bi-data article p {
+  font-size: 12px;
+}
+.bi-data article input {
+  width: 100%;
+}
+
+.bi-board .bi-filter-count {
+  background: var(--soft);
+  color: var(--key);
+  border-radius: 999px;
+  padding: 0 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bi-combine {
+  border-block-end: 1px solid var(--line);
+  margin-block-end: 12px;
+}
+.bi-board .bi-combine .bi-combine-toggle {
+  width: 100%;
+  background: none;
+  border: 0;
+  padding: 9px 0;
+  justify-content: flex-start;
+  font-weight: 550;
+}
+.bi-combine-toggle small {
+  margin-inline-start: auto;
+  font-weight: 400;
+}
+.bi-combine-toggle[aria-expanded="true"] svg:last-of-type {
+  transform: rotate(180deg);
+}
+.bi-combine > div {
+  padding: 4px 0 12px;
+}
+.bi-combine p {
+  color: var(--muted);
+  line-height: 1.5;
+  margin: 0 0 8px;
+}
+.bi-combine p[role="alert"] {
+  color: var(--danger, var(--text-primary));
+}
+.bi-combine nav {
+  flex-wrap: wrap;
+  max-height: 146px;
+  overflow-y: auto;
+  padding: 3px 1px;
+}
+.bi-board .bi-combine nav button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.bi-combine .bi-actions {
+  flex-wrap: wrap;
+}
+.bi-pick {
+  padding: 10px 12px;
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.bi-pick > div,
+.bi-pick dl div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.bi-pick button {
+  margin-inline-start: auto;
+}
+.bi-chain,
+.bi-stage-note {
+  color: var(--key);
+  margin-top: 6px;
+}
+.bi-pick details {
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bi-pick summary {
+  cursor: pointer;
+}
+.bi-pick dl {
+  font-variant-numeric: tabular-nums;
+  display: grid;
+  gap: 3px;
+}
+.bi-pick dl div {
+  justify-content: space-between;
+  border-radius: 5px;
+  background: var(--soft);
+  padding: 4px 8px;
+  flex-wrap: wrap;
+}
+.bi-pick dd {
+  margin: 0;
+}
+
+.bi-board .bi-book-history {
+  margin-inline-start: auto;
+}
+.bi-board .bi-book-history[aria-expanded="true"] {
+  color: var(--key);
+  background: var(--soft);
+}
+.bi-recovery {
+  padding: 12px;
+  margin-block: 6px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  max-height: min(36vh, 380px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.bi-recovery p, .bi-recovery h4 {
+  font-size: 12px;
+  margin-block: 4px;
+  color: var(--muted);
+}
+.bi-recovery-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-block: 5px;
+}
+.bi-recovery-item pre {
+  flex: 1;
+  min-width: 0;
+  max-height: 100px;
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--ink);
+  margin: 0;
+}
+.bi-recovery-item button {
+  flex: none;
+}
+

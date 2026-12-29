@@ -16,24 +16,59 @@ use tokio_tungstenite::{
 };
 
 fn main() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    if let Some(res) = desktop::linux_virtual::maybe_run_virtual_launch_helper() {
-        return res;
-    }
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("build tokio runtime")?;
-    rt.block_on(async_main())
+    // Cancellation must drop the engine even if a CDP command or socket
+    // write is still pending. Its children live outside our process group.
+    rt.block_on(async {
+        #[cfg(unix)]
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let stop = async {
+            #[cfg(unix)]
+            term.recv().await;
+            #[cfg(not(unix))]
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            result = async_main() => result,
+            _ = stop => Ok(()),
+            result = tokio::signal::ctrl_c() => result.map_err(Into::into),
+        }
+    })
+}
+
+#[cfg(unix)]
+fn owned_group(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{getpid, getppid, set_parent_process_death_signal, Signal};
+        let owner = getpid();
+        // SAFETY: between fork and exec issue only prctl and getppid, with
+        // no locks or allocation. Recheck the parent after arming the signal
+        // in case the worker was killed before the child started.
+        unsafe {
+            cmd.pre_exec(move || {
+                set_parent_process_death_signal(Some(Signal::KILL))?;
+                if getppid() != Some(owner) {
+                    return Err(std::io::Error::from_raw_os_error(rustix::io::Errno::SRCH.raw_os_error()));
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd
 }
 
 async fn async_main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let instance = args.next().context("missing session instance")?;
     for path in args {
-        let Ok(data) = fs::read(&path) else { continue };
-        let Ok(rt) = serde_json::from_slice::<Value>(&data) else {
+        let Ok(data) = rover_crypto::atomic::read_runtime(Path::new(&path)) else { continue };
+        let Ok(rt) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
         if rt["instanceId"].as_str() != instance.to_str() || rt["desktopManaged"] != true {
@@ -50,7 +85,7 @@ async fn serve(rt: Value, path: &Path) -> Result<()> {
         .context("missing address")?
         .parse::<std::net::SocketAddr>()?;
     ensure!(
-        addr.ip().is_loopback() && rt["authDisabled"] != true,
+        addr.ip().is_loopback() && addr.port() != 0 && rt["authDisabled"] == false,
         "requires authenticated loopback"
     );
     let url = format!("ws://{addr}/ws");
@@ -80,8 +115,8 @@ async fn serve(rt: Value, path: &Path) -> Result<()> {
     let mut engine = Engine::with_events(event_tx);
     let log = path.with_file_name("automation.jsonl");
 
-    let (commands, mut requests) = tokio::sync::mpsc::channel::<Value>(8);
-    let (results, mut replies) = tokio::sync::mpsc::channel(8);
+    let (commands, mut requests) = tokio::sync::mpsc::channel::<Value>(32);
+    let (results, mut replies) = tokio::sync::mpsc::channel(32);
     let worker = async {
         while let Some(p) = requests.recv().await {
             let mut result = json!({"id":p["id"]});
@@ -172,10 +207,20 @@ impl Engine {
         let kind = match self.target {
             Some(Target::Browser(_)) => "browser",
             Some(Target::Computer(_)) => "computer",
-            None => a["kind"].as_str().unwrap_or(""),
+            None => match a["kind"].as_str() {
+                Some("browser") => "browser",
+                Some("computer") => "computer",
+                _ => "",
+            },
         };
         let res = self.dispatch(op, a).await;
-        if matches!(
+        let is_fast_human_input = a.get("fast").and_then(Value::as_bool) == Some(true)
+            && matches!(
+                op,
+                "click" | "mouse" | "hover" | "move" | "press_key" | "insert_text" | "scroll"
+            );
+        if !is_fast_human_input
+            && matches!(
             op,
             "start"
                 | "stop"
@@ -184,6 +229,7 @@ impl Engine {
                 | "click"
                 | "fill"
                 | "press_key"
+                | "insert_text"
                 | "select"
                 | "scroll"
                 | "navigate"
@@ -211,16 +257,11 @@ impl Engine {
             }
             self.audit.push(entry.clone());
             use std::io::Write;
-            let mut options = fs::OpenOptions::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            if log.metadata().is_ok_and(|m| m.len() > 1_000_000) {
+            if matches!(rover_crypto::atomic::private_entry_exists(log), Ok(true))
+                && log.symlink_metadata().is_ok_and(|m| m.len() > 1_000_000) {
                 let _ = fs::rename(log, log.with_extension("previous.jsonl"));
             }
-            if let Ok(mut file) = options.create(true).append(true).open(log) {
+            if let Ok(mut file) = rover_crypto::atomic::open_private_log(log) {
                 let _ = writeln!(file, "{entry}");
             }
         }
@@ -269,6 +310,10 @@ impl Engine {
                             .unwrap_or_default();
                         let vw = a.get("width").and_then(Value::as_i64).unwrap_or(1280);
                         let vh = a.get("height").and_then(Value::as_i64).unwrap_or(800);
+                        let dpr = a
+                            .get("deviceScaleFactor")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(1.0);
                         Target::Browser(Box::new(
                             browser::Browser::open(
                                 raw_url,
@@ -276,6 +321,7 @@ impl Engine {
                                 profile,
                                 allowed_origins,
                                 (vw, vh),
+                                dpr,
                                 self.event_tx.clone(),
                             )
                             .await?,
@@ -304,9 +350,11 @@ impl Engine {
             | "assert"
             | "fill"
             | "click"
+            | "mouse"
             | "hover"
             | "move"
             | "press_key"
+            | "insert_text"
             | "select"
             | "scroll"
             | "navigate"
@@ -316,6 +364,8 @@ impl Engine {
             | "set_viewport"
             | "wait_for"
             | "design_pick"
+            | "privacy_check"
+            | "page_find"
             | "console_logs"
             | "visual_snapshot"
             | "new_tab"
@@ -329,7 +379,9 @@ impl Engine {
                         op,
                         "fill"
                             | "click"
+                            | "mouse"
                             | "press_key"
+                            | "insert_text"
                             | "select"
                             | "scroll"
                             | "navigate"
@@ -337,6 +389,7 @@ impl Engine {
                             | "forward"
                             | "reload"
                             | "set_viewport"
+                            | "page_find"
                             | "new_tab"
                             | "switch_tab"
                             | "close_tab"
@@ -425,7 +478,12 @@ pub fn sensitive_secret_value(s: &str) -> bool {
         "xoxb-",
         "xoxp-",
     ];
-    prefixes.iter().any(|p| s.contains(p))
+    let lower=s.to_ascii_lowercase();
+    prefixes.iter().any(|p| s.contains(p)) ||
+        ["bearer ", "authorization:", "authorization=", "cookie:", "access_token=",
+         "refresh_token=", "id_token=", "?token=", "&token=", "api_key=", "api-key:",
+         "client_secret=", "password=", "x-amz-signature="]
+        .iter().any(|p|lower.contains(p))
 }
 
 #[cfg(test)]
@@ -440,7 +498,29 @@ mod tests {
         assert!(!sensitive_field_label("Design Token Inspector"));
         assert!(sensitive_secret_value("Authorization: Bearer eyJhbGciOi..."));
         assert!(sensitive_secret_value("key=sk-proj-12345"));
+        assert!(sensitive_secret_value("Unexpected Authorization: Basic test"));
+        assert!(sensitive_secret_value("https://app.invalid/?access_token=value"));
         assert!(!sensitive_secret_value("Rendered 14 design tokens in 2ms"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_cannot_follow_linked_files_or_record_unrecognized_input() {
+        for hard in [true,false] {
+            let mut engine = Engine::default();
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("automation.jsonl");
+            let other = d.path().join("other");
+            fs::write(&other,b"intact").unwrap();
+            if hard {
+                fs::hard_link(&other,&path).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&other,&path).unwrap();
+            }
+            let _ = engine.run(&json!({"op":"fill","kind":"private label"}),&path).await;
+            assert_eq!(fs::read(&other).unwrap(),b"intact");
+            assert!(!json!(engine.audit).to_string().contains("private label"));
+        }
     }
 
     #[tokio::test]

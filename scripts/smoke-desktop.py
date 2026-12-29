@@ -20,7 +20,14 @@ def free_port():
 
 
 def check(app):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e/desktop"))
+    from native_shell import Desktop, require_private_desktop, no_tray_close, verify_tls, prepare_project, verify_upload, verify_sharing
+    require_private_desktop()
     root = Path.home()
+    # An extracted AppImage needs its AppRun entrypoint for WebKit/GTK
+    # relocation. Check PID ownership against the actual packaged sidecars.
+    native = app.parent / "usr/bin/prism-rover-native" if app.name == "AppRun" else app
+    assert native.is_file() and not native.is_symlink()
     runtime = root / "data/daemon.json"
     assert Path.cwd() == root and not runtime.exists()
     # Model a returning user's empty workspace. The UI should request startup by itself.
@@ -69,7 +76,12 @@ def check(app):
             raise RuntimeError("native command failed: " + command)
         return reply.get("v")
 
+    def js(script):
+        return request(session + "/execute/sync", {"script": script, "args": []})
+
+    desktop = None
     try:
+        desktop = Desktop()
         for _ in range(100):
             try:
                 request("/status")
@@ -115,7 +127,7 @@ def check(app):
             pid = record["pid"]
             assert pid == boot_pid
             assert (
-                Path(f"/proc/{pid}/exe").resolve() == (app.parent / "proverd").resolve()
+                Path(f"/proc/{pid}/exe").resolve() == (native.parent / "proverd").resolve()
             )
             if attempt:
                 assert pid == original, "reopen replaced a live sidecar"
@@ -133,13 +145,73 @@ def check(app):
             assert invoke(
                 "prover_rpc_call", nodeId="probe", method="node.info", params={}
             )["id"]
+            if os.environ.get("APPIMAGE"):
+                metadata = root / "xdg/applications/prism-rover-native.desktop"
+                fields = metadata.read_text().splitlines()
+                for key in ("Icon", "StartupWMClass"):
+                    assert f"{key}=prism-rover-native" in fields
+                assert "NoDisplay=true" in fields
+                icon = root / "xdg/icons/hicolor/512x512/apps/prism-rover-native.png"
+                assert icon.read_bytes() == (Path(__file__).resolve().parents[1] /
+                    "apps/native/src-tauri/icons/icon.png").read_bytes()
+                cli = root / "data/bin/prover"
+                assert cli.read_bytes() == (native.parent / "prover").read_bytes()
+                assert cli.stat().st_mode & 0o777 == 0o700
+                print("PASS AppImage desktop ID, icon and persistent private CLI")
+            if os.environ.get("GDK_BACKEND") == "wayland":
+                desktop.verify_kwin(invoke, js)
+                return
+            if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+                desktop.verify_shortcut_portal(invoke, js)
+                return
+            assert invoke("prover_local_engine_status")["managedInstance"] == record["instanceId"]
+            for params in ({}, {"instance": ""}, {"instance": "previous-instance"}):
+                try:
+                    invoke("prover_local_engine_force_stop", **params)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("unscoped force stop accepted")
+                assert json.loads(runtime.read_text())["pid"] == pid
+                assert invoke("prover_rpc_call", nodeId="probe", method="engine.status",
+                              params={})["instance"] == record["instanceId"]
+            print("PASS stale and missing shutdown targets rejected, original instance still responsive")
+            verify_tls(native, invoke, attempt)
             if not attempt:
                 invoke("prover_secure_set", key="smoke", value=marker)
+                desktop.verify_power(invoke)
+                desktop.verify_portal(invoke)
+                desktop.verify_tray(invoke, js)
+                desktop.verify_window_shortcut(invoke, js)
+                verify_sharing(invoke, js, request, session, record)
+                worktree = prepare_project(invoke)
             assert invoke("prover_secure_get", key="smoke") == marker
             assert invoke("prover_native_status")["storage"] == "secret-service"
             if attempt:
                 invoke("prover_secure_delete", key="smoke")
                 assert invoke("prover_secure_get", key="smoke") is None
+                desktop.verify_pending(invoke, js)
+                verify_upload(app, js)
+                assert json.loads(runtime.read_text())["pid"] == original
+                no_tray_close(invoke, js, worktree)
+                desktop.stop_test_keyring()
+                for action in ("prover_secure_get", "prover_secure_set"):
+                    args = {"key": "smoke"}
+                    if action.endswith("set"):
+                        args["value"] = marker
+                    try:
+                        invoke(action, **args)
+                    except RuntimeError as error:
+                        assert str(error) == "native command failed: " + action
+                    else:
+                        raise AssertionError("missing Secret Service must fail closed")
+                assert not list(root.rglob("vault.kek"))
+                print("PASS no downgrade after Secret Service loss")
+                # Second WebView instance attached to the original managed host.
+                # Exercise the verified OS fallback only inside this private tree.
+                invoke("prover_local_engine_force_stop", instance=record["instanceId"])
+                assert not runtime.exists()
+                print("PASS verified termination of the exact reattached host and runtime cleanup")
             request(session, method="DELETE")
             session = None
         assert all(
@@ -157,7 +229,7 @@ def check(app):
                 pass
         if runtime.is_file():
             pid = json.loads(runtime.read_text())["pid"]
-            if Path(f"/proc/{pid}/exe").resolve() == (app.parent / "proverd").resolve():
+            if Path(f"/proc/{pid}/exe").resolve() == (native.parent / "proverd").resolve():
                 os.kill(pid, signal.SIGTERM)
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
@@ -166,12 +238,20 @@ def check(app):
                 break
             time.sleep(0.4)
         driver.wait(timeout=5)
+        if desktop:
+            desktop.close()
 
 
 if __name__ == "__main__":
     app = Path(sys.argv[1]).resolve(strict=True)
     if len(sys.argv) == 3 and sys.argv[2] == "--inside":
-        check(app)
+        if os.environ.get("GDK_BACKEND") == "wayland":
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e/desktop"))
+            from native_shell import private_kwin
+            with private_kwin():
+                check(app)
+        else:
+            check(app)
     else:
         with tempfile.TemporaryDirectory(prefix="rover-native-") as home:
             root = Path(home)
@@ -181,26 +261,43 @@ if __name__ == "__main__":
                 if key in os.environ
             }
             env.update(
+                PRISM_TEST_DESKTOP=secrets.token_hex(16),
+                PYTHONDONTWRITEBYTECODE="1",
+                PYTHONSAFEPATH="1",
                 HOME=home,
                 TMPDIR=home,
                 LANG="C.UTF-8",
-                GDK_BACKEND="x11",
+                # Keep the WebView isolated in Xvfb. The optional case tests
+                # the Wayland D-Bus protocol, not a real compositor.
+                XDG_SESSION_TYPE="wayland" if sys.argv[2:] in (["--portal-shortcuts"], ["--kwin"]) else "x11",
+                GDK_BACKEND="wayland" if sys.argv[2:] == ["--kwin"] else "x11",
                 WEBKIT_DISABLE_DMABUF_RENDERER="1",
                 LIBGL_ALWAYS_SOFTWARE="1",
                 XDG_RUNTIME_DIR=home + "/run",
                 XDG_DATA_HOME=home + "/xdg",
                 XDG_CONFIG_HOME=home + "/config",
                 XDG_CACHE_HOME=home + "/cache",
+                PRISM_ROVER_CLI_DISCOVERY="explicit",
+                # logind is a stub on the same private bus. No host inhibition.
+                DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + home + "/bus",
+                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_NOSYSTEM="1",
+                NO_AT_BRIDGE="1",
                 PRISM_ROVER_CONFIG_DIR=home + "/cfg",
                 PRISM_ROVER_DATA_DIR=home + "/data",
             )
+            if app.name == "AppRun":
+                image = Path(os.environ["PRISM_TEST_APPIMAGE"]).resolve(strict=True)
+                assert image.is_file() and image.suffix == ".AppImage"
+                env["APPIMAGE"] = str(image)
             (root / "run").mkdir(mode=0o700)
             # No activation directory. Host portal services can otherwise mount
             # a FUSE document store in our temporary XDG_RUNTIME_DIR during exit.
+            (root / ".smoke").write_text(env["PRISM_TEST_DESKTOP"])
             bus = root / "smoke.conf"
-            bus.write_text("""<busconfig>
+            bus.write_text(f"""<busconfig>
                 <type>session</type>
-                <listen>unix:tmpdir=/tmp</listen>
+                <listen>unix:path={root}/bus</listen>
                 <auth>EXTERNAL</auth>
                 <policy context="default">
                     <allow send_destination="*"/>
@@ -215,6 +312,8 @@ if __name__ == "__main__":
                     "--",
                     "xvfb-run",
                     "-a",
+                    "-s",
+                    "-screen 0 1680x1050x24 -nolisten tcp",
                     sys.executable,
                     str(Path(__file__).resolve()),
                     str(app),

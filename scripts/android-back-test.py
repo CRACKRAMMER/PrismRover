@@ -1,6 +1,6 @@
 """Test the installed APK on a clean, dedicated Android emulator.
 
-Run ANDROID_SERIAL=emulator-XXXX python3 scripts/android-back-test.py.
+Run PRISM_DISPOSABLE_ANDROID=1 ANDROID_SERIAL=emulator-XXXX python3 scripts/android-back-test.py.
 The first-run screen must be available. Does not create or connect to a host.
 """
 import os
@@ -10,9 +10,14 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-serial = os.environ["ANDROID_SERIAL"]
+if not __debug__ or os.environ.get("PRISM_DISPOSABLE_ANDROID") != "1":
+    raise SystemExit("Require a disposable emulator, PRISM_DISPOSABLE_ANDROID=1 and enabled assertions")
+serial = os.environ.get("ANDROID_SERIAL", "")
 if not re.fullmatch(r"emulator-\d+", serial):
     raise SystemExit("Set ANDROID_SERIAL to the dedicated test emulator")
+devices = subprocess.check_output(["adb", "devices"], text=True, timeout=15).splitlines()
+if [line.split()[:2] for line in devices[1:] if line.strip()] != [[serial, "device"]]:
+    raise SystemExit("Expected exactly one dedicated emulator")
 app = "com.crackrammer.prismrover"
 
 

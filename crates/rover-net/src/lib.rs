@@ -4,9 +4,11 @@
 
 pub mod access;
 pub mod coord_client;
+mod decision_visibility;
 pub mod engine_bridge;
 pub mod eventbus;
 pub mod netroute;
+mod outbound;
 pub mod p2p;
 pub mod server;
 pub mod telemetry;
@@ -14,7 +16,7 @@ pub mod watchdog;
 
 pub use access::{ClientConn, ClientRole, PtyControlRegistry};
 pub use coord_client::{BlindNotifyRequest, CoordClient, SignalEnvelope};
-pub use engine_bridge::EngineBridge;
+pub use engine_bridge::{BrowserContextSnapshot, EngineBridge};
 pub use eventbus::EventBus;
 pub use netroute::{
     build_advertised_endpoints, classify_address, discover_routes, resolve_bind_addr,

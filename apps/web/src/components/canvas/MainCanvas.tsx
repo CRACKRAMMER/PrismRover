@@ -7,9 +7,10 @@ import { Composer } from "./Composer";
 import { PaneErrorBoundary } from "@/components/ui/PaneErrorBoundary";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 
-export function MainCanvas() {
+export function MainCanvas({ compact = false }: { compact?: boolean }) {
   const threads = useWorkbenchStore((s) => s.threads);
   const worktrees = useWorkbenchStore((s) => s.worktrees);
+  const host = useWorkbenchStore((s) => s.activeNodeId);
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
   const activeWorktreeId = useWorkbenchStore((s) => s.activeWorktreeId);
   const thread = threads.find((th) => th.id === activeThreadId);
@@ -28,8 +29,8 @@ export function MainCanvas() {
   }
 
   return (
-    <main className="chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <ThreadControlBar thread={thread} worktree={worktree} />
+    <main key={JSON.stringify([host, thread.worktreeId, thread.id])} className="chat-canvas flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {!compact && <ThreadControlBar key={thread.id} thread={thread} worktree={worktree} />}
       <PaneErrorBoundary name="Chat Timeline" resetKey={thread.id}>
         <EventTimeline key={thread.id} thread={thread} />
       </PaneErrorBoundary>

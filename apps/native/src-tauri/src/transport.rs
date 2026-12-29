@@ -21,9 +21,12 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 #[serde(rename_all = "camelCase")]
 pub struct ConnectNodeParams {
     pub rtc: Option<crate::rtc::Route>,
+    pub ssh_gateway: Option<String>,
     pub node_id: String,
     pub ws_url: String,
     pub auth_token: Option<String>,
+    pub expected_host: Option<String>,
+    pub previous_fingerprint: Option<String>,
     pub pinned_fingerprint: Option<String>,
     pub link_kind: Option<String>, // lan_direct | tailscale_direct | zerotier_direct | p2p_ipv6 | ssh_gateway
 }
@@ -45,7 +48,9 @@ pub struct RpcEventEnvelope {
     pub node_id: String,
     pub method: String,
     pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }
 
@@ -70,12 +75,49 @@ pub struct NetworkDiagnosis {
     pub recommendations: Vec<String>,
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type Waiter = oneshot::Sender<Result<Value, String>>;
+type Pending = Arc<std::sync::Mutex<HashMap<u64, Waiter>>>;
 type Connections = Arc<Mutex<HashMap<String, ActiveConn>>>;
+const MAX_REQUESTS: usize = 256;
+const QUEUE_BYTES: usize = 16 << 20;
+const WS_FRAME_BYTES: usize = 2 << 20;
+
+// Never hold this small, synchronous lock across I/O. Dropping a Tauri
+// command future must remove its waiter *before* a queued mutation can start.
+fn waiters(pending: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Waiter>> {
+    pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct RequestGuard {
+    pending: Pending,
+    id: u64,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        waiters(&self.pending).remove(&self.id);
+    }
+}
+
+fn fail_waiters(pending: &Pending) {
+    let entries = std::mem::take(&mut *waiters(pending));
+    for (_, waiter) in entries {
+        let _ = waiter.send(Err("connection closed".to_owned()));
+    }
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'a str,
+    params: Value,
+}
 
 struct Outbound {
     id: u64,
     frame: String,
+    _bytes: tokio::sync::OwnedSemaphorePermit,
 }
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(25);
@@ -83,6 +125,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(25);
 struct ActiveConn {
     summary: ConnectionSummary,
     tx: mpsc::Sender<Outbound>,
+    budget: Arc<tokio::sync::Semaphore>,
     pending: Pending,
     shutdown: oneshot::Sender<()>,
 }
@@ -97,16 +140,21 @@ async fn retire(conns: &Connections, id: &str, pending: &Pending) -> bool {
         connections.remove(id);
     }
     drop(connections);
-    for (_, waiter) in pending.lock().await.drain() {
-        let _ = waiter.send(Err("connection closed".to_owned()));
-    }
+    fail_waiters(pending);
     current
 }
 
+trait WebSocketIo:
+    futures_util::Sink<Message,Error=tokio_tungstenite::tungstenite::Error>
+    + futures_util::Stream<Item=Result<Message,tokio_tungstenite::tungstenite::Error>> + Send + Unpin {}
+impl<T:tokio::io::AsyncRead+tokio::io::AsyncWrite+Send+Unpin> WebSocketIo
+    for tokio_tungstenite::WebSocketStream<T> {}
+
 pub struct NativeTransportManager {
+    pub gateways: crate::ssh_client::Gateways,
     conns: Connections,
     req_seq: AtomicU64,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
 }
 
 impl Default for NativeTransportManager {
@@ -119,9 +167,11 @@ impl NativeTransportManager {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+            .ok();
         Self {
+            gateways: Default::default(),
             conns: Arc::new(Mutex::new(HashMap::new())),
             req_seq: AtomicU64::new(1),
             http,
@@ -135,9 +185,28 @@ impl NativeTransportManager {
         params: ConnectNodeParams,
         vault: &NativeVault,
     ) -> Result<ConnectionSummary, String> {
+        if params.rtc.is_some() != (params.ws_url == "rtc")
+            || params.ssh_gateway.is_some() != (params.ws_url == "ssh")
+            || (params.ssh_gateway.is_some() && (params.auth_token.is_some() || params.previous_fingerprint.is_some()))
+        {
+            return Err("inconsistent connection type".into());
+        }
+        if let Some(pin) = params.pinned_fingerprint.as_deref() {
+            vault.check_host_pin(
+                &params.ws_url, params.expected_host.as_deref(), pin, params.previous_fingerprint.as_deref(),
+            )?;
+        }
         let mut peer = None;
-        let mut socket = None;
-        if let Some(route) = &params.rtc {
+        let mut socket: Option<Box<dyn WebSocketIo>> = None;
+        let mut ssh_hold = None;
+        if let Some(id) = params.ssh_gateway.as_deref() {
+            let gateway=self.gateways.get(id).await?;
+            socket=Some(Box::new(gateway.dial(
+                params.expected_host.as_deref().ok_or("missing SSH host")?,
+                params.pinned_fingerprint.as_deref().ok_or("missing SSH certificate")?,
+            ).await?));
+            ssh_hold=Some(gateway);
+        } else if let Some(route) = &params.rtc {
             let pin = params
                 .pinned_fingerprint
                 .as_deref()
@@ -161,7 +230,7 @@ impl NativeTransportManager {
                 .filter(|s| !s.trim().is_empty())
             {
                 let hdr = HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
-                    .map_err(|e| format!("invalid auth token header: {e}"))?;
+                    .map_err(|_| "invalid auth token header".to_string())?;
                 req.headers_mut().insert("Authorization", hdr);
             }
 
@@ -170,13 +239,13 @@ impl NativeTransportManager {
                 connect_async_tls_with_config(req, None, false, connector),
             )
             .await
-            .map_err(|_| format!("WebSocket connect to {} timed out", params.ws_url))?
+            .map_err(|_| "WebSocket connect timed out".to_string())?
             .map_err(|e| format!("WebSocket connect failed: {e}"))?;
 
-            socket = Some(ws_stream.split());
+            socket = Some(Box::new(ws_stream));
         }
-        let (tx, mut rx) = mpsc::channel::<Outbound>(256);
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::channel::<Outbound>(MAX_REQUESTS);
+        let pending = Pending::default();
         let (shut_tx, mut shut_rx) = oneshot::channel::<()>();
 
         let node_id = params.node_id.clone();
@@ -195,12 +264,14 @@ impl NativeTransportManager {
 
         let mut guard = self.conns.lock().await;
         if let Some(old) = guard.remove(&params.node_id) {
+            fail_waiters(&old.pending);
             let _ = old.shutdown.send(());
         }
         guard.insert(
             params.node_id,
             ActiveConn {
                 summary: summary.clone(),
+                budget: Arc::new(tokio::sync::Semaphore::new(QUEUE_BYTES)),
                 tx,
                 pending,
                 shutdown: shut_tx,
@@ -209,23 +280,24 @@ impl NativeTransportManager {
         drop(guard);
 
         tokio::spawn(async move {
+            let _ssh_hold = ssh_hold;
             if let Some(mut rtc) = peer {
                 loop {
                     tokio::select! {
                         _ = &mut shut_rx => break,
                         Some(outbound) = rx.recv() => {
-                            if !pending_reader.lock().await.contains_key(&outbound.id) {continue;}
+                            if !waiters(&pending_reader).contains_key(&outbound.id) {continue;}
                             if !matches!(timeout(SEND_TIMEOUT,rtc.send(outbound.frame)).await,Ok(Ok(()))) {break;}
                         }
                         incoming = rtc.incoming.recv() => match incoming {
-                            Some(Some(txt)) => handle_incoming_frame(&app_clone,&node_id,&pending_reader,&txt).await,
+                            Some(txt) => handle_incoming_frame(&app_clone,&node_id,&pending_reader,&txt).await,
                             _ => break,
                         }
                     }
                 }
-                rtc.incoming.close();
                 let _ = timeout(Duration::from_secs(2), rtc.pc.close()).await;
-            } else if let Some((mut ws_sink, mut ws_read)) = socket {
+            } else if let Some(socket) = socket {
+                let (mut ws_sink, mut ws_read) = socket.split();
                 let period = Duration::from_secs(8);
                 let mut heartbeat =
                     tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -237,7 +309,7 @@ impl NativeTransportManager {
                             break;
                         }
                         Some(outbound) = rx.recv() => {
-                            if !pending_reader.lock().await.contains_key(&outbound.id) {continue;}
+                            if !waiters(&pending_reader).contains_key(&outbound.id) {continue;}
                             if !matches!(timeout(SEND_TIMEOUT,ws_sink.send(Message::Text(outbound.frame.into()))).await,Ok(Ok(()))) {
                                 break;
                             }
@@ -278,6 +350,7 @@ impl NativeTransportManager {
     pub async fn disconnect_node(&self, node_id: &str) {
         let mut guard = self.conns.lock().await;
         if let Some(old) = guard.remove(node_id) {
+            fail_waiters(&old.pending);
             let _ = old.shutdown.send(());
         }
     }
@@ -294,29 +367,33 @@ impl NativeTransportManager {
         params: Value,
         timeout_ms: Option<u64>,
     ) -> Result<Value, String> {
-        let (tx, pending) = {
-            let guard = self.conns.lock().await;
-            let conn = guard
-                .get(node_id)
-                .ok_or_else(|| format!("node {node_id} is not connected"))?;
-            (conn.tx.clone(), Arc::clone(&conn.pending))
-        };
-
         let id = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let (res_tx, res_rx) = oneshot::channel();
-        pending.lock().await.insert(id, res_tx);
-
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Err(e) = tx.try_send(Outbound {
-            id,
-            frame: frame.to_string(),
-        }) {
-            pending.lock().await.remove(&id);
+        let (tx, budget, frame_limit, _guard) = {
+            let connections = self.conns.lock().await;
+            let conn = connections
+                .get(node_id)
+                .ok_or_else(|| format!("node {node_id} is not connected"))?;
+            let mut pending = waiters(&conn.pending);
+            if pending.len() >= MAX_REQUESTS {
+                return Err("transport busy, request not sent".into());
+            }
+            pending.insert(id, res_tx);
+            let guard = RequestGuard { pending: conn.pending.clone(), id };
+            let limit = if conn.summary.ws_url == "rtc" { QUEUE_BYTES } else { WS_FRAME_BYTES };
+            (conn.tx.clone(), conn.budget.clone(), limit, guard)
+        };
+        let frame = serde_json::to_string(&Request { jsonrpc: "2.0", id, method, params })
+            .map_err(|_| "invalid request")?;
+        if frame.len() > frame_limit {
+            return Err(format!(
+                "请求过大，请拆分附件 / Request exceeds {} MiB. Send fewer attachments.",
+                frame_limit >> 20
+            ));
+        }
+        let bytes = budget.try_acquire_many_owned(frame.len() as u32)
+            .map_err(|_| "transport busy, request not sent")?;
+        if let Err(e) = tx.try_send(Outbound { id, frame, _bytes: bytes }) {
             return Err(match e {
                 mpsc::error::TrySendError::Closed(_) => format!("node {node_id} transport closed"),
                 mpsc::error::TrySendError::Full(_) => {
@@ -331,7 +408,6 @@ impl NativeTransportManager {
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err("rpc waiter dropped".to_string()),
             Err(_) => {
-                pending.lock().await.remove(&id);
                 Err(format!(
                     "rpc {method} timed out after {}ms",
                     wait.as_millis()
@@ -353,9 +429,10 @@ impl NativeTransportManager {
         bearer_token: Option<String>,
         device_id: Option<String>,
     ) -> Result<Value, String> {
-        let base = coord_url.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return Err("coordUrl is required".to_string());
+        let url = rover_protocol::coord_endpoint::endpoint(coord_url)?;
+        let base = url.as_str().trim_end_matches('/');
+        if path.contains(['#', '\\']) || path.chars().any(char::is_control) {
+            return Err("invalid coordinator path".into());
         }
         let clean_path = if path.starts_with('/') {
             path.to_string()
@@ -379,13 +456,14 @@ impl NativeTransportManager {
                 reqwest::Client::builder()
                     .no_proxy()
                     .timeout(Duration::from_secs(15))
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| format!("build loopback http client: {e}"))?,
             )
         } else {
             None
         };
-        let client_ref = local_client.as_ref().unwrap_or(&self.http);
+        let client_ref = local_client.as_ref().or(self.http.as_ref()).ok_or("coordinator client unavailable")?;
         let mut req = client_ref.request(http_method, &full_url);
         if !raw_body.is_empty() {
             req = req
@@ -406,22 +484,20 @@ impl NativeTransportManager {
                 .header("X-Prover-Signature", sig_hdr);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("coord request failed: {e}"))?;
+        let mut resp = req.send().await.map_err(|_| "coord request failed")?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("read coord response: {e}"))?;
         if !status.is_success() {
-            return Err(format!("coord HTTP {}: {}", status.as_u16(), text.trim()));
+            return Err(format!("coord HTTP {}", status.as_u16()));
         }
-        if text.trim().is_empty() {
-            return Ok(json!({ "ok": true }));
+        let mut data = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| "read coord response failed")? {
+            if chunk.len() > 4 * 1024 * 1024 - data.len() {
+                return Err("coord response too large".into());
+            }
+            data.extend_from_slice(&chunk);
         }
-        serde_json::from_str(&text).map_err(|e| format!("decode coord json: {e}"))
+        if status == reqwest::StatusCode::NO_CONTENT { return Ok(json!({ "ok": true })); }
+        serde_json::from_slice(&data).map_err(|_| "invalid coordinator JSON".into())
     }
 }
 
@@ -430,7 +506,8 @@ async fn handle_incoming_frame(app: &AppHandle, node_id: &str, pending: &Pending
         return;
     };
     if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
-        if let Some(waiter) = pending.lock().await.remove(&id) {
+        let response = waiters(pending).remove(&id);
+        if let Some(waiter) = response {
             if let Some(err) = val.get("error") {
                 let msg = err
                     .get("message")
@@ -446,11 +523,18 @@ async fn handle_incoming_frame(app: &AppHandle, node_id: &str, pending: &Pending
     }
 
     if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
+        let event_id = match val.get("eventId") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_i64() {
+                Some(id) if id >= 0 => Some(id),
+                _ => return,
+            },
+        };
         let env = RpcEventEnvelope {
             node_id: node_id.to_string(),
             method: method.to_string(),
             params: val.get("params").cloned().unwrap_or(Value::Null),
-            event_id: val.get("eventId").and_then(|v| v.as_i64()),
+            event_id,
             timestamp: val
                 .get("timestamp")
                 .and_then(|v| v.as_str())
@@ -679,6 +763,22 @@ pub async fn diagnose_network(stun_addr: Option<String>) -> NetworkDiagnosis {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ephemeral_notifications_cross_the_native_bridge_without_a_null_cursor() {
+        let mut event = RpcEventEnvelope {
+            node_id: "test".into(),
+            method: "pty.changed".into(),
+            params: json!({"session":{"id":"test"}}),
+            event_id: None,
+            timestamp: None,
+        };
+        let wire = serde_json::to_value(&event).unwrap();
+        assert!(wire.get("eventId").is_none());
+        assert!(wire.get("timestamp").is_none());
+        event.event_id = Some(7);
+        assert_eq!(serde_json::to_value(&event).unwrap()["eventId"], 7);
+    }
+
     fn connection(id: &str, tx: mpsc::Sender<Outbound>, pending: Pending) -> ActiveConn {
         ActiveConn {
             summary: ConnectionSummary {
@@ -690,6 +790,7 @@ mod tests {
                 turn_enabled: false,
             },
             tx,
+            budget: Arc::new(tokio::sync::Semaphore::new(QUEUE_BYTES)),
             pending,
             shutdown: oneshot::channel().0,
         }
@@ -701,7 +802,7 @@ mod tests {
         let current = Pending::default();
         let old = Pending::default();
         let (request, response) = oneshot::channel();
-        old.lock().await.insert(1, request);
+        waiters(&old).insert(1, request);
         let (tx, _rx) = mpsc::channel(1);
         manager
             .conns
@@ -713,6 +814,63 @@ mod tests {
         assert_eq!(manager.list_connections().await.len(), 1);
         assert!(retire(&manager.conns, "test", &current).await);
         assert!(manager.list_connections().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_waiter_suppresses_queued_write_before_dequeue() {
+        let manager = Arc::new(NativeTransportManager::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let pending = Pending::default();
+        manager.conns.lock().await.insert("test".into(),connection("test",tx.clone(),pending.clone()));
+        let sender = manager.clone();
+        let request = tokio::spawn(async move {
+            sender.rpc_call("test","fs.writeFile",Value::Null,None).await
+        });
+        while tx.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let queued = rx.recv().await.unwrap();
+        assert!(!waiters(&pending).contains_key(&queued.id));
+    }
+
+    #[tokio::test]
+    async fn disconnect_rejects_queued_request_without_waiting_for_reader() {
+        let manager = Arc::new(NativeTransportManager::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let pending = Pending::default();
+        manager.conns.lock().await.insert("test".into(),connection("test",tx,pending.clone()));
+        let sender = manager.clone();
+        let request = tokio::spawn(async move {
+            sender.rpc_call("test","fs.writeFile",Value::Null,None).await
+        });
+        let _queued = rx.recv().await.unwrap();
+        manager.disconnect_node("test").await;
+        assert!(timeout(Duration::from_secs(1),request).await.unwrap().unwrap().unwrap_err().contains("closed"));
+        assert!(waiters(&pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn budget_and_ws_size_reject_before_dequeue_without_disconnect() {
+        let manager = NativeTransportManager::new();
+        let (tx, mut rx) = mpsc::channel(3);
+        let pending = Pending::default();
+        let mut conn = connection("test", tx, pending.clone());
+        conn.summary.ws_url = "ssh".into();
+        conn.budget = Arc::new(tokio::sync::Semaphore::new(100));
+        let budget = conn.budget.clone();
+        manager.conns.lock().await.insert("test".into(), conn);
+        for (size, reason) in [(1000, "busy"), (WS_FRAME_BYTES / 3, "2 MiB")] {
+            let error = manager.rpc_call("test", "fs.writeFile", Value::String("文".repeat(size)), Some(10)).await.unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(waiters(&pending).is_empty());
+            assert!(rx.try_recv().is_err());
+        }
+        let _ = manager.rpc_call("test", "node.info", Value::Null, Some(10)).await;
+        assert!(budget.available_permits() < 100);
+        drop(rx.try_recv().unwrap());
+        assert_eq!(budget.available_permits(), 100);
     }
 
     #[tokio::test]
@@ -736,8 +894,8 @@ mod tests {
             .unwrap_err()
             .contains("not sent"));
         let queued = rx.recv().await.unwrap();
-        assert!(!pending.lock().await.contains_key(&queued.id));
-        assert!(pending.lock().await.is_empty());
+        assert!(!waiters(&pending).contains_key(&queued.id));
+        assert!(waiters(&pending).is_empty());
     }
 
     #[tokio::test]
@@ -786,6 +944,29 @@ mod tests {
         let parsed = parse_stun_binding_response(&resp, &tx).unwrap();
         assert_eq!(parsed.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
         assert_eq!(parsed.port(), 54321);
+    }
+
+    #[test]
+    fn direct_connector_rejects_url_tokens_and_never_echoes_secret() {
+        let secret = "super-secret-native-token-9876";
+        let fp = "sha-256 01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF";
+        for bad_url in [
+            format!("wss://host.example/ws?token={secret}"),
+            format!("ws://127.0.0.1:7420/ws?token={secret}"),
+            format!("wss://user:{secret}@host.example/ws"),
+            format!("wss://host.example/ws#token={secret}"),
+        ] {
+            let err = match direct_connector(&bad_url, Some(fp)) {
+                Err(e) => e,
+                Ok(_) => panic!(
+                    "URL credentials or query parameters must be rejected in native transport"
+                ),
+            };
+            assert!(
+                !err.contains(secret),
+                "error must never echo auth token: {err}"
+            );
+        }
     }
 }
 

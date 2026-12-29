@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 
-fn make_test_agent(dir: &std::path::Path) -> (Arc<AgentManager>, Arc<Store>) {
+pub(crate) fn make_test_agent(dir: &std::path::Path) -> (Arc<AgentManager>, Arc<Store>) {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let mut cfg = DaemonConfig::default_for_product("prism-rover").unwrap();
     cfg.data_dir = dir.join("data").to_string_lossy().into_owned();
@@ -154,7 +154,7 @@ fn rate_limit_guard_parses_retry_headers_body_texts_and_prevents_cli_auto_failov
     assert!(!guard.is_target_cooled_down(&rec.target_key));
 
     // API auto-failover is OFF by default, and only selects healthy backup when enabled
-    let profiles = ProfileStore::open(Some(dir.path())).unwrap();
+    let profiles = ProfileStore::open(None).unwrap();
     let p1 = profiles
         .upsert(UpsertProfileInput {
             name: "Primary".into(),
@@ -274,6 +274,7 @@ async fn permission_waiter_lifecycle_handles_allow_once_allow_always_deny_reason
     store
         .upsert_repository(rover_protocol::Repository {
             id: "repo_perm".into(),
+            kind: "folder".into(),
             name: "perm-demo".into(),
             path: dir.path().to_string_lossy().into_owned(),
             default_branch: "main".into(),
@@ -283,6 +284,9 @@ async fn permission_waiter_lifecycle_handles_allow_once_allow_always_deny_reason
     store
         .upsert_worktree(rover_protocol::Worktree {
             id: "wt_perm".into(),
+            kind: "folder".into(),
+            status: "ready".into(),
+            is_main: true,
             repo_id: "repo_perm".into(),
             target_id: "local".into(),
             name: "main".into(),
@@ -349,7 +353,7 @@ async fn permission_waiter_lifecycle_handles_allow_once_allow_always_deny_reason
         assert!(allowed);
     }
 
-    // 3) Allow always auto-approves subsequent identical action_kind immediately without blocking
+    // 3) Allow always auto-approves only the same action and scope in this session
     {
         let ag = agent.clone();
         let tid = th.id.clone();
@@ -377,15 +381,27 @@ async fn permission_waiter_lifecycle_handles_allow_once_allow_always_deny_reason
             agent.request_external_approval(
                 &th.id,
                 ACTION_FILE_WRITE,
-                "Edit file 3",
+                "Edit file 2",
                 "",
-                "src/util.rs",
-                "edit 3",
+                "src/main.rs",
+                "edit 2",
             ),
         )
         .await
         .expect("allow_always must not block");
         assert!(instant_ok);
+
+        let ag = agent.clone();
+        let tid = th.id.clone();
+        let different_path = tokio::spawn(async move {
+            ag.request_external_approval(
+                &tid, ACTION_FILE_WRITE, "Edit file 2", "", "src/util.rs", "edit 2",
+            ).await
+        });
+        let new_id = wait_for_pending_perm(&store, &th.id).await;
+        assert_ne!(new_id, perm_id);
+        agent.resolve_permission(&new_id, DECISION_DENY, "wrong file").unwrap();
+        assert!(!different_path.await.unwrap().0);
     }
 
     // 4) Cancelling thread immediately unblocks any pending approval waiter (no deadlock)
@@ -411,6 +427,69 @@ async fn permission_waiter_lifecycle_handles_allow_once_allow_always_deny_reason
             .unwrap();
         assert!(!allowed);
     }
+
+    // Dropping the caller must close the exact waiter and make late grants impossible.
+    {
+        let ag = agent.clone();
+        let tid = th.id.clone();
+        let task = tokio::spawn(async move {
+            ag.request_external_approval(&tid, "mcp_tool", "Panel action", "submit", "", "").await
+        });
+        let id = wait_for_pending_perm(&store, &th.id).await;
+        let pending = store.list_permissions(&th.id, "pending").unwrap();
+        assert!(pending[0].single, "embedded tools must not gain a standing approval");
+        assert!(agent.resolve_permission(&id, DECISION_ALLOW_ALWAYS, "").is_err());
+        assert!(!task.is_finished());
+        task.abort();
+        let _ = task.await;
+        assert!(store.list_permissions(&th.id, "pending").unwrap().is_empty());
+        assert!(!agent.is_thread_running(&th.id));
+        assert!(agent.resolve_permission(&id, DECISION_ALLOW_ONCE, "").is_err());
+        assert_eq!(agent.get_thread(&th.id).unwrap().status, "idle");
+        let ag = agent.clone();
+        let tid = th.id.clone();
+        let native = tokio::spawn(async move {
+            ag.ask_question_and_wait(&tid, "Ends early", crate::sandbox_tools::questions::sample_question()).await
+        });
+        for _ in 0..100 {
+            if !agent.list_pending_questions().is_empty() {break;}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(agent.list_pending_questions().len(), 1);
+        native.abort();
+        let _ = native.await;
+        assert!(agent.list_pending_questions().is_empty());
+        assert_eq!(agent.get_thread(&th.id).unwrap().status, "idle");
+    }
+
+    // 5) Question card sets thread to blocked, populates collect_needs_you, and answering restores status
+    {
+        let mut rx = agent.bus.subscribe();
+        assert!(agent.create_question_card(&th, "Pick framework", vec![]).is_err());
+        assert!(agent.list_pending_questions().is_empty());
+        let q = agent.create_question_card(&th, "Pick framework", crate::sandbox_tools::questions::sample_question()).unwrap();
+        assert_eq!(agent.get_thread(&th.id).unwrap().status, "blocked");
+        let needs = agent.collect_needs_you();
+        assert!(needs.iter().any(|i| i.id == q.id && i.kind == "question"));
+
+        let mut saw_needs_you_event = false;
+        while let Ok(frame) = rx.try_recv() {
+            if frame.contains(rover_protocol::EVENT_NEEDS_YOU_UPDATED) {
+                saw_needs_you_event = true;
+            }
+        }
+        assert!(
+            saw_needs_you_event,
+            "creating a question card must emit EVENT_NEEDS_YOU_UPDATED"
+        );
+
+        assert!(agent.answer_question(&q.id, std::collections::HashMap::new()).is_err());
+        let reply = std::collections::HashMap::from([("framework".into(), vec!["React".into()])]);
+        let answered = agent.answer_question(&q.id, reply).unwrap();
+        assert_eq!(answered.status, "answered");
+        assert_eq!(agent.get_thread(&th.id).unwrap().status, "idle");
+        assert!(agent.collect_needs_you().iter().all(|i| i.id != q.id));
+    }
 }
 
 async fn wait_for_pending_perm(store: &Store, thread_id: &str) -> String {
@@ -423,4 +502,43 @@ async fn wait_for_pending_perm(store: &Store, thread_id: &str) -> String {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     panic!("timed out waiting for pending permission on thread {thread_id}");
+}
+
+#[test]
+fn needs_you_requires_direct_current_turn_quota_evidence() {
+    let dir=tempfile::tempdir().unwrap();
+    let (agent,db)=make_test_agent(dir.path());
+    db.upsert_thread(rover_protocol::Thread {
+      id:"blocked".into(),status:"blocked".into(),turn_count:2,..Default::default()
+    }).unwrap();
+    let quota=||agent.checked_needs_you().unwrap().iter().any(|item|item.kind=="quota_429");
+    let error=|n:i64,turn:i32,flag:serde_json::Value|db.append_thread_event(rover_protocol::ThreadEvent{
+      id:format!("evt-{n}"),event_id:n,thread_id:"blocked".into(),turn,kind:"error".into(),
+      timestamp:String::new(),payload:json!({"quotaExhausted":flag})
+    }).unwrap();
+    assert!(!quota());
+    error(1,1,json!(true));
+    error(2,2,json!("true"));
+    assert!(!quota());
+    error(3,2,json!(true));
+    assert!(quota());
+    error(4,2,json!(false));
+    assert!(!quota());
+}
+
+#[test]
+fn bot_home_cannot_drift_to_an_unrelated_checkout() {
+    let dir = tempdir().unwrap();
+    let (agent,store)=make_test_agent(dir.path());
+    let bot = agent.save_bot(rover_protocol::BotConfig{
+        id:"checker".into(),name:"Checker".into(),enabled:true,provider:"codex".into(),..Default::default()
+    },None).unwrap();
+    let mut th=agent.ensure_bot_thread(&bot).unwrap();
+    let bound=store.get_bot("checker").unwrap();
+    assert_eq!(agent.ensure_bot_thread(&bound).unwrap().id,th.id);
+    th.id="other".into();
+    th.worktree_id="not-its-own".into();
+    store.upsert_thread(th.clone()).unwrap();
+    let stale=store.upsert_bot(rover_protocol::BotConfig{thread_id:th.id,..bound}).unwrap();
+    assert!(agent.ensure_bot_thread(&stale).unwrap_err().to_string().contains("rebinding"));
 }

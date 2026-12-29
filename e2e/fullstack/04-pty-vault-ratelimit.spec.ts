@@ -95,7 +95,7 @@ test.describe("04 · Built-in PTY Terminal, AI Vault FTS5 Search & HTTP 429 Pass
         authToken: daemon.token,
         locale: "en",
       });
-      await page.goto(`${web.url}/?token=${encodeURIComponent(daemon.token)}`);
+      await page.goto(web.url);
 
       await page.getByText("PTY & RateLimit Session", { exact: true }).first().click();
 
@@ -104,9 +104,9 @@ test.describe("04 · Built-in PTY Terminal, AI Vault FTS5 Search & HTTP 429 Pass
       // =========================================================================
       await page.keyboard.press("Control+Backquote");
       const newShellBtn = page.getByRole("button", { name: "New Shell", exact: true });
-      if (await newShellBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
-        await newShellBtn.click();
-      }
+      await expect(newShellBtn).toHaveCount(1);
+      await newShellBtn.click();
+      await expect(page.getByText("In control", {exact:true})).toBeVisible();
 
       const xtermInput = page.locator(".xterm-helper-textarea").first();
       await expect(xtermInput).toBeVisible();

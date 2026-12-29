@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolProbe {
     pub installed: bool,
@@ -34,6 +34,8 @@ pub struct LocalDaemonStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<String>,
     pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_instance: Option<String>,
     pub remote_enabled: bool,
     pub mode: String, // "off" | "local_loopback" | "remote"
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,7 +65,7 @@ pub struct LocalEnvReport {
 }
 
 #[cfg(desktop)]
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DaemonRuntimeJson {
     #[serde(default)]
@@ -81,12 +83,15 @@ struct DaemonRuntimeJson {
     #[serde(default)]
     auth_token: String,
     #[serde(default)]
+    auth_disabled: bool,
+    #[serde(default)]
     direct_only: bool,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct ManagedChild {
     child: std::process::Child,
+    instance: String,
     remote_enabled: bool,
     local_url: Option<String>,
     auth_token: Option<String>,
@@ -144,6 +149,7 @@ impl LocalDaemonController {
                     binary_found: false,
                     binary_path: None,
                     running: false,
+                    managed_instance: None,
                     remote_enabled: false,
                     mode: "off".to_string(),
                     local_url: None,
@@ -165,14 +171,17 @@ impl LocalDaemonController {
                     let (git, codex, claude) = std::thread::scope(|scope| {
                         let git = scope.spawn(probe_git);
                         let codex = scope.spawn(|| probe_codex(home.as_deref()));
-                        let claude = probe_claude(home.as_deref());
-                        (git.join().unwrap(), codex.join().unwrap(), claude)
+                        let claude = scope.spawn(|| probe_claude(home.as_deref()));
+                        (
+                            git.join().unwrap_or_default(),
+                            codex.join().unwrap_or_default(),
+                            claude.join().unwrap_or_default(),
+                        )
                     });
                     // Preflight only. The connected engine owns the actual launch catalog,
                     // including user-defined agents, options, versions and permissions.
                     let additional_agents: Vec<String> = [
                         ("opencode", "OpenCode"),
-                        ("agy", "Antigravity"),
                         ("pi", "Pi"),
                     ]
                     .into_iter()
@@ -241,6 +250,7 @@ impl LocalDaemonController {
                 binary_found: false,
                 binary_path: None,
                 running: false,
+                managed_instance: None,
                 remote_enabled: false,
                 mode: "off".to_string(),
                 local_url: None,
@@ -260,6 +270,7 @@ impl LocalDaemonController {
                             binary_found: bin.is_some(),
                             binary_path: bin.map(|p| p.to_string_lossy().to_string()),
                             running: true,
+                            managed_instance: Some(mc.instance.clone()),
                             remote_enabled: mc.remote_enabled,
                             mode: if mc.remote_enabled {
                                 "remote".to_string()
@@ -285,6 +296,7 @@ impl LocalDaemonController {
                     binary_found: bin.is_some(),
                     binary_path: bin.map(|p| p.to_string_lossy().to_string()),
                     running: true,
+                    managed_instance: rt.desktop_managed.then_some(rt.instance_id),
                     remote_enabled: remote,
                     mode: if remote {
                         "remote".to_string()
@@ -301,6 +313,7 @@ impl LocalDaemonController {
                 binary_found: bin.is_some(),
                 binary_path: bin.map(|p| p.to_string_lossy().to_string()),
                 running: false,
+                managed_instance: None,
                 remote_enabled: false,
                 mode: "off".to_string(),
                 local_url: None,
@@ -373,6 +386,9 @@ impl LocalDaemonController {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        if let Some(staged_prover) = stage_persistent_prover_for_appimage(dir) {
+            cmd.env("PRISM_ROVER_PROVER_BIN", staged_prover);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -420,6 +436,11 @@ impl LocalDaemonController {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            if let Some(parent) = bin.parent() {
+                if let Some(staged_prover) = stage_persistent_prover_for_appimage(parent) {
+                    cmd.env("PRISM_ROVER_PROVER_BIN", staged_prover);
+                }
+            }
 
             #[cfg(windows)]
             {
@@ -439,7 +460,7 @@ impl LocalDaemonController {
                     return Err(format!("proverd exited before ready ({status})"));
                 }
                 if let Some(rt) = read_live_daemon_json() {
-                    if rt.pid == pid && !rt.local_http_url.is_empty() {
+                    if rt.desktop_managed && rt.pid == pid && !rt.local_http_url.is_empty() {
                         resolved = Some(rt);
                         break;
                     }
@@ -447,24 +468,19 @@ impl LocalDaemonController {
                 std::thread::sleep(std::time::Duration::from_millis(120));
             }
 
-            if resolved.is_none() {
+            let Some(ready) = resolved else {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("Timed out waiting for proverd readiness".into());
-            }
-            let local_url = resolved
-                .as_ref()
-                .and_then(|r| non_empty(r.local_http_url.clone()));
-            let auth_token = resolved
-                .as_ref()
-                .and_then(|r| non_empty(r.auth_token.clone()));
-            let listen_addr = resolved
-                .as_ref()
-                .and_then(|r| non_empty(r.listen_addr.clone()));
+            };
+            let local_url = non_empty(ready.local_http_url);
+            let auth_token = non_empty(ready.auth_token);
+            let listen_addr = non_empty(ready.listen_addr);
 
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(ManagedChild {
                 child,
+                instance: ready.instance_id.clone(),
                 remote_enabled,
                 local_url: local_url.clone(),
                 auth_token: auth_token.clone(),
@@ -476,6 +492,7 @@ impl LocalDaemonController {
                 binary_found: true,
                 binary_path: Some(bin.to_string_lossy().to_string()),
                 running: true,
+                managed_instance: Some(ready.instance_id),
                 remote_enabled,
                 mode: if remote_enabled {
                     "remote".to_string()
@@ -487,6 +504,191 @@ impl LocalDaemonController {
                 listen_addr,
             })
         }
+    }
+
+    /// Last resort after an explicit confirmation and failed authenticated
+    /// shutdown. An old window must never redirect this action to a new host.
+    pub fn force_stop_engine(&self, instance: &str) -> Result<(), String> {
+        if instance.trim().is_empty() {
+            return Err("missing desktop instance".to_string());
+        }
+        #[cfg(mobile)]
+        return Err("requires desktop".to_string());
+
+        #[cfg(desktop)]
+        {
+            let _start = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mc) = guard.as_mut() {
+                if mc.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                    *guard = None;
+                } else {
+                    if instance != mc.instance {
+                        return Err("desktop instance changed".to_string());
+                    }
+                    // Keep the Child handle until wait completes. No PID
+                    // lookup, detached child or signal to a replacement.
+                    stop_child(&mut mc.child).map_err(|e| e.to_string())?;
+                    *guard = None;
+                    return Ok(());
+                }
+            }
+            drop(guard);
+            for path in daemon_json_candidates() {
+                if let Some(rt) = read_daemon_descriptor(&path) {
+                    if !rt.desktop_managed || rt.instance_id != instance {
+                        return Err("desktop instance changed".to_string());
+                    }
+                    return stop_reattached(&path, &rt).map_err(String::from);
+                }
+            }
+            Err("desktop instance could not be verified".to_string())
+        }
+    }
+}
+
+/// On Linux AppImage runs, `/tmp/.mount_*` unmounts when the GUI exits, which would break
+/// `prover mcp` if `proverd` stays alive in the background. Mirror sibling `prover` into
+/// `<data_dir>/bin/prover` so reverse MCP keeps working across GUI restarts.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn stage_persistent_prover_for_appimage(sidecar_dir: &Path) -> Option<PathBuf> {
+    let sidecar_str = sidecar_dir.to_string_lossy();
+    let is_appimage = std::env::var_os("APPIMAGE").is_some()
+        || sidecar_str.contains("/.mount_")
+        || sidecar_str.contains("/appimage");
+    if !is_appimage {
+        return None;
+    }
+    let exe_name = format!("prover{}", std::env::consts::EXE_SUFFIX);
+    let src = sidecar_dir.join(&exe_name);
+    if !src.is_file() {
+        return None;
+    }
+    let data_dir = daemon_json_candidates().into_iter().next()?.parent()?.to_path_buf();
+    publish_persistent_prover(&data_dir, &src)
+}
+
+#[cfg(desktop)]
+fn publish_persistent_prover(data_dir: &Path, src: &Path) -> Option<PathBuf> {
+    use rover_crypto::atomic;
+    atomic::prepare_private_dir(data_dir).ok()?;
+    let bin_dir = data_dir.join("bin");
+    atomic::prepare_private_dir(&bin_dir).ok()?;
+    let dst = bin_dir.join(src.file_name()?);
+    atomic::private_entry_exists(&dst).ok()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&bin_dir).ok()?;
+    std::io::copy(&mut std::fs::File::open(src).ok()?, tmp.as_file_mut()).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    tmp.as_file().sync_all().ok()?;
+    tmp.persist(&dst).ok()?;
+    Some(dst)
+}
+
+#[cfg(all(desktop, any(test, target_os = "linux", target_os = "windows")))]
+fn is_host_executable(name: &str) -> bool {
+    let expected = format!("{}{}", env!("PRODUCT_HOST"), std::env::consts::EXE_SUFFIX);
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(&expected)
+    } else {
+        name == expected
+    }
+}
+
+#[cfg(desktop)]
+fn stop_child(child: &mut std::process::Child) -> std::io::Result<()> {
+    #[cfg(any(target_os="macos",target_os="linux"))]
+    {
+        use rustix::process::{kill_process, Pid, Signal};
+        // The child has not been reaped and the controller holds its mutex.
+        // Allow SIGTERM to close PTYs, providers and the runtime record first.
+        if kill_process(Pid::from_child(child), Signal::TERM).is_ok() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while std::time::Instant::now() < deadline {
+                if child.try_wait()?.is_some() {return Ok(());}
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+    child.kill()?;
+    child.wait().map(|_| ())
+}
+
+#[cfg(desktop)]
+fn stop_reattached(path: &Path, expected: &DaemonRuntimeJson) -> Result<(), &'static str> {
+    const UNVERIFIED: &str = "desktop instance could not be verified";
+    if expected.pid == 0 || expected.pid == std::process::id() || !expected.desktop_managed {
+        return Err(UNVERIFIED);
+    }
+    // Re-check the private, locked descriptor *after* acquiring a stable
+    // process handle. Never kill by a PID that can be recycled during I/O.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let verify = |exe: &Path| {
+        let name = exe.file_name().and_then(|n| n.to_str()).ok_or(UNVERIFIED)?;
+        #[cfg(target_os = "linux")]
+        let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+        if !is_host_executable(name) || !read_daemon_descriptor(path).is_some_and(|live| {
+            live.desktop_managed && live.pid == expected.pid && live.instance_id == expected.instance_id
+        }) {
+            return Err(UNVERIFIED);
+        }
+        Ok(())
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+        let pid = Pid::from_raw(expected.pid.try_into().map_err(|_| UNVERIFIED)?).ok_or(UNVERIFIED)?;
+        let fd = pidfd_open(pid, PidfdFlags::empty()).map_err(|_| UNVERIFIED)?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| UNVERIFIED)?;
+        verify(&exe)?;
+        for signal in [Signal::TERM, Signal::KILL] {
+            pidfd_send_signal(&fd,signal).map_err(|_| "failed to signal desktop instance")?;
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            poll(&mut fds, Some(&Timespec{tv_sec:1, tv_nsec:0})).map_err(|_| UNVERIFIED)?;
+            if fds[0].revents().contains(PollFlags::IN) {
+                return Ok(());
+            }
+        }
+        Err("desktop instance has not stopped")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        // SAFETY: OpenProcess returns either a new handle or null. The owned
+        // handle below keeps it valid until all synchronous calls finish.
+        let handle = unsafe { OpenProcess(rights,0,expected.pid) };
+        if handle.is_null() { return Err(UNVERIFIED); }
+        // SAFETY: we hold the only ownership of this non-null handle.
+        let _owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut image = vec![0u16; 32768];
+        let mut size = image.len() as u32;
+        // SAFETY: size specifies the available buffer in WCHAR units.
+        if unsafe { QueryFullProcessImageNameW(handle,0,image.as_mut_ptr(),&mut size) } == 0 {
+            return Err(UNVERIFIED);
+        }
+        verify(Path::new(&String::from_utf16_lossy(&image[..size as usize])))?;
+        // SAFETY: the open, verified handle refers to exactly one process.
+        if unsafe { TerminateProcess(handle,1) != 0 && WaitForSingleObject(handle,2000) == WAIT_OBJECT_0 } {
+            Ok(())
+        } else {
+            Err("desktop instance has not stopped")
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        // Without an owned handle use authenticated engine.quit only.
+        let _ = path;
+        Err(UNVERIFIED)
     }
 }
 
@@ -517,7 +719,7 @@ fn which_binary(name: &str) -> Option<PathBuf> {
             rover_platform::cli_env::init_cache_dir(parent);
         }
     }
-    rover_platform::cli_env::resolve_binary(name, None, false)
+    rover_platform::cli_env::resolve_assistant_binary(name, None, false)
         .path
         .map(PathBuf::from)
 }
@@ -755,31 +957,57 @@ fn daemon_json_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn read_live_daemon_json() -> Option<DaemonRuntimeJson> {
-    for p in daemon_json_candidates() {
-        let Ok(raw) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(rt) = serde_json::from_str::<DaemonRuntimeJson>(&raw) else {
-            continue;
-        };
-        if !rt.listen_addr.is_empty() && tcp_port_open(&rt.listen_addr) {
-            return Some(rt);
-        }
+fn read_daemon_descriptor(path: &Path) -> Option<DaemonRuntimeJson> {
+    use rover_crypto::atomic;
+    let raw = atomic::read_runtime(path).ok()?;
+    let mut rt: DaemonRuntimeJson = serde_json::from_str(&raw).ok()?;
+    let mut addr = rt.listen_addr.parse::<std::net::SocketAddr>().ok()?;
+    if rt.pid == 0 || addr.port() == 0 || rt.instance_id.is_empty() || rt.node_id.is_empty()
+        || rt.auth_token.is_empty() != rt.auth_disabled
+    {
+        return None;
     }
-    None
+    let scheme = if rt.local_http_url == format!("http://{addr}") {
+        "http"
+    } else if rt.local_http_url == format!("https://{addr}") {
+        "https"
+    } else {
+        return None;
+    };
+    if rt.desktop_managed && (!addr.ip().is_loopback() || rt.auth_disabled || !rt.direct_only || scheme != "http") {
+        return None;
+    }
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+        rt.local_http_url = format!("{scheme}://{addr}");
+    }
+    if !addr.ip().is_loopback() {
+        return None;
+    }
+    // A stale descriptor and a re-used TCP port do not imply a live daemon.
+    let lock = path.with_file_name("engine.lock");
+    if !atomic::private_entry_exists(&lock).ok()? {
+        return None;
+    }
+    let handle = atomic::open_private_lock(&lock).ok()?;
+    if !matches!(handle.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return None;
+    }
+    Some(rt)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn tcp_port_open(addr: &str) -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let Ok(mut addrs) = addr.to_socket_addrs() else {
-        return false;
-    };
-    let Some(sock) = addrs.next() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&sock, std::time::Duration::from_millis(160)).is_ok()
+#[cfg(desktop)]
+fn read_live_daemon_json() -> Option<DaemonRuntimeJson> {
+    daemon_json_candidates().into_iter().find_map(|p| {
+        let rt = read_daemon_descriptor(&p)?;
+        let addr = rt.local_http_url.split_once("://")?.1.parse().ok()?;
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(160)).ok()?;
+        Some(rt)
+    })
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -894,6 +1122,105 @@ mod tests {
             command_version(Path::new("/bin/echo"), "v1").as_deref(),
             Some("v1")
         );
+    }
+
+    #[cfg(all(desktop, unix))]
+    #[test]
+    fn stale_force_stop_preserves_the_active_child_and_waits_for_verified_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .env_clear().current_dir(dir.path())
+            .args(["-c", "trap 'echo stopped > stopped; exit 0' TERM; echo ready; i=0; while [ $i -lt 100 ]; do i=$((i+1)); /bin/sleep 0.05; done"])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        use std::io::BufRead;
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        let ctl = LocalDaemonController::new();
+        *ctl.inner.lock().unwrap() = Some(ManagedChild{
+            child,instance:"new".into(),remote_enabled:false,local_url:None,auth_token:None,listen_addr:None,
+        });
+        let rejected = ["", "old"].map(|id| ctl.force_stop_engine(id).is_err());
+        let alive = ctl.inner.lock().unwrap().as_mut().is_some_and(|mc| matches!(mc.child.try_wait(), Ok(None)));
+        let result = alive.then(|| ctl.force_stop_engine("new"));
+        if let Some(mut mc) = ctl.inner.lock().unwrap().take() {
+            let _ = mc.child.kill();
+            let _ = mc.child.wait();
+        }
+        assert_eq!(ready.trim(),"ready");
+        assert_eq!(rejected, [true,true]);
+        assert!(alive);
+        result.unwrap().unwrap();
+        assert!(dir.path().join("stopped").is_file());
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn discovery_needs_live_lock_local_endpoint_and_exact_host_name() {
+        use rover_crypto::atomic;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.json");
+        let record = serde_json::json!({
+            "pid": 42, "instanceId": "id", "nodeId": "node", "listenAddr": "127.0.0.1:40001",
+            "localHttpUrl": "http://127.0.0.1:40001", "authToken": "fixture",
+            "desktopManaged":true, "directOnly":true, "authDisabled":false
+        });
+        atomic::replace_private(&path, record.to_string().as_bytes()).unwrap();
+        assert!(read_daemon_descriptor(&path).is_none());
+        let lock = atomic::open_private_lock(&dir.path().join("engine.lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(read_daemon_descriptor(&path).is_some());
+        for (field, bad) in [
+            ("localHttpUrl", "http://127.0.0.1:40002"),
+            ("localHttpUrl", "http://127.0.0.1:40001/redirect"),
+            ("localHttpUrl", "http://other.invalid"),
+            ("listenAddr", "localhost:40001"),
+            ("instanceId", ""),
+            ("authToken", ""),
+        ] {
+            let mut copy = record.clone();
+            copy[field] = bad.into();
+            atomic::replace_private(&path, copy.to_string().as_bytes()).unwrap();
+            assert!(read_daemon_descriptor(&path).is_none());
+        }
+        let mut lan = record.clone();
+        lan["listenAddr"] = "192.0.2.10:40001".into();
+        lan["localHttpUrl"] = "http://192.0.2.10:40001".into();
+        atomic::replace_private(&path, lan.to_string().as_bytes()).unwrap();
+        assert!(read_daemon_descriptor(&path).is_none());
+        atomic::replace_private(&path, record.to_string().as_bytes()).unwrap();
+        // A concurrent fork can hold a second reference until exec.
+        // Model this deterministically instead of depending on its timing.
+        #[cfg(unix)]
+        let _inherited = lock.try_clone().unwrap();
+        lock.unlock().unwrap();
+        drop(lock);
+        assert!(read_daemon_descriptor(&path).is_none());
+        let name = format!("{}{}", env!("PRODUCT_HOST"), std::env::consts::EXE_SUFFIX);
+        assert!(is_host_executable(&name));
+        assert!(!is_host_executable(&format!("my-{name}")));
+        assert!(!is_host_executable(&format!("{name}-monitor")));
+    }
+
+    #[cfg(all(desktop,unix))]
+    #[test]
+    fn appimage_cli_is_published_without_following_destination_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let bin = data.join("bin");
+        let src = dir.path().join("prover");
+        let other = dir.path().join("other");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&other, b"original").unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        symlink(&other, bin.join(format!(".prover.tmp.{}", std::process::id()))).unwrap();
+        let published = publish_persistent_prover(&data, &src).unwrap();
+        assert_eq!(std::fs::read(&published).unwrap(), b"new");
+        assert_eq!(published.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::remove_file(&published).unwrap();
+        symlink(&other, &published).unwrap();
+        assert!(publish_persistent_prover(&data, &src).is_none());
+        assert_eq!(std::fs::read(&other).unwrap(), b"original");
     }
 
     #[test]

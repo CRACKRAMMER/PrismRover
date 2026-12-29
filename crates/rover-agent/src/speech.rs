@@ -5,7 +5,8 @@
 //! - Applies customizable technical glossary corrections (`custom_words`) and
 //!   deterministic CN/EN filler-word cleanup (inspired by T3 Code's `SpeechService`).
 
-use crate::profiles::ProfileStore;
+use crate::profiles::{ProfileStore, StoredApiProfile};
+use sha2::{Digest, Sha256};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rand::RngCore;
@@ -18,6 +19,12 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 const SPEECH_CONFIG_FILE: &str = "speech_config.json";
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap
+const MAX_CUSTOM_WORDS: usize = 200;
+const MAX_CUSTOM_WORD_CHARS: usize = 64;
+const MAX_MIME_SUBTYPE_LEN: usize = 64;
+const MAX_MODEL_LEN: usize = 128;
+const MAX_LANGUAGE_LEN: usize = 32;
+const MAX_FILENAME_LEN: usize = 64;
 
 static EN_FILLERS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:um+|uh+|er+|ah+|you know|sort of|kind of)\b[,\s]*")
@@ -104,6 +111,122 @@ pub struct SpeechTranscribeResult {
     pub backend: String,
 }
 
+fn validate_audio_mime_type(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("invalid audio mime type: control characters are forbidden".into());
+    }
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(subtype) = lower.strip_prefix("audio/") else {
+        return Err(format!("invalid audio mime type: {trimmed:?}"));
+    };
+    if subtype.is_empty()
+        || subtype.len() > MAX_MIME_SUBTYPE_LEN
+        || !subtype
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !subtype
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return Err(format!("invalid audio mime type: {trimmed:?}"));
+    }
+    Ok(lower)
+}
+
+fn validate_filename(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("invalid filename: control characters are forbidden".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_FILENAME_LEN
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(format!("invalid filename: {trimmed:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_whisper_model(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("invalid whisper model: control characters are forbidden".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_MODEL_LEN
+        || trimmed.contains("--")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':'))
+    {
+        return Err(format!("invalid whisper model: {trimmed:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_language(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("invalid language: control characters are forbidden".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > MAX_LANGUAGE_LEN
+        || trimmed.contains("--")
+        || !trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(format!("invalid language code: {trimmed:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_custom_words(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (wrong, right) in raw {
+        if out.len() >= MAX_CUSTOM_WORDS {
+            break;
+        }
+        let w = wrong.trim();
+        let r = right.trim();
+        if w.is_empty()
+            || r.is_empty()
+            || w.chars().count() > MAX_CUSTOM_WORD_CHARS
+            || r.chars().count() > MAX_CUSTOM_WORD_CHARS
+        {
+            continue;
+        }
+        out.insert(w.to_string(), r.to_string());
+    }
+    out
+}
+
+fn sanitize_loaded_config(mut cfg: SpeechDictationConfig) -> SpeechDictationConfig {
+    if !matches!(cfg.mode.as_str(), "hybrid" | "web_speech" | "whisper_api") {
+        cfg.mode = default_mode();
+    }
+    cfg.whisper_model = validate_whisper_model(&cfg.whisper_model)
+        .unwrap_or_else(|_| default_whisper_model());
+    cfg.language = validate_language(&cfg.language).unwrap_or_default();
+    cfg.custom_words = sanitize_custom_words(&cfg.custom_words);
+    cfg
+}
+
 /// Deterministic post-processing: removes CN/EN filler words and applies technical
 /// glossary replacements.
 pub fn clean_transcript(raw: &str, cfg: &SpeechDictationConfig) -> String {
@@ -115,14 +238,23 @@ pub fn clean_transcript(raw: &str, cfg: &SpeechDictationConfig) -> String {
         text = EN_FILLERS_RE.replace_all(&text, " ").to_string();
         text = ZH_FILLERS_RE.replace_all(&text, "").to_string();
     }
+    let mut applied = 0usize;
     for (wrong, right) in &cfg.custom_words {
+        if applied >= MAX_CUSTOM_WORDS {
+            break;
+        }
         let w = wrong.trim();
         let r = right.trim();
-        if w.is_empty() || r.is_empty() {
+        if w.is_empty()
+            || r.is_empty()
+            || w.chars().count() > MAX_CUSTOM_WORD_CHARS
+            || r.chars().count() > MAX_CUSTOM_WORD_CHARS
+        {
             continue;
         }
+        applied += 1;
         if let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(w))) {
-            text = re.replace_all(&text, r).to_string();
+            text = re.replace_all(&text, regex::NoExpand(r)).to_string();
         }
     }
     text = MULTI_SPACE_RE.replace_all(&text, " ").to_string();
@@ -133,6 +265,7 @@ pub struct SpeechService {
     profiles: Arc<ProfileStore>,
     config_path: Option<PathBuf>,
     config: RwLock<SpeechDictationConfig>,
+    inflight: tokio::sync::Semaphore,
 }
 
 impl SpeechService {
@@ -144,11 +277,13 @@ impl SpeechService {
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|raw| serde_json::from_str::<SpeechDictationConfig>(&raw).ok())
+            .map(sanitize_loaded_config)
             .unwrap_or_default();
         Arc::new(Self {
             profiles,
             config_path,
             config: RwLock::new(cfg),
+            inflight: tokio::sync::Semaphore::new(1),
         })
     }
 
@@ -160,10 +295,21 @@ impl SpeechService {
         if !matches!(next.mode.as_str(), "hybrid" | "web_speech" | "whisper_api") {
             next.mode = "hybrid".into();
         }
-        if next.whisper_model.trim().is_empty() {
-            next.whisper_model = default_whisper_model();
+        if next.whisper_model.chars().any(|c| c.is_control()) {
+            return Err("invalid whisper model: control characters are forbidden".into());
         }
-        *self.config.write().expect("speech config poisoned") = next.clone();
+        next.whisper_model = if next.whisper_model.trim().is_empty() {
+            default_whisper_model()
+        } else {
+            validate_whisper_model(&next.whisper_model)?
+        };
+        next.language = validate_language(&next.language)?;
+        next.custom_words = sanitize_custom_words(&next.custom_words);
+        if !next.whisper_profile_id.is_empty()
+            && self.profiles.get_raw(&next.whisper_profile_id).is_none_or(|p| p.protocol != "openai_compat") {
+            return Err("choose an existing OpenAI-compatible transcription profile".into());
+        }
+        let mut current = self.config.write().expect("speech config poisoned");
         if let Some(ref p) = self.config_path {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -171,7 +317,32 @@ impl SpeechService {
             let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
             atomic::replace_private(p, &bytes).map_err(|e| format!("save speech config: {e}"))?;
         }
+        *current=next.clone();
         Ok(next)
+    }
+
+    /// Freeze the target before recording. No API key, audio or endpoint
+    /// is stored in the opaque version, sent to paired devices, or logged.
+    fn target_version(cfg:&SpeechDictationConfig,profile:&StoredApiProfile)->String{
+        let binding=serde_json::json!([cfg.mode, cfg.whisper_model, cfg.language,
+            profile.id, profile.protocol, profile.base_url, profile.updated_at]);
+        hex::encode(Sha256::digest(binding.to_string().as_bytes()))
+    }
+
+    pub fn client_config(&self, local:bool, control:bool)->serde_json::Value{
+        let mut cfg=self.config();
+        let revision=if control && cfg.mode!="web_speech" {
+            self.profiles.get_raw(&cfg.whisper_profile_id)
+                .filter(|p|p.protocol=="openai_compat")
+                .map(|p|Self::target_version(&cfg,&p))
+        }else{None};
+        if !local {
+           cfg.whisper_profile_id.clear();
+           cfg.custom_words.clear();
+        }
+        let mut result=serde_json::json!(cfg);
+        if let Some(version)=revision {result["destinationRevision"]=version.into();}
+        result
     }
 
     /// Transcribes base64-encoded audio via the selected OpenAI-compatible Profile's
@@ -181,20 +352,19 @@ impl SpeechService {
         &self,
         audio_base64: &str,
         mime_type: &str,
-        profile_override: Option<&str>,
+        expected_revision: &str,
     ) -> Result<SpeechTranscribeResult, String> {
+        let _permit=self.inflight.try_acquire().map_err(|_|"Transcription already in progress")?;
         let cfg = self.config();
-        let profile_id = profile_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(cfg.whisper_profile_id.as_str());
-        if profile_id.is_empty() {
-            return Err("未配置用于语音转写的 OpenAI 兼容 API Profile，请先在设置 → 语音听写中选择 Profile".into());
+        let prof = self.profiles.get_raw(&cfg.whisper_profile_id)
+            .filter(|p|p.protocol=="openai_compat").ok_or("Whisper profile not configured")?;
+        if cfg.mode=="web_speech" || expected_revision!=Self::target_version(&cfg,&prof) {
+            return Err("Transcription settings changed. Record again.".into());
         }
-        let prof = self
-            .profiles
-            .get_raw(profile_id)
-            .ok_or_else(|| format!("API Profile not found: {profile_id}"))?;
+        crate::profiles::validate_endpoint(&prof.base_url)?;
+        if audio_base64.len()>MAX_AUDIO_BYTES.div_ceil(3)*4{
+            return Err("audio payload too large".into());
+        }
         let api_key = prof.resolved_api_key();
         if api_key.is_empty() {
             return Err(format!("API Profile '{}' 缺少 API Key", prof.name));
@@ -210,59 +380,60 @@ impl SpeechService {
             ));
         }
 
-        let ext = if mime_type.contains("mp4") || mime_type.contains("m4a") {
+        if mime_type.chars().any(|c| c.is_control()) {
+            return Err("invalid audio mime type: control characters are forbidden".into());
+        }
+        let safe_mime = if mime_type.trim().is_empty() {
+            "audio/webm".to_string()
+        } else {
+            validate_audio_mime_type(mime_type)?
+        };
+        let ext = if safe_mime.contains("mp4") || safe_mime.contains("m4a") {
             "m4a"
-        } else if mime_type.contains("wav") {
+        } else if safe_mime.contains("wav") {
             "wav"
-        } else if mime_type.contains("ogg") {
+        } else if safe_mime.contains("ogg") {
             "ogg"
         } else {
             "webm"
-        };
-        let safe_mime = if mime_type.trim().is_empty() {
-            "audio/webm"
-        } else {
-            mime_type.trim()
         };
 
         let (content_type, body) = build_multipart_transcription_body(
             &bytes,
             &format!("dictation.{ext}"),
-            safe_mime,
+            &safe_mime,
             &cfg.whisper_model,
             &cfg.language,
-        );
+        )?;
         let trimmed_base = prof.base_url.trim().trim_end_matches('/');
-        if !trimmed_base.starts_with("https://") && !trimmed_base.starts_with("http://") {
-            return Err("invalid Whisper API profile base URL scheme (expected http/https)".into());
-        }
         let endpoint = format!("{trimmed_base}/audio/transcriptions");
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(45))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let resp = client
-            .post(&endpoint)
-            .bearer_auth(&api_key)
+            .redirect(reqwest::redirect::Policy::none())
+            .build().map_err(|_|"cannot initialize transcription")?;
+        let mut resp = client.post(&endpoint).bearer_auth(&api_key)
             .header(reqwest::header::CONTENT_TYPE, content_type)
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| format!("whisper request failed: {e}"))?;
-        let status = resp.status();
-        let text_body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!("whisper HTTP {}: {}", status.as_u16(), text_body));
+            .body(body).send().await.map_err(|_|"transcription service unavailable")?;
+        if !resp.status().is_success() {
+            return Err(format!("transcription HTTP {}",resp.status().as_u16()));
         }
-        let raw_text = serde_json::from_str::<serde_json::Value>(&text_body)
-            .ok()
-            .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(ToString::to_string))
-            .unwrap_or(text_body);
+        let mut response=Vec::new();
+        while let Some(part)=resp.chunk().await.map_err(|_|"cannot read transcription")?{
+            if part.len()+response.len()>256*1024 {return Err("transcript too long".into());}
+            response.extend_from_slice(&part);
+        }
+        let raw_text = serde_json::from_slice::<serde_json::Value>(&response).ok()
+            .and_then(|v|v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned))
+            .ok_or("invalid transcription response")?;
+        let fresh=self.config();
+        if self.profiles.get_raw(&fresh.whisper_profile_id).is_none_or(|p|Self::target_version(&fresh,&p) != expected_revision) {
+            return Err("Transcription settings changed. Record again.".into());
+        }
         let cleaned_text = clean_transcript(&raw_text, &cfg);
         Ok(SpeechTranscribeResult {
             raw_text,
             cleaned_text,
-            backend: format!("whisper_api:{}", prof.name),
+            backend: "whisper_api".into(),
         })
     }
 }
@@ -273,10 +444,18 @@ fn build_multipart_transcription_body(
     mime_type: &str,
     model: &str,
     language: &str,
-) -> (String, Vec<u8>) {
+) -> Result<(String, Vec<u8>), String> {
+    let safe_filename = validate_filename(filename)?;
+    let safe_mime = validate_audio_mime_type(mime_type)?;
+    let safe_model = validate_whisper_model(model)?;
+    let safe_language = validate_language(language)?;
+
     let mut rnd = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut rnd);
     let boundary = format!("----PrismRoverSpeech{}", hex::encode(rnd));
+    if safe_model.contains(&boundary) || safe_language.contains(&boundary) {
+        return Err("invalid multipart field: boundary collision".into());
+    }
     let mut out = Vec::with_capacity(audio_bytes.len() + 512);
 
     let mut push_field = |name: &str, val: &str| {
@@ -285,21 +464,21 @@ fn build_multipart_transcription_body(
             format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n").as_bytes(),
         );
     };
-    push_field("model", model);
-    if !language.trim().is_empty() {
-        push_field("language", language.trim());
+    push_field("model", &safe_model);
+    if !safe_language.is_empty() {
+        push_field("language", &safe_language);
     }
     out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     out.extend_from_slice(
         format!(
-            "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime_type}\r\n\r\n"
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{safe_filename}\"\r\nContent-Type: {safe_mime}\r\n\r\n"
         )
         .as_bytes(),
     );
     out.extend_from_slice(audio_bytes);
     out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-    (format!("multipart/form-data; boundary={boundary}"), out)
+    Ok((format!("multipart/form-data; boundary={boundary}"), out))
 }
 
 #[cfg(test)]
@@ -327,12 +506,179 @@ mod tests {
             "audio/webm",
             "whisper-1",
             "zh",
-        );
+        )
+        .unwrap();
         assert!(ct.starts_with("multipart/form-data; boundary=----PrismRoverSpeech"));
         let as_str = String::from_utf8_lossy(&body);
         assert!(as_str.contains("name=\"model\"\r\n\r\nwhisper-1"));
         assert!(as_str.contains("name=\"language\"\r\n\r\nzh"));
         assert!(as_str.contains("filename=\"dictation.webm\""));
         assert!(as_str.contains("FAKE_AUDIO"));
+    }
+
+    #[test]
+    fn rejects_crlf_and_boundary_injection_in_multipart_fields() {
+        for bad_mime in [
+            "audio/webm\r\nX-Injected: 1",
+            "audio/webm\nContent-Disposition: form-data; name=\"evil\"",
+            "audio/webm\0",
+            "audio/webm; codecs=opus",
+            "text/html",
+            "audio/",
+            "audio/-bad",
+            "   \r\n",
+        ] {
+            assert!(
+                build_multipart_transcription_body(
+                    b"FAKE",
+                    "dictation.webm",
+                    bad_mime,
+                    "whisper-1",
+                    "en",
+                )
+                .is_err(),
+                "expected invalid mime_type to be rejected: {bad_mime:?}"
+            );
+        }
+
+        for good_mime in [
+            "audio/webm",
+            "audio/mp4",
+            "audio/x-wav",
+            "audio/vnd.wave",
+            "audio/mp4+opus",
+        ] {
+            assert!(
+                build_multipart_transcription_body(
+                    b"FAKE",
+                    "dictation.webm",
+                    good_mime,
+                    "whisper-1",
+                    "en-US",
+                )
+                .is_ok(),
+                "expected valid mime_type to pass: {good_mime:?}"
+            );
+        }
+
+        for bad_model in [
+            "whisper-1\r\n--boundary\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\ny",
+            "whisper-1\nX-Evil: 1",
+            "whisper-1\0",
+            "--PrismRoverSpeech0000",
+            "whisper--1",
+            "whisper 1",
+            "",
+        ] {
+            assert!(
+                build_multipart_transcription_body(
+                    b"FAKE",
+                    "dictation.webm",
+                    "audio/webm",
+                    bad_model,
+                    "en",
+                )
+                .is_err(),
+                "expected invalid model to be rejected: {bad_model:?}"
+            );
+        }
+
+        for bad_lang in [
+            "en\r\nX-Injected: 1",
+            "zh\n--boundary",
+            "en\0",
+            "--boundary",
+            "zh; evil=1",
+            "123",
+        ] {
+            assert!(
+                build_multipart_transcription_body(
+                    b"FAKE",
+                    "dictation.webm",
+                    "audio/webm",
+                    "whisper-1",
+                    bad_lang,
+                )
+                .is_err(),
+                "expected invalid language to be rejected: {bad_lang:?}"
+            );
+        }
+
+        for bad_filename in [
+            "dictation.webm\"\r\nContent-Type: text/html",
+            "../evil.webm",
+            "dir/file.webm",
+            "file\"name.webm",
+        ] {
+            assert!(
+                build_multipart_transcription_body(
+                    b"FAKE",
+                    bad_filename,
+                    "audio/webm",
+                    "whisper-1",
+                    "en",
+                )
+                .is_err(),
+                "expected invalid filename to be rejected: {bad_filename:?}"
+            );
+        }
+
+        let profiles = Arc::new(ProfileStore::open(None).unwrap());
+        let svc = SpeechService::open(profiles, None);
+        assert!(svc
+            .set_config(SpeechDictationConfig {
+                whisper_model: "whisper-1\r\nEvil: 1".into(),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(svc
+            .set_config(SpeechDictationConfig {
+                language: "en\r\nEvil: 1".into(),
+                ..Default::default()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn bounds_excessive_custom_words_in_config_and_clean_transcript() {
+        let mut oversized = BTreeMap::new();
+        for i in 0..350 {
+            oversized.insert(format!("term_{i:03}"), format!("REPL_{i:03}"));
+        }
+        let long_key = "k".repeat(MAX_CUSTOM_WORD_CHARS + 10);
+        let long_val = "v".repeat(MAX_CUSTOM_WORD_CHARS + 10);
+        oversized.insert(long_key.clone(), "SHORT".into());
+        oversized.insert("short_key".into(), long_val.clone());
+
+        let profiles = Arc::new(ProfileStore::open(None).unwrap());
+        let svc = SpeechService::open(profiles, None);
+        let saved = svc
+            .set_config(SpeechDictationConfig {
+                custom_words: oversized.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.custom_words.len(), MAX_CUSTOM_WORDS);
+        assert!(!saved.custom_words.contains_key(&long_key));
+        assert!(!saved.custom_words.contains_key("short_key"));
+        assert!(saved
+            .custom_words
+            .iter()
+            .all(|(k, v)| k.chars().count() <= MAX_CUSTOM_WORD_CHARS
+                && v.chars().count() <= MAX_CUSTOM_WORD_CHARS));
+
+        // Even when called directly with an unsanitized config, clean_transcript enforces bounds.
+        let direct_cfg = SpeechDictationConfig {
+            filler_cleanup: false,
+            custom_words: oversized,
+            ..Default::default()
+        };
+        let input = format!("term_000 term_250 {long_key} short_key");
+        let cleaned = clean_transcript(&input, &direct_cfg);
+        assert!(cleaned.contains("REPL_000"));
+        assert!(cleaned.contains("term_250"));
+        assert!(!cleaned.contains("REPL_250"));
+        assert!(cleaned.contains(&long_key));
+        assert!(cleaned.contains("short_key"));
     }
 }

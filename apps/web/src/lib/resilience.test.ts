@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveCitedFileHref } from "./workspacePathResolver";
 import {
   createSoftwareKeyboardTracker,
@@ -89,7 +89,9 @@ describe("createSoftwareKeyboardTracker", () => {
 });
 
 describe("LocalDrafts cross-tab storage sync", () => {
+  afterEach(() => vi.unstubAllGlobals());
   it("updates and removes cached entries when another tab mutates localStorage", () => {
+    vi.stubGlobal("localStorage", {setItem() {}});
     const store = new LocalDrafts<{ text: string }>(
       "unit-sync",
       (v) => typeof v.text === "string",

@@ -1,7 +1,9 @@
+import { VerificationResults } from "@/components/ui/VerificationResults";
+import { useVerificationReview } from "@/components/inspector/VerificationReview";
 import { useEffect, useState } from "react";
 import {
   Activity,
-  CheckCircle2,
+  BarChart3,
   DollarSign,
   Monitor,
   Play,
@@ -9,7 +11,6 @@ import {
   Save,
   ShieldCheck,
   Sparkles,
-  XCircle,
 } from "lucide-react";
 import type { AutomationSnapshot } from "@prism-rover/protocol";
 import { Checkbox, Progress, Tag } from "@crackrammer/prism-design-react";
@@ -34,8 +35,8 @@ export function TelemetryPolicyTab() {
   const refreshUsage = useV2Store((s) => s.refreshUsageSummary);
   const refreshRules = useV2Store((s) => s.refreshPolicyRules);
   const saveRules = useV2Store((s) => s.savePolicyRules);
-  const saveBudget = useV2Store((s) => s.saveBudgetAndProfiles);
-  const runVerification = useV2Store((s) => s.runVerification);
+  const [pause, setPause] = useState(false);
+  const verification = useVerificationReview(activeWorktreeId, activeThreadId);
 
   const [allowText, setAllowText] = useState("");
   const [denyText, setDenyText] = useState("");
@@ -65,6 +66,7 @@ export function TelemetryPolicyTab() {
     setComputerUseEnabled(rules.computerUseEnabled ?? false);
     setMaxRetries(String(rules.maxAutoFixRetries ?? 2));
     setDailyBudget(String(rules.dailyBudgetUsd ?? 0));
+    setPause(rules.pauseOnBudgetExceeded ?? false);
     setCompactionProfile(rules.compactionProfileId ?? "");
     setJudgeProfile(rules.judgeProfileId ?? "");
   }, [rules]);
@@ -75,25 +77,24 @@ export function TelemetryPolicyTab() {
       .map((l) => l.trim())
       .filter(Boolean);
 
+  const validBudget = dailyBudget.trim() !== "" && Number.isFinite(Number(dailyBudget)) && Number(dailyBudget)>=0;
+  const validRetries = /^[0-3]$/.test(maxRetries);
   const handleSave = async () => {
+    if(saving || viewOnly || !rules || !validBudget || !validRetries) return;
     setSaving(true);
     try {
-      const budget = Math.max(0, Number(dailyBudget) || 0);
       await saveRules({
+        revision: rules.revision,
         allowCommands: toLines(allowText),
         denyCommands: toLines(denyText),
         protectedPaths: toLines(protectedText),
         secretScanEnabled: secretScan,
         computerUseEnabled,
-        maxAutoFixRetries: Math.max(0, Math.min(5, Number(maxRetries) || 0)),
-        dailyBudgetUsd: budget,
-        compactionProfileId: compactionProfile || undefined,
-        judgeProfileId: judgeProfile || undefined,
-      });
-      await saveBudget({
-        dailyBudgetUsd: budget,
-        compactionProfileId: compactionProfile || undefined,
-        judgeProfileId: judgeProfile || undefined,
+        maxAutoFixRetries: Number(maxRetries),
+        dailyBudgetUsd: Number(dailyBudget),
+        pauseOnBudgetExceeded: pause,
+        compactionProfileId: compactionProfile,
+        judgeProfileId: judgeProfile,
       });
     } finally {
       setSaving(false);
@@ -128,14 +129,28 @@ export function TelemetryPolicyTab() {
     <div className="space-y-4 text-[12.5px]">
       {/* Telemetry & Cost Dashboard */}
       <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
-        <div className="mb-2.5 flex items-center justify-between gap-2">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
             <Activity className="h-4 w-4 text-[var(--accent-sky)]" />
             <span>{zh ? "Token 遥测、缓存命中与成本预算" : "Token Telemetry, Cache Hit & Cost Budget"}</span>
           </div>
-          {usage?.budgetExceeded && (
-            <Tag color="danger">{zh ? "已触及每日预算上限" : "Daily Budget Reached"}</Tag>
-          )}
+          <div className="flex items-center gap-2">
+            {usage?.budgetExceeded && (
+              <Tag color="danger">{zh ? "已触及每日预算上限" : "Daily Budget Reached"}</Tag>
+            )}
+            <Action
+              type="button"
+              data-testid="open-total-usage-btn"
+              onClick={() => {
+                useWorkbenchStore.getState().setModal("settingsOpen", false);
+                useWorkbenchStore.getState().setWorkspaceView("usage");
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              <span>{zh ? "打开总用量驾驶舱" : "Open Total Usage"}</span>
+            </Action>
+          </div>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
@@ -176,11 +191,18 @@ export function TelemetryPolicyTab() {
         )}
       </section>
 
+      {!rules && (
+        <p className="flex items-center gap-2 text-[var(--text-secondary)]">
+          {zh ? "预算与安全策略仅限主机本地配置。" : "Budget and policy settings are managed on the local host."}
+          <Action type="button" onClick={()=>void refreshRules()}>{zh?"重试":"Retry"}</Action>
+        </p>
+      )}
+      {rules && <fieldset disabled={viewOnly || saving} className="min-w-0 space-y-4">
       {/* Compaction & Racing Judge Model Profiles + Budget */}
       <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-3">
         <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
           <Sparkles className="h-4 w-4 text-[var(--accent-violet)]" />
-          <span>{zh ? "压缩与自动评审模型（零配置可留空）" : "Compaction & Racing Judge Profiles (Optional)"}</span>
+          <span>{zh ? "上下文压缩和方案评审（可选）" : "Compaction & Racing Judge Profiles (Optional)"}</span>
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <label className="space-y-1">
@@ -194,23 +216,23 @@ export function TelemetryPolicyTab() {
               <option value="">{zh ? "内置结构化兜底（零成本）" : "Deterministic Fallback (Free)"}</option>
               {apiProfiles.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} ({p.model})
+                  {p.name}{p.model ? ` (${p.model})` : ""}
                 </option>
               ))}
             </Choice>
           </label>
           <label className="space-y-1">
             <span className="text-[11px] text-[var(--text-secondary)]">
-              {zh ? "竞速自动评审 API Profile" : "Racing Auto-Judge Profile"}
+              {zh ? "方案评审模型（每次预览后确认发送）" : "Model review · confirm each preview"}
             </span>
             <Choice
               value={judgeProfile}
               onChange={(e) => setJudgeProfile(e.target.value)}
             >
-              <option value="">{zh ? "启发式评分（门禁 + Diff）" : "Heuristic Judge (Gates + Diff)"}</option>
+              <option value="">{zh ? "仅本地评分" : "Local scoring only"}</option>
               {apiProfiles.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} ({p.model})
+                  {p.name}{p.model ? ` (${p.model})` : ""}
                 </option>
               ))}
             </Choice>
@@ -222,13 +244,19 @@ export function TelemetryPolicyTab() {
             </span>
             <Field
               type="number"
-              step="0.5"
+              step="any"
               min="0"
               value={dailyBudget}
               onChange={(e) => setDailyBudget(e.target.value)}
+              aria-invalid={!validBudget}
             />
           </label>
         </div>
+        <label className="mt-3 flex items-center gap-2">
+          <Checkbox wrapLabel={false} checked={pause} onChange={e=>setPause(e.target.checked)} />
+          {zh ? "达到每日预算后暂停新请求和自动修复" : "Pause new requests and automatic fixes at the daily limit"}
+        </label>
+        {!validBudget && <p role="alert">{zh ? "请输入非负预算金额" : "Enter a budget of zero or more."}</p>}
       </section>
 
       {/* Declarative Policy Rules & Secret Scanner */}
@@ -345,20 +373,22 @@ export function TelemetryPolicyTab() {
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="flex items-center gap-2 text-[11.5px] text-[var(--text-secondary)]">
-            <span>{zh ? "验证门禁最大自动修复轮数" : "Max Verification Auto-Fix Retries"}</span>
+            <span>{zh ? "验证失败时最多自动修复几轮（0–3）" : "Max verification auto-fix rounds (0–3)"}</span>
             <Field
               type="number"
               min="0"
-              max="5"
+              max="3"
+              aria-invalid={!validRetries}
               value={maxRetries}
               onChange={(e) => setMaxRetries(e.target.value)}
               className="w-16 font-mono-num"
             />
           </label>
+          {!validRetries && <span role="alert">{zh ? "请输入 0 到 3 的整数" : "Enter an integer from 0 to 3."}</span>}
           {!viewOnly && (
             <Action
               type="button"
-              disabled={saving}
+              disabled={saving || !validBudget || !validRetries}
               onClick={() => void handleSave()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-fg)]"
             >
@@ -369,6 +399,7 @@ export function TelemetryPolicyTab() {
         </div>
       </section>
 
+      </fieldset>}
       {/* Live Verification Gates Runner */}
       {activeWorktreeId && (
         <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-2">
@@ -379,30 +410,16 @@ export function TelemetryPolicyTab() {
             <Action
               type="button"
               disabled={loadingVer || viewOnly}
-              onClick={() => void runVerification(activeWorktreeId, activeThreadId ?? undefined)}
+              onClick={verification.toggle}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
             >
               <Play className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
-              <span>{loadingVer ? (zh ? "运行中…" : "Running…") : (zh ? "立即验证" : "Run Gates Now")}</span>
+              <span>{loadingVer ? (zh ? "运行中…" : "Running…") : (zh ? "查看命令" : "Review checks")}</span>
             </Action>
           </div>
-          {latestReport && (
-            <div className="space-y-1 rounded-lg bg-[var(--bg-surface)] p-2.5">
-              {latestReport.checks.map((c, idx) => (
-                <div key={idx} className="font-mono-num flex items-center justify-between text-[11.5px]">
-                  <span className="flex items-center gap-1.5">
-                    {c.passed ? (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
-                    ) : (
-                      <XCircle className="h-3.5 w-3.5 text-[var(--accent-rose)]" />
-                    )}
-                    <span>{c.name}</span>
-                  </span>
-                  <span className="text-[var(--text-muted)]">{c.durationMs}ms</span>
-                </div>
-              ))}
-            </div>
-          )}
+          {!viewOnly && verification.sheet}
+          {!verification.sheet && latestReport && latestReport.worktreeId===activeWorktreeId &&
+            <VerificationResults report={latestReport}/>}
         </section>
       )}
     </div>

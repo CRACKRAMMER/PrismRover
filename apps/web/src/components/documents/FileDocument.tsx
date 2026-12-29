@@ -1,3 +1,4 @@
+import { useKeyActions } from "@/shortcuts/actions";
 import { useMemo, useEffect, useState, useRef } from "react";
 import {
   Copy,
@@ -22,6 +23,7 @@ import { platform } from "@/platform";
 import { Action, Field, TextField } from "../ui/Controls";
 import { Modal } from "../ui/Modal";
 import { FileLines } from "./FileLines";
+import { useWorkbookBudget } from "./useWorkbookBudget";
 import {
   excel,
   mediaType,
@@ -144,6 +146,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
     !(tab.dirty && !edits) &&
     (ext === "xlsx" || (!plain && csv && source?.encoding === "utf-8")) &&
     (enabled("spreadsheet") || edits?.kind === "sheet");
+  const workbook = useWorkbookBudget(ext === "xlsx" && grid ? blob ?? undefined : undefined);
   const rich = /^html?$/.test(ext) && enabled("rich-text");
   const md = /^(md|markdown)$/.test(ext) && enabled("markdown");
   const preferCopy = rich || isPhoto || ext === "xlsx";
@@ -158,7 +161,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
     void (tab.local ? readLocal(tab.local) : read(path))
       .then((res) => {
         if (!live) return;
-        const draft = tab.local ? undefined : fileDrafts.get(id);
+        const draft = tab.local || viewOnly ? undefined : fileDrafts.get(id);
         const hasDraft =
           draft && (!!draft.edits || draft.content !== res.content);
         change(draft?.edits);
@@ -198,7 +201,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
         fail(String(e));
         // Keep the draft recoverable after the original disappears or a
         // reconnect fails. Without a confirmed revision, never save in place.
-        const draft = !tab.local && fileDrafts.get(id);
+        const draft = !viewOnly && !tab.local && fileDrafts.get(id);
         if (draft) {
           const original: Source = {
             content: draft.original,
@@ -222,7 +225,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
     return () => {
       live = false;
     };
-  }, [id, transport, tree, attempt]);
+  }, [id, transport, tree, attempt, viewOnly]);
   const text =
     !!file &&
     (file.encoding === "utf-8" || !!tab.dirty) &&
@@ -231,6 +234,26 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
     !image.test(path) &&
     !/\.pdf$/i.test(path);
   const dirty = tab.dirty;
+  const jump = text && !!tab.line && !dirty && !edits && !compare && !tab.saving;
+  const body = useRef<HTMLElement>(null);
+  const enterEditor = () => {
+    if (tab.line) patch(id, {line:undefined});
+    editing(true);
+    requestAnimationFrame(() => {
+      if (useDocuments.getState().active === id)
+        body.current?.querySelector<HTMLElement>(".cm-content, .doc-edit, [contenteditable=true]")?.focus();
+    });
+  };
+  useKeyActions(({action})=>{
+    if(action!=="editor" || !text || !canWrite || tab.saving || compare ||
+      useDocuments.getState().active!==id || !body.current?.getClientRects().length)return false;
+    if(!jump && (edit||grid||md||rich)){
+      const field=body.current.querySelector<HTMLElement>(".cm-content, .doc-edit, [contenteditable=true], [data-grid-editor]");
+      if(!field)return false;
+      field.focus();
+    }else enterEditor();
+    return true;
+  });
   const raw: Payload = {
     encoding: dirty && !edits ? "utf-8" : (source?.encoding ?? "utf-8"),
     content,
@@ -246,6 +269,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
         t("请先修正单元格内容。", "Correct the cell value before saving."),
       );
     if (!edits) return raw;
+    if (workbook !== "ok") throw Error(t("工作簿预览不可用", "Workbook preview unavailable"));
     const result = await (edits.kind === "image"
       ? photo.current?.exportImage()
       : sheet.current?.exportFile());
@@ -296,6 +320,8 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
     canWrite &&
     dirty &&
     (edits || text) &&
+    workbook === "ok" &&
+    !tab.continuationRevision &&
     !convertible &&
     !conflict &&
     !tab.saving
@@ -379,12 +405,15 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
       }
       let result: RpcResult<"fs.writeFile">;
       try {
-        result = create
-          ? await transport.call("fs.createFile", params)
-          : await transport.call("fs.writeFile", {
-              ...params,
-              expectedRevision: file.revision,
-            });
+        if (create) {
+          result = await transport.call("fs.createFile", params);
+        } else {
+          if (!file.revision) return;
+          result = await transport.call("fs.writeFile", {
+            ...params,
+            expectedRevision: file.revision,
+          });
+        }
       } catch (e) {
         const disk = await read(target).catch(() => null);
         if (!active()) return;
@@ -497,6 +526,18 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
       ) : (
         <VideoPlayer title={fileName} src={blob} locale={zh ? "zh-CN" : "en"} />
       )
+    ) : grid && workbook !== "ok" ? (
+      <div className="doc-empty" role="status">
+        <FileSpreadsheet size={32} />
+        <h3>{fileName}</h3>
+        <p>{workbook === "checking"
+          ? t("正在检查工作簿…","Checking workbook…")
+          : workbook === "limit"
+            ? t("解压后超过预览上限（64 MiB 或 2,048 项），请下载原件。", "Expanded workbook exceeds the preview limit (64 MiB or 2,048 entries). Download the original instead.")
+            : workbook === "invalid"
+              ? t("无法读取工作簿结构，请检查文件或下载原件。", "Invalid workbook structure. Check the file or download the original.")
+              : t("工作簿检查未完成，请重载或下载原件。", "Workbook check unavailable. Reload or download the original.")}</p>
+      </div>
     ) : grid && blob ? (
       <Spreadsheet
         ref={sheet}
@@ -546,6 +587,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
     (text && (rich || md));
   return (
     <section
+      ref={body}
       className="doc-body"
       onKeyDownCapture={(e) => {
         if (
@@ -572,7 +614,10 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
     >
       <div className="doc-bar doc-actions">
         <span title={path}>{path}</span>
-        {csv && text && enabled("spreadsheet") && (
+        {jump && (grid || md || rich) && (
+          <Action onClick={()=>patch(id,{line:undefined})}>{t("返回文档","Back to document")}</Action>
+        )}
+        {!jump && csv && text && enabled("spreadsheet") && (
           <Action
             disabled={dirty || tab.saving}
             title={
@@ -589,9 +634,9 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
           </Action>
         )}
         {text && canWrite && !usePane && (!csv || !enabled("spreadsheet")) && (
-          <Action onClick={() => editing(!edit)}>
-            {edit ? <Eye size={15} /> : <Pencil size={15} />}{" "}
-            {edit ? t("查看", "View") : t("编辑", "Edit")}
+          <Action onClick={() => edit&&!jump ? editing(false) : enterEditor()}>
+            {edit&&!jump ? <Eye size={15} /> : <Pencil size={15} />}{" "}
+            {edit&&!jump ? t("查看", "View") : t("编辑", "Edit")}
           </Action>
         )}
         {(text || isPhoto || grid) && canWrite && (
@@ -639,6 +684,9 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
         </Action>
       </div>
       {!copying && reason}
+      {tab.continuationRevision && <div className="doc-info doc-bar">
+        {t("接续副本 · 请另存为新文件，原文件与本地草稿保持不变。","Continuation copy · Save as a new file to keep both originals.")}
+      </div>}
       {conflict && (
         <div className="doc-warning">
           {!file.revision
@@ -681,7 +729,9 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
           {t("确认覆盖", "Confirm overwrite")}
         </Action>
       </Modal>
-      {usePane && !compare ? (
+      {jump ? (
+        <FileLines lines={content.split("\n")} selected={tab.line} edit={()=>canWrite&&enterEditor()}/>
+      ) : usePane && !compare ? (
         <DocumentPane zh={zh}>{special}</DocumentPane>
       ) : text ? (
         compare ? (
@@ -761,7 +811,7 @@ export function FileDocument({ tab }: { tab: DocumentTab }) {
           {tab.local ? t(" · 设备文件", " · Device file") : ""}
         </span>
         {dirty && <strong>{t("未保存", "Unsaved")}</strong>}
-        {(!(text || grid || isPhoto) || !canWrite) && t("只读", "Read only")}
+        {(!(text || grid || isPhoto) || !canWrite || workbook !== "ok") && t("只读", "Read only")}
       </footer>
       <Modal
         open={confirm}

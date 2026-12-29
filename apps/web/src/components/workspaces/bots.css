@@ -1,0 +1,66 @@
+.bot-definition label > span:first-child {
+  display: block;
+  margin-bottom: 4px;
+}
+.bot-definition
+  :is(input:not([type="checkbox"]), textarea, [data-selection-trigger]),
+.bot-initial input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  line-height: 1.5;
+  font-size: 13px;
+  padding: 7px 10px;
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+}
+.bot-definition .rover-choice {
+  width: 100%;
+}
+.bot-definition textarea {
+  resize: vertical;
+}
+.bot-definition label:has([role="status"]) {
+  flex-wrap: wrap;
+}
+.bot-definition [role="status"] {
+  color: var(--accent-rose);
+}
+.bot-remove {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+  font-size: 13px;
+  text-align: end;
+}
+.bot-remove p {
+  text-align: start;
+}
+.bot-remove button {
+  padding: 6px 10px;
+  margin-top: 6px;
+  border-radius: 8px;
+}
+.bot-remove button:hover {
+  background: var(--bg-hover);
+}
+.bot-remove button:last-child {
+  color: var(--accent-rose);
+}
+.bot-breadcrumb button {
+  white-space: nowrap;
+}
+[data-testid="bot-home-view"][data-compact] .bot-breadcrumb {
+  padding: 4px 8px;
+  height: auto;
+  flex-wrap: wrap;
+}
+[data-testid="bot-home-view"][data-compact] .bot-breadcrumb button {
+  min-height: 34px;
+}
+[data-testid="bot-home-view"][data-compact] .bot-breadcrumb > div {
+  max-width: 100%;
+}
+[data-testid="bot-home-view"][data-compact] .bot-breadcrumb h2 {
+  max-width: 36vw;
+}

@@ -37,6 +37,7 @@ pub struct DiskProviderStatusCache {
 
 #[derive(Debug, Clone)]
 struct StampedEntry {
+    fetched: std::time::Instant,
     stamp: String,
     catalog: ModelCatalogResult,
 }
@@ -93,6 +94,7 @@ pub fn compute_input_stamp(
             .map(PathBuf::from)
             .unwrap_or_else(|| h.join(".claude"));
         feed_path_meta(&mut hasher, &claude_dir.join("settings.json"));
+        feed_path_meta(&mut hasher, &claude_dir.join("settings.local.json"));
         feed_path_meta(&mut hasher, &h.join(".claude.json"));
 
         feed_path_meta(
@@ -103,7 +105,19 @@ pub fn compute_input_stamp(
             &mut hasher,
             &h.join(".config").join("opencode").join("opencode.jsonc"),
         );
-        feed_path_meta(&mut hasher, &h.join(".gemini").join("settings.json"));
+        let pi = std::env::var_os("PI_CODING_AGENT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| h.join(".pi/agent"));
+        feed_path_meta(&mut hasher, &pi.join("models.json"));
+        feed_path_meta(&mut hasher, &h.join(".opencode/opencode.json"));
+        if let Some(home) = std::env::var_os("OPENCODE_CONFIG_DIR") {
+            for name in ["opencode.json", "opencode.jsonc"] {
+                feed_path_meta(&mut hasher, &Path::new(&home).join(name));
+            }
+        }
+        if let Some(file) = std::env::var_os("OPENCODE_CONFIG") {
+            feed_path_meta(&mut hasher, Path::new(&file));
+        }
     }
 
     if let Some(dir) = data_dir {
@@ -119,8 +133,18 @@ pub fn compute_input_stamp(
         if !inst.config_home.trim().is_empty() {
             let expanded = expand_tilde(&inst.config_home, home.as_deref());
             feed_path_meta(&mut hasher, &expanded.join("config.toml"));
-            feed_path_meta(&mut hasher, &expanded.join("settings.json"));
+            for name in [
+                "settings.json",
+                "settings.local.json",
+                "opencode.json",
+                "opencode.jsonc",
+                "models.json",
+            ] {
+                feed_path_meta(&mut hasher, &expanded.join(name));
+            }
         }
+        hasher.update(inst.updated_at.as_bytes());
+        hasher.update(b"|");
         hasher.update(inst.id.as_bytes());
         hasher.update(b"|");
         hasher.update(inst.driver.as_bytes());
@@ -154,9 +178,20 @@ pub fn compute_input_stamp(
 }
 
 pub fn get_stamped_catalog(key: &str, stamp: &str) -> Option<ModelCatalogResult> {
+    stamped_since(key, stamp, None)
+}
+
+pub(crate) fn stamped_since(
+    key: &str,
+    stamp: &str,
+    since: Option<std::time::Instant>,
+) -> Option<ModelCatalogResult> {
     let guard = stamped_cache_lock().read().ok()?;
     let entry = guard.get(key)?;
-    if entry.stamp == stamp {
+    if entry.stamp == stamp
+        && entry.fetched.elapsed().as_secs() < 60
+        && since.is_none_or(|t| entry.fetched >= t)
+    {
         Some(entry.catalog.clone())
     } else {
         None
@@ -165,9 +200,19 @@ pub fn get_stamped_catalog(key: &str, stamp: &str) -> Option<ModelCatalogResult>
 
 pub fn put_stamped_catalog(key: &str, stamp: &str, catalog: ModelCatalogResult) {
     if let Ok(mut guard) = stamped_cache_lock().write() {
+        if guard.len() >= 128 && !guard.contains_key(key) {
+            if let Some(key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.fetched)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&key);
+            }
+        }
         guard.insert(
             key.to_string(),
             StampedEntry {
+                fetched: std::time::Instant::now(),
                 stamp: stamp.to_string(),
                 catalog,
             },
@@ -206,8 +251,7 @@ pub fn save_disk_status_cache(
         catalogs,
     };
     let encoded = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
-    atomic::replace_private(&data_dir.join(STATUS_CACHE_FILE), &encoded)
-        .map_err(|e| e.to_string())
+    atomic::replace_private(&data_dir.join(STATUS_CACHE_FILE), &encoded).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -246,8 +290,11 @@ mod tests {
         assert!(get_stamped_catalog("test_stamp_key", &stamp1).is_some());
 
         // Mutate the config file -> size changes -> stamp must differ and invalidate cache hit.
-        std::fs::write(&cfg, "model = \"gpt-5.3-codex\"\nmodel_reasoning_effort = \"high\"\n")
-            .unwrap();
+        std::fs::write(
+            &cfg,
+            "model = \"gpt-5.3-codex\"\nmodel_reasoning_effort = \"high\"\n",
+        )
+        .unwrap();
         let stamp2 = compute_input_stamp(Some(dir.path()), &[], &[], &[cfg]);
         assert_ne!(stamp1, stamp2);
         assert!(get_stamped_catalog("test_stamp_key", &stamp2).is_none());

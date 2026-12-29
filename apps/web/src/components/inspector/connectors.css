@@ -1,0 +1,190 @@
+.connectors-panel {
+  height: 100%;
+  overflow: auto;
+  padding: 4px 14px 28px;
+  container-type: inline-size;
+  color: var(--text-primary);
+}
+.connector-header,
+.connector-group,
+.connector-draft {
+  font-size: 13px;
+  line-height: 1.5;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.connector-group,
+.connector-header {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.connectors-panel > .trigger-panel {
+  margin-top: 16px;
+}
+.connector-header,
+.connector-group :where(header, footer, summary, article),
+.connector-check,
+.connector-labels,
+.connector-draft footer {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.connector-group :where(header, footer),
+.connector-labels,
+.connector-draft footer {
+  flex-wrap: wrap;
+}
+.connector-header strong,
+.connector-group header strong,
+.connector-group article > div,
+.connector-check span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.connector-header strong,
+.connector-check span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.connector-group header strong {
+  flex-shrink: 0;
+}
+.connector-group header input {
+  width: 96px;
+  min-width: 0;
+  font-size: 12px;
+  height: 30px;
+}
+.connector-group :where(svg, button),
+.connector-header svg {
+  flex-shrink: 0;
+}
+.connector-group button,
+.connector-draft button {
+  display: inline-flex;
+  min-height: 30px;
+  padding: 4px 8px;
+  align-items: center;
+  gap: 5px;
+  border-radius: 7px;
+  font-size: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+.connector-group button:enabled:hover,
+.connector-draft button:enabled:hover {
+  background: var(--bg-hover);
+}
+.connector-group button:disabled,
+.connector-draft button:disabled {
+  opacity: 0.55;
+}
+.connector-group :where(p, small),
+.connector-checks summary span,
+.connector-draft :where(p, blockquote) {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.connector-group
+  :where(header, article, summary)
+  + :where(p, article, div, details),
+.connector-create > [data-rover-control],
+.connector-create footer {
+  margin-top: 10px;
+}
+.connector-group article + article {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+.connector-group p[role="alert"],
+.connector-check[data-state="failing"] svg:first-child {
+  color: var(--accent-amber);
+}
+.connector-check[data-state="passing"] svg:first-child {
+  color: var(--accent-green, var(--accent-sky));
+}
+.connector-group summary {
+  cursor: pointer;
+  list-style: none;
+  font-weight: 550;
+}
+.connector-group summary::-webkit-details-marker {
+  display: none;
+}
+.connector-group details:not([open]) > summary > svg,
+.connector-create:not([open]) > summary > svg {
+  transform: rotate(-90deg);
+}
+.connector-check {
+  min-height: 32px;
+  font-size: 12px;
+}
+.connector-checks,
+.connector-comments {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.connector-comments article {
+  align-items: flex-start;
+}
+.connector-comments article p,
+.connector-draft blockquote {
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  max-height: 12em;
+  overflow: auto;
+}
+.connector-draft {
+  display: grid;
+  gap: 12px;
+}
+.connector-draft footer {
+  justify-content: flex-end;
+}
+.connector-draft button:last-child {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+}
+.connector-draft button:last-child:enabled:hover {
+  background: var(--btn-primary-bg);
+  filter: brightness(0.95);
+}
+.connector-create footer {
+  justify-content: space-between;
+}
+.connector-create :is(input:not([type="checkbox"]), textarea) {
+  width: 100%;
+  font-size: 13px;
+}
+.connector-draft textarea {
+  width: 100%;
+  line-height: 1.55;
+  max-height: 40dvh;
+  resize: vertical;
+}
+@media (pointer: coarse) {
+  .connector-group button,
+  .connector-draft button {
+    min-height: 40px;
+  }
+}
+@container (max-width:260px) {
+  .connector-group header strong {
+    min-width: 65%;
+  }
+  .connector-group header input {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+.connector-group :is(input:not([type="checkbox"]),textarea),.connector-draft textarea{
+  border: 1px solid var(--border-subtle);
+  border-radius:7px;
+  padding:5px 9px;
+  background:var(--bg-canvas);
+}
+

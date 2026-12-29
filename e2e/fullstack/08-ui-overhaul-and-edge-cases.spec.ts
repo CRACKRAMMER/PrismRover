@@ -75,7 +75,7 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
         authToken: daemon.token,
         locale: "en",
       });
-      await page.goto(`${web.url}/?token=${encodeURIComponent(daemon.token)}`);
+      await page.goto(web.url);
       await page
         .getByText("Overhaul Primary Thread", { exact: true })
         .first()
@@ -103,26 +103,27 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
       await expect(streamingEl).toBeVisible();
       await expect(streamingEl).toContainText("LIVE_STREAM_CHUNK_ONE");
 
-      // While thread1 is actively working in mainWt, all destructive checkout mutations must fail closed.
+      // The held lease must reject all three mutations before checking the thread list.
+      const activeLease = /failed \(-32009\): .*Checkout locked by active operation 'agent turn'/i;
       await expect(
         daemon.rpcCall("git.discard", {
           worktreeId: mainWt.id,
           paths: ["README.md"],
         }),
-      ).rejects.toThrow(/still actively working in this checkout/i);
+      ).rejects.toThrow(activeLease);
       await expect(
         daemon.rpcCall("git.discardHunk", {
           worktreeId: mainWt.id,
           path: "README.md",
           hunkIndex: 0,
         }),
-      ).rejects.toThrow(/still actively working in this checkout/i);
+      ).rejects.toThrow(activeLease);
       await expect(
         daemon.rpcCall("worktree.remove", {
           worktreeId: mainWt.id,
           force: true,
         }),
-      ).rejects.toThrow(/still actively working in this checkout/i);
+      ).rejects.toThrow(activeLease);
 
       releaseStream();
       await expect(streamingEl).toHaveCount(0);
@@ -176,7 +177,7 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
       const selBar = page.getByRole("toolbar", { name: "Selection actions" });
       await expect(selBar).toBeVisible();
       await selBar.getByRole("button", { name: "Quote", exact: true }).click();
-      await expect(box).toContainText("> 已完成分析。");
+      await expect(box.locator("blockquote")).toContainText("已完成分析。");
       await expect(box).toBeFocused();
       await expect(selBar).toBeHidden();
 
@@ -281,19 +282,24 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
         .click();
       await expect(box).toBeFocused();
 
-      // AppRail workspace switching (Rover / Bots / Automations / back to Projects & Chats)
+      // 4-zone workspace switching (Rover / Automations / Usage / back to Chats)
       const appRail = page.getByRole("navigation", {
         name: "Application rail",
       });
-      await appRail.getByRole("button", { name: "Rover", exact: true }).click();
-      await expect(page.getByText(/Rover/i).first()).toBeVisible();
-      await appRail.getByRole("button", { name: "Bots", exact: true }).click();
-      await appRail
-        .getByRole("button", { name: "Automations", exact: true })
-        .click();
-      await appRail
-        .getByRole("button", { name: "Projects & Chats", exact: true })
-        .click();
+      await appRail.getByTestId("nav-rover").click();
+      await expect(
+        page.getByRole("main").getByRole("heading", {
+          name: "Rover",
+          level: 2,
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(page.getByRole("tablist", { name: "Rover views" })).toBeVisible();
+      await appRail.getByTestId("nav-automations").click();
+      await expect(page.getByTestId("automations-subtabs")).toBeVisible();
+      await appRail.getByTestId("nav-usage").click();
+      await expect(page.getByTestId("usage-workspace")).toBeVisible();
+      await appRail.getByTestId("nav-chats").click();
       await expect(page.locator("header.thread-head h2")).toHaveText(
         "Overhaul Primary Thread",
       );
@@ -303,20 +309,27 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
       await box.fill("CROSS_TAB_DRAFT_SYNC_OK");
       const page2 = await context.newPage();
       try {
-        await page2.goto(
-          `${web.url}/?token=${encodeURIComponent(daemon.token)}`,
-        );
+        await page2.goto(web.url);
         await page2
           .getByText("Overhaul Primary Thread", { exact: true })
           .first()
           .click();
         const box2 = page2.locator(".prompt-box [role=textbox]");
         await expect(box2).toContainText("CROSS_TAB_DRAFT_SYNC_OK");
+        // Display is an unsent preview. It must neither dispatch on an
+        // accidental Enter nor clobber the original when edited.
+        const keep = page2.getByRole("button", {name:"Keep a copy"});
+        await expect(keep).toBeVisible();
+        await box2.press("Enter");
+        await expect(keep).toBeVisible();
+        await box2.fill("A different draft in the second window");
+        await expect(keep).toHaveCount(0);
+        await expect(box).toContainText("CROSS_TAB_DRAFT_SYNC_OK");
       } finally {
         await page2.close();
       }
 
-      // 8. CLI non-zero crash stderr tail diagnostics surfaced in UI error card
+      // 8. CLI crash code and safe diagnostic class only, including on replay
       await daemon.rpcCall("agent.setCliOverride", {
         providerId: "opencode",
         path: FAKE_ACP_BIN,
@@ -339,12 +352,160 @@ test.describe("08 · UI Overhaul & T3 Code / Orca Edge-Case Regression Suite", (
         text: "[ACP_STDERR_CRASH] trigger subprocess crash",
         mode: "execute",
       });
-      await expect(page.getByText(/FAKE_STDERR_DIAG_MARKER/)).toBeVisible();
+      await expect(page.getByText(/Permission denied/i)).toBeVisible();
+      await expect(page.getByText(/FAKE_STDERR_DIAG_MARKER|PROBE_TOKEN/)).toHaveCount(0);
+      const crash=await daemon.rpcCall("thread.events",{threadId:acpThread.id});
+      expect(JSON.stringify(crash)).not.toMatch(/FAKE_STDERR_DIAG_MARKER|PROBE_TOKEN|private\/test-file|private test statement/);
       await expect(page.getByText(/exit.*42|code 42/i)).toBeVisible();
 
       errors.assertClean();
     } finally {
       await fakeLlm.close();
+      await daemon.cleanup(testInfo);
+    }
+  });
+
+  test("renders empty-thread start screen for 0-turn threads and formats Command Palette provider labels cleanly", async ({
+    page,
+  }, testInfo) => {
+    const daemon = await startIsolatedProverd();
+    const errors = attachBrowserErrorCollector(page);
+
+    try {
+      const repo = await createTempGitRepo(daemon.home, "empty-and-cmdk-repo");
+      await daemon.rpcCall("repo.add", { path: repo.path });
+      const { worktrees } = await daemon.rpcCall<{
+        worktrees: Array<{ id: string }>;
+      }>("worktree.list");
+      const mainWt = worktrees[0];
+
+      const { thread: claudeThread } = await daemon.rpcCall<{
+        thread: { id: string };
+      }>("thread.create", {
+        worktreeId: mainWt.id,
+        provider: "claude_code",
+        model: "claude-sonnet-4-6",
+        title: "Claude Empty Thread",
+        policy: "auto",
+      });
+
+      const dialog = page.locator("dialog.cmdk-dialog[open]");
+      const measurePalette = async () => {
+        await page.keyboard.press("Control+k");
+        await expect(dialog).toBeVisible();
+        const result = await page.evaluate(() => {
+          const list = document.querySelector(".cmdk-list")!;
+          const listRect = list.getBoundingClientRect();
+          const items = [...document.querySelectorAll(".cmdk-item")].map((el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              id: el.getAttribute("data-palette-id") ?? "",
+              title: el.querySelector(".cmdk-item-title")?.textContent ?? "",
+              sub: el.querySelector(".cmdk-item-sub")?.textContent ?? "",
+              clippedAtBottom: r.top < listRect.bottom - 1 && r.bottom > listRect.bottom + 1,
+            };
+          });
+          const clippedLabels = [...document.querySelectorAll(".cmdk-group-label")]
+            .map((el) => {
+              const r = el.getBoundingClientRect();
+              return {
+                text: el.textContent ?? "",
+                clippedAtBottom: r.top < listRect.bottom - 1 && r.bottom > listRect.bottom + 1,
+              };
+            })
+            .filter((l) => l.clippedAtBottom);
+          return {
+            threadSubs: items.filter((i) => i.id.startsWith("th-")).map((i) => `${i.title}: ${i.sub}`),
+            clippedItems: items.filter((i) => i.clippedAtBottom),
+            clippedLabels,
+          };
+        });
+        await page.keyboard.press("Escape");
+        await expect(dialog).toBeHidden();
+        return result;
+      };
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await seedLiveConnection(page, {
+        localHttpUrl: daemon.runtime.localHttpUrl,
+        authToken: daemon.token,
+        locale: "en",
+      });
+      await page.goto(web.url);
+
+      // Selecting a brand-new 0-turn thread must render the empty-chat start screen, NOT a blank canvas
+      await page
+        .getByText("Claude Empty Thread", { exact: true })
+        .first()
+        .click();
+      await expect(page.locator(".empty-chat")).toBeVisible();
+      await expect(page.locator(".empty-chat h1")).toContainText(/Claude Code/i);
+
+      // Live lifecycle `status_changed` pushed over WS (e.g. policy/title update on 0-turn thread)
+      // must keep the empty-chat start screen visible instead of blanking the canvas
+      await daemon.rpcCall("thread.setPolicy", {
+        threadId: claudeThread.id,
+        policy: "manual",
+      });
+      await daemon.rpcCall("thread.rename", {
+        threadId: claudeThread.id,
+        title: "Claude Empty Thread Renamed",
+      });
+      await expect(page.locator("header.thread-head h2")).toHaveText(
+        "Claude Empty Thread Renamed",
+      );
+      await expect(page.locator(".empty-chat")).toBeVisible();
+
+      // 1-thread fold: 3rd group ("Worktrees") lands near bottom — must have zero clipped items/labels
+      const oneThreadMetrics = await measurePalette();
+      expect(oneThreadMetrics.clippedItems).toEqual([]);
+      expect(oneThreadMetrics.clippedLabels).toEqual([]);
+
+      // Add a 2nd thread so the "Worktrees" group header sits right at the bottom edge
+      await daemon.rpcCall("thread.create", {
+        worktreeId: mainWt.id,
+        provider: "codex",
+        model: "gpt-5.4",
+        title: "Codex Empty Thread",
+        policy: "auto",
+      });
+      await expect(page.getByText("Codex Empty Thread", { exact: true }).first()).toBeVisible();
+      const twoThreadMetrics = await measurePalette();
+      expect(twoThreadMetrics.clippedItems).toEqual([]);
+      expect(twoThreadMetrics.clippedLabels).toEqual([]);
+
+      // Add 2 more threads and check both 1440x900 and shorter 1280x660 viewports
+      await daemon.rpcCall("thread.create", {
+        worktreeId: mainWt.id,
+        provider: "codex",
+        model: "gpt-5.4",
+        title: "Codex Follow-up Thread",
+        policy: "auto",
+      });
+      await daemon.rpcCall("thread.create", {
+        worktreeId: mainWt.id,
+        provider: "claude_code",
+        model: "claude-opus-4-6",
+        title: "Claude Audit Thread",
+        policy: "auto",
+      });
+      await expect(page.getByText("Claude Audit Thread", { exact: true }).first()).toBeVisible();
+
+      const desktopMetrics = await measurePalette();
+      expect(desktopMetrics.threadSubs.some((s) => s.includes("Claude Code · claude-sonnet-4-6"))).toBe(true);
+      expect(desktopMetrics.threadSubs.some((s) => s.includes("Codex · gpt-5.4"))).toBe(true);
+      expect(desktopMetrics.threadSubs.some((s) => s.includes("claude_code"))).toBe(false);
+      expect(desktopMetrics.threadSubs.some((s) => /\bcodex\b/.test(s))).toBe(false);
+      expect(desktopMetrics.clippedItems).toEqual([]);
+      expect(desktopMetrics.clippedLabels).toEqual([]);
+
+      await page.setViewportSize({ width: 1280, height: 660 });
+      const shortViewportMetrics = await measurePalette();
+      expect(shortViewportMetrics.clippedItems).toEqual([]);
+      expect(shortViewportMetrics.clippedLabels).toEqual([]);
+
+      errors.assertClean();
+    } finally {
       await daemon.cleanup(testInfo);
     }
   });

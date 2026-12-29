@@ -15,6 +15,6 @@
   "roles": [],
   "defaultRole": "",
   "localActionAgents": [],
-  "extensions": ["core.browser"],
+  "extensions": ["core.browser", "bi"],
   "defaultAgent": "claude_code"
 }

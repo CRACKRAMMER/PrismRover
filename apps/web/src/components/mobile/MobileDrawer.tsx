@@ -1,3 +1,4 @@
+import "./drawer.css";
 import { brandName } from "@/platform/workspaces";
 import { Dialog } from "@crackrammer/prism-design-react";
 import { PrismLogo } from "@/components/ui/PrismLogo";

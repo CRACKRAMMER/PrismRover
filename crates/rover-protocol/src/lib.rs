@@ -3,6 +3,7 @@
 //!
 //! Field names and error codes strictly match `packages/protocol/schema.ts`.
 
+pub mod coord_endpoint;
 pub mod methods;
 pub mod types;
 pub mod v2;

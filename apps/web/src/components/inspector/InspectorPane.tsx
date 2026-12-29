@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { useFolders } from "../modals/Folders";
 import { hasGit, allowed, activeGit, features } from "@/platform/workspaces";
 import { folderName } from "@/store/folders";
@@ -17,22 +17,12 @@ import {
   SquareTerminal,
   Trophy,
 } from "lucide-react";
-import { AutomationDockView } from "../Automation";
-import { ThreadTerminalDrawer } from "../pty/ThreadTerminalDrawer";
 import {
   DocumentStage,
   type ToolTabDescriptor,
 } from "../documents/DocumentStage";
+import { ThreadTerminalDrawer } from "../pty/ThreadTerminalDrawer";
 import { scopeOf, useDocuments } from "@/store/documents";
-import { DiffReviewer } from "./DiffReviewer";
-import { FileBrowserEditor } from "./FileBrowserEditor";
-import { PortPreviewPanel } from "./PortPreviewPanel";
-import { RoleHomePanel } from "./RoleHomePanel";
-import { RacingMatrixView } from "./RacingMatrixView";
-import { SessionDagPanel } from "./SessionDagPanel";
-import { RepoMemoryPanel } from "./RepoMemoryPanel";
-import { SideChatPanel } from "./SideChatPanel";
-import { ConnectorsPanel } from "./ConnectorsPanel";
 import { useV2Store } from "@/store/useV2Store";
 import {
   useT,
@@ -40,7 +30,54 @@ import {
   type InspectorTab,
 } from "@/store/useWorkbenchStore";
 
+const LazyDiffReviewer = lazy(() =>
+  import("./DiffReviewer").then((m) => ({ default: m.DiffReviewer })),
+);
+const LazyFileBrowserEditor = lazy(() =>
+  import("./FileBrowserEditor").then((m) => ({ default: m.FileBrowserEditor })),
+);
+import {AutomationDockView} from "../Automation";
+const LazyPortPreviewPanel = lazy(() =>
+  import("./PortPreviewPanel").then((m) => ({ default: m.PortPreviewPanel })),
+);
+const LazyRoleHomePanel = lazy(() =>
+  import("./RoleHomePanel").then((m) => ({ default: m.RoleHomePanel })),
+);
+const LazySessionDagPanel = lazy(() =>
+  import("./SessionDagPanel").then((m) => ({ default: m.SessionDagPanel })),
+);
+const LazyRepoMemoryPanel = lazy(() =>
+  import("./RepoMemoryPanel").then((m) => ({ default: m.RepoMemoryPanel })),
+);
+const LazyRacingMatrixView = lazy(() =>
+  import("./RacingMatrixView").then((m) => ({ default: m.RacingMatrixView })),
+);
+const LazySideChatPanel = lazy(() =>
+  import("./SideChatPanel").then((m) => ({ default: m.SideChatPanel })),
+);
+const LazyConnectorsPanel = lazy(() =>
+  import("./ConnectorsPanel").then((m) => ({ default: m.ConnectorsPanel })),
+);
+
+function InspectorFallback() {
+  return (
+    <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-muted)]">
+      …
+    </div>
+  );
+}
+
+/**
+ * Outer zero-overhead gate: executes zero heavy Zustand selectors or JSX catalog
+ * allocations while the right inspector pane is collapsed.
+ */
 export function InspectorPane() {
+  const open = useWorkbenchStore((s) => s.inspectorOpen);
+  if (!open) return null;
+  return <InspectorPaneBody />;
+}
+
+function InspectorPaneBody() {
   const t = useT();
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const selected = useWorkbenchStore((s) => s.inspectorTab);
@@ -52,13 +89,13 @@ export function InspectorPane() {
   const git = mainGit || folders.some(hasGit);
   const tab = allowed(selected, git) ? selected : "files";
   const scope = useWorkbenchStore(scopeOf);
-  const open = useWorkbenchStore((s) => s.inspectorOpen);
   const main = useWorkbenchStore((s) =>
     s.worktrees.find((w) => w.id === s.activeWorktreeId),
   );
   const [selectedRoot, choose] = useState("");
   const checkpoint = useWorkbenchStore((s) => s.checkpointDiffView);
   const diffScope = useWorkbenchStore((s) => s.diffScope);
+  const ignoreWhitespace = useWorkbenchStore(s=>s.diffIgnoreWhitespace);
 
   const changes = useWorkbenchStore((s) =>
     s.activeWorktreeId ? s.gitDiff[s.activeWorktreeId]?.files.length : 0,
@@ -133,12 +170,19 @@ export function InspectorPane() {
             ? [
                 {
                   id: "automation" as InspectorTab,
-                  label: zh ? "Computer Use" : "Computer Use",
+                  label: "Computer Use",
                   icon: <Monitor size={13} />,
                   tone: "violet" as const,
                 },
               ]
             : []),
+          {
+            id: "sidechat" as InspectorTab,
+            label: zh ? "/btw 侧聊" : "/btw Side Chat",
+            icon: <MessageSquareDashed size={13} />,
+            tone: "sky" as const,
+            badge: sideChatCount || undefined,
+          },
           {
             id: "connectors" as InspectorTab,
             label: zh ? "连接器" : "Connectors",
@@ -171,17 +215,13 @@ export function InspectorPane() {
                 },
               ]
             : []),
-          ...(openInspectorTabs.includes("sidechat")
-            ? [
-                {
-                  id: "sidechat" as InspectorTab,
-                  label: zh ? "/btw 侧聊" : "/btw Side Chat",
-                  icon: <MessageSquareDashed size={13} />,
-                  tone: "sky" as const,
-                  badge: sideChatCount || undefined,
-                },
-              ]
-            : []),
+          {
+            id: "sidechat" as InspectorTab,
+            label: zh ? "/btw 侧聊" : "/btw Side Chat",
+            icon: <MessageSquareDashed size={13} />,
+            tone: "sky" as const,
+            badge: sideChatCount || undefined,
+          },
           ...(openInspectorTabs.includes("automation")
             ? [
                 {
@@ -201,7 +241,7 @@ export function InspectorPane() {
           },
           {
             id: "dag" as InspectorTab,
-            label: zh ? "会话拓扑" : "DAG",
+            label: zh ? "会话关系" : "Session map",
             icon: <GitFork size={13} />,
             tone: "violet" as const,
           },
@@ -250,12 +290,12 @@ export function InspectorPane() {
   }, [scope]);
 
   useEffect(() => {
-    if (open && openInspectorTabs.includes("diff") && tab === "diff" && target)
-      void useWorkbenchStore.getState().refreshWorktreeGit(target.id);
-  }, [open, openInspectorTabs, target?.id, tab, diffScope]);
+    if (openInspectorTabs.includes("diff") && tab === "diff" && target)
+      void useWorkbenchStore.getState().refreshWorktreeGit(target.id, { forceDiff: true });
+  }, [openInspectorTabs, target?.id, tab, diffScope, ignoreWhitespace]);
 
   const hasDocs = useDocuments((s) => s.tabs.some((d) => d.scope === scope));
-  if (!open || (openToolTabs.length === 0 && !hasDocs)) return null;
+  if (openToolTabs.length === 0 && !hasDocs) return null;
 
   const activeTool = openToolTabs.some((tt) => tt.id === tab)
     ? tab
@@ -269,7 +309,7 @@ export function InspectorPane() {
       onCloseToolTab={closeToolTab}
       availableTools={catalog}
     >
-      {open && activeTool && (
+      {activeTool && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {folders.length > 0 &&
             activeTool === "diff" &&
@@ -291,22 +331,27 @@ export function InspectorPane() {
               </Choice>
             )}
           <div className="min-h-0 flex-1 overflow-hidden">
-            <PaneErrorBoundary name={activeTool} resetKey={`${scope}:${activeTool}:${target?.id ?? ""}`}>
-              {activeTool === "diff" && (
-                <DiffReviewer key={scope + target?.id} folderId={extra} />
-              )}
-              {activeTool === "files" && <FileBrowserEditor key={scope} />}
-              {activeTool === "pty" && (
-                <ThreadTerminalDrawer key={scope} worktreeId={main?.id} />
-              )}
-              {activeTool === "automation" && <AutomationDockView />}
-              {activeTool === "ports" && <PortPreviewPanel />}
-              {activeTool === "home" && <RoleHomePanel />}
-              {activeTool === "dag" && <SessionDagPanel />}
-              {activeTool === "memory" && <RepoMemoryPanel />}
-              {activeTool === "racing" && <RacingMatrixView />}
-              {activeTool === "sidechat" && <SideChatPanel />}
-              {activeTool === "connectors" && <ConnectorsPanel />}
+            <PaneErrorBoundary
+              name={activeTool}
+              resetKey={`${scope}:${activeTool}:${target?.id ?? ""}`}
+            >
+              <Suspense fallback={<InspectorFallback />}>
+                {activeTool === "diff" && (
+                  <LazyDiffReviewer key={scope + target?.id} folderId={extra} />
+                )}
+                {activeTool === "files" && <LazyFileBrowserEditor key={scope} />}
+                {activeTool === "pty" && (
+                  <ThreadTerminalDrawer key={scope} worktreeId={main?.id} />
+                )}
+                {activeTool === "automation" && <AutomationDockView />}
+                {activeTool === "ports" && <LazyPortPreviewPanel />}
+                {activeTool === "home" && <LazyRoleHomePanel />}
+                {activeTool === "dag" && <LazySessionDagPanel />}
+                {activeTool === "memory" && <LazyRepoMemoryPanel />}
+                {activeTool === "racing" && <LazyRacingMatrixView />}
+                {activeTool === "sidechat" && <LazySideChatPanel />}
+                {activeTool === "connectors" && <LazyConnectorsPanel />}
+              </Suspense>
             </PaneErrorBoundary>
           </div>
         </div>

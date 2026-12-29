@@ -1,4 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import { PROTOCOL_VERSION } from "@prism-rover/protocol";
 import { bindHost } from "../src/transport/types";
 import { LiveRoverTransport } from "../src/transport/live";
 
@@ -16,10 +17,12 @@ beforeEach(() => {
   api.rpcCall.mockReset();
   vi.stubGlobal("window", { location: new URL("http://localhost") });
 });
+const peer = (id:string) => ({id,protocolVersion:PROTOCOL_VERSION});
+const sync = (id:string, latestEventId = 0) => ({node:peer(id),latestEventId,missedEvents:[],truncated:false});
 async function pool() {
   const transport = new LiveRoverTransport();
   for (const id of ["A", "B"]) {
-    api.rpcCall.mockResolvedValueOnce({ id });
+    api.rpcCall.mockResolvedValueOnce(peer(id)).mockResolvedValueOnce(sync(id));
     await transport.addNode({ name: id, kind: "tailscale", pinnedFingerprint: "AA".repeat(32), url: "https://" + id });
   }
   return transport;
@@ -40,10 +43,10 @@ it("discards late results and does not redirect a follow-up push", async () => {
   const t = await pool();
   let current = true;
   const a = bindHost(t, "A", () => current);
-  const op = a.call("git.commit", { worktreeId: "shared", message: "change" });
+  const op = a.call("git.commit", { worktreeId: "shared", message: "change", operationId:"first", expected:{branch:"main",headSha:"base",indexTree:"tree"} });
   current = false;
   await expect(op).rejects.toThrow(/selection/);
-  await expect(a.call("git.push", { worktreeId: "shared" })).rejects.toThrow(/selection/);
+  await expect(a.call("git.push", { worktreeId: "shared", operationId:"second", branch:"main", commitSha:"new" })).rejects.toThrow(/selection/);
   expect(api.rpcCall.mock.calls.some(([, method]) => method === "git.push")).toBe(false);
 });
 
@@ -53,8 +56,9 @@ it("catches up past 500 records and merges concurrent pushes exactly once", asyn
   transport.on("pty.exit", (_, meta) => seen.push(meta.eventId!));
   const event = (eventId: number) => ({ method: "pty.exit", eventId, payload: { sessionId: "term" } });
   api.rpcCall
-    .mockResolvedValueOnce({ id: "host" })
+    .mockResolvedValueOnce(peer("host"))
     .mockResolvedValueOnce({
+      node: peer("host"),
       latestEventId: 1001,
       truncated: true,
       missedEvents: Array.from({ length: 500 }, (_, i) => event(i + 1)),
@@ -64,9 +68,9 @@ it("catches up past 500 records and merges concurrent pushes exactly once", asyn
       expect(params.lastEventId).toBe(500);
       const listener = api.listenRpcEvents.mock.calls[0][0];
       for (const id of [501, 1002]) listener({ ...event(id), nodeId: handle });
-      return { events: Array.from({ length: 500 }, (_, i) => event(i + 501)), hasMore: true };
+      return { latestEventId:1001, events: Array.from({ length: 500 }, (_, i) => event(i + 501)), hasMore: true };
     })
-    .mockResolvedValueOnce({ events: [event(1001)], hasMore: false });
+    .mockResolvedValueOnce({ events: [event(1001)], latestEventId:1001, hasMore: false });
   await transport.addNode({ name: "host", kind: "local", url: "http://127.0.0.1:5111" });
   expect(seen).toEqual(Array.from({ length: 1002 }, (_, i) => i + 1));
 });
@@ -112,10 +116,10 @@ it("rediscovers the new local port and token and resumes from the last cursor", 
   });
   const transport = new LiveRoverTransport();
   try {
-    api.rpcCall.mockResolvedValueOnce({id:"A"})
-      .mockResolvedValueOnce({latestEventId:17,missedEvents:[]})
-      .mockResolvedValueOnce({id:"A"})
-      .mockResolvedValueOnce({latestEventId:18,missedEvents:[]});
+    api.rpcCall.mockResolvedValueOnce(peer("A"))
+      .mockResolvedValueOnce(sync("A",17))
+      .mockResolvedValueOnce(peer("A"))
+      .mockResolvedValueOnce(sync("A",18));
     await transport.connect({url:"http://127.0.0.1:4111",token:"initial"});
     expect(stageEngineUpgrade).toHaveBeenCalledWith("A");
     disconnected(api.connectNode.mock.calls[0][0].nodeId);
@@ -141,7 +145,7 @@ it("refuses a remote connection with no pin before sharing a credential", async(
 
 it("keeps forwarded loopback peers separate from the managed local engine", async () => {
   const transport = new LiveRoverTransport();
-  api.rpcCall.mockResolvedValueOnce({id:"peer"}).mockResolvedValueOnce({latestEventId:0,missedEvents:[]});
+  api.rpcCall.mockResolvedValueOnce(peer("peer")).mockResolvedValueOnce(sync("peer"));
   await transport.addNode({kind:"tailscale", name:"peer", url:"wss://127.0.0.1:7443/ws", pinnedFingerprint:"AB".repeat(32)});
   expect(transport.localId).toBeUndefined();
   expect(transport.listNodes()[0]?.linkKind).toBe("lan_direct");

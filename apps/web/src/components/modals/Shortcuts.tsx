@@ -1,38 +1,27 @@
+import { ShortcutEditor } from "./ShortcutEditor";
+import { useKeybindings, isMac } from "@/shortcuts/bindings";
+import { uploadConflicts, validChord, windowUploadConflict } from "@/shortcuts/keymap.logic";
 import { create } from "zustand";
 import { useState } from "react";
 import { LocalDrafts } from "@/store/persistent";
 import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
 import { Action, Field } from "../ui/Controls";
-const defaults = {
-  at: "@",
-  project: "$",
-  agent: "/",
-  workbench: "!",
-  upload: "Ctrl+U",
-};
-const prefs = new LocalDrafts<typeof defaults>("shortcuts", (v) =>
-  Object.keys(defaults).every(
-    (k) => typeof v[k as keyof typeof defaults] === "string",
-  ),
+import {
+  defaultPrefixes as defaults,
+  migratePrefixes,
+  validPrefixes,
+  type TriggerKeys,
+} from "../canvas/promptInput.logic";
+
+const prefs = new LocalDrafts<TriggerKeys & {upload: string}>("shortcuts", (v) =>
+  [v.at, v.workbench, v.agent, v.project, v.upload].every((entry) => typeof entry === "string"),
 );
-const prefix = store.getState().workbenchPrefix;
 function initialKeys() {
-  const saved = prefs.get("keys-v2");
-  if (saved) return saved;
+  const v3 = prefs.get("keys-v3");
+  const v2 = prefs.get("keys-v2");
   const legacy = prefs.get("keys");
-  if (!legacy)
-    return {
-      ...defaults,
-      project: prefix === "$" ? "%" : "$",
-      workbench: prefix,
-    };
-  // Reassign only the former default. Keep custom bindings, including a
-  // deliberately reconfigured # saved in the new settings.
-  if (legacy.project !== "#") return legacy;
-  const project = ["$", "%", "&", "~"].find(
-    (key) => !Object.values(legacy).includes(key),
-  )!;
-  return { ...legacy, project };
+  const saved = v3 ?? v2 ?? (legacy?.project === "#" ? {...legacy, project:legacy.at} : legacy);
+  return migratePrefixes(saved, store.getState().workbenchPrefix);
 }
 export const useKeys = create(initialKeys);
 export function keyCombo(e: KeyboardEvent) {
@@ -49,13 +38,12 @@ export function Shortcuts() {
   const zh = store((s) => s.locale === "zh"),
     saved = useKeys();
   const [keys, edit] = useState(saved);
-  const valid =
-    new Set(Object.values(keys)).size === 5 &&
-    [keys.at, keys.project, keys.agent, keys.workbench].every((k) =>
-      /^[^\s\p{L}\p{N}`\\]$/u.test(k),
-    );
+  const bindings = useKeybindings();
+  const conflict = uploadConflicts(bindings, isMac, keys.upload);
+  const togglesWindow = windowUploadConflict(bindings, keys.upload);
+  const valid = validPrefixes(keys) && !togglesWindow && !conflict && validChord(keys.upload.replace(/^Ctrl\+/, "Mod+"));
   function save() {
-    prefs.set("keys-v2", keys);
+    prefs.set("keys-v3", keys);
     useKeys.setState(keys);
     store.getState().setWorkbenchPrefix(keys.workbench);
     store
@@ -69,16 +57,22 @@ export function Shortcuts() {
           {
             (zh
               ? [
-                  "工作区文件",
-                  "跨项目对话",
+                  "文件与对象",
+                  "会话引用",
                   "助手指令",
+                  "调用技能",
+                  "展开技能正文",
+                  "查询合并请求",
                   "工作台指令",
                   "选择文件",
                 ]
               : [
-                  "Workspace files",
-                  "Project conversation",
+                  "Files and references",
+                  "Conversation",
                   "Agent commands",
+                  "Use skill",
+                  "Expand skill",
+                  "Pull request",
                   "Workbench commands",
                   "Choose files",
                 ])[i]
@@ -102,11 +96,14 @@ export function Shortcuts() {
           />
         </label>
       ))}
+      <p>{zh
+        ? "文件与会话可以共用同一个前缀，其他前缀须互不相同。"
+        : "Files and chats can share a menu. Keep the other shortcuts distinct."}</p>
       {!valid && (
         <p role="alert">
-          {zh
-            ? "前缀必须是不同的单个符号"
-            : "Use distinct punctuation for each prefix."}
+          {togglesWindow ? (zh?"与全局唤窗快捷键冲突":"Conflicts with the global window shortcut") : conflict ? (zh?"与「"+conflict.zh+"」冲突":"Already used by "+conflict.en) : zh
+            ? "请检查前缀和保留快捷键"
+            : "Check the prefixes and reserved shortcuts."}
         </p>
       )}
       <div>
@@ -117,6 +114,7 @@ export function Shortcuts() {
           {zh ? "保存" : "Save"}
         </Action>
       </div>
+      <ShortcutEditor zh={zh} upload={saved.upload}/>
     </div>
   );
 }

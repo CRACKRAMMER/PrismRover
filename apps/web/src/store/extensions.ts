@@ -1,3 +1,4 @@
+import {commandsFor} from "./commandCatalog.logic";
 import {product} from "@/platform/workspaces";
 import { host as extensions } from "@/platform/runtime";
 import { useSyncExternalStore } from "react";
@@ -25,7 +26,8 @@ export function useCommands(
   const role = store(s=>s.threads.find(t=>t.id===threadId)?.roleId) ?? draftRole ?? product.defaultRole;
   const transport = store((s) => s.transport);
   const host = store((s) => s.activeNodeId);
-  const live = store((s) => s.agentCommands);
+  const skillsRevision = store((s) => s.skillsRevision);
+  const live = store((s) => commandsFor(s,threadId));
   const [data, set] = useState<{
     key: string;
     commands: AgentCommandItem[];
@@ -33,6 +35,7 @@ export function useCommands(
   }>();
   const version = changed((s) => s.version);
   const key = JSON.stringify([host, worktreeId, provider]);
+  const requestKey = JSON.stringify([key,threadId,role,skillsRevision]);
   const reload = () => changed.setState((x) => ({ version: x.version + 1 }));
   useEffect(() => {
     if (!fetch || !worktreeId || !provider) return;
@@ -41,15 +44,15 @@ export function useCommands(
     void transport
       .call("agent.listCommands", { worktreeId, provider, threadId })
       .then((r) => {
-        if (current) set({ key, commands: r.commands ?? [] });
+        if (current) set({ key:requestKey, commands: r.commands ?? [] });
       })
       .catch(() => {
-        if (current) set({ key, commands: [], failed: true });
+        if (current) set({ key:requestKey, commands: [], failed: true });
       });
     return () => {
       current = false;
     };
-  }, [fetch, key, provider, threadId, transport, worktreeId, version]);
+  }, [fetch, requestKey, provider, threadId, transport, worktreeId, version]);
   const { hidden, pinned } = useMemo(
     () => prefs.get(key) ?? { hidden: [], pinned: [] },
     [key, version],
@@ -60,8 +63,14 @@ export function useCommands(
   );
   const commands = useMemo(() => {
     const items = (
-      fetch ? (data?.key === key ? data.commands : []) : live
-    ).filter((c) => c.provider === provider);
+      fetch ? (data?.key === requestKey ? data.commands : []) : live
+    ).filter(
+      (c) =>
+        c.provider === provider ||
+        (c.provider === "prismrover" && c.category === "skill") ||
+        c.provider === "*" ||
+        c.provider === "all",
+    );
     for (const p of extensions.prompts(role || provider)) {
       const name = "/" + p.name;
       if (items.some((c) => c.name === name)) continue;
@@ -79,7 +88,7 @@ export function useCommands(
         Number(pinned.includes(commandId(b))) -
         Number(pinned.includes(commandId(a))),
     );
-  }, [fetch, data, key, live, provider, role, pinned, revision]);
+  }, [fetch, data, requestKey, live, provider, role, pinned, revision]);
   const visible = useMemo(
     () => commands.filter((c) => !hidden.includes(commandId(c))),
     [commands, hidden],

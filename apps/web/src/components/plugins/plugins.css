@@ -1,0 +1,198 @@
+.plug-center {
+  --line: var(--border-subtle);
+  --tint: color-mix(in srgb, var(--accent-sky) 7%, var(--bg-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  width: 100%;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.plug-center header,
+.plug-center footer,
+.plug-actions,
+.plug-center [role="alert"],
+.plug-center small {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.plug-center header > div,
+.plug-center footer p {
+  flex: 1;
+  min-width: 128px;
+}
+.plug-center h3 {
+  font-size: 16px;
+  font-weight: 620;
+  margin: 0;
+}
+.plug-center p,
+.plug-center small {
+  color: var(--text-secondary);
+}
+.plug-center small {
+  font-size: 12px;
+}
+.plug-center button[data-rover-control] {
+  min-height: 32px;
+  border-radius: 9px;
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+  max-width: 100%;
+  white-space: normal;
+}
+.plug-center button[data-rover-control][data-variant="text"]:enabled:hover {
+  background: var(--tint);
+}
+.plug-center button[data-rover-control][data-variant="solid"] {
+  color: var(--btn-primary-fg);
+  background: var(--btn-primary-bg);
+}
+.plug-center button[data-rover-control][data-variant="outlined"] {
+  border: 1px solid var(--line);
+}
+.plug-center [role="alert"] {
+  color: var(--accent-rose);
+  padding: 8px 0;
+}
+.plug-card,
+.plug-empty {
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  padding: 18px;
+  background: var(--bg-surface);
+}
+.plug-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.plug-review {
+  border-color: color-mix(in srgb, var(--accent-sky) 42%, var(--line));
+}
+.plug-card header > span,
+.plug-summary small {
+  padding: 3px 9px;
+  border-radius: 14px;
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.plug-card header > span[data-enabled="true"],
+.plug-summary small {
+  background: var(--tint);
+  color: var(--accent-sky);
+}
+.plug-summary {
+  display: grid;
+  gap: 9px;
+  margin-top: 9px;
+}
+.plug-summary small {
+  display: inline-block;
+  margin-left: 6px;
+}
+.plug-summary code {
+  user-select: text;
+  display: block;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.plug-empty {
+  padding-block: 60px;
+  display: grid;
+  text-align: center;
+  place-items: center;
+  gap: 7px;
+  color: var(--text-secondary);
+}
+.plug-empty strong {
+  color: var(--text-primary);
+}
+.plug-card summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.plug-actions label,
+.plug-pane label {
+  display: flex;
+  gap: 8px;
+  flex-direction: column;
+  min-width: 0;
+}
+.plug-actions label {
+  flex: 1 1 150px;
+}
+.plug-center footer {
+  justify-content: flex-end;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.plug-commands button[data-rover-control] {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  min-height: 42px;
+  flex-wrap: wrap;
+}
+.plug-commands span {
+  flex: 1;
+  text-align: left;
+  min-width: 90px;
+}
+.plug-pane {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 20px;
+}
+.plug-pane > * {
+  flex-shrink: 0;
+}
+.plug-pane :is(textarea, input) {
+  width: 100%;
+  background: var(--bg-canvas);
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  padding: 9px;
+}
+.plug-preview {
+  padding: 12px;
+  background: var(--bg-canvas);
+  border-radius: 12px;
+  display: grid;
+  gap: 8px;
+}
+.plug-preview pre {
+  font: inherit;
+  white-space: pre-wrap;
+}
+.plug-preview iframe {
+  border: none;
+  width: 100%;
+  height: 130px;
+}
+
+.plug-drafts {
+  padding: 8px 0;
+  border-block-start: 1px solid var(--line);
+}
+.plug-drafts summary { cursor: pointer; padding-block: 6px; font-weight: 550; }
+.plug-drafts details { border-radius: 10px; padding: 4px 10px; background: var(--wb-soft); margin-top: 7px; }
+.plug-drafts summary small { display: inline; margin-inline-start: 6px; font-weight: normal; }
+.plug-drafts code { font-size: 11px; color: var(--text-muted); }
+.plug-drafts dt { margin-block-start: 8px; color: var(--text-secondary); }
+.plug-drafts dd { margin: 0 0 8px; white-space: pre-wrap; user-select: text; overflow-wrap: anywhere; }
+

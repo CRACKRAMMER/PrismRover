@@ -3,8 +3,12 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Plus, RefreshCw, Pencil, Trash2, Bot, FolderSearch, Layers, Stethoscope } from "lucide-react";
 import type { CustomProvider, ProviderInstance } from "@prism-rover/protocol";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
+import { ModelField } from "@/components/ui/ModelPicker";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { platform } from "@/platform";
+import { useV2Store } from "@/store/useV2Store";
+import { Checkbox } from "@crackrammer/prism-design-react";
+import { homeKey, instanceVariables, type EnvPair } from "./instanceForm.logic";
 
 const input =
   "prism-focus mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs";
@@ -80,7 +84,11 @@ export function AgentSettings() {
   const [instConfigHome, setInstConfigHome] = useState("");
   const [instBinOverride, setInstBinOverride] = useState("");
   const [instDefaultModel, setInstDefaultModel] = useState("");
-  const [instEnvText, setInstEnvText] = useState("");
+  const [instBase, setInstBase] = useState<ProviderInstance>();
+  const [instEnabled, setInstEnabled] = useState(true);
+  const [instEnv, setInstEnv] = useState<EnvPair[]>([]);
+  const [confirmRemoveInstance, setConfirmRemoveInstance] = useState("");
+  const managedHomes = useV2Store(s => host && s.rateLimitHost === host.id && s.rateLimitStatus?.config.managedEnvsEnabled);
   const [instBusy, setInstBusy] = useState(false);
 
   const namedCliInstances = providerInstances.filter(
@@ -91,6 +99,10 @@ export function AgentSettings() {
   );
 
   const openInstanceEditor = (inst?: ProviderInstance, defaultDriver = "codex") => {
+    setInstBase(inst);
+    setInstEnabled(inst?.enabled ?? true);
+    setInstEnv(Object.entries(inst?.env ?? {}).map(([key,value]) => ({key,value})));
+    setConfirmRemoveInstance("");
     if (inst) {
       setInstId(inst.id);
       setInstDriver(inst.driver);
@@ -98,11 +110,6 @@ export function AgentSettings() {
       setInstConfigHome(inst.configHome ?? "");
       setInstBinOverride(inst.binaryOverride ?? "");
       setInstDefaultModel(inst.defaultModel ?? "");
-      setInstEnvText(
-        Object.entries(inst.env ?? {})
-          .map(([k, v]) => `${k}=${v}`)
-          .join("\n"),
-      );
     } else {
       setInstId("");
       setInstDriver(defaultDriver);
@@ -110,7 +117,6 @@ export function AgentSettings() {
       setInstConfigHome("");
       setInstBinOverride("");
       setInstDefaultModel("");
-      setInstEnvText("");
     }
     setShowInstanceForm(true);
     setError("");
@@ -122,30 +128,26 @@ export function AgentSettings() {
       setError(zh ? "请输入实例名称" : "Instance name is required");
       return;
     }
-    const env: Record<string, string> = {};
-    for (const rawLine of instEnvText.split("\n")) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-      const eq = line.indexOf("=");
-      if (eq > 0) {
-        const k = line.slice(0, eq).trim();
-        const v = line.slice(eq + 1).trim();
-        if (k) env[k] = v;
-      }
+    const env = instanceVariables(instEnv);
+    if (!env) {
+      setError(zh ? "请填写有效且不重复的环境变量名称" : "Use valid, unique environment variable names.");
+      return;
     }
     setInstBusy(true);
     setError("");
     try {
       const res = await upsertProviderInstance({
+        ...instBase,
         id: instId || undefined,
         driver: instDriver,
         name: instName.trim(),
-        enabled: true,
+        enabled: instEnabled,
         configHome: instConfigHome.trim() || undefined,
         binaryOverride: instBinOverride.trim() || undefined,
         defaultModel: instDefaultModel.trim() || undefined,
         env: Object.keys(env).length > 0 ? env : undefined,
       });
+      if (useWorkbenchStore.getState().transport !== transport) return;
       setShowInstanceForm(false);
       showToast(
         res.catalogOnly
@@ -244,7 +246,7 @@ export function AgentSettings() {
             </span>
           )}
         </h3>
-        {host && (
+        {host && canManage && (
           <Action
             type="button"
             className={button}
@@ -298,7 +300,7 @@ export function AgentSettings() {
               : " Manage launch commands on the host.")}
         </p>
       )}
-      {(error || scanError) && (
+      {((error && !showInstanceForm) || scanError) && (
         <p role="alert" className="break-words text-[var(--accent-rose)]">
           {error || scanError}
           {scanError &&
@@ -350,7 +352,7 @@ export function AgentSettings() {
                 }
               >
                 <option value="acp">ACP · stdio</option>
-                <option value="cli">CLI · PTY</option>
+                <option value="cli">CLI · stdin / stdout</option>
                 <option value="pi-rpc">Pi RPC · JSONL</option>
               </Choice>
             </label>
@@ -407,6 +409,12 @@ export function AgentSettings() {
               placeholder="provider/model-a, provider/model-b"
             />
           </label>
+          {draft.protocol !== "acp" && <p className="text-xs text-[var(--text-secondary)]">
+            {draft.protocol === "pi-rpc"
+              ? zh ? "自动使用 RPC 和独立上下文。请勿指定恢复会话参数。" : "Uses Pi RPC with an isolated context. Omit session resume arguments."
+              : zh ? "每次通过标准输入发送请求，读取纯文本回复，程序退出后结束。交互程序请在终端打开。"
+                : "Reads a prompt from stdin and returns plain text on stdout. Use a terminal for interactive programs."}
+          </p>}
           <p className="leading-relaxed text-[var(--text-secondary)]">
             {zh
               ? "只添加可信程序。参数以明文保存在主机，请勿填写密钥。修改在下次启动助手时生效。"
@@ -592,7 +600,14 @@ export function AgentSettings() {
               )}
             </div>
             {a.id === "api" && canManage && (
-              <Action className={button} onClick={() => manage("profiles")}>
+              <Action
+                className={button}
+                onClick={() => {
+                  const el = document.getElementById("settings-api-profiles");
+                  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+                  else manage("models");
+                }}
+              >
                 {zh ? "配置 API" : "API profiles"}
               </Action>
             )}
@@ -710,7 +725,7 @@ export function AgentSettings() {
                     <option value="codex">codex (OpenAI Codex)</option>
                     <option value="claude_code">claude_code (Claude Code)</option>
                     <option value="opencode">opencode (OpenCode)</option>
-                    <option value="gemini_cli">gemini_cli (Gemini CLI)</option>
+                    <option value="pi">pi (Pi)</option>
                   </Choice>
                 </label>
                 <label>
@@ -725,32 +740,38 @@ export function AgentSettings() {
                 </label>
                 <label>
                   {zh
-                    ? "独立配置目录（自动映射 CODEX_HOME / CLAUDE_CONFIG_DIR）"
-                    : "Config home (CODEX_HOME / CLAUDE_CONFIG_DIR)"}
+                    ? "独立配置目录" : "Config home"} ({homeKey(instDriver)})
                   <Field
                     className={input + " font-mono-num"}
                     value={instConfigHome}
                     placeholder={
                       instDriver === "claude_code"
                         ? "~/.claude-work"
-                        : "~/.codex-work"
+                        : instDriver === "pi" ? "~/.pi/work" : instDriver === "opencode" ? "~/.config/opencode-work" : "~/.codex-work"
                     }
                     onChange={(e) => setInstConfigHome(e.target.value)}
                   />
                 </label>
-                <label>
-                  {zh ? "默认模型（可选）" : "Default model (optional)"}
-                  <Field
-                    className={input + " font-mono-num"}
-                    value={instDefaultModel}
+                <div className="space-y-1">
+                  <span className="block">{zh ? "默认模型（可选）" : "Default model (optional)"}</span>
+                  <ModelField
+                    provider={instDriver}
+                    value={{
+                      model: instDefaultModel || undefined,
+                      instanceId: instId || undefined,
+                    }}
+                    onChange={(sel) => setInstDefaultModel(sel.model ?? "")}
+                    allowManual
+                    hideEffort
+                    compact
+                    label=""
                     placeholder={
                       instDriver === "claude_code"
                         ? "claude-sonnet-4-6"
                         : "gpt-5.3-codex"
                     }
-                    onChange={(e) => setInstDefaultModel(e.target.value)}
                   />
-                </label>
+                </div>
               </div>
               <label className="block">
                 {zh ? "自定义二进制路径（可选）" : "Binary path override (optional)"}
@@ -761,21 +782,36 @@ export function AgentSettings() {
                   onChange={(e) => setInstBinOverride(e.target.value)}
                 />
               </label>
-              <label className="block">
-                {zh ? "附加环境变量（每行 KEY=VALUE，可选）" : "Extra env vars (KEY=VALUE per line, optional)"}
-                <TextField
-                  rows={2}
-                  className={input + " font-mono-num"}
-                  value={instEnvText}
-                  placeholder="OPENAI_BASE_URL=https://..."
-                  onChange={(e) => setInstEnvText(e.target.value)}
-                />
+              {instConfigHome.trim() && !managedHomes && <p className="text-xs text-[var(--accent-amber)]" role="status">
+                {zh ? "使用前请在限流与 CLI 配置中启用独立配置目录。关闭时此实例不会启动。" :
+                  "Enable separate config directories in Rate limits and CLI settings before using this instance."}
+              </p>}
+              <fieldset className="space-y-1.5">
+                <legend>{zh ? "附加环境变量" : "Environment variables"}</legend>
+                {instEnv.map((row,index) => <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] items-center gap-2" key={index}>
+                  <Field className={input} aria-label={zh?"变量名称":"Variable name"} placeholder="NAME" value={row.key}
+                    onChange={e => setInstEnv(instEnv.map((v,i)=>i===index?{...v,key:e.target.value}:v))}/>
+                  <Field className={input} aria-label={zh?"变量值":"Variable value"} placeholder={zh?"值":"Value"} value={row.value}
+                    onChange={e => setInstEnv(instEnv.map((v,i)=>i===index?{...v,value:e.target.value}:v))}/>
+                  <Action type="button" className={button} aria-label={zh?"移除变量":"Remove variable"}
+                    onClick={()=>setInstEnv(instEnv.filter((_,i)=>i!==index))}><Trash2 size={13}/></Action>
+                </div>)}
+                <Action type="button" className={button} onClick={()=>setInstEnv([...instEnv,{key:"",value:""}])}>
+                  <Plus size={13}/>{zh?"添加变量":"Add variable"}
+                </Action>
+                <p className="text-[11px] text-[var(--text-muted)]">{zh?"变量以明文保存。密钥请保存在 API 配置中。":
+                  "Values are stored as plain text. Store keys in an API profile."}</p>
+              </fieldset>
+              <label className="flex items-center gap-2">
+                <Checkbox wrapLabel={false} checked={instEnabled} onChange={e=>setInstEnabled(e.target.checked)}/>
+                {zh?"启用此实例":"Enable instance"}
               </label>
+              {error && <p role="alert" className="text-xs text-[var(--accent-rose)]">{error}</p>}
               <div className="flex justify-end gap-2">
                 <Action
                   type="button"
                   className={button}
-                  onClick={() => setShowInstanceForm(false)}
+                  disabled={instBusy} onClick={() => {setError("");setShowInstanceForm(false)}}
                 >
                   {zh ? "取消" : "Cancel"}
                 </Action>
@@ -798,6 +834,7 @@ export function AgentSettings() {
                       <strong className="font-mono-num text-[var(--text-primary)]">
                         {inst.driver}/{inst.name}
                       </strong>
+                      {!inst.enabled && <span>{zh?"已禁用":"Disabled"}</span>}
                       {inst.defaultModel && (
                         <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-px font-mono-num text-[10px] text-[var(--text-secondary)]">
                           {inst.defaultModel}
@@ -806,7 +843,7 @@ export function AgentSettings() {
                     </div>
                     <div className="font-mono-num truncate text-[10.5px] text-[var(--text-muted)]">
                       {[
-                        inst.configHome && `HOME=${inst.configHome}`,
+                        inst.configHome && homeKey(inst.driver) + `=${inst.configHome}`,
                         inst.binaryOverride && `BIN=${inst.binaryOverride}`,
                         Object.keys(inst.env ?? {}).length > 0 &&
                           `${Object.keys(inst.env ?? {}).length} env`,
@@ -824,14 +861,24 @@ export function AgentSettings() {
                     >
                       <Pencil size={13} />
                     </Action>
-                    <Action
-                      type="button"
-                      className={button}
+                    {confirmRemoveInstance === inst.id ? <>
+                      <Action type="button" disabled={instBusy} className={button}
+                        onClick={()=>setConfirmRemoveInstance("")}>{zh?"取消":"Cancel"}</Action>
+                      <Action type="button" disabled={instBusy} className={button} onClick={async()=>{
+                        setInstBusy(true);
+                        try {
+                          await deleteProviderInstance(inst.id);
+                          if (inst.id === instId) setShowInstanceForm(false);
+                          setConfirmRemoveInstance("");
+                        } catch (err) {
+                          showToast(err instanceof Error?err.message:String(err),"error");
+                        } finally { setInstBusy(false); }
+                      }}>{zh?"确认删除实例":"Confirm deletion"}</Action>
+                    </> : <Action type="button" className={button}
                       aria-label={zh ? "删除实例" : "Delete instance"}
-                      onClick={() => void deleteProviderInstance(inst.id)}
-                    >
+                      onClick={()=>setConfirmRemoveInstance(inst.id)}>
                       <Trash2 size={13} />
-                    </Action>
+                    </Action>}
                   </div>
                 </div>
               ))}

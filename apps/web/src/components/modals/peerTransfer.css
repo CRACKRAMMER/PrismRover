@@ -1,0 +1,113 @@
+.peer-transfer,
+.peer-transfer .transfer-body,
+.peer-transfer .transfer-preview {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.peer-transfer {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.peer-transfer .transfer-modes,
+.peer-transfer .transfer-row,
+.peer-transfer strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.peer-transfer .transfer-modes {
+  border-bottom: 1px solid var(--border-subtle);
+  gap: 14px;
+}
+.peer-transfer .transfer-preview {
+  padding: 12px 14px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  gap: 5px;
+}
+.peer-transfer .transfer-row.end {
+  justify-content: flex-end;
+}
+.peer-transfer strong {
+  font-weight: 560;
+  color: var(--text-primary);
+}
+.peer-transfer p svg {
+  display: inline;
+  vertical-align: middle;
+}
+.peer-transfer .transfer-row button,
+.peer-transfer [role="alert"] button {
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+.peer-transfer .transfer-modes button {
+  padding: 5px 1px 8px;
+  color: var(--text-secondary);
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+}
+.peer-transfer .transfer-modes button[aria-pressed="true"] {
+  color: var(--accent-sky);
+  border-color: currentColor;
+  font-weight: 550;
+}
+.peer-transfer .transfer-row button:hover:enabled {
+  border-color: var(--accent-sky);
+}
+.peer-transfer .transfer-row .transfer-primary {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  font-weight: 550;
+  border-color: transparent;
+}
+.peer-transfer button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.peer-transfer [role="alert"] {
+  color: var(--accent-red, var(--text-primary));
+}
+.peer-transfer small {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.transfer-changes details {
+  min-width: 0;
+}
+.transfer-changes summary {
+  cursor: pointer;
+  color: var(--accent-sky);
+}
+.transfer-changes pre {
+  margin-block: 6px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre;
+  font-size: 12px;
+  unicode-bidi: plaintext;
+}
+.transfer-file-option label {
+  cursor: pointer;
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  color: var(--text-primary);
+}
+.transfer-file-option p {
+  padding-inline-start: 25px;
+  margin-top: 6px;
+  font-size: 12px;
+}

@@ -26,7 +26,7 @@ use rover_crypto::ed25519_auth::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -172,6 +172,7 @@ impl CoordServer {
         auth: Option<Arc<dyn AuthProvider>>,
     ) -> Arc<Self> {
         let push_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
             .expect("reqwest client");
@@ -408,7 +409,13 @@ impl CoordServer {
             &dev.ed25519_pubkey,
             Utc::now().timestamp(),
         )
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid device signature"))?;
+        .map_err(|e| {
+            if e.contains("replayed") {
+                (StatusCode::UNAUTHORIZED, "replayed request signature")
+            } else {
+                (StatusCode::UNAUTHORIZED, "invalid device signature")
+            }
+        })?;
         Ok(dev)
     }
 
@@ -1030,16 +1037,30 @@ async fn handle_blind_notify(
                     && !d.push_endpoint.trim().is_empty()
                     && validate_push_endpoint(d.push_endpoint.trim()).is_ok()
             })
-            .map(|d| d.push_endpoint)
+            .map(|d| d.push_endpoint.trim().to_string())
             .take(16)
             .collect();
         let mut handles = Vec::with_capacity(targets.len());
         for ep in targets {
-            let client = srv.push_http.clone();
             let body_json = payload.clone();
             handles.push(tokio::spawn(async move {
+                let Ok(addrs) = resolve_and_validate_push_endpoint(&ep).await else {
+                    return false;
+                };
+                let Ok(parsed) = url::Url::parse(&ep) else {
+                    return false;
+                };
+                let mut builder = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(5));
+                if let Some(url::Host::Domain(host)) = parsed.host() {
+                    builder = builder.resolve_to_addrs(host, &addrs);
+                }
+                let Ok(client) = builder.build() else {
+                    return false;
+                };
                 client
-                    .post(&ep)
+                    .post(parsed)
                     .json(&body_json)
                     .send()
                     .await
@@ -1401,6 +1422,63 @@ fn sanitize_endpoints(eps: &[String]) -> Vec<String> {
     out
 }
 
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    !(a == 0 // 0.0.0.0/8 "this network" + unspecified
+        || v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT (RFC 6598)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 6to4 relay anycast
+        || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking (RFC 2544)
+        || a >= 240) // 240.0.0.0/4 reserved + 255.255.255.255 broadcast
+}
+
+fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): validate embedded IPv4 address.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let embedded = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+        return is_public_ipv4(embedded);
+    }
+    if v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA (RFC 4193)
+        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+    {
+        return false;
+    }
+    // Fail-closed: only IANA Global Unicast 2000::/3 is publicly routable.
+    if (segs[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Reject reserved/documentation/tunneling sub-ranges inside 2000::/3:
+    // - 2001:0000::/23 (IETF protocol assignments: Teredo, benchmarking, ORCHID, etc.)
+    // - 2001:db8::/32 (RFC 3849 documentation)
+    // - 2002::/16 (deprecated 6to4, can encapsulate private IPv4)
+    // - 3fff::/20 (RFC 9637 documentation)
+    !(segs[0] == 0x2001 && (segs[1] <= 0x01ff || segs[1] == 0x0db8)
+        || segs[0] == 0x2002
+        || (segs[0] == 0x3fff && segs[1] <= 0x0fff))
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
 /// Validates a per-device UnifiedPush / ntfy wakeup URL:
 /// strictly HTTPS, no credentials, max 512 chars, and blocks loopback/private/CGNAT/metadata hosts.
 pub fn validate_push_endpoint(raw: &str) -> Result<(), &'static str> {
@@ -1414,49 +1492,318 @@ pub fn validate_push_endpoint(raw: &str) -> Result<(), &'static str> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("credentials in pushEndpoint URL are forbidden");
     }
-    let host = parsed
-        .host_str()
-        .ok_or("pushEndpoint missing host")?
-        .trim_matches(|c| c == '[' || c == ']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host == "metadata"
-        || host == "metadata.google.internal"
-    {
-        return Err("pushEndpoint host is not publicly routable");
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if !is_public_ip(IpAddr::V4(v4)) {
+                return Err("pushEndpoint IP is private/loopback/metadata");
             }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6.to_ipv4_mapped().is_some_and(|v4| {
-                        v4.is_loopback() || v4.is_private() || v4.is_link_local()
-                    })
-            }
-        };
-        if blocked {
-            return Err("pushEndpoint IP is private/loopback/metadata");
         }
+        Some(url::Host::Ipv6(v6)) => {
+            if !is_public_ip(IpAddr::V6(v6)) {
+                return Err("pushEndpoint IP is private/loopback/metadata");
+            }
+        }
+        Some(url::Host::Domain(raw_domain)) => {
+            let host = raw_domain.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty()
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host == "metadata"
+                || host == "metadata.google.internal"
+            {
+                return Err("pushEndpoint host is not publicly routable");
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if !is_public_ip(ip) {
+                    return Err("pushEndpoint IP is private/loopback/metadata");
+                }
+            }
+        }
+        None => return Err("pushEndpoint missing host"),
     }
     Ok(())
 }
 
+async fn resolve_host_and_validate_public(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, &'static str> {
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "pushEndpoint DNS resolution timed out")?
+    .map_err(|_| "pushEndpoint DNS resolution failed")?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
+    if addrs.is_empty() {
+        return Err("pushEndpoint resolved to no addresses");
+    }
+    for addr in &addrs {
+        if !is_public_ip(addr.ip()) {
+            return Err("pushEndpoint resolved to non-public IP");
+        }
+    }
+    Ok(addrs)
+}
+
+/// Validates a per-device push endpoint URL, resolves its host via DNS, and verifies
+/// EVERY resolved address is strictly public so callers can pin those addresses on connect.
+pub async fn resolve_and_validate_push_endpoint(
+    raw_url: &str,
+) -> Result<Vec<SocketAddr>, &'static str> {
+    validate_push_endpoint(raw_url)?;
+    let parsed = url::Url::parse(raw_url).map_err(|_| "invalid pushEndpoint URL")?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let lookup_host = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.to_string(),
+        Some(url::Host::Ipv4(v4)) => v4.to_string(),
+        Some(url::Host::Ipv6(v6)) => v6.to_string(),
+        None => return Err("pushEndpoint missing host"),
+    };
+    resolve_host_and_validate_public(&lookup_host, port).await
+}
+
 #[allow(dead_code)]
 fn _unused_imports(_: ConnectInfo<SocketAddr>, _: Method) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rover_crypto::ed25519_auth::{
+        encode_ed25519_pubkey, sign_device_request, HEADER_DEVICE_ID, HEADER_SIGNATURE,
+        HEADER_TIMESTAMP,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn validate_push_endpoint_blocks_ssrf_ranges_and_accepts_public_ips() {
+        // IPv4-mapped IPv6 loopback, private, link-local, CGNAT
+        assert!(validate_push_endpoint("https://[::ffff:127.0.0.1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[::ffff:7f00:1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[::ffff:10.0.0.1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[::ffff:169.254.169.254]/latest").is_err());
+        assert!(validate_push_endpoint("https://[::ffff:100.64.1.1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[::ffff:0.0.0.0]/hook").is_err());
+
+        // CGNAT 100.64.0.0/10
+        assert!(validate_push_endpoint("https://100.64.1.1/hook").is_err());
+        assert!(validate_push_endpoint("https://100.64.0.0/hook").is_err());
+        assert!(validate_push_endpoint("https://100.127.255.255/hook").is_err());
+        // Adjacent non-CGNAT public IPs succeed
+        assert!(validate_push_endpoint("https://100.63.255.255/hook").is_ok());
+        assert!(validate_push_endpoint("https://100.128.0.1/hook").is_ok());
+
+        // IPv6 ULA fc00::/7 and link-local fe80::/10
+        assert!(validate_push_endpoint("https://[fd00::1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[fc00::1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[fe80::1]/hook").is_err());
+
+        // Link-local / cloud metadata 169.254.169.254 & metadata hostnames
+        assert!(validate_push_endpoint("https://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_push_endpoint("https://metadata.google.internal/computeMetadata/v1/").is_err());
+
+        // Loopback, private RFC1918, unspecified, multicast, documentation, reserved, NAT64/6to4
+        assert!(validate_push_endpoint("https://127.0.0.1/hook").is_err());
+        assert!(validate_push_endpoint("https://[::1]/hook").is_err());
+        assert!(validate_push_endpoint("https://10.0.0.1/hook").is_err());
+        assert!(validate_push_endpoint("https://172.16.0.1/hook").is_err());
+        assert!(validate_push_endpoint("https://192.168.1.1/hook").is_err());
+        assert!(validate_push_endpoint("https://0.0.0.0/hook").is_err());
+        assert!(validate_push_endpoint("https://0.1.2.3/hook").is_err());
+        assert!(validate_push_endpoint("https://[::]/hook").is_err());
+        assert!(validate_push_endpoint("https://224.0.0.1/hook").is_err());
+        assert!(validate_push_endpoint("https://[ff02::1]/hook").is_err());
+        assert!(validate_push_endpoint("https://192.0.2.1/hook").is_err());
+        assert!(validate_push_endpoint("https://198.51.100.1/hook").is_err());
+        assert!(validate_push_endpoint("https://203.0.113.1/hook").is_err());
+        assert!(validate_push_endpoint("https://198.18.0.1/hook").is_err());
+        assert!(validate_push_endpoint("https://240.0.0.1/hook").is_err());
+        assert!(validate_push_endpoint("https://[2001:db8::1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[3fff::1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[64:ff9b::127.0.0.1]/hook").is_err());
+        assert!(validate_push_endpoint("https://[2002:7f00:1::]/hook").is_err());
+
+        // Valid public IPv4 & IPv6 literals accepted
+        assert!(validate_push_endpoint("https://1.1.1.1/hook").is_ok());
+        assert!(validate_push_endpoint("https://8.8.8.8:8443/hook").is_ok());
+        assert!(validate_push_endpoint("https://[2606:4700:4700::1111]/hook").is_ok());
+        assert!(validate_push_endpoint("https://[2001:4860:4860::8888]/hook").is_ok());
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_push_endpoint_rejects_localhost_and_accepts_public_ip() {
+        // Hostname string guard rejects localhost immediately.
+        assert!(resolve_and_validate_push_endpoint("https://localhost/hook")
+            .await
+            .is_err());
+        assert!(resolve_and_validate_push_endpoint("https://[::ffff:127.0.0.1]/hook")
+            .await
+            .is_err());
+        assert!(resolve_and_validate_push_endpoint("https://100.64.1.1/hook")
+            .await
+            .is_err());
+        assert!(resolve_and_validate_push_endpoint("https://[fd00::1]/hook")
+            .await
+            .is_err());
+        assert!(resolve_and_validate_push_endpoint("https://169.254.169.254/latest")
+            .await
+            .is_err());
+
+        // Exercise actual DNS lookup_host resolution path against "localhost" -> must reject non-public IP.
+        let dns_err = resolve_host_and_validate_public("localhost", 443)
+            .await
+            .expect_err("localhost DNS resolution must be rejected");
+        assert_eq!(dns_err, "pushEndpoint resolved to non-public IP");
+
+        // Valid public IPv4 & IPv6 literals resolve and validate cleanly offline.
+        let v4_addrs = resolve_and_validate_push_endpoint("https://1.1.1.1/hook")
+            .await
+            .expect("public IPv4 should pass");
+        assert_eq!(
+            v4_addrs,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443)]
+        );
+
+        let v6_addrs = resolve_and_validate_push_endpoint("https://[2606:4700:4700::1111]:8443/hook")
+            .await
+            .expect("public IPv6 should pass");
+        assert_eq!(
+            v6_addrs,
+            vec![SocketAddr::new(
+                IpAddr::V6("2606:4700:4700::1111".parse().unwrap()),
+                8443
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn blind_push_webhook_does_not_follow_redirects_and_rejects_replayed_requests() {
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_get = secret_hits.clone();
+        let secret_hits_post = secret_hits.clone();
+
+        let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let hook_router = Router::new()
+            .route(
+                "/hook",
+                post(move || async move {
+                    (
+                        StatusCode::FOUND,
+                        [("location", "/internal-metadata")],
+                    )
+                }),
+            )
+            .route(
+                "/internal-metadata",
+                get(move || {
+                    let hits = secret_hits_get.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                })
+                .post(move || {
+                    let hits = secret_hits_post.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let hook_task = tokio::spawn(async move {
+            let _ = axum::serve(hook_listener, hook_router).await;
+        });
+
+        let store = CoordStore::open(":memory:").unwrap();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let pub_b64 = encode_ed25519_pubkey(&signing.verifying_key());
+        let dev = store
+            .register_device(Device {
+                device_id: "dev_ssrf_test".into(),
+                owner_sub: "usr_ssrf".into(),
+                alias: "box".into(),
+                role: "host".into(),
+                ed25519_pubkey: pub_b64,
+                dtls_fingerprint: "sha-256 AA:BB".into(),
+                dtls_expires_at: String::new(),
+                advertised_endpoints: vec![],
+                push_endpoint: String::new(),
+                last_seen_at: String::new(),
+                revoked: false,
+                created_at: String::new(),
+            })
+            .unwrap();
+
+        let srv = CoordServer::new(
+            CoordServerConfig {
+                blind_push: BlindPushConfig {
+                    webhook_url: format!("http://{hook_addr}/hook"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            store,
+            None,
+        );
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_addr = coord_listener.local_addr().unwrap();
+        let coord_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                coord_listener,
+                srv.router().into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let body = br#"{"device_id":"dev_ssrf_test","event_type":"agent_done"}"#;
+        let (h_dev, h_ts, h_sig) = sign_device_request(
+            &signing,
+            &dev.device_id,
+            "POST",
+            "/api/v1/notify/blind",
+            body,
+            Utc::now().timestamp(),
+        );
+
+        let resp = client
+            .post(format!("http://{coord_addr}/api/v1/notify/blind"))
+            .header(HEADER_DEVICE_ID, &h_dev)
+            .header(HEADER_TIMESTAMP, &h_ts)
+            .header(HEADER_SIGNATURE, &h_sig)
+            .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let payload: Value = resp.json().await.unwrap();
+        assert_eq!(payload["webhookDelivered"], json!(false));
+        assert_eq!(
+            secret_hits.load(Ordering::SeqCst),
+            0,
+            "push_http must never follow 30x redirects"
+        );
+
+        // Exact replay of the same signed request must be rejected with 401!
+        let replay = client
+            .post(format!("http://{coord_addr}/api/v1/notify/blind"))
+            .header(HEADER_DEVICE_ID, &h_dev)
+            .header(HEADER_TIMESTAMP, &h_ts)
+            .header(HEADER_SIGNATURE, &h_sig)
+            .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let replay_body: Value = replay.json().await.unwrap();
+        assert_eq!(replay_body["error"], json!("replayed request signature"));
+
+        hook_task.abort();
+        coord_task.abort();
+    }
+}

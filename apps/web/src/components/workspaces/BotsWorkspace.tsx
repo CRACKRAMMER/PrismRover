@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { workspaceNavigation } from "@/store/workspaceNavigation";
+import "./bots.css";
+import { profileAvailable } from "@/components/ui/modelCatalog.logic";
+import { agentAvailable } from "@/store/agentAvailability";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   ChevronDown,
@@ -18,7 +22,9 @@ import {
 import { Checkbox, Tag } from "@crackrammer/prism-design-react";
 import type { BotConfig, PermissionPolicy } from "@prism-rover/protocol";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
+import { ModelField } from "@/components/ui/ModelPicker";
 import { ExpandSidebar, ResumePanel } from "@/components/canvas/WorkspaceStart";
+import { BotHomeView } from "./BotHomeView";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { useV2Store } from "@/store/useV2Store";
 
@@ -30,7 +36,6 @@ interface BotTemplate {
   descriptionEn: string;
   icon: string;
   policy: PermissionPolicy;
-  scheduleEvery: string;
   systemPrompt: string;
   quickPromptZh: string;
   quickPromptEn: string;
@@ -41,11 +46,10 @@ const BOT_TEMPLATES: BotTemplate[] = [
     key: "scout",
     name: "Scout",
     titleZh: "问题分诊与跨仓巡检",
-    descriptionZh: "每日巡检仓库变更、未决工单与阻塞线程，生成优先级清晰的行动摘要。",
+    descriptionZh: "巡检仓库变更、未决工单与阻塞线程，生成优先级清晰的行动摘要。",
     descriptionEn: "Triages open issues, repo status, and blocked threads into a prioritized digest.",
     icon: "scout",
     policy: "auto",
-    scheduleEvery: "daily",
     systemPrompt:
       "You are Scout, an engineering triage bot. Inspect git status, open issues/blockers, and produce a concise prioritized summary with concrete next actions. Never make destructive edits without approval.",
     quickPromptZh: "请巡检当前项目状态与近期改动，梳理需要优先处理的事项。",
@@ -59,7 +63,6 @@ const BOT_TEMPLATES: BotTemplate[] = [
     descriptionEn: "Reviews working diffs for logic bugs, security risks, edge cases, and missing tests.",
     icon: "review",
     policy: "request_review",
-    scheduleEvery: "",
     systemPrompt:
       "You are Review Buddy, a strict staff-level code reviewer. Examine the active diff and recent commits, call out concrete bugs, security vulnerabilities, race conditions, and missing tests with exact file:line citations.",
     quickPromptZh: "请审阅当前工作区 Diff，按严重程度列出潜在 Bug、安全问题与改进建议。",
@@ -73,7 +76,6 @@ const BOT_TEMPLATES: BotTemplate[] = [
     descriptionEn: "Runs tests/linters, isolates root causes of flaky or broken checks, and proposes minimal fixes.",
     icon: "ci",
     policy: "auto",
-    scheduleEvery: "",
     systemPrompt:
       "You are CI Watch, a build & test reliability bot. Run the repository's test/lint commands, identify failing root causes cleanly, and propose minimal verified fixes without unrelated refactors.",
     quickPromptZh: "请检查当前仓库的构建与测试状态，如有失败请定位根因并提出修复方案。",
@@ -87,7 +89,6 @@ const BOT_TEMPLATES: BotTemplate[] = [
     descriptionEn: "Compiles recent commits and diffs into structured user-facing release notes.",
     icon: "release",
     policy: "request_review",
-    scheduleEvery: "weekly",
     systemPrompt:
       "You are Release Notes bot. Read recent git history and summarize user-facing features, bug fixes, breaking changes, and upgrade instructions in crisp Markdown.",
     quickPromptZh: "请根据近期提交记录整理一份清晰的版本更新日志（Markdown）。",
@@ -95,19 +96,30 @@ const BOT_TEMPLATES: BotTemplate[] = [
   },
 ];
 
-interface ModelOption {
-  id: string;
-  profileId?: string;
-  profileName?: string;
+export interface BotsWorkspaceProps {
+  embedded?: boolean;
+  onSwitchToTriggers?: () => void;
 }
 
-export function BotsWorkspace() {
+export function BotsWorkspace({
+  embedded = false,
+  onSwitchToTriggers,
+}: BotsWorkspaceProps = {}) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
-  const transport = useWorkbenchStore((s) => s.transport);
+  const owner=useWorkbenchStore(s=>s.access==="control"&&s.canManageAgents);
   const repos = useWorkbenchStore((s) => s.repos);
   const agents = useWorkbenchStore((s) => s.agents);
-  const apiProfiles = useWorkbenchStore((s) => s.apiProfiles);
+  const host = useWorkbenchStore((s) => s.activeNodeId);
+  const instances = useWorkbenchStore((s) => s.providerInstances);
+  const savedProfiles = useWorkbenchStore((s) => s.apiProfiles);
+  const apiProfiles = useMemo(()=>savedProfiles.filter(p=>profileAvailable(p.id,instances)),[savedProfiles,instances]);
+  const activeTree = useWorkbenchStore(s=>s.worktrees.find(w=>w.id===s.activeWorktreeId));
+  const trees=useWorkbenchStore(s=>s.worktrees);
+  const definition=useRef<HTMLElement>(null);
+  const [removing,remove]=useState<BotConfig>();
+  const activeRepo=repos.find(r=>r.id===activeTree?.repoId)?.id||"";
+  const [firstPrompt,setFirstPrompt]=useState("");
   const setWorkspaceView = useWorkbenchStore((s) => s.setWorkspaceView);
 
   const bots = useV2Store((s) => s.bots);
@@ -119,6 +131,9 @@ export function BotsWorkspace() {
   const runBot = useV2Store((s) => s.runBot);
 
   const [guideOpen, setGuideOpen] = useState(true);
+  const useNav = workspaceNavigation(useWorkbenchStore(s=>s.transport));
+  const selectedBotId=useNav(s=>s.bot);
+  const setSelectedBotId=useNav.getState().selectBot;
   const [editing, setEditing] = useState<Partial<BotConfig> | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -128,9 +143,7 @@ export function BotsWorkspace() {
   const [model, setModel] = useState("");
   const [profileId, setProfileId] = useState("");
   const [policy, setPolicy] = useState<PermissionPolicy>("auto");
-  const [scheduleEvery, setScheduleEvery] = useState("");
   const [enabled, setEnabled] = useState(true);
-  const [models, setModels] = useState<ModelOption[]>([]);
   const [quickPrompts, setQuickPrompts] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -141,63 +154,18 @@ export function BotsWorkspace() {
     if (bots.length > 0) setGuideOpen(false);
   }, [bots.length]);
 
-  const providerOptions = useMemo(() => {
-    const list = agents.map((a) => ({
-      id: a.id,
-      label:
-        a.id === "api"
-          ? zh
-            ? "API 端点"
-            : "API Profiles"
-          : a.label || (a as { name?: string }).name || a.id,
-      available: a.available ?? true,
-    }));
-    if (!list.some((p) => p.id === "api") && apiProfiles.length > 0) {
-      list.push({
-        id: "api",
-        label: zh ? "API 端点" : "API Profiles",
-        available: true,
-      });
-    }
-    if (list.length === 0) {
-      list.push(
-        { id: "codex", label: "OpenAI Codex", available: true },
-        { id: "claude_code", label: "Claude Code", available: true },
-      );
-    }
-    return list;
-  }, [agents, apiProfiles, zh]);
+  useEffect(()=>{
+    if(editing)definition.current?.scrollIntoView({block:"start"});
+  },[editing]);
 
-  useEffect(() => {
-    if (!editing || !provider) return;
-    let cancelled = false;
-    void transport
-      .call("agent.listModels", { provider })
-      .then((res) => {
-        if (cancelled) return;
-        const fetched = res.models ?? [];
-        if (provider === "api") {
-          const merged: ModelOption[] = apiProfiles.map((p) => ({
-            id: p.model,
-            profileId: p.id,
-            profileName: p.name,
-          }));
-          for (const m of fetched) {
-            if (!merged.some((x) => x.id === m.id && x.profileId === m.profileId))
-              merged.push(m);
-          }
-          setModels(merged);
-        } else {
-          setModels(fetched);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setModels([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [editing, provider, apiProfiles, transport]);
+  const projectTree=trees.find(w=>w.repoId===repoId && w.isMain && w.status==="ready" && (!w.targetId||w.targetId==="local"));
+  const providerOptions = useMemo(() => {
+    const list=agents.filter(a=>a.id!=="api" && agentAvailable(a,projectTree?.id||"")).map(a=>({
+      id:a.id,label:a.label || a.id, available:true,
+    }));
+    if(apiProfiles.length>0)list.push({id:"api", label:zh?"API 端点":"API Profiles", available:true});
+    return list;
+  }, [agents,apiProfiles,projectTree,zh]);
 
   const defaultProviderId =
     providerOptions.find((p) => p.available)?.id ??
@@ -206,20 +174,25 @@ export function BotsWorkspace() {
 
   const openCreateForm = () => {
     setEditing({});
+    setGuideOpen(false);
+    remove(undefined);
+    setFirstPrompt("");
     setName("");
     setDescription("");
     setSystemPrompt("");
-    setRepoId(repos[0]?.id ?? "");
+    setRepoId(activeRepo);
     setProvider(defaultProviderId);
-    setModel("");
+    setModel(defaultProviderId==="api" ? (apiProfiles[0]?.model??""):"");
     setProfileId(defaultProviderId === "api" ? (apiProfiles[0]?.id ?? "") : "");
     setPolicy("auto");
-    setScheduleEvery("");
     setEnabled(true);
   };
 
   const openEditForm = (bot: BotConfig) => {
     setEditing(bot);
+    setGuideOpen(false);
+    remove(undefined);
+    setFirstPrompt("");
     setName(bot.name);
     setDescription(bot.description);
     setSystemPrompt(bot.systemPrompt);
@@ -228,30 +201,26 @@ export function BotsWorkspace() {
     setModel(bot.model ?? "");
     setProfileId(bot.profileId ?? "");
     setPolicy(bot.policy || "auto");
-    setScheduleEvery(bot.scheduleEvery ?? "");
     setEnabled(bot.enabled);
   };
 
-  const installTemplate = async (tpl: BotTemplate) => {
-    await upsertBot({
-      name: tpl.name,
-      description: zh ? tpl.descriptionZh : tpl.descriptionEn,
-      icon: tpl.icon,
-      systemPrompt: tpl.systemPrompt,
-      repoId: repos[0]?.id ?? "",
-      provider: defaultProviderId,
-      model: defaultProviderId === "api" ? (apiProfiles[0]?.model ?? "") : "",
-      profileId: defaultProviderId === "api" ? (apiProfiles[0]?.id ?? "") : "",
-      policy: tpl.policy,
-      scheduleEvery: tpl.scheduleEvery,
-      enabled: true,
-    });
+  const installTemplate = (tpl: BotTemplate) => {
+    openCreateForm();
+    setEditing({icon:tpl.icon});
+    setName(tpl.name);
+    setDescription(zh ? tpl.descriptionZh : tpl.descriptionEn);
+    setSystemPrompt(tpl.systemPrompt);
+    setPolicy(tpl.policy);
+    setFirstPrompt(zh ? tpl.quickPromptZh : tpl.quickPromptEn);
   };
 
+  const canSave=!!name.trim() && (!repoId||!!projectTree) &&
+    (!enabled || (providerOptions.some(p=>p.id===provider) && (provider!=="api" || apiProfiles.some(p=>p.id===profileId))));
   const handleSave = async () => {
-    if (!name.trim()) return;
+    if (!canSave || saving) return;
     const saved = await upsertBot({
       id: editing?.id,
+      updatedAt:editing?.updatedAt,
       name: name.trim(),
       description: description.trim(),
       icon: editing?.icon || "bot",
@@ -261,18 +230,29 @@ export function BotsWorkspace() {
       model,
       profileId,
       policy,
-      scheduleEvery,
       enabled,
     });
-    if (saved) setEditing(null);
+    if (saved) {
+      if(firstPrompt)setQuickPrompts(prev=>({...prev,[saved.id]:firstPrompt}));
+      setEditing(null);
+    }
+  };
+
+  const start=async(bot:BotConfig,prompt:string)=>{
+    if(running)return;
+    if(!prompt.trim()){setSelectedBotId(bot.id);return;}
+    if(await runBot(bot,prompt.trim())) {
+      setQuickPrompts(prev=>prev[bot.id]===prompt?{...prev,[bot.id]:""}:prev);
+      setSelectedBotId(bot.id);
+    }
   };
 
   const repoNameOf = (id?: string) =>
     id
       ? (repos.find((r) => r.id === id)?.name ?? id)
       : zh
-        ? "全局 · 跨项目"
-        : "Global · All repos";
+        ? "独立工作区"
+        : "Dedicated workspace";
 
   const policyLabel = (p: string) =>
     p === "turbo"
@@ -283,19 +263,30 @@ export function BotsWorkspace() {
           : "Review"
         : "Auto";
 
-  const selectedModelVal = profileId ? `profile:${profileId}:${model}` : model;
+  const activeBot = selectedBotId ? bots.find((b) => b.id === selectedBotId) ?? null : null;
+
+  if (activeBot && !editing) {
+    return (
+      <BotHomeView key={JSON.stringify([host,activeBot.id])}
+        bot={activeBot}
+        embedded={embedded}
+        onBack={() => setSelectedBotId(null)}
+        onEdit={(b) => openEditForm(b)}
+      />
+    );
+  }
 
   return (
     <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Header */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-5">
+      <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
-          <ExpandSidebar />
-          <Bot className="h-4 w-4 shrink-0 text-[var(--accent-amber)]" />
-          <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+          {!embedded && <ExpandSidebar />}
+          <Bot className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <h2 className="shrink-0 text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
             Bots
           </h2>
-          <span className="hidden text-[11.5px] text-[var(--text-muted)] md:inline">
+          <span className="hidden min-w-0 truncate text-[11.5px] text-[var(--text-muted)] xl:inline">
             {zh
               ? "可复用的自动化工程助手与定时巡检角色"
               : "Reusable specialized engineering assistants"}
@@ -310,7 +301,7 @@ export function BotsWorkspace() {
             <HelpCircle className="h-3.5 w-3.5" />
             <span>{zh ? "如何使用" : "Guide"}</span>
           </Action>
-          {!viewOnly && (
+          {owner && (
             <Action
               type="button"
               onClick={openCreateForm}
@@ -320,7 +311,7 @@ export function BotsWorkspace() {
               <span>{zh ? "新建 Bot" : "New Bot"}</span>
             </Action>
           )}
-          <ResumePanel />
+          {!embedded && <ResumePanel />}
         </div>
       </header>
 
@@ -384,8 +375,8 @@ export function BotsWorkspace() {
           </section>
 
           {/* Create / Edit Bot Form */}
-          {editing && (
-            <section className="space-y-3 rounded-xl border border-[var(--accent-sky)]/45 bg-[var(--bg-surface)] p-4">
+          {owner && editing && (
+            <section ref={definition} data-testid="bot-definition" className="bot-definition space-y-3 rounded-xl border border-[var(--accent-sky)]/45 bg-[var(--bg-surface)] p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
                   {editing.id
@@ -416,9 +407,9 @@ export function BotsWorkspace() {
                 </label>
                 <label className="space-y-1 text-[11.5px] text-[var(--text-secondary)]">
                   <span>{zh ? "绑定项目" : "Bound Repository"}</span>
-                  <Choice value={repoId} onChange={(e) => setRepoId(e.target.value)}>
+                  <Choice aria-label={zh?"绑定项目":"Bound Repository"} value={repoId} disabled={!!editing.threadId} onChange={(e) => setRepoId(e.target.value)}>
                     <option value="">
-                      {zh ? "全局 · 跨项目运行" : "Global · All repositories"}
+                      {zh ? "独立工作区" : "Dedicated workspace"}
                     </option>
                     {repos.map((r) => (
                       <option key={r.id} value={r.id}>
@@ -451,6 +442,7 @@ export function BotsWorkspace() {
                       setModel(firstProf?.model ?? "");
                     }}
                   >
+                    {!providerOptions.some(p=>p.id===provider)&&<option disabled value={provider}>{zh?"选择可用助手":"Select an available assistant"}</option>}
                     {providerOptions.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.label}
@@ -459,45 +451,36 @@ export function BotsWorkspace() {
                   </Choice>
                 </label>
 
-                <label className="space-y-1 text-[11.5px] text-[var(--text-secondary)]">
-                  <span>{zh ? "模型 / API Profile" : "Model / Profile"}</span>
-                  <Choice
-                    value={selectedModelVal}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (raw.startsWith("profile:")) {
-                        const rest = raw.slice("profile:".length);
-                        const sep = rest.indexOf(":");
-                        setProfileId(sep >= 0 ? rest.slice(0, sep) : rest);
-                        setModel(sep >= 0 ? rest.slice(sep + 1) : "");
-                      } else {
-                        setProfileId("");
-                        setModel(raw);
-                      }
+                <div className="space-y-1 text-[11.5px] text-[var(--text-secondary)]">
+                  <span className="block">{zh ? "模型 / API Profile" : "Model / Profile"}</span>
+                  <ModelField
+                    provider={provider}
+                    value={{
+                      model: model || undefined,
+                      profileId: provider === "api" ? profileId || undefined : undefined,
                     }}
-                    className="font-mono-num"
-                  >
-                    {provider !== "api" && (
-                      <option value="">{zh ? "引擎默认模型" : "Engine default"}</option>
-                    )}
-                    {models.map((m) => {
-                      const val = m.profileId
-                        ? `profile:${m.profileId}:${m.id}`
-                        : m.id;
-                      const lbl = m.profileName
-                        ? `${m.profileName} · ${m.id}`
-                        : m.id;
-                      return (
-                        <option key={val} value={val}>
-                          {lbl}
-                        </option>
-                      );
-                    })}
-                  </Choice>
-                </label>
+                    onChange={(sel) => {
+                      setModel(sel.model ?? "");
+                      setProfileId(provider === "api" ? sel.profileId ?? "" : "");
+                    }}
+                    allowManual
+                    hideEffort
+                    compact
+                    label=""
+                    placeholder={
+                      provider === "api"
+                        ? zh
+                          ? "自动选用 Profile 模型"
+                          : "Auto-pick profile model"
+                        : zh
+                          ? "引擎默认模型"
+                          : "Engine default"
+                    }
+                  />
+                </div>
 
                 <label className="space-y-1 text-[11.5px] text-[var(--text-secondary)]">
-                  <span>{zh ? "权限护栏" : "Permission Policy"}</span>
+                  <span>{zh ? "操作权限" : "Permission Policy"}</span>
                   <Choice
                     value={policy}
                     onChange={(e) => setPolicy(e.target.value as PermissionPolicy)}
@@ -537,6 +520,8 @@ export function BotsWorkspace() {
                     onChange={(e) => setEnabled(e.target.checked)}
                   />
                   <span>{zh ? "启用此 Bot" : "Enabled"}</span>
+                  {repoId&&!projectTree?<span role="status">{zh?"请选择可用的本机项目":"Choose a local project with a ready main checkout"}</span>:
+                    !canSave&&!!name.trim()&&<span role="status">{zh?"请选择可用助手和模型":"Select an available assistant and model"}</span>}
                 </label>
                 <div className="flex items-center gap-1.5">
                   <Action type="button" onClick={() => setEditing(null)}>
@@ -544,7 +529,7 @@ export function BotsWorkspace() {
                   </Action>
                   <Action
                     type="button"
-                    disabled={saving || !name.trim()}
+                    disabled={saving || !canSave}
                     onClick={() => void handleSave()}
                     className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] disabled:opacity-40"
                   >
@@ -568,7 +553,10 @@ export function BotsWorkspace() {
               </h3>
               <Action
                 type="button"
-                onClick={() => setWorkspaceView("automations")}
+                onClick={() => {
+                  if (onSwitchToTriggers) onSwitchToTriggers();
+                  else setWorkspaceView("automations");
+                }}
                 className="inline-flex items-center gap-1 text-[11.5px] text-[var(--accent-sky)] hover:underline"
               >
                 <Clock className="h-3.5 w-3.5" />
@@ -579,8 +567,8 @@ export function BotsWorkspace() {
             {bots.length === 0 ? (
               <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-[12px] text-[var(--text-muted)]">
                 {zh
-                  ? "还没有已保存的 Bot。点击下方任意推荐模板一键创建，或点击右上角「新建 Bot」。"
-                  : "No saved bots yet. Install a recommended template below or create a custom bot."}
+                  ? "还没有已保存的 Bot。使用下方的模板，或点击右上角「新建 Bot」。"
+                  : "No saved bots yet. Use a template below or create a custom bot."}
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -588,25 +576,29 @@ export function BotsWorkspace() {
                   const quickPrompt = quickPrompts[bot.id] ?? "";
                   return (
                     <div
-                      key={bot.id}
+                      key={bot.id} data-testid="bot-card"
                       className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
                     >
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedBotId(bot.id)}
+                              className="flex items-center gap-1.5 text-left hover:text-[var(--accent-sky)]"
+                            >
                               <Bot className="h-4 w-4 shrink-0 text-[var(--accent-amber)]" />
-                              <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                              <span className="truncate text-[13px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent-sky)]">
                                 {bot.name}
                               </span>
-                            </div>
+                            </button>
                             {bot.description && (
                               <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
                                 {bot.description}
                               </p>
                             )}
                           </div>
-                          {!viewOnly && (
+                          {owner && (
                             <div className="flex shrink-0 items-center gap-0.5">
                               <Action
                                 type="button"
@@ -619,7 +611,7 @@ export function BotsWorkspace() {
                               <Action
                                 type="button"
                                 title={zh ? "删除 Bot" : "Delete bot"}
-                                onClick={() => void deleteBot(bot.id)}
+                                onClick={() => remove(bot)}
                                 className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-rose)]"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -650,8 +642,16 @@ export function BotsWorkspace() {
                         </div>
                       </div>
 
-                      {!viewOnly && (
-                        <div className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+                      {!bot.enabled&&<span className="text-[var(--text-secondary)]">{zh?"已停用":"Disabled"}</span>}
+                      {owner && removing?.id===bot.id && removing.updatedAt===bot.updatedAt && (
+                        <div className="bot-remove" role="group" aria-label={zh?"删除 Bot":"Delete bot"}>
+                          <p>{zh?"删除后保留对话记录，关联的触发器将暂停。":"Keep conversations and pause linked triggers when deleting this bot?"}</p>
+                          <Action type="button" onClick={()=>remove(undefined)}>{zh?"取消":"Cancel"}</Action>
+                          <Action type="button" onClick={()=>void deleteBot(removing).then(ok=>{if(ok)remove(undefined);})}>{zh?"确认删除":"Confirm deletion"}</Action>
+                        </div>
+                      )}
+                      {!viewOnly && bot.enabled && (
+                        <div className="bot-initial flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
                           <Field
                             value={quickPrompt}
                             onChange={(e) =>
@@ -663,7 +663,7 @@ export function BotsWorkspace() {
                             onKeyDown={(e) => {
                               if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                                 e.preventDefault();
-                                void runBot(bot.id, quickPrompt.trim() || undefined);
+                                void start(bot,quickPrompt);
                               }
                             }}
                             placeholder={
@@ -676,9 +676,7 @@ export function BotsWorkspace() {
                           <Action
                             type="button"
                             disabled={running}
-                            onClick={() =>
-                              void runBot(bot.id, quickPrompt.trim() || undefined)
-                            }
+                            onClick={() => void start(bot,quickPrompt)}
                             className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] disabled:opacity-40"
                           >
                             <Play className="h-3.5 w-3.5" />
@@ -688,8 +686,8 @@ export function BotsWorkspace() {
                                   ? "运行"
                                   : "Run"
                                 : zh
-                                  ? "打开对话"
-                                  : "Open"}
+                                  ? "进入主页"
+                                  : "Open Home"}
                             </span>
                           </Action>
                         </div>
@@ -702,10 +700,10 @@ export function BotsWorkspace() {
           </section>
 
           {/* 4 One-Click Built-in Templates */}
-          {!viewOnly && (
+          {owner && (
             <section className="space-y-2.5 pb-6">
               <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-                {zh ? "推荐 Bot 模板（一键启用）" : "Recommended Bot Templates"}
+                {zh ? "推荐 Bot 模板" : "Recommended Bot Templates"}
               </h3>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {BOT_TEMPLATES.map((tpl) => {
@@ -718,12 +716,12 @@ export function BotsWorkspace() {
                       className="flex items-start justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3"
                     >
                       <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-col gap-0.5">
                           <span className="font-semibold text-[12.5px] text-[var(--text-primary)]">
                             {tpl.name}
                           </span>
                           <span className="text-[11px] text-[var(--text-muted)]">
-                            · {zh ? tpl.titleZh : tpl.key}
+                            {zh ? tpl.titleZh : tpl.key}
                           </span>
                         </div>
                         <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
@@ -741,7 +739,7 @@ export function BotsWorkspace() {
                             ? "再建一份"
                             : "Add Copy"
                           : zh
-                            ? "一键添加"
+                            ? "使用模板"
                             : "Add Bot"}
                       </Action>
                     </div>

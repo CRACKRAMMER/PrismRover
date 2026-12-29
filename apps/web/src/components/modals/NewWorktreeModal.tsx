@@ -7,7 +7,8 @@ import { useT, useWorkbenchStore as store } from "@/store/useWorkbenchStore";
 
 export function NewWorktreeModal() {
   const open = store((s) => s.newWorktreeOpen);
-  return open ? <WorktreeForm /> : null;
+  const host=store(s=>s.activeNodeId);
+  return open ? <WorktreeForm key={host}/> : null;
 }
 
 function WorktreeForm() {
@@ -21,9 +22,11 @@ function WorktreeForm() {
   const host = store((s) => s.activeNodeId);
   const node = store((s) => s.nodes.find((n) => n.id === host));
   const viewOnly = store((s) => s.access === "view");
-  const [id, choose] = useState(trees.find((w) => w.id === active)?.repoId);
-  const repo = repos.find((r) => r.id === id) ?? repos[0];
-  const [branch, setBranch] = useState("");
+  const maySetup = store(s => s.canManageAgents && s.access==="control");
+  const intent = store((s) => s.branchIntent);
+  const [id, choose] = useState(intent?.repoId ?? trees.find((w) => w.id === active)?.repoId);
+  const repo = repos.find((r) => r.id === id) ?? (intent ? undefined : repos[0]);
+  const [branch, setBranch] = useState(intent?.branch ?? "");
   const [base, setBase] = useState<string>();
   const [setup, run] = useState(false);
   const [busy, wait] = useState(false);
@@ -67,7 +70,7 @@ function WorktreeForm() {
           branch: name,
           baseBranch: base?.trim() || repo.defaultBranch || "main",
           targetId: host,
-          runSetupCommands: setup,
+          runSetupCommands: maySetup && commands.length>0 && setup,
         });
       if (outcome?.setupTrustRequired) {
         setPendingTrust({
@@ -82,7 +85,7 @@ function WorktreeForm() {
     }
   }
   async function confirmTrust() {
-    if (!pendingTrust || busy) return;
+    if (!pendingTrust || busy || !maySetup) return;
     wait(true);
     fail("");
     try {
@@ -94,7 +97,7 @@ function WorktreeForm() {
       wait(false);
     }
   }
-  if (pendingTrust) {
+  if (pendingTrust && maySetup) {
     return (
       <Modal
         open
@@ -194,7 +197,8 @@ function WorktreeForm() {
               {links.join(", ")}
             </p>
           )}
-          {commands.length > 0 && (
+          {!maySetup && commands.length>0 && <small>{zh?"请在主机上确认和运行初始化脚本":"Review and run setup commands on the host"}</small>}
+          {maySetup && commands.length > 0 && (
             <details>
               <summary>{zh ? "初始化选项" : "Setup options"}</summary>
               <pre>{commands.join("\n")}</pre>

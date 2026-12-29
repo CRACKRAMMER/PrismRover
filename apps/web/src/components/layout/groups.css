@@ -1,0 +1,25 @@
+.session-groups{border-bottom:1px solid var(--border-subtle);margin-bottom:9px;padding:0 0 10px;font-size:12px;color:var(--text-secondary)}
+.session-groups :is(.group-caption,.group-heading,.group-details,.group-entry){display:flex;align-items:center;gap:7px;min-width:0}
+.session-groups :is(.group-caption,.group-heading){justify-content:space-between}
+.session-groups svg{flex:none}
+.session-groups .group-caption{font-size:11.5px;padding:3px 8px 5px}
+.session-groups .group-caption button{font-size:10.5px;color:var(--text-muted)}
+.session-groups button:enabled:hover{color:var(--text-primary);background:var(--bg-hover)}
+.session-groups .group-heading button{padding:6px 8px;min-height:30px;border-radius:7px}
+.session-groups .group-details{flex:1;text-align:start;color:var(--text-primary);font-weight:560}
+.session-groups .group-details span{flex:1}
+.session-groups .group-entry{width:100%;flex:1;text-align:start;gap:7px;min-height:41px;padding:5px 6px 5px 17px;border-radius:8px}
+.session-groups .group-entry>span{min-width:0}
+.session-groups .group-entry strong{font-weight:460}
+.session-groups :is(.group-entry small,.group-entry strong,.group-details span){display:block;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.session-groups .group-entry[aria-current=true]{color:var(--text-primary);background:var(--bg-hover)}
+.session-groups small{color:var(--text-muted);font-size:10.5px;font-weight:400}
+.session-groups :is(.group-check,.group-pin){width:9px;height:9px;border-radius:50%;border:1px solid var(--border-subtle);flex:none}
+.session-groups .group-check{width:13px;height:13px;border-radius:4px}
+.group-choices form input{width:100%;padding:8px 10px;color:var(--text-primary);font-size:13px;background:var(--bg-canvas);border:1px solid var(--border-subtle);border-radius:9px;margin:5px 0 8px}
+.group-choices>small,.group-choices form>small{display:block;color:var(--text-secondary);font-size:11px;padding:6px 9px;line-height:1.5;overflow-wrap:anywhere}
+.side-batch-bar .group-batch{font-size:11.5px;display:flex;align-items:center;justify-content:center;gap:5px;width:100%;border:1px solid var(--border-subtle);border-radius:7px;padding:6px;background:var(--bg-canvas)}
+.session-groups .pending-groups{font-size:11px;padding:6px 8px;border-radius:9px;background:var(--bg-hover);overflow-wrap:anywhere}
+.session-groups .pending-groups button{padding:3px 10px 3px 0;text-decoration:underline}
+@media (pointer:coarse){.session-groups .group-heading button,.session-groups .group-entry,.group-choices .model-row{min-height:42px}}
+

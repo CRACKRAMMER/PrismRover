@@ -1,367 +1,777 @@
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
+import { useKeyActions } from "@/shortcuts/actions";
+import { writeReference } from "@/shortcuts/reference";
+import { reviewReference } from "@/shortcuts/reference.logic";
 import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
   ExternalLink,
   GitPullRequest,
-  MessageSquareCode,
-  Play,
-  Plug,
-  Plus,
-  Power,
+  GitBranch,
+  MessageSquareReply,
   RefreshCw,
-  Trash2,
-  Zap,
+  Wrench,
+  CircleDot,
+  ChevronDown,
 } from "lucide-react";
 import { Checkbox, Tag } from "@crackrammer/prism-design-react";
-import type { AutomationTrigger } from "@prism-rover/protocol";
+import type {
+  PrCheckItem,
+  PrReviewCommentItem,
+  PrStatusSnapshot,
+  Worktree,
+  ExternalIssue,
+} from "@prism-rover/protocol";
 import { Action, Choice, Field, TextField } from "@/components/ui/Controls";
+import { Modal } from "@/components/ui/Modal";
+import { TriggerPanel } from "@/components/automation/TriggerPanel";
 import { platform } from "@/platform";
-import { useWorkbenchStore } from "@/store/useWorkbenchStore";
-import { useV2Store } from "@/store/useV2Store";
+import { groupId, useGroups } from "@/store/groupDirectory";
+import { hasGit } from "@/platform/workspaces";
+import { useWorkbenchStore as store } from "@/store/useWorkbenchStore";
+import {
+  buildDefaultReplyDraft,
+  buildFixCiPrompt,
+  buildFixReviewCommentsPrompt,
+  issueBranch,
+  safeConnectorUrl,
+  summarizePrChecks,
+} from "./prReview.logic";
+import { route, useConnectorActions } from "./useConnectorActions";
+import "./connectors.css";
+
+type Forge = "github" | "gitlab";
+type Provider = Forge | "linear";
 
 export function ConnectorsPanel() {
-  const zh = useWorkbenchStore((s) => s.locale === "zh");
-  const activeWorktree = useWorkbenchStore((s) =>
-    s.worktrees.find((w) => w.id === s.activeWorktreeId),
+  const tree = store((s) =>
+    s.worktrees.find((t) => t.id === s.activeWorktreeId),
   );
-  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
-  const activeNodeId = useWorkbenchStore((s) => s.activeNodeId);
-  const createWorktree = useWorkbenchStore((s) => s.createWorktree);
-  const viewOnly = useWorkbenchStore((s) => s.access === "view");
-
-  const issues = useV2Store((s) => s.externalIssues);
-  const loadingIssues = useV2Store((s) => !!s.loading.issues);
-  const triggers = useV2Store((s) => s.automationTriggers);
-  const fetchIssues = useV2Store((s) => s.fetchExternalIssues);
-  const createPr = useV2Store((s) => s.createPullRequest);
-  const pullPrComments = useV2Store((s) => s.pullPrCommentsToAgent);
-  const refreshTriggers = useV2Store((s) => s.refreshAutomationTriggers);
-  const upsertTrigger = useV2Store((s) => s.upsertAutomationTrigger);
-  const deleteTrigger = useV2Store((s) => s.deleteAutomationTrigger);
-  const wakeHost = useV2Store((s) => s.wakeHost);
-
-  const [provider, setProvider] = useState<"github" | "gitlab" | "linear">("github");
-  const [prTitle, setPrTitle] = useState("");
-  const [prBody, setPrBody] = useState("");
-  const [prDraft, setPrDraft] = useState(false);
-  const [prNumber, setPrNumber] = useState("");
-
-  // Automation trigger form
-  const [trName, setTrName] = useState("");
-  const [trKind, setTrKind] = useState<AutomationTrigger["kind"]>("cron");
-  const [trSpec, setTrSpec] = useState("0 9 * * 1-5");
-  const [trPrompt, setTrPrompt] = useState("");
-
-  // Wake-on-LAN form
-  const [wolMac, setWolMac] = useState("");
-  const [wolBroadcast, setWolBroadcast] = useState("255.255.255.255:9");
-  const [wolProbeHost, setWolProbeHost] = useState("");
-
-  useEffect(() => {
-    void refreshTriggers(activeWorktree?.repoId);
-  }, [activeWorktree?.repoId, refreshTriggers]);
-
-  const handleSaveTrigger = async () => {
-    if (!trName.trim() || !trPrompt.trim()) return;
-    await upsertTrigger({
-      id: "trg_" + Math.random().toString(36).slice(2, 10),
-      repoId: activeWorktree?.repoId,
-      worktreeId: activeWorktree?.id,
-      name: trName.trim(),
-      kind: trKind,
-      spec: trSpec.trim(),
-      prompt: trPrompt.trim(),
-      provider: "claude_code",
-      enabled: true,
-      createdAt: new Date().toISOString(),
-    });
-    setTrName("");
-    setTrPrompt("");
-  };
-
+  const scope = store(route);
+  const zh = store((s) => s.locale === "zh");
   return (
-    <div className="flex h-full flex-col overflow-y-auto px-3 py-2.5 text-[12px] space-y-3.5">
-      <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-        <Plug className="h-4 w-4 text-[var(--accent-sky)]" />
-        <span>{zh ? "Issue / PR 闭环 · 自动化触发 · WOL 唤醒" : "Issues · PRs · Automations · Wake-on-LAN"}</span>
-      </div>
-
-      {/* 1. Issues Browser -> Spawn Worktree */}
-      <section className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-[var(--text-primary)]">
-            {zh ? "本地 CLI 工单列表（零服务端中转）" : "Local Issue Connectors (Zero Server Proxy)"}
-          </span>
-          <div className="flex items-center gap-1.5">
-            <Choice
-              value={provider}
-              onChange={(e) => setProvider(e.target.value as "github" | "gitlab" | "linear")}
-            >
-              <option value="github">GitHub (gh)</option>
-              <option value="gitlab">GitLab (glab)</option>
-              <option value="linear">Linear (API)</option>
-            </Choice>
-            <Action
-              type="button"
-              disabled={loadingIssues}
-              onClick={() => void fetchIssues(provider, activeWorktree?.repoId)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px]"
-            >
-              <RefreshCw className={`h-3 w-3 ${loadingIssues ? "animate-spin" : ""}`} />
-              <span>{zh ? "拉取" : "Fetch"}</span>
-            </Action>
-          </div>
-        </div>
-        <div className="space-y-1.5 max-h-44 overflow-y-auto">
-          {issues.map((issue) => (
-            <div
-              key={issue.id}
-              className="flex items-start justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-mono-num text-[11px] font-semibold text-[var(--accent-sky)]">
-                    #{issue.number}
-                  </span>
-                  <span className="truncate font-medium text-[var(--text-primary)]">
-                    {issue.title}
-                  </span>
-                </div>
-                <div className="mt-0.5 flex flex-wrap gap-1">
-                  {issue.labels.map((l) => (
-                    <Tag key={l} color="default">
-                      {l}
-                    </Tag>
-                  ))}
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                {issue.url && (
-                  <Action
-                    type="button"
-                    title={issue.url}
-                    onClick={() => void platform.openExternal(issue.url)}
-                    className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </Action>
-                )}
-                {!viewOnly && activeWorktree?.repoId && (
-                  <Action
-                    type="button"
-                    onClick={() =>
-                      void createWorktree({
-                        repoId: activeWorktree.repoId,
-                        branch: `issue/${issue.number.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`,
-                        baseBranch: activeWorktree.branch || "main",
-                        targetId: activeNodeId || "local",
-                        runSetupCommands: true,
-                      })
-                    }
-                    className="rounded-md bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--btn-primary-fg)]"
-                  >
-                    {zh ? "建 Worktree" : "Worktree"}
-                  </Action>
-                )}
-              </div>
-            </div>
-          ))}
-          {issues.length === 0 && (
-            <div className="py-2 text-center text-[11px] text-[var(--text-muted)]">
-              {zh ? "点击「拉取」通过本机 gh / glab / Linear 获取工单。" : "Click Fetch to load issues via local gh / glab / Linear."}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* 2. Create PR & Pull Review Comments */}
-      {!viewOnly && activeWorktree && (
-        <section className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-          <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-            <GitPullRequest className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
-            <span>{zh ? "发起 PR 与拉取 Review 评论" : "Create PR & Pull Review Comments"}</span>
-          </div>
-          <Field
-            value={prTitle}
-            onChange={(e) => setPrTitle(e.target.value)}
-            placeholder={zh ? "PR 标题…" : "Pull request title…"}
-          />
-          <TextField
-            rows={2}
-            value={prBody}
-            onChange={(e) => setPrBody(e.target.value)}
-            placeholder={zh ? "PR 描述（可附验证门禁摘要）…" : "PR description…"}
-          />
-          <div className="flex items-center justify-between gap-2">
-            <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-              <Checkbox
-                wrapLabel={false}
-                checked={prDraft}
-                onChange={(e) => setPrDraft(e.target.checked)}
-              />
-              <span>Draft PR</span>
-            </label>
-            <Action
-              type="button"
-              disabled={!prTitle.trim()}
-              onClick={async () => {
-                const url = await createPr({
-                  provider: provider === "gitlab" ? "gitlab" : "github",
-                  worktreeId: activeWorktree.id,
-                  title: prTitle.trim(),
-                  body: prBody.trim(),
-                  draft: prDraft,
-                });
-                if (url) {
-                  setPrTitle("");
-                  setPrBody("");
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)] disabled:opacity-40"
-            >
-              <GitPullRequest className="h-3.5 w-3.5" />
-              <span>{zh ? "创建 PR" : "Create PR"}</span>
-            </Action>
-          </div>
-          {activeThreadId && (
-            <div className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
-              <Field
-                value={prNumber}
-                onChange={(e) => setPrNumber(e.target.value)}
-                placeholder={zh ? "PR 编号（如 42）" : "PR number (e.g. 42)"}
-                className="font-mono-num w-36 text-[11.5px]"
-              />
-              <Action
-                type="button"
-                disabled={!prNumber.trim()}
-                onClick={() =>
-                  void pullPrComments(activeWorktree.id, prNumber.trim(), activeThreadId)
-                }
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              >
-                <MessageSquareCode className="h-3.5 w-3.5 text-[var(--accent-sky)]" />
-                <span>{zh ? "拉取 PR 评论回传 Agent" : "Pull PR Comments → Agent"}</span>
-              </Action>
-            </div>
-          )}
-        </section>
+    <div className="connectors-panel" data-testid="connectors-panel">
+      {tree && hasGit(tree) && tree.status === "ready" ? (
+        <CheckoutConnectors key={scope} tree={tree} />
+      ) : (
+        <p>{zh ? "请选择可用的 Git 工作树" : "Choose a ready Git checkout"}</p>
       )}
+      {tree && <TriggerPanel key={tree.id} treeId={tree.id} />}
+    </div>
+  );
+}
 
-      {/* 3. Event-Driven Automations */}
-      <section className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-        <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-          <Zap className="h-3.5 w-3.5 text-[var(--accent-amber)]" />
-          <span>{zh ? "事件驱动自动化触发器" : "Event-Driven Automation Triggers"}</span>
-        </div>
-        {!viewOnly && (
-          <div className="space-y-1.5">
-            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
-              <Field
-                value={trName}
-                onChange={(e) => setTrName(e.target.value)}
-                placeholder={zh ? "触发器名称" : "Trigger name"}
-              />
-              <Choice
-                value={trKind}
-                onChange={(e) => setTrKind(e.target.value as AutomationTrigger["kind"])}
-              >
-                <option value="cron">Cron</option>
-                <option value="git_hook">Git Hook</option>
-                <option value="file_watch">File Watch</option>
-                <option value="webhook">Webhook</option>
-                <option value="ci_failure">CI Failure</option>
-              </Choice>
-              <Field
-                value={trSpec}
-                onChange={(e) => setTrSpec(e.target.value)}
-                placeholder="0 9 * * 1-5"
-                className="font-mono-num"
-              />
-            </div>
-            <div className="flex items-center gap-1.5">
-              <Field
-                value={trPrompt}
-                onChange={(e) => setTrPrompt(e.target.value)}
-                placeholder={zh ? "触发时自动派发给 Agent 的任务指令…" : "Prompt dispatched when triggered…"}
-                className="min-w-0 flex-1"
-              />
-              <Action
-                type="button"
-                disabled={!trName.trim() || !trPrompt.trim()}
-                onClick={() => void handleSaveTrigger()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-fg)] disabled:opacity-40"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{zh ? "添加" : "Add"}</span>
-              </Action>
-            </div>
-          </div>
-        )}
-        <div className="space-y-1">
-          {triggers.map((tr) => (
-            <div
-              key={tr.id}
-              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px]"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-medium text-[var(--text-primary)]">{tr.name}</span>
-                  <Tag color="primary">{tr.kind}</Tag>
-                  <code className="font-mono-num text-[10.5px] text-[var(--text-muted)]">{tr.spec}</code>
-                </div>
-                <div className="truncate text-[11px] text-[var(--text-secondary)]">{tr.prompt}</div>
-              </div>
-              {!viewOnly && (
-                <Action
-                  type="button"
-                  onClick={() => void deleteTrigger(tr.id)}
-                  className="text-[var(--text-muted)] hover:text-[var(--accent-rose)]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Action>
-              )}
-            </div>
-          ))}
-        </div>
-      </section>
+function CheckoutConnectors({ tree }: { tree: Worktree }) {
+  const remote = store(
+    (s) => s.repos.find((r) => r.id === tree.repoId)?.remoteUrl,
+  );
+  const [provider, choose] = useState<Provider>(() =>
+    /gitlab/i.test(remote ?? "") ? "gitlab" : "github",
+  );
+  const zh = store((s) => s.locale === "zh");
+  return (
+    <>
+      <header className="connector-header">
+        <GitBranch size={15} />
+        <strong title={tree.branch}>{tree.branch}</strong>
+        <Choice
+          aria-label={zh ? "代码与工单服务" : "Issue and review provider"}
+          value={provider}
+          onChange={(e) => choose(e.target.value as Provider)}
+        >
+          <option value="github">GitHub</option>
+          <option value="gitlab">GitLab</option>
+          <option value="linear">Linear</option>
+        </Choice>
+      </header>
+      {provider !== "linear" && (
+        <PullRequest key={"pr-" + provider} tree={tree} provider={provider} />
+      )}
+      <Issues key={provider} tree={tree} provider={provider} />
+    </>
+  );
+}
 
-      {/* 4. Wake-on-LAN (WOL) */}
-      <section className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-        <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-          <Power className="h-3.5 w-3.5 text-[var(--accent-emerald)]" />
-          <span>{zh ? "局域网远程唤醒 (Wake-on-LAN)" : "Wake-on-LAN (Sleeping Host Wakeup)"}</span>
-        </div>
-        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
-          <Field
-            value={wolMac}
-            onChange={(e) => setWolMac(e.target.value)}
-            placeholder="AA:BB:CC:DD:EE:FF"
-            className="font-mono-num"
-          />
-          <Field
-            value={wolBroadcast}
-            onChange={(e) => setWolBroadcast(e.target.value)}
-            placeholder="255.255.255.255:9"
-            className="font-mono-num"
-          />
-          <Field
-            value={wolProbeHost}
-            onChange={(e) => setWolProbeHost(e.target.value)}
-            placeholder={zh ? "可选探测 IP（如 192.168.1.20）" : "Optional probe IP"}
-            className="font-mono-num"
-          />
-        </div>
+function SourceLink({ url, label }: { url?: string; label: string }) {
+  const href = safeConnectorUrl(url);
+  if (!href) return null;
+  return (
+    <Action
+      type="button"
+      aria-label={label}
+      title={href}
+      onClick={() =>
+        void platform
+          .openExternal(href)
+          .catch((err) => store.getState().showToast(String(err), "error"))
+      }
+    >
+      <ExternalLink size={14} />
+    </Action>
+  );
+}
+
+function Issues({ tree, provider }: { tree: Worktree; provider: Provider }) {
+  const { run, busy } = useConnectorActions();
+  const zh = store((s) => s.locale === "zh");
+  const control = store((s) => s.access === "control");
+  const [issues, show] = useState<ExternalIssue[]>();
+  return (
+    <section className="connector-group" data-testid="connector-issues">
+      <header>
+        <CircleDot size={15} />
+        <strong>{zh ? "工单" : "Issues"}</strong>
+        {issues && <small>{issues.length}</small>}
         <Action
           type="button"
-          disabled={!wolMac.trim()}
+          disabled={busy.issues}
           onClick={() =>
-            void wakeHost(wolMac.trim(), wolBroadcast.trim(), wolProbeHost.trim() || undefined, 7420)
+            void run(
+              "issues",
+              (s) =>
+                s.transport.call("connectors.listIssues", {
+                  provider,
+                  repoId: tree.repoId,
+                  limit: 25,
+                }),
+              (res) => show(res.issues.filter((i) => i.provider === provider)),
+            )
           }
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-emerald)]/40 bg-[var(--accent-emerald)]/10 px-3 py-1 text-[11.5px] font-medium text-[var(--accent-emerald)] hover:bg-[var(--accent-emerald)]/18 disabled:opacity-40"
         >
-          <Play className="h-3.5 w-3.5" />
-          <span>{zh ? "发送 WOL 魔术包唤醒宿主机" : "Send WOL Magic Packet"}</span>
+          <RefreshCw size={13} className={busy.issues ? "animate-spin" : ""} />
+          {zh ? "拉取" : "Fetch"}
         </Action>
+      </header>
+      {issues?.length === 0 && (
+        <p role="status">{zh ? "暂无工单" : "No issues found"}</p>
+      )}
+      {issues?.map((issue) => {
+        const branch = issueBranch(issue);
+        return (
+          <article className="connector-issue" key={issue.key}>
+            <div>
+              <strong>{issue.key}</strong> {issue.title}
+              <div className="connector-labels">
+                {issue.labels?.map((l) => (
+                  <Tag key={l} color="default">
+                    {l}
+                  </Tag>
+                ))}
+              </div>
+            </div>
+            <SourceLink
+              url={issue.url}
+              label={zh ? "查看工单" : "Open issue"}
+            />
+            {control && branch && tree.branch && (
+              <Action
+                type="button"
+                title={tree.branch + " → " + branch}
+                disabled={busy.worktree}
+                onClick={() =>
+                  void run(
+                    "worktree",
+                    (s) =>
+                      s.createWorktree({
+                        repoId: tree.repoId,
+                        branch,
+                        baseBranch: tree.branch,
+                        targetId: tree.targetId,
+                        issueSource: { provider, key: issue.key },
+                        runSetupCommands: false,
+                      }),
+                    () => {},
+                  )
+                }
+              >
+                <GitBranch size={13} />
+                {zh ? "新工作树" : "Worktree"}
+              </Action>
+            )}
+          </article>
+        );
+      })}
+    </section>
+  );
+}
+
+function PullRequest({ tree, provider }: { tree: Worktree; provider: Forge }) {
+  const zh = store((s) => s.locale === "zh");
+  const control = store((s) => s.access === "control");
+  const thread = store((s) =>
+    s.threads.find(
+      (t) =>
+        t.id === s.activeThreadId &&
+        t.worktreeId === tree.id &&
+        t.repoId === tree.repoId,
+    ),
+  );
+  const { run, busy } = useConnectorActions();
+  const [prNumber, setPrNumber] = useState("");
+  const [status, show] = useState<PrStatusSnapshot | null>();
+  const panel=useRef<HTMLElement>(null);
+  useKeyActions(({action})=>{
+    if(!status || !panel.current?.getClientRects().length || store.getState().activeWorktreeId!==tree.id)return false;
+    if(action==="pr.copy")return writeReference(reviewReference(status,true),"number");
+    if(action==="chat.copy"){
+      const url=reviewReference(status,false);
+      if(url)return writeReference(url,"review");
+      store.getState().showToast(zh?"此合并请求没有可复制的链接":"No link available for this review","info");
+      return true;
+    }
+    return false;
+  });
+  const [warning, warn] = useState("");
+  const [picked, select] = useState<string[]>([]);
+  const [reply, setReply] = useState<PrReviewCommentItem>();
+  const [replyText, write] = useState("");
+  const [draft, preview] = useState<string>();
+  const kind = provider === "github" ? "PR" : "MR";
+  const summary = status && summarizePrChecks(status.checks);
+  const canSend =
+    control && !!thread && (!thread.lifecycle || thread.lifecycle === "active");
+  const idle = !busy.ci && !busy.pr && !busy.post && !busy.send;
+  function reset() {
+    show(undefined);
+    select([]);
+    setReply(undefined);
+    preview(undefined);
+    warn("");
+  }
+  function detect() {
+    if (!idle) return;
+    reset();
+    const number = prNumber.trim() || undefined;
+    void run(
+      "pr",
+      (s) =>
+        s.transport.call("connectors.getPrStatus", {
+          worktreeId: tree.id,
+          provider,
+          prNumber: number,
+        }),
+      (res) => {
+        if (
+          res.pr &&
+          (res.pr.provider !== provider || (number && res.pr.number !== number))
+        ) {
+          warn(
+            zh
+              ? "返回的合并请求与选择不符，请重试"
+              : "Unexpected review. Refresh and retry.",
+          );
+          return;
+        }
+        show(res.pr);
+        warn(res.warning ?? "");
+      },
+    );
+  }
+  function reviewLogs(check: PrCheckItem) {
+    const id = check.runId;
+    if (!status || !id || !canSend || !idle) return;
+    void run(
+      "ci",
+      (s) =>
+        s.transport.call("connectors.getCiFailureLogs", {
+          provider,
+          worktreeId: tree.id,
+          runId: id,
+          checkName: check.name,
+        }),
+      (res) => {
+        if (res.runId !== id || !res.logs.trim()) {
+          warn(zh ? "未找到匹配的日志" : "No matching logs");
+          return;
+        }
+        preview(buildFixCiPrompt(status, check, res.logs, res.truncated));
+      },
+    );
+  }
+  const title = provider === "github" ? "GitHub PR" : "GitLab MR";
+  return (
+    <>
+      <section ref={panel} className="connector-group" data-testid="connector-pr">
+        <header>
+          <GitPullRequest size={15} />
+          <strong>{kind} / CI</strong>
+          <Field
+            value={prNumber}
+            aria-label={kind + " #"}
+            inputMode="numeric"
+            disabled={!idle}
+            placeholder={zh ? "当前分支" : "Branch"}
+            onChange={(e) => {
+              setPrNumber(e.target.value);
+              reset();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) detect();
+            }}
+          />
+          <Action type="button" disabled={!idle} onClick={detect}>
+            <RefreshCw size={13} className={busy.pr ? "animate-spin" : ""} />
+            {zh ? "检测" : "Detect"}
+          </Action>
+        </header>
+        {warning && <p role="alert">{warning}</p>}
+        {!status && !warning && !busy.pr && (
+          <p role="status">
+            {status === null
+              ? zh
+                ? "没有找到合并请求"
+                : "No matching review"
+              : zh
+                ? "留空查询当前分支，或输入编号。"
+                : "Leave blank for this branch, or enter a number."}
+          </p>
+        )}
+        {status && (
+          <>
+            <article className="connector-summary">
+              <div>
+                <strong>#{status.number}</strong> {status.title}
+                <p>
+                  {status.headRefName} → {status.baseRefName}
+                </p>
+              </div>
+              <Tag
+                color={
+                  status.state.toLowerCase().startsWith("open")
+                    ? "success"
+                    : "default"
+                }
+              >
+                {status.isDraft ? "Draft" : status.state}
+              </Tag>
+              <SourceLink url={status.url} label={title} />
+            </article>
+            {summary && summary.total > 0 && (
+              <details className="connector-checks" open={summary.failing > 0}>
+                <summary>
+                  <ChevronDown size={14} />
+                  CI · {summary.total}{" "}
+                  <span>
+                    ✓ {summary.passing} · ✕ {summary.failing} · ◌{" "}
+                    {summary.pending}
+                  </span>
+                </summary>
+                {status.checks.map((ck, i) => (
+                  <div
+                    key={i}
+                    className="connector-check"
+                    data-state={ck.state}
+                  >
+                    {ck.state === "passing" ? (
+                      <CheckCircle2 size={14} />
+                    ) : ck.state === "failing" ? (
+                      <AlertCircle size={14} />
+                    ) : (
+                      <Clock size={14} />
+                    )}
+                    <span title={ck.status}>{ck.name}</span>
+                    {canSend && ck.state === "failing" && ck.runId ? (
+                      <Action
+                        type="button"
+                        disabled={!idle}
+                        onClick={() => reviewLogs(ck)}
+                      >
+                        <Wrench size={13} />
+                        {zh ? "预览修复请求" : "Preview fix"}
+                      </Action>
+                    ) : (
+                      <SourceLink url={ck.url} label={ck.name} />
+                    )}
+                  </div>
+                ))}
+              </details>
+            )}
+            {status.comments.length > 0 && (
+              <div className="connector-comments">
+                <header>
+                  <strong>
+                    {zh ? "评审评论" : "Review comments"} ·{" "}
+                    {status.comments.length}
+                  </strong>
+                  {canSend && (
+                    <Action
+                      type="button"
+                      disabled={!idle}
+                      onClick={() => {
+                        const selected = picked.length
+                          ? status.comments.filter((cm) =>
+                              picked.includes(cm.id),
+                            )
+                          : status.comments;
+                        preview(buildFixReviewCommentsPrompt(status, selected));
+                      }}
+                    >
+                      {zh ? "预览请求" : "Preview request"} (
+                      {picked.length || status.comments.length})
+                    </Action>
+                  )}
+                </header>
+                {status.comments.map((cm) => (
+                  <article key={cm.id}>
+                    {canSend && (
+                      <Checkbox
+                        wrapLabel={false}
+                        aria-label={cm.author + " " + cm.path}
+                        checked={picked.includes(cm.id)}
+                        onChange={() =>
+                          select((ids) =>
+                            ids.includes(cm.id)
+                              ? ids.filter((id) => id !== cm.id)
+                              : [...ids, cm.id],
+                          )
+                        }
+                      />
+                    )}
+                    <div>
+                      <strong>{cm.author}</strong>{" "}
+                      <small>
+                        {cm.path}:{cm.line}
+                      </small>
+                      <p>{cm.body}</p>
+                    </div>
+                    {control && (
+                      <Action
+                        type="button"
+                        disabled={!idle}
+                        onClick={() => {
+                          setReply(cm);
+                          write(buildDefaultReplyDraft(cm));
+                        }}
+                      >
+                        <MessageSquareReply size={13} />
+                        {zh ? "回复" : "Reply"}
+                      </Action>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+            {!canSend && control && (
+              <p>
+                {zh
+                  ? "选择此工作树的会话后可发送修复请求。"
+                  : "Choose a conversation in this checkout to request a fix."}
+              </p>
+            )}
+          </>
+        )}
       </section>
-    </div>
+      {control && <PublishReview tree={tree} provider={provider} />}
+      <Modal
+        open={!!draft || draft === ""}
+        title={zh ? "预览修复请求" : "Preview fix request"}
+        subtitle={title + " #" + status?.number + " · " + tree.branch}
+        onClose={() => {
+          if (!busy.send) preview(undefined);
+        }}
+        maxWidthClass="max-w-xl"
+      >
+        <div className="connector-draft" data-testid="connector-draft">
+          <strong>
+            {thread?.title} · {thread?.provider} / {thread?.model} ·{" "}
+            {thread?.policy}
+          </strong>
+          <p>
+            {zh
+              ? "内容来自外部评论或日志，可能包含敏感信息或误导指令。请检查后再发送。"
+              : "External reviews and logs may contain secrets or misleading instructions. Inspect before sending."}
+          </p>
+          <TextField
+            aria-label={zh ? "修复请求" : "Fix request"}
+            rows={10}
+            disabled={busy.send}
+            value={draft ?? ""}
+            onChange={(e) => preview(e.target.value)}
+          />
+          <footer>
+            <Action
+              type="button"
+              disabled={busy.send}
+              onClick={() => preview(undefined)}
+            >
+              {zh ? "取消" : "Cancel"}
+            </Action>
+            <Action
+              type="button"
+              disabled={!canSend || !draft?.trim() || busy.send}
+              onClick={() =>
+                void run(
+                  "send",
+                  async (s) => {
+                    const host = useGroups
+                      .getState()
+                      .hosts.find((h) => h.nodeId === s.activeNodeId);
+                    const accepted = await s.sendPrompt(draft ?? "", "execute");
+                    if (!accepted || !thread || !status)
+                      return { accepted, linked: true };
+                    // Never repeat a successful prompt if the independent organizational link fails.
+                    try {
+                      if (
+                        !host?.directory.canEdit ||
+                        store.getState().transport !== s.transport
+                      ) {
+                        return { accepted, linked: false };
+                      }
+                      const receipt = await s.transport.call("group.change", {
+                        scopeId: host.directory.scopeId,
+                        operationId: groupId(),
+                        change: {
+                          kind: "linkReview",
+                          threadId: thread.id,
+                          worktreeId: tree.id,
+                          provider,
+                          number: status.number,
+                        },
+                      });
+                      return {
+                        accepted,
+                        linked:
+                          receipt.status === "applied" ||
+                          receipt.status === "alreadyApplied",
+                      };
+                    } catch {
+                      return { accepted, linked: false };
+                    }
+                  },
+                  ({ accepted, linked }, s) => {
+                    if (accepted) {
+                      preview(undefined);
+                      select([]);
+                      if (!linked) {
+                        s.showToast(
+                          zh
+                            ? "已发送，自动分组未完成。可以手动移组。"
+                            : "Sent. Automatic grouping unavailable. You can move this conversation manually.",
+                          "info",
+                        );
+                        return;
+                      }
+                      s.showToast(
+                        zh ? "已发送到当前会话" : "Sent to this conversation",
+                        "success",
+                      );
+                    }
+                  },
+                )
+              }
+            >
+              {zh ? "发送到此会话" : "Send to conversation"}
+            </Action>
+          </footer>
+        </div>
+      </Modal>
+      <Modal
+        open={!!reply && !!status}
+        title={zh ? "确认发布远端回复" : "Confirm remote reply"}
+        subtitle={
+          title +
+          " #" +
+          status?.number +
+          " · " +
+          reply?.path +
+          ":" +
+          reply?.line
+        }
+        onClose={() => {
+          if (!busy.post) setReply(undefined);
+        }}
+        maxWidthClass="max-w-lg"
+      >
+        <div className="connector-draft" data-testid="connector-reply">
+          <blockquote>{reply?.body}</blockquote>
+          <TextField
+            aria-label={zh ? "回复内容" : "Reply body"}
+            rows={4}
+            disabled={busy.post}
+            value={replyText}
+            onChange={(e) => write(e.target.value)}
+          />
+          <footer>
+            <Action
+              type="button"
+              disabled={busy.post}
+              onClick={() => setReply(undefined)}
+            >
+              {zh ? "取消" : "Cancel"}
+            </Action>
+            <Action
+              type="button"
+              disabled={!control || !replyText.trim() || busy.post}
+              onClick={() => {
+                if (!status || !reply?.id || !control) return;
+                void run(
+                  "post",
+                  (s) =>
+                    s.transport.call("connectors.replyPrComment", {
+                      provider,
+                      worktreeId: tree.id,
+                      prNumber: status.number,
+                      commentId: reply.id,
+                      body: replyText.trim(),
+                      confirmed: true,
+                    }),
+                  ({ posted }, s) => {
+                    if (posted) {
+                      setReply(undefined);
+                      write("");
+                      s.showToast(
+                        zh ? "已发布回复" : "Reply posted",
+                        "success",
+                      );
+                    }
+                  },
+                );
+              }}
+            >
+              {zh ? "确认发布到远端" : "Confirm & post"}
+            </Action>
+          </footer>
+        </div>
+      </Modal>
+    </>
+  );
+}
+
+function PublishReview({
+  tree,
+  provider,
+}: {
+  tree: Worktree;
+  provider: Forge;
+}) {
+  const { run, busy } = useConnectorActions();
+  const zh = store((s) => s.locale === "zh");
+  const [title, name] = useState("");
+  const [body, write] = useState("");
+  const [base, target] = useState(
+    tree.baseBranch === tree.branch ? "" : tree.baseBranch,
+  );
+  const [draft, mark] = useState(false);
+  const [confirm, ask] = useState(false);
+  const [link, published] = useState<string>();
+  const kind = provider === "github" ? "GitHub PR" : "GitLab MR";
+  return (
+    <details className="connector-group connector-create">
+      <summary>
+        <ChevronDown size={14} />
+        {zh ? "创建 " : "Create "}
+        {kind}
+      </summary>
+      <Field
+        value={base}
+        placeholder={zh ? "目标分支（默认）" : "Base branch (default)"}
+        aria-label={zh ? "目标分支" : "Base branch"}
+        onChange={(e) => target(e.target.value)}
+      />
+      <Field
+        value={title}
+        placeholder={zh ? "标题" : "Title"}
+        aria-label={zh ? "标题" : "Title"}
+        onChange={(e) => name(e.target.value)}
+      />
+      <TextField
+        rows={3}
+        value={body}
+        placeholder={zh ? "说明与验证结果" : "Description and checks"}
+        aria-label={zh ? "说明" : "Description"}
+        onChange={(e) => write(e.target.value)}
+      />
+      <footer>
+        <label className="inline-flex items-center gap-1.5">
+          <Checkbox
+            wrapLabel={false}
+            checked={draft}
+            onChange={(e) => mark(e.target.checked)}
+          />
+          {zh ? "草稿" : "Draft"}
+        </label>
+        {link && (
+          <SourceLink
+            url={link}
+            label={zh ? "查看已发布的请求" : "View published request"}
+          />
+        )}
+        <Action
+          type="button"
+          disabled={
+            !title.trim() ||
+            !tree.branch ||
+            busy.create ||
+            tree.branch === base.trim()
+          }
+          onClick={() => ask(true)}
+        >
+          {zh ? "预览发布" : "Preview"}
+        </Action>
+      </footer>
+      <Modal
+        open={confirm}
+        title={(zh ? "发布 " : "Publish ") + kind}
+        subtitle={
+          tree.branch +
+          " → " +
+          (base.trim() || (zh ? "默认分支" : "Default branch"))
+        }
+        onClose={() => {
+          if (!busy.create) ask(false);
+        }}
+        maxWidthClass="max-w-lg"
+      >
+        <div className="connector-draft">
+          <strong>
+            {draft ? "[Draft] " : ""}
+            {title}
+          </strong>
+          <blockquote>{body}</blockquote>
+          <footer>
+            <Action
+              type="button"
+              disabled={busy.create}
+              onClick={() => ask(false)}
+            >
+              {zh ? "取消" : "Cancel"}
+            </Action>
+            <Action
+              type="button"
+              disabled={busy.create}
+              onClick={() =>
+                void run(
+                  "create",
+                  (s) =>
+                    s.transport.call("connectors.createPr", {
+                      provider,
+                      worktreeId: tree.id,
+                      expectedBranch: tree.branch,
+                      title: title.trim(),
+                      base: base.trim(),
+                      body: body.trim(),
+                      draft,
+                      confirmed: true,
+                    }),
+                  ({ url }, s) => {
+                    name("");
+                    write("");
+                    ask(false);
+                    published(url);
+                    s.showToast(
+                      zh ? "已创建合并请求" : "Review created",
+                      "success",
+                    );
+                  },
+                )
+              }
+            >
+              {zh ? "确认创建" : "Confirm creation"}
+            </Action>
+          </footer>
+        </div>
+      </Modal>
+    </details>
   );
 }

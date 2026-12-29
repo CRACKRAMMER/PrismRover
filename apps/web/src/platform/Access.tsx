@@ -9,6 +9,7 @@ export function ExtensionAccess() {
   const transport = store((s) => s.transport),
     worktreeId = store((s) => s.activeWorktreeId),
     threadId = store((s) => s.activeThreadId);
+  const local=store(s=>s.access==="control" && s.nodes.find(n=>n.id===s.activeNodeId)?.kind==="local");
   const active=store(s=>s.threads.find(t=>t.id===threadId));
   const zh = store((s) => s.locale === "zh");
   const [rows, set] = useState<Access["result"]>([]);
@@ -19,7 +20,7 @@ export function ExtensionAccess() {
       .flatMap((d) => (d.error ? [d.id + " " + d.error] : [])),
   ];
   async function update(tool?: string, action?: Access["params"]["action"]) {
-    if (!worktreeId || !threadId || store.getState().access !== "control")
+    if (!local || !worktreeId || !threadId || store.getState().access !== "control")
       return;
     try {
       const result = await transport.call("extension.access", {
@@ -41,9 +42,10 @@ export function ExtensionAccess() {
   }
   useEffect(() => {
     set([]);
-    if (host.diagnostics().some((d) => !d.id.startsWith("core.")))
+    if (local && host.diagnostics().some((d) => !d.id.startsWith("core.")))
       void update();
-  }, [transport, worktreeId, threadId,active?.roleId,active?.provider]);
+  }, [local, transport, worktreeId, threadId,active?.roleId,active?.provider]);
+  if (!local) return null;
   if (!rows.length && !errors.length) return null;
   return (
     <section className="mb-4 space-y-3">
@@ -57,8 +59,8 @@ export function ExtensionAccess() {
           <h3>{zh ? "当前会话的工具授权" : "Tool grants in this session"}</h3>
           <p>
             {zh
-              ? "长期授权仅适用于此会话、角色、助手和工具版本。只读查询的结果会发送给当前模型。"
-              : "Remembered access is limited to this chat and this build of the read tool."}
+              ? "在工具首次请求时查看范围并授权。仅本会话的相同请求可复用，数据发送给模型前仍需确认。"
+              : "Allow specific requests when prompted. Sharing data with the model still needs confirmation."}
           </p>
         </>
       )}
@@ -69,10 +71,6 @@ export function ExtensionAccess() {
           {r.mode !== "ask" ? (
             <Action onClick={() => update(r.tool, "revoke")}>
               {zh ? "撤销授权" : "Revoke"}
-            </Action>
-          ) : r.risk === "read" ? (
-            <Action onClick={() => update(r.tool, "remember")}>
-              {zh ? "长期允许" : "Remember"}
             </Action>
           ) : (
             <small>{zh ? "请求审批" : "Ask"}</small>

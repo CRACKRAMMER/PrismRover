@@ -1,0 +1,132 @@
+[data-testid="swarm-workspace"] {
+  container: swarm / inline-size;
+}
+.swarm-panes {
+  min-height: 0;
+  flex: 1;
+  display: grid;
+  grid-template-columns: clamp(248px, 24%, 332px) minmax(0, 1fr) clamp(
+      316px,
+      29%,
+      460px
+    );
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+.swarm-panes > nav {
+  display: none;
+}
+.swarm-panes > [data-panel] {
+  min-height: 0;
+  min-width: 0;
+}
+.swarm-panes > [data-panel="board"] {
+  container: board / inline-size;
+}
+.swarm-panes > [data-panel="merge"] {
+  container: merge / inline-size;
+}
+.swarm-panes h2 {
+  font-size: 13px;
+}
+.swarm-panes [data-panel] button[data-rover-control] {
+  min-height: 28px;
+  font-size: 12px;
+}
+.swarm-panes [data-panel] pre {
+  font-size: 12px;
+}
+.swarm-panes [data-panel] pre:focus-visible {
+  outline: 2px solid var(--accent-sky);
+}
+.swarm-panes:has([data-panel="merge"] details[open]) {
+  grid-template-columns: clamp(240px, 21%, 300px) minmax(328px, 1fr) minmax(
+      0,
+      41%
+    );
+}
+@container board (max-width: 440px) {
+  .swarm-hint {
+    display: none;
+  }
+}
+@container swarm (max-width: 968px) {
+  .swarm-panes,
+  .swarm-panes:has([data-panel="merge"] details[open]) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .swarm-panes > nav {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--border-subtle);
+    padding-inline: 8px;
+  }
+  .swarm-panes > nav button[data-rover-control] {
+    flex: 1;
+    min-width: 0;
+    min-height: 40px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .swarm-panes > nav [aria-pressed="true"][data-rover-control] {
+    color: var(--text-primary);
+    box-shadow: inset 0 -2px var(--accent-sky);
+    font-weight: 600;
+  }
+  .swarm-panes > nav span {
+    font-size: 11px;
+    border-radius: 5px;
+    padding: 1px 5px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .swarm-panes[data-pane="members"] > [data-panel]:not([data-panel="members"]),
+  .swarm-panes[data-pane="board"] > [data-panel]:not([data-panel="board"]),
+  .swarm-panes[data-pane="merge"] > [data-panel]:not([data-panel="merge"]) {
+    display: none;
+  }
+  .swarm-panes > [data-panel] {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .swarm-panes [data-panel] button[data-rover-control] {
+    min-height: 34px;
+  }
+}
+@container swarm (max-width: 560px) {
+  [data-testid="swarm-workspace"] > header {
+    padding: 6px 10px;
+    gap: 4px;
+  }
+  [data-testid="swarm-workspace"] > header > div {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  [data-testid="swarm-workspace"] > header > div + div {
+    justify-content: flex-end;
+  }
+  [data-testid="swarm-workspace"] > header button[data-rover-control] {
+    min-height: 34px;
+  }
+  [data-testid="swarm-workspace"] > header h1 {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+  [data-testid="swarm-budget-meter"] {
+    flex-shrink: 1;
+    gap: 6px;
+  }
+  [data-testid="swarm-budget-meter"] .w-16 {
+    display: none;
+  }
+}

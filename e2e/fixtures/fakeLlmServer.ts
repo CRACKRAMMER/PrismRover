@@ -11,6 +11,13 @@ export interface RecordedLlmRequest {
 
 export type FakeLlmStep =
   | {
+      kind: "json";
+      waitBeforeReply?: Promise<void>;
+      body: Record<string, unknown>;
+      status?: number;
+      headers?: Record<string, string>;
+    }
+  | {
       kind: "sse_text";
       chunks: string[];
       chunkDelayMs?: number;
@@ -20,6 +27,7 @@ export type FakeLlmStep =
     }
   | {
       kind: "sse_tool_call";
+      waitBeforeEmit?: Promise<void>;
       id?: string;
       name: string;
       args: Record<string, unknown>;
@@ -52,6 +60,12 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
 }
 
 async function writeStep(res: ServerResponse, step: FakeLlmStep, streamRequested: boolean): Promise<void> {
+  if (step.kind === "json") {
+    if (step.waitBeforeReply) await step.waitBeforeReply;
+    res.writeHead(step.status ?? 200, { "Content-Type": "application/json", ...step.headers });
+    res.end(JSON.stringify(step.body));
+    return;
+  }
   if (step.kind === "rate_limit_429") {
     const retrySec = step.retryAfterSec ?? 45;
     const msg = step.message ?? "Rate limit exceeded on local Fake LLM fixture";
@@ -72,6 +86,7 @@ async function writeStep(res: ServerResponse, step: FakeLlmStep, streamRequested
   }
 
   if (step.kind === "sse_tool_call") {
+    await step.waitBeforeEmit;
     const callId = step.id ?? "call_fake_1";
     const argStr = JSON.stringify(step.args);
     if (!streamRequested) {
@@ -252,6 +267,12 @@ export async function startFakeLlmServer(): Promise<FakeLlmServer> {
   const server: Server = createServer(async (req, res) => {
     try {
       const url = req.url ?? "/";
+      if (req.method === "GET" && url.startsWith("/capture/")) {
+        requests.push({ method: req.method, url, headers: req.headers, body: {}, timestamp: Date.now() });
+        res.writeHead(403);
+        res.end();
+        return;
+      }
       if (req.method === "GET" && (url === "/v1/models" || url === "/models")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -263,7 +284,7 @@ export async function startFakeLlmServer(): Promise<FakeLlmServer> {
         return;
       }
 
-      if (req.method === "POST" && url.includes("/chat/completions")) {
+      if (req.method === "POST" && ["/chat/completions", "/messages", ":generateContent"].some(part => url.includes(part))) {
         const body = await readJsonBody(req);
         const rec: RecordedLlmRequest = {
           method: req.method,
@@ -326,7 +347,12 @@ export async function startFakeLlmServer(): Promise<FakeLlmServer> {
       requests.length = 0;
     },
     close() {
-      return new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      // A failed assertion before a stream gate is released must not mask the
+      // original failure by waiting on an outstanding keep-alive response.
+      return new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
     },
   };
 }

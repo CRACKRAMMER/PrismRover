@@ -5,7 +5,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex};
+mod inbox;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use webrtc::{
     api::APIBuilder,
@@ -29,14 +30,21 @@ pub struct Route {
 pub struct Peer {
     pub pc: Arc<RTCPeerConnection>,
     dc: Arc<RTCDataChannel>,
-    pub incoming: mpsc::Receiver<Option<String>>,
+    pub(crate) incoming: inbox::Inbox,
 }
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 impl Peer {
     pub async fn send(&self, text: String) -> Result<(), Failure> {
         let mut tail = text.as_str();
-        while tail.len() > 16000 {
+        loop {
+            while self.dc.buffered_amount().await > 512 * 1024 {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            if tail.len() <= 16000 {
+                self.dc.send_text(tail.to_owned()).await?;
+                return Ok(());
+            }
             let mut n = 16000;
             while !tail.is_char_boundary(n) {
                 n -= 1;
@@ -44,13 +52,44 @@ impl Peer {
             self.dc.send(&tail.as_bytes()[..n].to_vec().into()).await?;
             tail = &tail[n..];
         }
-        self.dc.send_text(tail.to_owned()).await?;
-        Ok(())
     }
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_bytes = prefix.as_bytes();
+    let head = s.as_bytes().get(..prefix_bytes.len())?;
+    if head.eq_ignore_ascii_case(prefix_bytes) {
+        s.get(prefix_bytes.len()..)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn verify_answer_sdp(sdp: &str, pin: &str) -> Result<(), String> {
+    if sdp.to_ascii_lowercase().contains(" typ relay") {
+        return Err("unexpected DTLS fingerprint or relay".to_string());
+    }
+    let mut seen = 0usize;
+    for line in sdp.lines() {
+        if let Some(fp) = strip_prefix_ignore_ascii_case(line.trim(), "a=fingerprint:") {
+            seen += 1;
+            if !verify_fingerprint(pin, fp) {
+                return Err("unexpected DTLS fingerprint or relay".to_string());
+            }
+        }
+    }
+    if seen == 0 {
+        return Err("unexpected DTLS fingerprint or relay".to_string());
+    }
+    Ok(())
+}
+
 pub async fn dial(vault: &NativeVault, route: &Route, pin: &str) -> Result<Peer, Failure> {
-    let mut url = url::Url::parse(&route.coord_url)?;
+    let mut url = rover_protocol::coord_endpoint::endpoint(&route.coord_url)?;
+    if !rover_protocol::coord_endpoint::valid_device_id(&route.client_id)
+        || !rover_protocol::coord_endpoint::valid_device_id(&route.host_id) {
+        return Err("invalid signaling identity".into());
+    }
     let scheme = match url.scheme() {
         "https" => "wss",
         "http" if url.host_str() == Some("127.0.0.1") => "ws",
@@ -58,7 +97,7 @@ pub async fn dial(vault: &NativeVault, route: &Route, pin: &str) -> Result<Peer,
     };
     url.set_scheme(scheme)
         .map_err(|_| "invalid signaling scheme")?;
-    url.set_path("/ws/signal");
+    url.set_path(&format!("{}/ws/signal", url.path().trim_end_matches('/')));
     let (_, ts, sig) = vault.sign_coord_headers(&route.client_id, "GET", "/ws/signal", &[])?;
     url.set_query(None);
     url.query_pairs_mut()
@@ -79,9 +118,18 @@ pub async fn dial(vault: &NativeVault, route: &Route, pin: &str) -> Result<Peer,
             ..Default::default()
         });
     }
+    let api = APIBuilder::new();
+    // The ignored interoperability test runs the real client, coordinator
+    // and host in a namespace with only loopback. No STUN or LAN candidates.
+    #[cfg(test)]
+    let api = {
+        let mut settings = webrtc::api::setting_engine::SettingEngine::default();
+        settings.set_include_loopback_candidate(true);
+        settings.set_ip_filter(Box::new(|address| address.is_loopback()));
+        api.with_setting_engine(settings)
+    };
     let pc = Arc::new(
-        APIBuilder::new()
-            .build()
+        api.build()
             .new_peer_connection(RTCConfiguration {
                 certificates: vec![vault.rtc_certificate()?],
                 ice_servers,
@@ -98,40 +146,24 @@ pub async fn dial(vault: &NativeVault, route: &Route, pin: &str) -> Result<Peer,
                 let _ = open.send(());
             })
         }));
-        let (tx, rx) = mpsc::channel(128);
-        let closed = tx.clone();
-        let lost = tx.clone();
+        let (assembly, rx, closed) = inbox::new();
+        let lost = closed.clone();
         pc.on_peer_connection_state_change(Box::new(move |state| {
             use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as State;
-            let lost = lost.clone();
-            Box::pin(async move {
-                if matches!(state, State::Failed | State::Closed | State::Disconnected) {
-                    let _ = lost.send(None).await;
-                }
-            })
+            if matches!(state, State::Failed | State::Closed | State::Disconnected) {
+                lost.send_replace(true);
+            }
+            Box::pin(async {})
         }));
         dc.on_close(Box::new(move || {
-            let closed = closed.clone();
-            Box::pin(async move {
-                let _ = closed.send(None).await;
-            })
+            closed.send_replace(true);
+            Box::pin(async {})
         }));
-        let partial = Arc::new(Mutex::new(Vec::new()));
+        let partial = Arc::new(Mutex::new(assembly));
         dc.on_message(Box::new(move |message| {
-            let tx = tx.clone();
             let partial = partial.clone();
             Box::pin(async move {
-                let mut buf = partial.lock().await;
-                if buf.len() + message.data.len() > 16 << 20 {
-                    let _ = tx.send(None).await;
-                    return;
-                }
-                buf.extend_from_slice(&message.data);
-                if message.is_string {
-                    let _ = tx
-                        .send(String::from_utf8(std::mem::take(&mut *buf)).ok())
-                        .await;
-                }
+                partial.lock().await.push(&message.data, message.is_string);
             })
         }));
         let offer = pc.create_offer(None).await?;
@@ -165,17 +197,7 @@ pub async fn dial(vault: &NativeVault, route: &Route, pin: &str) -> Result<Peer,
                     Some("answer") if !answered => {
                         let answer: RTCSessionDescription =
                             serde_json::from_value(env["payload"].clone())?;
-                        let fps: Vec<_> = answer
-                            .sdp
-                            .lines()
-                            .filter_map(|l| l.strip_prefix("a=fingerprint:"))
-                            .collect();
-                        if fps.is_empty()
-                            || fps.iter().any(|fp| !verify_fingerprint(pin, fp))
-                            || answer.sdp.contains(" typ relay")
-                        {
-                            return Err("unexpected DTLS fingerprint or relay".into());
-                        }
+                        verify_answer_sdp(&answer.sdp, pin)?;
                         pc.set_remote_description(answer).await?;
                         answered = true;
                         for c in candidates.drain(..) {
@@ -260,7 +282,6 @@ async fn native_interop() -> Result<(), Failure> {
         .await?;
         let text = tokio::time::timeout(Duration::from_secs(5), peer.incoming.recv())
             .await?
-            .flatten()
             .ok_or("closed")?;
         let response: Value = serde_json::from_str(&text)?;
         if i == 0 {
@@ -272,4 +293,30 @@ async fn native_interop() -> Result<(), Failure> {
     }
     peer.pc.close().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod sdp_tests {
+    use super::verify_answer_sdp;
+
+    #[test]
+    fn answer_sdp_verifies_case_insensitive_multisection_utf8_and_rejects_relay() {
+        let pin = "sha-256 01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF";
+        let wrong = "sha-256 FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00:FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00";
+
+        let valid_utf8 = format!(
+            "v=0\r\ns=x中文测试长度超过十四字节\r\na=🚀🔥✨🎉💡🌟\r\nA=FINGERPRINT:{pin}\r\na=FiNgErPrInT:{}\r\n",
+            pin.to_ascii_lowercase()
+        );
+        assert!(verify_answer_sdp(&valid_utf8, pin).is_ok());
+
+        let relay_upper = format!("v=0\r\na=fingerprint:{pin}\r\na=candidate:1 1 UDP 1 1.2.3.4 9 TYP RELAY\r\n");
+        assert!(verify_answer_sdp(&relay_upper, pin).is_err());
+
+        let mismatch_second = format!("v=0\r\na=fingerprint:{pin}\r\nA=FINGERPRINT:{wrong}\r\n");
+        assert!(verify_answer_sdp(&mismatch_second, pin).is_err());
+
+        assert!(verify_answer_sdp("v=0\r\ns=x中文测试长度超过十四字节\r\n", pin).is_err());
+        assert!(verify_answer_sdp(&valid_utf8, "").is_err());
+    }
 }

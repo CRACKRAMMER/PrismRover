@@ -1,0 +1,127 @@
+.prompt-queue {
+  max-height: min(32dvh, 278px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 2px 0;
+}
+.prompt-queue .queue-row {
+  min-height: 32px;
+  padding-inline: 10px;
+  color: var(--text-secondary);
+}
+.prompt-queue .queue-row > small {
+  color: var(--text-muted);
+}
+.prompt-queue .queue-row button {
+  color: var(--text-secondary);
+}
+.prompt-queue .queue-row button:hover {
+  color: var(--accent-sky);
+}
+.queue-recovery {
+  display: grid;
+  gap: 5px;
+  padding: 10px 12px;
+  margin: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.queue-recovery > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.queue-recovery svg {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.queue-recovery p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+.queue-recovery button {
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 8px;
+}
+.queue-recovery > button,
+.queue-review-actions > button:last-child {
+  color: var(--accent-sky);
+  background: color-mix(in srgb, var(--accent-sky) 9%, transparent);
+  justify-self: start;
+}
+.queue-recipient {
+  overflow-wrap: anywhere;
+}
+.queue-review-actions {
+  justify-content: flex-end;
+}
+@media (max-width: 650px) {
+  .prompt-queue .queue-row {
+    padding-inline: 4px;
+  }
+  .prompt-queue .queue-row button {
+    min-width: 30px;
+    min-height: 36px;
+  }
+  .queue-recovery button {
+    min-height: 36px;
+  }
+}
+
+.rover-root .compose-send .interrupt-send {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 32px;
+  padding-inline: 8px;
+  border-radius: 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.rover-root .compose-send .interrupt-send:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+@container (max-width: 650px) {
+  .interrupt-send span {
+    display: none;
+  }
+}
+
+/* Leave enough room for the model and distinct interrupt target. Wrap
+   sooner when quota, role or effort controls also occupy the toolbar. */
+@media (min-height: 251px), (max-width: 479px) {
+  @container (max-width: 470px) {
+    .rover-root .compose-bar:where(:not(.conversation-dock:has(.request-dock) .compose-wrap[data-compact] *)) {
+      grid-template-columns: auto minmax(0,1fr) auto;
+      align-items: center;
+      gap: 2px;
+      &:has(.stop-turn, .quota-meter, .role-trigger, .compose-model small, .compose-model .wb-icon) {
+        display: grid;
+      }
+      & .compose-model { grid-area: 1 / 1 / 2 / -1; }
+      & .compose-add { grid-area: 2 / 1; }
+      & .compose-tools { grid-area: 2 / 2; min-width: 0; }
+      & .compose-send { grid-area: 2 / 3; }
+      &:has(.stop-turn) .compose-tools { max-width: 100%; }
+      @media (pointer: fine) {
+        &:has(.stop-turn) .compose-add { width: 34px; height: 36px; }
+        &:has(.stop-turn) .compose-send > button { min-height: 36px; min-width: 34px; }
+      }
+    }
+  }
+  @container (max-width: 340px) {
+    .rover-root .compose-bar:where(:not(.conversation-dock:has(.request-dock) .compose-wrap[data-compact] *)) {
+      display: grid;
+      & .compose-tools { max-width: 100%; }
+      & .compose-model { gap: 4px; }
+    }
+  }
+}

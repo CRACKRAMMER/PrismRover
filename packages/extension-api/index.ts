@@ -1,5 +1,7 @@
 import type { ComponentType } from "react";
-import type { Workspace } from "@prism-rover/protocol";
+import type { Workspace, ChartProjection } from "@prism-rover/protocol";
+// Data-only SDK. The React interfaces below are exclusively for trusted built-ins.
+export type { PluginManifest, PluginPermission, PluginField, PluginPanel } from "@prism-rover/protocol";
 export const apiVersion = "1.5.0";
 export type Location =
   | "sidebar"
@@ -13,6 +15,7 @@ export type Location =
   | "settings"
   | "contextMenu"
   | "chat"
+  | "reference"
   | "composer";
 export type Surface = "desktop" | "mobile";
 export type State = Record<string, unknown>;
@@ -37,23 +40,33 @@ export interface Manifest {
 export interface Frame {
   workspace?: Workspace;
   threadId?: string;
+  roleId?: string;
   path?: string;
   readOnly: boolean;
   language: string;
   surface: Surface;
 }
+export interface AssistantDraft {
+  documentId: string;
+  targetId: string;
+  revision?: string;
+}
 export interface Editor {
   path: string;
+  /** An explicit request to review the latest version. Never discard a local draft. */
+  refreshRequest?: number;
   draft?: State;
   dirty: boolean;
   saving: boolean;
   change(draft?: State): void;
   onSave(callback: (saveAs?: string) => Promise<void>): Disposable;
-  onChange(callback: () => void): Disposable;
+  onChange(callback: (draft?: AssistantDraft) => void): Disposable;
   save(saveAs?: string): Promise<void>;
 }
 export interface Workbench extends Frame {
-  open(path: string): void;
+  /** Trusted host slot. No device identifiers or transport are exposed to the extension. */
+  ChartSharing?: ComponentType<{chart?: ChartProjection}>;
+  open(path: string, options?: { refresh?: boolean }): void;
   browser(url?: string): void;
   command(id: string): Promise<void>;
   call<T = unknown>(id: string, args?: State, signal?: AbortSignal): Promise<T>;
@@ -68,6 +81,12 @@ export interface Workbench extends Frame {
   ): Promise<Disposable>;
   notify(text: string, error?: boolean): void;
   state: {
+    /** Local keys of this built-in and workspace only. No other extensions' data. */
+    keys?(): string[];
+    /** Optional local draft lease. null means another editor owns the key.
+     * Without Web Locks there is no release callback. Always recheck the
+     * stored value before writing and keep conflicting edits separately. */
+    claimWriter?(key: string): Promise<{ release?(): void } | null>;
     get(key: string): State | undefined;
     set(key: string, value?: State): void;
   };
@@ -83,6 +102,8 @@ export interface View {
   component: ComponentType<Props>;
   when?: (frame: Frame) => boolean;
   extensions?: string[];
+  /** The host may temporarily expand this editor unless the user locked the width. */
+  preferredLayout?: "wide";
   discard?: (api: Workbench, path: string, draft: State) => Promise<void>;
 }
 export interface ExtensionContext {
@@ -99,6 +120,9 @@ export interface ExtensionContext {
     ): Disposable;
   };
   context: {
+    /** Validate explicitly selected references only. Return the single unmodified
+     * value or { references: [...references] } in document order. The host rejects
+     * additional fields, omitted references, or undefined for a requested key. */
     register(
       id: string,
       snapshot: (frame: Frame, references: readonly State[]) => State | undefined,

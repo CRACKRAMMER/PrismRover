@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { fileURLToPath, URL } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import { readFileSync, readdirSync } from "node:fs";
@@ -74,6 +75,7 @@ const nativeOutputCache: Plugin = {
 };
 
 export default defineConfig({
+  test: { setupFiles: ["./test/no-host-storage.ts"] },
   optimizeDeps: { exclude: ["@crackrammer/prism-design-pdf-viewer"] },
   plugins: [
     pdfWorker(),
@@ -103,6 +105,43 @@ export default defineConfig({
     license: { fileName: "third-party-licenses.txt" },
     outDir: "dist",
     emptyOutDir: true,
-    chunkSizeWarningLimit: 900,
+    chunkSizeWarningLimit: 700,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (
+            id.includes("/react/") ||
+            id.includes("/react-dom/") ||
+            id.includes("/scheduler/") ||
+            id.includes("/zustand/")
+          ) {
+            return "vendor-react";
+          }
+          if (
+            id.includes("/react-markdown/") ||
+            id.includes("/remark-") ||
+            id.includes("/rehype-") ||
+            id.includes("/unified/") ||
+            id.includes("/micromark") ||
+            id.includes("/mdast") ||
+            id.includes("/hast") ||
+            id.includes("/vfile")
+          ) {
+            return "vendor-markdown";
+          }
+          if (id.includes("/@tiptap/") || id.includes("/prosemirror-")) {
+            return "vendor-tiptap";
+          }
+          if (id.includes("/@crackrammer/prism-design-react/")) {
+            return "vendor-prism-ui";
+          }
+          if (id.includes("/lucide-react/")) {
+            return "vendor-icons";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

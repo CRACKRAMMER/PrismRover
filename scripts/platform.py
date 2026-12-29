@@ -25,6 +25,9 @@ PATHS = [
     "package.json",
     "scripts/platform.py",
     "scripts/check-design.mjs",
+    "scripts/bi-product.mjs",
+    "scripts/check-invariants.mjs",
+    "scripts/check-invariants.test.mjs",
 ]
 
 

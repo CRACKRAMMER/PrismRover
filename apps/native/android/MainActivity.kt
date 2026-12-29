@@ -18,7 +18,6 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
 import android.view.View
-import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -26,8 +25,21 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
+import java.time.Instant
+import android.system.Os
+import android.system.OsConstants
 import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -46,8 +58,38 @@ private const val RECENT_WAKEUPS = "recent_host_events"
 private const val APPROVAL_CHANNEL_ID = "prismrover_approvals"
 private const val KEEPALIVE_CHANNEL_ID = "prismrover_keepalive"
 private const val EXTRA_WAKEUP_DEVICE_ID = "prismrover_wakeup_device_id"
-private const val EXTRA_WAKEUP_EVENT_TYPE = "prismrover_wakeup_event_type"
 private const val REQ_POST_NOTIFICATIONS = 4201
+
+private const val NOTIFICATION_PREFIX = "notification."
+private const val PUSH_WEB_ORIGIN = "http://tauri.localhost"
+private val distributorName = Regex("[a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z][a-zA-Z0-9_]*)+")
+private val deviceName = Regex("[A-Za-z0-9._:-]{1,128}")
+private val blindEvents = setOf("approval_waiting", "quota_exhausted", "agent_blocked", "agent_done")
+
+private fun validEndpoint(value: String): Boolean {
+  if (value.length > 4096) return false
+  val uri = runCatching { URI(value) }.getOrNull() ?: return false
+  return uri.scheme == "https" && !uri.host.isNullOrBlank() && uri.userInfo == null &&
+    uri.fragment == null && (uri.port == -1 || uri.port in 1..65535)
+}
+
+private fun decodeWake(raw: String?): JSONObject? =
+  raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+private fun clearRegistration(context: Context) = synchronized(wakeLock) {
+  val prefs = context.getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+  val editor = prefs.edit().remove(PREF_PUSH_ENDPOINT).remove(REGISTRATION).remove(RECENT_WAKEUPS)
+  val manager = context.getSystemService(NotificationManager::class.java)
+  for (key in prefs.all.keys) {
+    if (key.startsWith(NOTIFICATION_PREFIX)) {
+      manager?.cancel(key.removePrefix(NOTIFICATION_PREFIX), 2042)
+      editor.remove(key)
+    } else if (key.startsWith(WAKE_PREFIX)) {
+      editor.remove(key)
+    }
+  }
+  editor.apply()
+}
 
 private object AndroidVaultKeystore {
   private const val TAG = "PrismRoverVault"
@@ -57,10 +99,11 @@ private object AndroidVaultKeystore {
   private const val GCM_IV_BYTES = 12
   private const val GCM_TAG_BITS = 128
 
-  private fun getOrCreateMasterKey(): SecretKey {
+  private fun masterKey(create: Boolean): SecretKey {
     val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
     val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
     if (existing != null) return existing
+    check(create && !ks.containsAlias(KEY_ALIAS))
     val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
     val spec = KeyGenParameterSpec.Builder(
       KEY_ALIAS,
@@ -74,35 +117,60 @@ private object AndroidVaultKeystore {
     return gen.generateKey()
   }
 
+  // Publish a complete file once. Never replace a damaged envelope, a
+  // concurrent writer's file or the only key for an existing vault.
+  private fun publish(dir: File, file: File, bytes: ByteArray) {
+    val tmp = File.createTempFile(".vault.", ".tmp", dir)
+    try {
+      FileOutputStream(tmp).use {
+        it.write(bytes)
+        it.fd.sync()
+      }
+      // Android's app sandbox can forbid hard links. The bootstrap file
+      // lock covers the existence check and same-directory atomic rename.
+      check(Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS))
+      Os.rename(tmp.absolutePath, file.absolutePath)
+      val fd = Os.open(dir.absolutePath, OsConstants.O_RDONLY, 0)
+      try { Os.fsync(fd) } finally { Os.close(fd) }
+    } finally {
+      tmp.delete()
+    }
+  }
+
+  @Synchronized
   fun loadOrCreateKek(context: Context): ByteArray? {
     return try {
-      val vaultDir = File(context.filesDir, "vault").apply { mkdirs() }
-      val wrappedFile = File(vaultDir, "vault.kek.android")
-      val master = getOrCreateMasterKey()
-      if (wrappedFile.isFile && wrappedFile.length() > GCM_IV_BYTES + 16) {
-        val blob = wrappedFile.readBytes()
-        val iv = blob.copyOfRange(0, GCM_IV_BYTES)
-        val ciphertext = blob.copyOfRange(GCM_IV_BYTES, blob.size)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, master, GCMParameterSpec(GCM_TAG_BITS, iv))
-        val plain = cipher.doFinal(ciphertext)
-        if (plain.size == 32) return plain
+      val dir = File(context.filesDir, "vault")
+      check(dir.isDirectory || dir.mkdirs())
+      RandomAccessFile(File(dir, ".bootstrap.lock"), "rw").use { owner ->
+        owner.channel.lock().use { loadLocked(dir) }
       }
-      val kek = ByteArray(32).also { SecureRandom().nextBytes(it) }
-      val cipher = Cipher.getInstance(TRANSFORMATION)
-      cipher.init(Cipher.ENCRYPT_MODE, master)
-      val iv = cipher.iv
-      val ciphertext = cipher.doFinal(kek)
-      val out = ByteArray(iv.size + ciphertext.size)
-      System.arraycopy(iv, 0, out, 0, iv.size)
-      System.arraycopy(ciphertext, 0, out, iv.size, ciphertext.size)
-      val tmp = File(vaultDir, "vault.kek.android.tmp")
-      tmp.writeBytes(out)
-      tmp.renameTo(wrappedFile)
+    } catch (_: Exception) {
+      Log.w(TAG, "Android Keystore unavailable. Existing vault left untouched.")
+      null
+    }
+  }
+
+  private fun loadLocked(dir: File): ByteArray? {
+    val file = File(dir, "vault.kek.android")
+    val cipher = Cipher.getInstance(TRANSFORMATION)
+    if (!Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+      check(Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) && file.length() == (GCM_IV_BYTES + 32 + GCM_TAG_BITS / 8).toLong())
+      val blob = file.readBytes()
+      val iv = blob.copyOfRange(0, GCM_IV_BYTES)
+      cipher.init(Cipher.DECRYPT_MODE, masterKey(false), GCMParameterSpec(GCM_TAG_BITS, iv))
+      return cipher.doFinal(blob, GCM_IV_BYTES, blob.size - GCM_IV_BYTES).also { check(it.size == 32) }
+    }
+    if (File(dir, "secrets.enc.json").exists()) return null
+    cipher.init(Cipher.ENCRYPT_MODE, masterKey(true))
+    check(cipher.iv.size == GCM_IV_BYTES)
+    val kek = ByteArray(32).also { SecureRandom().nextBytes(it) }
+    return try {
+      publish(dir, file, cipher.iv + cipher.doFinal(kek))
       kek
     } catch (e: Throwable) {
-      Log.w(TAG, "AndroidKeyStore KEK unavailable, falling back to app-private vault KEK", e)
-      null
+      kek.fill(0)
+      throw e
     }
   }
 }
@@ -121,51 +189,51 @@ class UnifiedPushReceiver : BroadcastReceiver() {
     when (intent.action) {
       "org.unifiedpush.android.connector.NEW_ENDPOINT" -> {
         val endpoint = intent.getStringExtra("endpoint")?.trim().orEmpty()
-        if (!endpoint.startsWith("https://") || endpoint.length > 4096) return
+        if (!validEndpoint(endpoint)) return
         prefs.edit().putString(PREF_PUSH_ENDPOINT, endpoint).apply()
-        MainActivity.dispatchPushEndpoint(endpoint)
+        MainActivity.pushChanged()
       }
+      "org.unifiedpush.android.connector.REGISTRATION_FAILED",
       "org.unifiedpush.android.connector.UNREGISTERED" -> {
-        prefs.edit().remove(PREF_PUSH_ENDPOINT).apply()
-        MainActivity.dispatchPushEndpoint("")
+        clearRegistration(context)
+        MainActivity.pushChanged()
       }
       "org.unifiedpush.android.connector.MESSAGE" -> {
         val rawBytes = intent.getByteArrayExtra("bytesMessage")
-        val rawStr = rawBytes?.toString(Charsets.UTF_8)
-          ?: intent.getStringExtra("message").orEmpty()
-        if (rawStr.length > 2048) return
-        val obj = runCatching { JSONObject(rawStr) }.getOrNull() ?: return
-        val deviceId = obj.optString("device_id", "")
-        val eventType = obj.optString("event_type", "")
-        if (!deviceId.matches(Regex("[A-Za-z0-9._:-]{1,128}")) ||
-            eventType !in setOf("approval_waiting", "quota_exhausted", "agent_blocked", "agent_done")) return
+        if (rawBytes != null && rawBytes.size > 2048) return
+        val raw = rawBytes?.toString(Charsets.UTF_8) ?: intent.getStringExtra("message") ?: return
+        if (raw.length > 2048) return
+        val obj = decodeWake(raw) ?: return
+        if (obj.length() != 3) return
+        val deviceId = obj.opt("device_id") as? String ?: return
+        val eventType = obj.opt("event_type") as? String ?: return
+        val ts = obj.opt("ts") as? String ?: return
+        if (!deviceName.matches(deviceId) || eventType !in blindEvents || ts.length > 40) return
+        val instant = runCatching { Instant.parse(ts) }.getOrNull() ?: return
         val key = WAKE_PREFIX + deviceId
         synchronized(wakeLock) {
-          val ts = obj.optString("ts", "")
-          val prior = prefs.getString(key, null)
-          val recent = org.json.JSONArray(prefs.getString(RECENT_WAKEUPS, "[]")!!)
-          val eventKey = "$deviceId/$eventType/$ts"
-          if (ts.isNotEmpty() && (0 until recent.length()).any { recent.optString(it) == eventKey }) return
+          val prior = decodeWake(prefs.getString(key, null))
+          val recent = runCatching { JSONArray(prefs.getString(RECENT_WAKEUPS, "[]")) }
+            .getOrElse { JSONArray() }
+          val eventKey = "$deviceId/$eventType/$instant"
+          if ((0 until recent.length()).any { recent.optString(it) == eventKey }) return
           if (prior == null && prefs.all.keys.count { it.startsWith(WAKE_PREFIX) } >= 64) return
-          if (ts.isNotEmpty()) {
-            if (recent.length() >= 64) recent.remove(0)
-            recent.put(eventKey)
-          }
+          while (recent.length() >= 64) recent.remove(0)
+          recent.put(eventKey)
           prefs.edit().putString(RECENT_WAKEUPS, recent.toString())
             .putString(key, JSONObject().put("deviceId", deviceId)
-            .put("clicked", prior != null && JSONObject(prior).optBoolean("clicked"))
-            .put("ts", ts).put("id", java.util.UUID.randomUUID().toString()).toString()).apply()
+            .put("clicked", prior?.optBoolean("clicked") == true)
+            .put("id", java.util.UUID.randomUUID().toString()).toString()).apply()
         }
-        MainActivity.dispatchBlindWakeup(deviceId, eventType)
-        postBlindWakeupNotification(context, deviceId, eventType)
+        postBlindWakeupNotification(context, deviceId)
+        MainActivity.pushChanged()
       }
     }
   }
 
   private fun postBlindWakeupNotification(
     context: Context,
-    deviceId: String,
-    eventType: String
+    deviceId: String
   ) {
     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       ?: return
@@ -186,10 +254,11 @@ class UnifiedPushReceiver : BroadcastReceiver() {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
       val prefs = context.getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
       val nonce = java.util.UUID.randomUUID().toString()
-      prefs.edit().putString("notification." + deviceId, nonce).apply()
+      val key = NOTIFICATION_PREFIX + deviceId
+      if (!prefs.contains(key) && prefs.all.keys.count { it.startsWith(NOTIFICATION_PREFIX) } >= 64) return
+      prefs.edit().putString(key, nonce).apply()
       putExtra("wake_nonce", nonce)
       putExtra(EXTRA_WAKEUP_DEVICE_ID, deviceId)
-      putExtra(EXTRA_WAKEUP_EVENT_TYPE, eventType)
     }
     val pi = PendingIntent.getActivity(
       context,
@@ -227,7 +296,32 @@ class UnifiedPushReceiver : BroadcastReceiver() {
 class KeepAliveService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
+  private fun stopKeepAlive() {
+    stopSelf()
+    getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE).edit()
+      .putBoolean(PREF_KEEP_ALIVE, false).apply()
+    MainActivity.pushChanged()
+  }
+
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    stopKeepAlive()
+  }
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (!getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE).getBoolean(PREF_KEEP_ALIVE, false)) {
+      stopSelf()
+      return START_NOT_STICKY
+    }
+    return try {
+      connect()
+      START_STICKY
+    } catch (_: RuntimeException) {
+      stopKeepAlive()
+      START_NOT_STICKY
+    }
+  }
+
+  private fun connect() {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
       val ch = NotificationChannel(
@@ -266,7 +360,6 @@ class KeepAliveService : Service() {
     } else {
       startForeground(2043, notif)
     }
-    return START_STICKY
   }
 }
 
@@ -275,37 +368,9 @@ class MainActivity : TauriActivity() {
     @Volatile
     private var activeActivity: MainActivity? = null
 
-    fun dispatchPushEndpoint(endpoint: String) {
-      val act = activeActivity ?: return
-      val escaped = JSONObject.quote(endpoint)
-      act.runOnUiThread {
-        act.browser?.evaluateJavascript(
-          "window.dispatchEvent(new CustomEvent('prismrover-push-endpoint', { detail: { endpoint: $escaped } }))",
-          null
-        )
-      }
-    }
-
-    fun dispatchBlindWakeup(deviceId: String, eventType: String) {
-      val act = activeActivity ?: return
-      val devQ = JSONObject.quote(deviceId)
-      val typeQ = JSONObject.quote(eventType)
-      act.runOnUiThread {
-        act.browser?.evaluateJavascript(
-          "window.dispatchEvent(new CustomEvent('prismrover-blind-wakeup', { detail: { deviceId: $devQ, eventType: $typeQ } }))",
-          null
-        )
-      }
-    }
-
-    fun dispatchNotificationPermission(granted: Boolean) {
-      val act = activeActivity ?: return
-      act.runOnUiThread {
-        act.browser?.evaluateJavascript(
-          "window.dispatchEvent(new CustomEvent('prismrover-notification-permission', { detail: { granted: $granted } }))",
-          null
-        )
-      }
+    fun pushChanged() {
+      val activity = activeActivity ?: return
+      activity.runOnUiThread { activity.publishPushState() }
     }
   }
 
@@ -319,7 +384,7 @@ class MainActivity : TauriActivity() {
 
   private fun ensureNotificationPermission() {
     if (hasPostNotificationsPermission()) {
-      dispatchNotificationPermission(true)
+      publishPushState()
       return
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -340,8 +405,7 @@ class MainActivity : TauriActivity() {
   ) {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     if (requestCode == REQ_POST_NOTIFICATIONS) {
-      val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-      dispatchNotificationPermission(granted)
+      publishPushState()
     }
   }
 
@@ -363,41 +427,34 @@ class MainActivity : TauriActivity() {
   }
 
   private inner class AndroidPushBridge {
-    @JavascriptInterface
     fun getEndpoint(): String {
       return getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
         .getString(PREF_PUSH_ENDPOINT, "")
         .orEmpty()
     }
 
-    @JavascriptInterface
     fun getDistributor(): String {
       return getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
         .getString(PREF_DISTRIBUTOR, "io.heckel.ntfy")
         .orEmpty()
     }
 
-    @JavascriptInterface
     fun hasNotificationPermission(): Boolean {
       return hasPostNotificationsPermission()
     }
 
-    @JavascriptInterface
     fun requestNotificationPermission() {
       ensureNotificationPermission()
     }
 
-    @JavascriptInterface
     fun registerUnifiedPush(distributorPkg: String) {
+      val pkg = distributorPkg.trim()
+      if (pkg.length > 255 || !distributorName.matches(pkg)) return
       ensureNotificationPermission()
-      val pkg = distributorPkg.trim().ifEmpty { "io.heckel.ntfy" }
       val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
       val token = if (pkg == getDistributor()) prefs.getString(REGISTRATION, null) else null
       val registration = token ?: java.util.UUID.randomUUID().toString()
-      if (token == null) {
-        prefs.edit().remove(PREF_PUSH_ENDPOINT).apply()
-        dispatchPushEndpoint("")
-      }
+      if (token == null) unregisterUnifiedPush()
       prefs.edit()
         .putString(REGISTRATION, registration)
         .putString(PREF_DISTRIBUTOR, pkg)
@@ -411,49 +468,49 @@ class MainActivity : TauriActivity() {
       sendBroadcast(reg)
     }
 
-    @JavascriptInterface
     fun unregisterUnifiedPush() {
       val pkg = getDistributor()
-      val registration = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE).getString(REGISTRATION, null) ?: return
+      val registration = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE).getString(REGISTRATION, null)
+      clearRegistration(this@MainActivity)
+      if (registration == null || !distributorName.matches(pkg)) return
       val unreg = Intent("org.unifiedpush.android.distributor.UNREGISTER").apply {
-        if (pkg.isNotEmpty()) setPackage(pkg)
+        setPackage(pkg)
         putExtra("token", registration)
       }
       sendBroadcast(unreg)
-      getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
-        .edit()
-        .remove(PREF_PUSH_ENDPOINT).remove(REGISTRATION)
-        .apply()
-      dispatchPushEndpoint("")
     }
 
-    @JavascriptInterface
-    fun pendingWakeups(): String = synchronized(wakeLock) {
+    fun pendingWakeups(): JSONArray = synchronized(wakeLock) {
       val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
-      val entries = org.json.JSONArray()
-      prefs.all.filterKeys { it.startsWith(WAKE_PREFIX) }.values.forEach {
-        if (it is String) entries.put(JSONObject(it))
+      val entries = JSONArray()
+      for ((key, raw) in prefs.all) {
+        if (!key.startsWith(WAKE_PREFIX) || raw !is String) continue
+        val event = decodeWake(raw) ?: continue
+        val deviceId = key.removePrefix(WAKE_PREFIX)
+        if (!deviceName.matches(deviceId) || event.optString("deviceId") != deviceId) continue
+        val id = event.optString("id")
+        if (id.length != 36) continue
+        entries.put(JSONObject().put("deviceId", deviceId).put("id", id)
+          .put("clicked", event.optBoolean("clicked")))
       }
-      entries.toString()
+      entries
     }
 
-    @JavascriptInterface
     fun acknowledgeWakeup(deviceId: String, id: String) {
       synchronized(wakeLock) {
         val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
         val key = WAKE_PREFIX + deviceId
         val raw = prefs.getString(key, null) ?: return
-        if (JSONObject(raw).optString("id") == id) prefs.edit().remove(key).apply()
+        if (deviceName.matches(deviceId) && id.length == 36 && decodeWake(raw)?.optString("id") == id)
+          prefs.edit().remove(key).apply()
       }
     }
 
-    @JavascriptInterface
     fun isKeepAliveEnabled(): Boolean {
       return getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
         .getBoolean(PREF_KEEP_ALIVE, false)
     }
 
-    @JavascriptInterface
     fun setKeepAlive(enabled: Boolean) {
       if (enabled) {
         ensureNotificationPermission()
@@ -478,15 +535,59 @@ class MainActivity : TauriActivity() {
       } else {
         stopService(svcIntent)
       }
-    } catch (e: Throwable) {
-      Log.w("PrismRoverPush", "KeepAliveService transition failed", e)
+    } catch (_: RuntimeException) {
+      getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE).edit()
+        .putBoolean(PREF_KEEP_ALIVE, false).apply()
+      publishPushState()
+      Log.w("PrismRoverPush", "Keep-alive service unavailable")
     }
+  }
+
+  // Only the bundled top-level document may register a distributor, read a
+  // wakeup or control the foreground service. The reply belongs to that exact
+  // document, so a navigation can never inherit an in-flight state notification.
+  private val push = AndroidPushBridge()
+  private var pushReply: JavaScriptReplyProxy? = null
+
+  private fun publishPushState() {
+    val reply = pushReply ?: return
+    val state = JSONObject()
+      .put("endpoint", push.getEndpoint())
+      .put("distributor", push.getDistributor())
+      .put("registered", getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE).contains(REGISTRATION))
+      .put("granted", push.hasNotificationPermission())
+      .put("keepAlive", push.isKeepAliveEnabled())
+      .put("pending", push.pendingWakeups())
+    runCatching { reply.postMessage(state.toString()) }.onFailure { pushReply = null }
   }
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     browser = webView
-    webView.addJavascriptInterface(AndroidPushBridge(), "AndroidPush")
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
+    WebViewCompat.addWebMessageListener(webView, "PrismPush", setOf(PUSH_WEB_ORIGIN)) {
+      view, message, sourceOrigin, isMainFrame, reply ->
+      if (!isMainFrame || sourceOrigin.toString().removeSuffix("/") != PUSH_WEB_ORIGIN || view !== browser ||
+          message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
+      val raw = message.data ?: return@addWebMessageListener
+      if (raw.length > 1024) return@addWebMessageListener
+      val command = decodeWake(raw) ?: return@addWebMessageListener
+      when (command.optString("op")) {
+        "state" -> pushReply = reply
+        "register" -> push.registerUnifiedPush(command.optString("distributor"))
+        "unregister" -> push.unregisterUnifiedPush()
+        "permission" -> push.requestNotificationPermission()
+        "keepAlive" -> (command.opt("enabled") as? Boolean)?.let { push.setKeepAlive(it) }
+        "ack" -> push.acknowledgeWakeup(command.optString("deviceId"), command.optString("id"))
+        else -> return@addWebMessageListener
+      }
+      publishPushState()
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    publishPushState()
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -496,24 +597,19 @@ class MainActivity : TauriActivity() {
 
   private fun handleWakeupIntent(intent: Intent?) {
     val devId = intent?.getStringExtra(EXTRA_WAKEUP_DEVICE_ID).orEmpty()
-    val evType = intent?.getStringExtra(EXTRA_WAKEUP_EVENT_TYPE).orEmpty()
-    if (devId.isNotEmpty()) {
-      val nonce = intent?.getStringExtra("wake_nonce") ?: return
-      val notifications = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
-      if (notifications.getString("notification." + devId, null) != nonce) return
-      notifications.edit().remove("notification." + devId).apply()
-      synchronized(wakeLock) {
-        val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
-        val key = WAKE_PREFIX + devId
-        val entry = JSONObject(prefs.getString(key, "{}")!!)
-          .put("deviceId", devId).put("clicked", true)
-          .put("id", java.util.UUID.randomUUID().toString())
-        prefs.edit().putString(key, entry.toString()).apply()
-      }
-      intent?.removeExtra(EXTRA_WAKEUP_DEVICE_ID)
-      intent?.removeExtra(EXTRA_WAKEUP_EVENT_TYPE)
-      dispatchBlindWakeup(devId, evType)
+    if (!deviceName.matches(devId)) return
+    val nonce = intent?.getStringExtra("wake_nonce") ?: return
+    synchronized(wakeLock) {
+      val prefs = getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+      val notification = NOTIFICATION_PREFIX + devId
+      if (!prefs.contains(REGISTRATION) || prefs.getString(notification, null) != nonce) return
+      val entry = JSONObject().put("deviceId", devId).put("clicked", true)
+        .put("id", java.util.UUID.randomUUID().toString())
+      prefs.edit().remove(notification).putString(WAKE_PREFIX + devId, entry.toString()).apply()
     }
+    intent.removeExtra("wake_nonce")
+    intent.removeExtra(EXTRA_WAKEUP_DEVICE_ID)
+    publishPushState()
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -566,6 +662,7 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     if (activeActivity === this) activeActivity = null
+    pushReply = null
     browser = null
     super.onDestroy()
   }

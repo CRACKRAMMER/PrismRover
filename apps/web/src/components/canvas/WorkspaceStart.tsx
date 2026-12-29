@@ -1,15 +1,23 @@
-import {RolePicker,roleFor} from "../ui/RolePicker";
+import { isInterviewCommand, needsChartRole } from "./promptInput.logic";
+import {ChartRoleNotice,RolePicker,roleFor} from "../ui/RolePicker";
 import { product,brandName } from "@/platform/workspaces";
 import {runCommand} from "@/platform/runtime";
 import {Outlet} from "@/platform/Outlet";
 import { allowed,activeGit,hasGit,features } from "@/platform/workspaces";
 import { agentAvailable } from "@/store/agentAvailability";
 import {PromptInput} from "./PromptInput";
-import type {Message} from "./PromptExtras";
+import {useChatWindow, OtherWindowDrafts, DraftUnavailable} from "./ChatDraftWindow";
+import {starterKey, starterDrafts as drafts, type StarterDraft as Draft} from "@/store/starterDrafts";
+import {useKeyActions} from "@/shortcuts/actions";
 import { useKeys } from "../modals/Shortcuts";
+import { QuotaMeter } from "../ui/QuotaMeter";
 import { ContextMeter } from "../ui/ContextMeter";
 import { PromptMode } from "@/components/ui/PromptMode";
-import { useState } from "react";
+import { useState, useRef, useEffect, useLayoutEffect } from "react";
+import { registerStarter } from "@/shortcuts/starter";
+import {submissionFor,submissionId} from "@/store/submission.logic";
+import {useSubmissionRecovery} from "@/store/useSubmissionRecovery";
+import {sentExcerpts} from "@/store/referenceRelay";
 import {
   ArrowUp,
   LoaderCircle,
@@ -25,8 +33,9 @@ import {
 import { PolicyPicker } from "../ui/PolicyPicker";
 import type { PermissionPolicy, Worktree } from "@prism-rover/protocol";
 import { useT, useWorkbenchStore } from "@/store/useWorkbenchStore";
+import { useV2Store } from "@/store/useV2Store";
 import { Action, Choice } from "@/components/ui/Controls";
-import { ModelPicker, type Selection } from "@/components/ui/ModelPicker";
+import { ModelPicker } from "@/components/ui/ModelPicker";
 import { PrismBeam } from "@/components/ui/PrismLogo";
 
 export function WorkspaceTools() {
@@ -68,10 +77,22 @@ export function WorkspaceTools() {
 
 export function ExpandSidebar() {
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
+  const pendingCount = useWorkbenchStore(
+    (s) =>
+      s.permissions.filter((p) => p.status === "pending").length +
+      s.questions.filter((q) => q.status === "pending").length,
+  );
+  const alertCount = useV2Store(
+    (s) =>
+      s.needsYou.filter(
+        (i) => i.kind === "quota_429" || i.kind === "verification_failed",
+      ).length,
+  );
+  const needsCount = pendingCount + alertCount;
   const t = useT();
   return (
     <Action
-      className={"expand-projects p-2 " + (collapsed ? "is-collapsed" : "")}
+      className={"expand-projects relative p-2 " + (collapsed ? "is-collapsed" : "")}
       title={t("top.toggleSidebar")}
       onClick={() => {
         const s = useWorkbenchStore.getState();
@@ -81,9 +102,19 @@ export function ExpandSidebar() {
       }}
     >
       <PanelLeftOpen size={18} />
+      {collapsed && needsCount > 0 && (
+        <span
+          aria-hidden="true"
+          className="font-mono-num absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent-amber)] px-1 text-[9.5px] font-bold text-black"
+        >
+          {needsCount}
+        </span>
+      )}
     </Action>
   );
 }
+
+import { WorkspaceOverview } from "./WorkspaceOverview";
 
 export function ResumePanel() {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
@@ -99,20 +130,18 @@ export function ResumePanel() {
   );
 }
 
-type Draft = Partial<Message> & {
-  text: string;
-  plan: boolean;
-  roleId?: string;
-  agent?: string;
-  selection?: Selection;
-};
-import { LocalDrafts, preferred, preferenceKey } from "@/store/persistent";
-const drafts = new LocalDrafts<Draft>(
-  "workspace",
-  (v) => typeof v.text === "string" && typeof v.plan === "boolean",
-);
+import { preferred, preferenceKey } from "@/store/persistent";
 
-export function WorkspaceStart({ tree }: { tree?: Worktree }) {
+export function WorkspaceStart({ tree }: {tree?:Worktree}) {
+  const host=useWorkbenchStore(s=>s.activeNodeId);
+  const version=useWorkbenchStore(s=>s.starterRevision??0);
+  const key=starterKey(host,tree?.id);
+  const draft=useChatWindow(key,drafts);
+  if(draft.failed)return <DraftUnavailable/>;
+  if(draft.ready===undefined)return null;
+  return <WorkspaceEditor key={JSON.stringify([key,draft.ready,version])} tree={tree} changed={draft.changed}/>;
+}
+function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const host = useWorkbenchStore((s) => s.activeNodeId);
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
@@ -125,7 +154,9 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
   const trees = useWorkbenchStore((s) => s.worktrees).filter(
     (w) => w.repoId === tree?.repoId,
   );
-  const key = JSON.stringify([host, tree?.id]);
+  const key = starterKey(host,tree?.id);
+  const [others,setOthers]=useState(()=>drafts.otherWindows(key));
+  useEffect(()=>drafts.subscribe(()=>setOthers(drafts.otherWindows(key))),[key]);
   const [draft, setDraft] = useState<Draft>(
     () =>
       drafts.get(key) ?? {
@@ -135,7 +166,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
       },
   );
   const update = (patch: Partial<Draft>) => {
-    const next = { ...draft, ...patch };
+    const next = { ...draft, ...patch, submission:undefined };
     drafts.set(key, next);
     setDraft(next);
   };
@@ -152,12 +183,43 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
   const [policy, setPolicy] = useState<PermissionPolicy>("auto");
   const [sending, setSending] = useState(false);
   const store = useWorkbenchStore.getState;
+  const starter = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => registerStarter(key, starter.current), [key, viewOnly, agent?.id]);
+  const inFlight = useRef(false);
+  const acknowledge=(id:string)=>{
+    const saved=drafts.get(key);
+    if(saved?.submission?.id!==id)return;
+    sentExcerpts(saved.attachments);
+    drafts.delete(key);
+    setDraft(current=>current.submission?.id===id
+      ? { text:"", plan:false, roleId:current.roleId, agent:current.agent, selection:current.selection }
+      : current);
+  };
+  useSubmissionRecovery(tree?.id,undefined,sending,[draft.submission],(id)=>{
+    if(inFlight.current)return;
+    acknowledge(id);
+    store().showToast(zh?"主机已收到首条消息":"First message delivered","success");
+  });
   const keys=useKeys();
- const unavailable=(agent?.roleAccess==="full" && policy!=="turbo") || draft.attachments?.some(a=>a.type==="external"&&!a.snippet);
- const submit = async () => {
+ const chartNeedsRole=needsChartRole(draft.attachments, role?.id);
+ const unavailable=chartNeedsRole || (agent?.roleAccess==="full" && policy!=="turbo") || draft.attachments?.some(a=>a.type==="external"&&!a.snippet);
+ const submit = async (background=false) => {
  if(unavailable)return;
- const grillMe=draft.grillMe||draft.text.trim().split(/\s+/)[0]===keys.workbench+"grill-me";
-    if (!tree || !draft.text.trim() || !agent || viewOnly || sending) return;
+ const grillMe=draft.grillMe || isInterviewCommand(draft.text, keys);
+    if (!tree || !draft.text.trim() || !agent || viewOnly || sending || inFlight.current ||
+        store().activeNodeId!==host || store().activeWorktreeId!==tree.id) return;
+    const receiver=JSON.stringify([agent.id, selection, role?.id, policy]);
+    const retry=!!submissionId(draft.submission);
+    if(retry && draft.submission?.receiver!==receiver){
+      store().showToast(zh?"请核对助手和权限后编辑草稿。":"Check the assistant and permissions, then edit the draft.","info");
+      return;
+    }
+    const submission=retry && draft.submission ? draft.submission : submissionFor(receiver);
+    const saved={...draft, agent:agent.id,selection,submission};
+    drafts.set(key,saved);
+    setDraft(saved);
+    const release=drafts.retain(key);
+    inFlight.current=true;
     setSending(true);
     try {
       if (
@@ -167,7 +229,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           selection.model,
           selection.profileId,
           {
-            roleId:role?.id, text: draft.text.trim(),
+            background, submission, retry, roleId:role?.id, text: draft.text.trim(),
             grillMe, attachments:draft.attachments,doc:draft.doc,mode: grillMe||draft.plan ? "plan" : "execute",
             policy: agent.supportsPolicy && !agent.readOnly ? policy : "auto",
           },
@@ -175,13 +237,18 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           selection.instanceId,
         )
       ) {
-        drafts.delete(key);
-        setDraft({ text: "", plan: false, roleId:role?.id, agent: agent.id, selection });
+        acknowledge(submission.id);
       }
     } finally {
+      release();
+      inFlight.current=false;
       setSending(false);
     }
   };
+  useKeyActions(({action})=>{
+    if(action!=="send.background"||!tree||!agent||sending||viewOnly||!draft.text.trim()||unavailable)return false;
+    void submit(true);return true;
+  });
   return (
     <main className="workspace-start">
       <header className="workspace-heading">
@@ -207,6 +274,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
             </Choice>
           </label>
         )}
+        {tree && <WorkspaceOverview key={tree.id} />}
         <ResumePanel />
       </header>
       <div className="wb-scroll">
@@ -229,24 +297,31 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
           )}
           {!viewOnly && tree && agent && (
             <>
-              <div className="prompt-box starter">
+              {others.length>0 && <details className="starter-others">
+                <summary>{zh?"其他窗口的草稿":"Drafts in other windows"} · {others.length}</summary>
+                <OtherWindowDrafts scope={key} drafts={drafts} items={others} disabled={sending} changed={changed}
+                  allowed={()=>store().activeWorktreeId===tree.id && !store().activeThreadId && !inFlight.current}/>
+              </details>}
+              <div ref={starter} className="prompt-box starter">
+                {chartNeedsRole && <ChartRoleNotice/>}
                 <PromptMode
                   plan={draft.plan}
                   disabled={sending}
                   onChange={(plan) => update({ plan })}
                 />
-<PromptInput value={{...draft,attachments:draft.attachments??[]}} onChange={m=>update({...m,agent:agent.id})} plan={draft.plan} toggle={()=>update({plan:!draft.plan})} submit={()=>void submit()} disabled={sending} worktree={tree.id} provider={agent.id} roleId={role?.id}>
+<PromptInput value={{...draft,attachments:draft.attachments??[]}} onChange={m=>update({...m,agent:agent.id})} plan={draft.plan} toggle={()=>update({plan:!draft.plan})} submit={()=>void submit()} disabled={sending} worktree={tree.id} provider={agent.id} roleId={role?.id} draftSelection={selection}>
                   <div className="compose-tools">
                   {agent.supportsPolicy && !agent.readOnly && !role?.readOnly && (
                       <PolicyPicker localActions={role?.localActions}
                         disabled={sending}
                         value={policy}
-                        onChange={setPolicy}
+                        onChange={next=>{setPolicy(next);update({})}}
                       />
                   )}
-                  <RolePicker value={role?.id} disabled={sending || agent.roleAccess==="full"} onChange={roleId=>{setPolicy("auto");update({roleId})}}/>
+                  <RolePicker value={role?.id} disabled={sending || agent.roleAccess==="full"} onChange={roleId=>{if (policy === "turbo") setPolicy("auto");update({roleId})}}/>
                   </div>
                   <div className="compose-model">
+                    <QuotaMeter provider={agent.id} selection={selection} />
                     <ContextMeter
                       model={selection.model}
                       profileId={selection.profileId}
@@ -257,7 +332,7 @@ export function WorkspaceStart({ tree }: { tree?: Worktree }) {
                       value={selection}
                       disabled={sending}
                       apply={async (provider, value) => {
-                        if (provider !== agent.id && agents.find(a=>a.id===provider)?.roleAccess!=="full") setPolicy("auto");
+                        if (policy === "turbo" && provider !== agent.id && agents.find(a=>a.id===provider)?.roleAccess!=="full") setPolicy("auto");
                         update({ agent: provider, selection: value });
                         return true;
                       }}

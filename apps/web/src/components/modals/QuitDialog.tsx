@@ -6,6 +6,7 @@ import { useDocuments } from "@/store/documents";
 import { initialTransport, useWorkbenchStore } from "@/store/useWorkbenchStore";
 import { Action } from "../ui/Controls";
 import { Modal } from "../ui/Modal";
+import { exitAction } from "./quit.logic";
 
 type State = {
   nodeId?: string;
@@ -13,14 +14,26 @@ type State = {
   remote?: boolean;
   busy?: boolean;
   activeTurns?: number;
+  pendingDecisions?: number;
   activePtys?: number;
   activeGit?: boolean;
   activeAutomation?: boolean;
   scheduled?: boolean;
   failed?: boolean;
+  errorDetail?: string;
 };
 const changes = () =>
   useDocuments.getState().tabs.some((t) => t.dirty || t.saving);
+
+function isConflictActiveWorkError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("work is still active") || msg.includes("conflict");
+}
+
+function formatQuitErrorDetail(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/^RpcCallError:\s*/i, "").trim().slice(0, 140);
+}
 
 export function QuitController() {
   const [request, show] = useState<State>();
@@ -49,7 +62,7 @@ export function QuitController() {
           const state = await initialTransport.call(
             "engine.status",
             undefined,
-            { nodeId, timeoutMs: 4000 },
+            { nodeId, timeoutMs: 5000 },
           );
           if (state.managed) {
             const hasBusy = !!(state.busy || state.scheduled);
@@ -57,13 +70,42 @@ export function QuitController() {
               show({ ...state, busy: hasBusy, nodeId });
               return;
             }
-            const { accepted } = await initialTransport.call(
-              "engine.quit",
-              { instance: state.instance, force: false },
-              { nodeId, timeoutMs: 4000 },
-            );
-            if (!accepted) {
-              show({ nodeId, failed: true });
+            try {
+              const { accepted } = await initialTransport.call(
+                "engine.quit",
+                { instance: state.instance, force: false },
+                { nodeId, timeoutMs: 4000 },
+              );
+              if (!accepted) {
+                show({ nodeId, instance: state.instance, failed: true, errorDetail: "quit rejected" });
+                return;
+              }
+            } catch (quitErr) {
+              // If background work became active between `engine.status` and `engine.quit`,
+              // re-read status and show the normal busy confirmation instead of an error screen.
+              if (isConflictActiveWorkError(quitErr)) {
+                try {
+                  const fresh = await initialTransport.call(
+                    "engine.status",
+                    undefined,
+                    { nodeId, timeoutMs: 4000 },
+                  );
+                  show({
+                    ...fresh,
+                    busy: true,
+                    nodeId,
+                  });
+                  return;
+                } catch {
+                  // Fall through to failed dialog with force-quit option.
+                }
+              }
+              show({
+                nodeId,
+                instance: state.instance,
+                failed: true,
+                errorDetail: formatQuitErrorDetail(quitErr),
+              });
               return;
             }
           }
@@ -73,12 +115,20 @@ export function QuitController() {
           return;
         }
         await platform.native.exit?.();
-      } catch {
-        show({ nodeId, failed: true });
+      } catch (err) {
+        // Bind any emergency option to the actual managed process before
+        // displaying the confirmation. Never fetch a new target on click.
+        const local = await platform.native.localEngineStatus().catch(() => undefined);
+        show({
+          nodeId,
+          instance: local?.managedInstance,
+          failed: true,
+          errorDetail: formatQuitErrorDetail(err),
+        });
       }
-    });
+    }).catch(() => undefined);
     return () => {
-      void off?.then((fn) => fn());
+      void off?.then((fn) => fn?.());
     };
   }, []);
   return request ? (
@@ -88,26 +138,23 @@ export function QuitController() {
         pending.current = false;
         show(undefined);
       }}
-      finish={async (force) => {
-        if (
-          request.nodeId &&
-          request.instance &&
-          (force || (!request.busy && !request.remote))
-        ) {
-          const callQuit = initialTransport.call(
+      finish={async (force, failed) => {
+        const action = exitAction(
+          { ...request, failed },
+          force,
+          useDocuments.getState().tabs.some((tab) => tab.saving),
+        );
+        if (action.kind === "rpc") {
+          const { accepted } = await initialTransport.call(
             "engine.quit",
-            { instance: request.instance, force },
-            { nodeId: request.nodeId, timeoutMs: 3000 },
+            { instance: action.instance, force: action.force },
+            { nodeId: action.nodeId, timeoutMs: 4000 },
           );
-          if (force) {
-            await Promise.race([
-              callQuit.catch(() => ({ accepted: true })),
-              new Promise((r) => setTimeout(r, 2500)),
-            ]);
-          } else {
-            const { accepted } = await callQuit;
-            if (!accepted) throw new Error("quit rejected");
-          }
+          if (!accepted) throw new Error("quit rejected");
+        } else if (action.kind === "terminate") {
+          if (!platform.native.forceStopLocalEngine)
+            throw new Error("Host termination unavailable");
+          await platform.native.forceStopLocalEngine(action.instance);
         }
         await platform.native.exit?.();
       }}
@@ -122,7 +169,7 @@ export function QuitDialog({
 }: {
   request: State;
   cancel: () => void;
-  finish: (force: boolean) => Promise<void>;
+  finish: (force: boolean, failed: boolean) => Promise<void>;
 }) {
   const zh = useWorkbenchStore((s) => s.locale === "zh");
   const t = (cn: string, en: string) => (zh ? cn : en);
@@ -131,6 +178,7 @@ export function QuitDialog({
   const [confirm, ask] = useState(false);
   const [pending, setPending] = useState(false);
   const [failed, fail] = useState(request.failed);
+  const [errorDetail, setErrorDetail] = useState(request.errorDetail ?? "");
   const active = request.busy || request.remote;
   const reasons: string[] = [];
   if ((request.activeTurns ?? 0) > 0) {
@@ -140,6 +188,9 @@ export function QuitDialog({
         : `${request.activeTurns} running agent turn(s)`,
     );
   }
+  if ((request.pendingDecisions ?? 0) > 0) {
+    reasons.push(zh ? request.pendingDecisions + " 个问题或审批待处理" : "Waiting for your answer or approval (" + request.pendingDecisions + ")");
+  }
   if ((request.activePtys ?? 0) > 0) {
     reasons.push(
       zh
@@ -148,13 +199,13 @@ export function QuitDialog({
     );
   }
   if (request.activeAutomation) {
-    reasons.push(zh ? "Browser/Computer 自动化运行中" : "Automation session active");
+    reasons.push(zh ? "自动化、插件写入或端口转发进行中" : "Automation, extension write or port forward active");
   }
   if (request.activeGit) {
     reasons.push(zh ? "Git 操作进行中" : "Git operation in progress");
   }
   if (request.scheduled) {
-    reasons.push(zh ? "已启用定时任务" : "Scheduled jobs enabled");
+    reasons.push(zh ? "有已启用的定时任务或待发送消息" : "Scheduled jobs or queued messages");
   }
   if (request.remote) {
     reasons.push(zh ? "远程访问已开启" : "Remote access enabled");
@@ -163,10 +214,10 @@ export function QuitDialog({
     if (pending || saving) return;
     setPending(true);
     try {
-      if (failed) await platform.native.exit?.();
-      else await finish(force);
-    } catch {
+      await finish(force, !!failed);
+    } catch (err) {
       fail(true);
+      setErrorDetail(formatQuitErrorDetail(err));
       ask(false);
       setPending(false);
     }
@@ -185,7 +236,7 @@ export function QuitDialog({
           : t(`退出 ${brandName}`, `Quit ${brandName}`)
       }
     >
-      <div className="quit-summary" data-danger={confirm || undefined}>
+      <div className="quit-summary" data-danger={confirm || failed || undefined}>
         <Icon size={22} aria-hidden="true" />
         <div>
           <h2>
@@ -199,10 +250,15 @@ export function QuitDialog({
           </h2>
           <p>
             {failed
-              ? t(
-                  "可只关闭界面，稍后重新连接检查任务。",
-                  "Close the window and reconnect later to check your tasks.",
-                )
+              ? request.instance
+                ? t(
+                    "可以仅关闭窗口，保留后台任务。强制终止会中断这台主机上的所有工作。",
+                    "Close the window to keep work running. Force quit interrupts all work on this host.",
+                  )
+                : t(
+                    "无法确认当前主机。可以仅关闭窗口，或返回工作区重连后再试。",
+                    "Could not verify the host. Close the window only, or reconnect and try again.",
+                  )
               : confirm
                 ? t(
                     "这将停止本机所有项目的任务、终端和端口转发，并断开远程连接。",
@@ -218,6 +274,12 @@ export function QuitDialog({
                       "Return to the workspace to save changes, or quit now.",
                     )}
           </p>
+          {failed && errorDetail && (
+            <p className="font-mono-num text-[11px] text-[var(--text-muted)]" data-testid="quit-error-detail">
+              {zh ? "原因：" : "Detail: "}
+              {errorDetail}
+            </p>
+          )}
           {reasons.length > 0 && !failed && (
             <p className="font-mono-num text-[11.5px] text-[var(--text-muted)]">
               {zh ? "当前活跃项：" : "Active: "}
@@ -263,6 +325,17 @@ export function QuitDialog({
           >
             <CircleStop size={15} />
             {t("终止任务…", "Stop work…")}
+          </Action>
+        )}
+        {failed && request.instance && (
+          <Action
+            className="quit-stop"
+            disabled={pending || saving}
+            data-testid="quit-force-stop"
+            onClick={() => void leave(true)}
+          >
+            <CircleStop size={15} />
+            {t("强制终止并退出", "Force quit all")}
           </Action>
         )}
         <Action

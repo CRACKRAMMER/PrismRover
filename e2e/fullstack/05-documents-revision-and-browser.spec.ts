@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { readFile, writeFile, unlink } from "node:fs/promises";
+import { readFile, writeFile, unlink, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { createTempGitRepo } from "../fixtures/gitRepo";
@@ -51,6 +51,26 @@ test.describe("05 · Documents, Revision Conflict, Save Copy, Browser Preview & 
       await daemon.rpcCall("repo.add", { path: repo.path });
 
       const {worktrees:[{id:worktreeId}]} = await daemon.rpcCall<{worktrees:{id:string}[]}>("worktree.list");
+      if (process.platform !== "win32") {
+        const alias = join(repo.path, "git-link");
+        await symlink(".git", alias);
+        try {
+          await expect(daemon.rpcCall("fs.readFile", {worktreeId,path:"git-link/HEAD"})).rejects.toThrow();
+          await expect(daemon.rpcCall("fs.createFile", {worktreeId,path:"git-link/probe",content:"blocked"})).rejects.toThrow();
+          await expect(readFile(join(repo.path, ".git", "probe"))).rejects.toMatchObject({code:"ENOENT"});
+        } finally { await unlink(alias); }
+      }
+      const report = {worktreeId, path:"报告 草案.md"};
+      await daemon.rpcCall("fs.createFile", {...report, content:"版本一"});
+      const found = await daemon.rpcCall<{files:{path:string}[]}>("fs.searchFiles",{worktreeId,query:"报告"});
+      expect(found.files.map(f=>f.path)).toContain(report.path);
+      const original = await daemon.rpcCall<{revision:string;content:string}>("fs.readFile",report);
+      expect(original.content).toBe("版本一");
+      for(const invalid of [{content:"no base"},{expectedRevision:original.revision},{content:"invalid",expectedRevision:original.revision,encoding:"invalid"}]){
+        await expect(daemon.rpcCall("fs.writeFile",{...report,...invalid})).rejects.toThrow();
+      }
+      await daemon.rpcCall("fs.writeFile",{...report,expectedRevision:original.revision,content:"版本二"});
+      expect(await readFile(join(repo.path,report.path),"utf8")).toBe("版本二");
       const file = {worktreeId, path:"race.txt"};
       const race = async (method:string, fields = {}) => {
         const attempts = await Promise.allSettled(["one", "two"].map(content =>
@@ -66,12 +86,16 @@ test.describe("05 · Documents, Revision Conflict, Save Copy, Browser Preview & 
       await expect(daemon.rpcCall("fs.writeFile", {...file, content:"lost", expectedRevision:revision})).rejects.toThrow();
       await expect(readFile(join(repo.path,file.path))).rejects.toMatchObject({code:"ENOENT"});
 
+      // A persisted project with no CLI or profile is a usable workstation.
+      // Rehydrate from the host without seeding any session or client selection.
+      expect(await daemon.rpcCall("thread.list")).toMatchObject({ threads: [] });
+      await daemon.restart();
       await seedLiveConnection(page, {
         localHttpUrl: daemon.runtime.localHttpUrl,
         authToken: daemon.token,
         locale: "en",
       });
-      await page.goto(`${web.url}/?token=${encodeURIComponent(daemon.token)}`);
+      await page.goto(web.url);
 
       const btn = (name: string) => page.getByRole("button", { name, exact: true });
 
@@ -92,6 +116,8 @@ test.describe("05 · Documents, Revision Conflict, Save Copy, Browser Preview & 
 
       // 1. Project archive -> restore -> remove-from-device -> restore-in-settings
       await expect(page.getByText("docs-journey-repo").first()).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Project workspace" })).toBeVisible();
+      await expect(page.locator(".workspace-start .prompt-box")).toHaveCount(0);
       const moreBtn = page.locator(".side-tree .side-more").first();
       await moreBtn.click();
       await btn("Archive project").click();
@@ -182,6 +208,19 @@ test.describe("05 · Documents, Revision Conflict, Save Copy, Browser Preview & 
       await page.getByRole("button", { name: "Browser", exact: true }).first().click();
       const addressBar = page.getByLabel("Browser address");
       await expect(addressBar).toBeVisible();
+      // A previous preview's fallback must never create an extra iframe
+      // before the host has answered the next navigation.
+      await page.locator(".web-page").evaluate(root => {
+        const frames: string[] = [];
+        new MutationObserver(records => {
+          for (const record of records) {
+            for (const node of record.addedNodes) {
+              if (node instanceof HTMLIFrameElement) frames.push(new URL(node.src).pathname);
+            }
+          }
+          root.setAttribute("data-test-navigations", frames.join(" "));
+        }).observe(root, {subtree:true, childList:true});
+      });
       await addressBar.fill(`http://127.0.0.1:${previewPort}`);
       await addressBar.press("Enter");
       await expect(
@@ -199,10 +238,14 @@ test.describe("05 · Documents, Revision Conflict, Save Copy, Browser Preview & 
       await page.getByTitle("Next address").click();
       await expect(page.locator('.web-page iframe[src$="/other"]')).toBeVisible();
 
+      await expect(page.frameLocator(".web-page iframe").getByText("Second Preview Route")).toBeVisible();
+      await expect(page.locator(".web-page")).toHaveAttribute("data-test-navigations", "/ /other / /other", {timeout:1500});
       await addressBar.fill("javascript:alert(1)");
       await addressBar.press("Enter");
-      await expect(page.getByText(/Enter an HTTPS/i)).toBeVisible();
+      await expect(page.getByRole("alert").filter({hasText:/Enter an HTTPS/i})).toBeVisible();
+      await expect(page.locator(".web-page")).toHaveAttribute("data-test-navigations", "/ /other / /other");
 
+      expect(await daemon.rpcCall("thread.list")).toMatchObject({ threads: [] });
       errors.assertClean();
     } finally {
       await new Promise<void>((r) => localPageServer.close(() => r()));

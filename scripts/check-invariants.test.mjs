@@ -103,12 +103,15 @@ test("Rule 4 catches destructive checkout RPC missing assert_checkout_idle_for_w
           server.register_method("git.discardHunk", |c, r| async move { assert_checkout_idle_for_worktree(); Ok(()) });
           server.register_method("checkpoint.rollback", |c, r| async move { assert_checkout_idle_for_worktree(); Ok(()) });
           server.register_method("worktree.cleanupExecute", |c, r| async move { Ok(()) });
+          server.register_method("racing.restore", |c, r| async move { Ok(()) });
+          server.register_method("racing.previewRestore", |c, r| async move { Ok(()) });
         `,
       },
     ],
   });
-  assert.equal(errors.length, 1);
+  assert.equal(errors.length, 2);
   assert.ok(errors[0].includes("worktree.cleanupExecute"));
+  assert.ok(errors[1].includes("racing.restore"));
 });
 
 test("Rule 5 catches bare .unwrap() in production code while ignoring comments and #[cfg(test)]", () => {

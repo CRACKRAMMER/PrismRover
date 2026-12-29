@@ -1,0 +1,30 @@
+﻿检查,结论,说明,相对仓库根的入口,完成时间 UTC
+协议与依赖,通过,TS 协议检查与 12 个设计包,scripts/check-design.mjs,2026-12-28 11:46:35
+架构约束,通过,275 个 RPC 与 43 个事件，5 项约束与 6 项自测,scripts/check-invariants.mjs,2026-12-28 11:46:35
+Web 与 E2E 类型、Web 单元,通过,105 个测试文件共 496 项,apps/web/package.json,2026-12-28 11:46:35
+原生与扩展的发布脚本,通过,21 项。独立 SDK 重打两次，10 项复验含重复，未重复计数,scripts/smoke-platform.py,2026-12-28 11:46:35
+Rust 工作区,通过,Clippy 拒绝警告，513 项，无忽略,Cargo.toml,2026-12-28 11:47:15
+Tauri 与 WebRTC,通过,Clippy 拒绝警告，28 项，另 1 项在专用 RTC 链路执行,scripts/smoke-rtc.py,2026-12-28 11:47:41
+契约样例,通过,5 项，含字段删除与类型变异,docs/prismrover-implementation/review/contracts.test.mjs,2026-12-28 11:50:39
+普通版本全栈,通过,构建 Web 与 release 主机，407 项，约 9.4 分钟,e2e/README.md,2026-12-28 11:58:00
+BI 隔离契约,通过,23 项，模型与 BI 服务均为测试替身,scripts/smoke-bi.mjs,2026-12-28 11:53:40
+DEB,通过,Linux x64，原生窗口、托盘、文件选择、引擎、凭据和配对,scripts/smoke-deb.sh,2026-12-28 11:50:39
+AppImage,通过,Linux x64，原生窗口、托盘、文件选择、引擎、凭据和配对,scripts/smoke-appimage.sh,2026-12-28 11:51:13
+主机升级,通过,3 组 Linux 旧构建分别升级，保留等待中的工作,scripts/upgrade-engine.mjs,2026-12-28 11:50:05
+浏览器和计算机操作,通过,Chromium、KWin、XTEST 和 AT-SPI,scripts/linux-automation-test.py,2026-12-28 11:51:01
+Android 模拟器,通过,Android 16 x86_64，通知开启和关闭，独立本地分发器,scripts/smoke-android.py,2026-12-28 11:57:11
+Windows 与 macOS 工作区,仅交叉检查,Linux 到两种 x64 目标，Clippy，无本机运行,Cargo.toml,2026-12-28 11:47:39
+Windows 原生外壳,仅交叉检查,早期 Windows x64 交叉 Clippy，未运行当前安装包,apps/native/src-tauri/Cargo.toml,2026-12-28 10:18:10
+长对话,通过,两种宽度各预热 1 次再测 5 次，每次持续 60 秒,scripts/timeline-stress.mjs,2026-12-28 11:03:20
+生命周期,通过,50 次循环，6 个采样点,e2e/perf/cycles.spec.ts,2026-12-28 11:52:17
+连续 200 轮新增对话与取消,通过,补充观测。分四段核对固定预算，报告另列全程内存增长,docs/prismrover-implementation/review/cycles.csv,2026-12-28 12:09:19
+两种终端切换对照,通过,分别 100 次，不新增对话。一次延迟聚焦，一次直接采样,docs/prismrover-implementation/review/cycles.csv,2026-12-28 12:11:24
+30 次往返切换会话,通过,补充观测。检查最新用户消息可见，记录页面资源波动,docs/prismrover-implementation/review/cycles.csv,2026-12-28 12:13:25
+补充核对,通过,协议、PrismDesign 归档、架构规则、契约、工作区差异和四项二进制比对,docs/prismrover-implementation/review/verification.md,2026-12-28 12:16:04
+200 轮后静置 120 秒,通过,终端停止后继续检查进程、会话和资源,docs/prismrover-implementation/review/cycles.csv,2026-12-28 12:17:38
+空闲和活动对照,通过,并行运行 30 分钟，在结束后再次检查释放,e2e/perf/power.spec.ts,2026-12-28 12:18:38
+macOS 外壳交叉构建,未通过放行门槛,目标编译缺少 Cocoa/Cocoa.h,apps/native/src-tauri/Cargo.toml,
+Windows 与 macOS 发行,未通过放行门槛,无对应原生运行器和签名后系统安装证据,.github/workflows/release.yml,
+Android 真机,未执行,仅在隔离模拟器验收，未测真机或真实推送服务,scripts/smoke-android.py,
+BI 正式集成,未通过放行门槛,缺固定的供应方签名发行文件，未启动真实 BI 服务,products/prism-rover/bi-pins.json,
+外部模型与账号,未执行,隔离验收不接入真实账号或线上模型,AGENTS.md,

@@ -5,7 +5,8 @@
 use chrono::Utc;
 use rand::RngCore;
 use regex::Regex;
-use rover_crypto::{atomic, DeviceVault};
+use rover_crypto::DeviceVault;
+mod credentials;
 use rover_protocol::ApiProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,6 +33,8 @@ pub struct StoredApiProfile {
     pub api_key: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub key_in_vault: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret_slot: String,
     pub model: String,
     #[serde(default)]
     pub max_tokens: i32,
@@ -39,6 +42,14 @@ pub struct StoredApiProfile {
     pub context_window: i32,
     #[serde(default)]
     pub cli_passthrough: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_price_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_price_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_price_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_multiplier: Option<f64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -56,6 +67,10 @@ impl StoredApiProfile {
             max_tokens: self.max_tokens,
             context_window: self.context_window,
             cli_passthrough: self.cli_passthrough,
+            input_price_per_mtok: self.input_price_per_mtok,
+            cached_input_price_per_mtok: self.cached_input_price_per_mtok,
+            output_price_per_mtok: self.output_price_per_mtok,
+            price_multiplier: self.price_multiplier,
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
         }
@@ -98,6 +113,24 @@ impl StoredApiProfile {
     }
 }
 
+fn deserialize_optional_nullable_f64<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<f64>::deserialize(deserializer)?))
+}
+
+fn resolve_optional_price(input: Option<Option<f64>>, prev: Option<f64>) -> Option<f64> {
+    match input {
+        None => prev,
+        Some(None) => None,
+        Some(Some(v)) if v.is_finite() && v > 0.0 => Some(v),
+        Some(Some(_)) => None,
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertProfileInput {
@@ -117,6 +150,14 @@ pub struct UpsertProfileInput {
     pub context_window: i32,
     #[serde(default)]
     pub cli_passthrough: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_f64")]
+    pub input_price_per_mtok: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_f64")]
+    pub cached_input_price_per_mtok: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_f64")]
+    pub output_price_per_mtok: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_f64")]
+    pub price_multiplier: Option<Option<f64>>,
 }
 
 pub fn mask_api_key(raw: &str) -> String {
@@ -142,9 +183,51 @@ pub fn resolve_api_key(raw: &str) -> String {
         return String::new();
     }
     if let Some(cap) = ENV_VAR_REF_RE.captures(s) {
-        return std::env::var(&cap[1]).unwrap_or_default().trim().to_string();
+        return std::env::var(&cap[1])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
     }
     s.to_string()
+}
+
+pub(crate) fn validate_endpoint(raw: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "invalid provider URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some()
+    {
+        return Err(
+            "use an HTTP(S) provider base URL without credentials, queries or fragments".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Stored credentials are bound to the endpoint (including its path prefix)
+/// and protocol. Editing a draft must not send the old key to a new gateway.
+pub(crate) fn bound_api_key(
+    stored: Option<&StoredApiProfile>,
+    protocol: &str,
+    base_url: &str,
+    supplied: &str,
+) -> Result<String, String> {
+    validate_endpoint(base_url)?;
+    if !supplied.trim().is_empty() {
+        return Ok(supplied.trim().to_string());
+    }
+    let Some(profile) = stored.filter(|p| !p.api_key.is_empty()) else {
+        return Ok(String::new());
+    };
+    if protocol != profile.protocol
+        || base_url.trim_end_matches('/') != profile.base_url.trim_end_matches('/')
+    {
+        return Err("provider endpoint or protocol changed; enter its API key again".into());
+    }
+    Ok(profile.api_key.clone())
 }
 
 pub fn default_base_url(protocol: &str) -> &'static str {
@@ -171,6 +254,8 @@ pub struct ProfileStore {
     file_path: Option<PathBuf>,
     vault: Option<Arc<DeviceVault>>,
     profiles: RwLock<HashMap<String, StoredApiProfile>>,
+    locked: bool,
+    revision: std::sync::Mutex<credentials::Revision>,
 }
 
 impl ProfileStore {
@@ -186,50 +271,69 @@ impl ProfileStore {
         let file_path = dir
             .filter(|d| !d.as_os_str().is_empty())
             .map(|d| d.join(API_PROFILES_FILE));
-        let mut migrated = false;
-        if let Some(ref p) = file_path {
-            match std::fs::read_to_string(p) {
-                Ok(raw) => {
-                    let list: Vec<StoredApiProfile> = serde_json::from_str(&raw)
-                        .map_err(|e| format!("parse {}: {e}", p.display()))?;
-                    for mut item in list {
-                        if item.id.is_empty() {
-                            continue;
-                        }
-                        if let Some(ref v) = vault {
-                            let trimmed = item.api_key.trim().to_string();
-                            if !trimmed.is_empty() && !is_env_var_ref(&trimmed) {
-                                // Transparently migrate legacy plaintext key into DeviceVault.
-                                v.secret_set(&vault_secret_key(&item.id), &trimmed)?;
-                                item.api_key = trimmed;
-                                item.key_in_vault = true;
-                                migrated = true;
-                            } else if item.key_in_vault || trimmed.is_empty() {
-                                if let Some(secret) = v.secret_get(&vault_secret_key(&item.id))? {
-                                    if !secret.trim().is_empty() {
-                                        item.api_key = secret;
-                                        item.key_in_vault = true;
-                                    }
-                                }
-                            }
-                        }
-                        map.insert(item.id.clone(), item);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("read {}: {e}", p.display())),
+        let (mut rows, revision) = match file_path.as_deref() {
+            Some(path) => credentials::read(path)?,
+            None => (vec![], None),
+        };
+        for row in &mut rows {
+            if row.key_in_vault {
+                row.load_key(vault.as_deref().ok_or(credentials::LOCKED)?)?;
             }
         }
+
+        let mut staged = Vec::new();
+        let mut retired = Vec::new();
         let store = Self {
             file_path,
             vault,
-            profiles: RwLock::new(map),
+            profiles: RwLock::new(HashMap::new()),
+            locked: false,
+            revision: std::sync::Mutex::new(revision),
         };
-        if migrated {
-            let guard = store.profiles.read().expect("profiles lock poisoned");
-            store.save_locked(&guard)?;
+        let migration = (|| -> Result<(), String> {
+            for mut row in rows {
+                if row.secret_slot.is_empty()
+                    && !row.api_key.trim().is_empty()
+                    && !is_env_var_ref(&row.api_key)
+                {
+                    if row.key_in_vault {
+                        retired.push(row.vault_key());
+                    }
+                    row.api_key = row.api_key.trim().to_owned();
+                    row.stage_key(store.vault.as_deref(), true, None)?;
+                    staged.push(row.vault_key());
+                }
+                map.insert(row.id.clone(), row);
+            }
+            if !staged.is_empty() {
+                store.save_locked(&map)?;
+            }
+            Ok(())
+        })();
+        if let Some(v) = &store.vault {
+            for slot in if migration.is_ok() { retired } else { staged } {
+                let _ = v.secret_delete(&slot);
+            }
         }
+        migration?;
+        *store.profiles.write().expect("profiles lock poisoned") = map;
         Ok(store)
+    }
+
+    /// Basic workspace and terminals stay usable when the keyring cannot open.
+    /// Never retry the same metadata as a keyless, writable store.
+    pub fn locked() -> Self {
+        Self {
+            file_path: None,
+            vault: None,
+            profiles: RwLock::new(HashMap::new()),
+            revision: std::sync::Mutex::new(None),
+            locked: true,
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked
     }
 
     pub fn list(&self) -> Vec<ApiProfile> {
@@ -244,10 +348,14 @@ impl ProfileStore {
             .read()
             .expect("profiles lock poisoned")
             .get(id)
+            .filter(|p| !p.key_in_vault || !p.api_key.is_empty())
             .cloned()
     }
 
     pub fn upsert(&self, input: UpsertProfileInput) -> Result<ApiProfile, String> {
+        if self.locked {
+            return Err(credentials::LOCKED.into());
+        }
         let proto = input.protocol.trim();
         if !matches!(
             proto,
@@ -267,33 +375,28 @@ impl ProfileStore {
             input.id.trim().to_string()
         };
         let prev = guard.get(&id).cloned();
-        let api_key = match input.api_key {
-            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-            _ => prev.as_ref().map(|p| p.api_key.clone()).unwrap_or_default(),
-        };
         let base_url = if input.base_url.trim().is_empty() {
             default_base_url(proto).to_string()
         } else {
             input.base_url.trim().trim_end_matches('/').to_string()
         };
-        let key_in_vault = if let Some(ref v) = self.vault {
-            if !api_key.is_empty() && !is_env_var_ref(&api_key) {
-                v.secret_set(&vault_secret_key(&id), &api_key)?;
-                true
-            } else {
-                let _ = v.secret_delete(&vault_secret_key(&id));
-                false
-            }
-        } else {
-            false
-        };
-        let stored = StoredApiProfile {
+        let api_key = bound_api_key(
+            prev.as_ref(),
+            proto,
+            &base_url,
+            input.api_key.as_deref().unwrap_or_default(),
+        )?;
+        if api_key.is_empty() && prev.as_ref().is_some_and(|p| p.key_in_vault) {
+            return Err("This profile needs its key again. Enter it before saving.".into());
+        }
+        let mut stored = StoredApiProfile {
             id: id.clone(),
             name: input.name.trim().to_string(),
             protocol: proto.to_string(),
             base_url,
             api_key,
-            key_in_vault,
+            key_in_vault: false,
+            secret_slot: String::new(),
             model: input.model.trim().to_string(),
             max_tokens: if input.max_tokens <= 0 {
                 8192
@@ -306,28 +409,76 @@ impl ProfileStore {
                 input.context_window
             },
             cli_passthrough: input.cli_passthrough,
+            input_price_per_mtok: resolve_optional_price(
+                input.input_price_per_mtok,
+                prev.as_ref().and_then(|p| p.input_price_per_mtok),
+            ),
+            cached_input_price_per_mtok: resolve_optional_price(
+                input.cached_input_price_per_mtok,
+                prev.as_ref().and_then(|p| p.cached_input_price_per_mtok),
+            ),
+            output_price_per_mtok: resolve_optional_price(
+                input.output_price_per_mtok,
+                prev.as_ref().and_then(|p| p.output_price_per_mtok),
+            ),
+            price_multiplier: resolve_optional_price(
+                input.price_multiplier,
+                prev.as_ref().and_then(|p| p.price_multiplier),
+            ),
             created_at: prev
                 .as_ref()
                 .map(|p| p.created_at.clone())
                 .unwrap_or_else(|| now.clone()),
             updated_at: now,
         };
+        stored.stage_key(
+            self.vault.as_deref(),
+            self.file_path.is_some(),
+            prev.as_ref(),
+        )?;
         let public = stored.to_public();
-        guard.insert(id, stored);
-        self.save_locked(&guard)?;
+        let old_slot = prev
+            .as_ref()
+            .filter(|p| p.key_in_vault)
+            .map(StoredApiProfile::vault_key);
+        let next_slot = stored.key_in_vault.then(|| stored.vault_key());
+        guard.insert(id.clone(), stored);
+        let saved = self.save_locked(&guard);
+        if saved.is_err() {
+            guard.remove(&id);
+            if let Some(previous) = prev {
+                guard.insert(id, previous);
+            }
+        }
+        if old_slot != next_slot {
+            if let (Some(vault), Some(unused)) = (
+                &self.vault,
+                if saved.is_ok() { old_slot } else { next_slot },
+            ) {
+                let _ = vault.secret_delete(&unused);
+            }
+        }
+        saved?;
         Ok(public)
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, String> {
-        let mut guard = self.profiles.write().expect("profiles lock poisoned");
-        let removed = guard.remove(id).is_some();
-        if removed {
-            if let Some(ref v) = self.vault {
-                let _ = v.secret_delete(&vault_secret_key(id));
-            }
-            self.save_locked(&guard)?;
+        if self.locked {
+            return Err(credentials::LOCKED.into());
         }
-        Ok(removed)
+        let mut guard = self.profiles.write().expect("profiles lock poisoned");
+        let Some(removed) = guard.remove(id) else {
+            return Ok(false);
+        };
+        if let Err(err) = self.save_locked(&guard) {
+            guard.insert(id.to_string(), removed);
+            return Err(err);
+        }
+        if let Some(v) = self.vault.as_ref().filter(|_| removed.key_in_vault) {
+            v.secret_delete(&removed.vault_key())
+                .map_err(|_| "Profile removed, but its vault entry could not be deleted")?;
+        }
+        Ok(true)
     }
 
     fn save_locked(&self, map: &HashMap<String, StoredApiProfile>) -> Result<(), String> {
@@ -349,7 +500,8 @@ impl ProfileStore {
             .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         let raw = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
-        atomic::replace_private(path, &raw).map_err(|e| format!("save profiles: {e}"))
+        let mut version = self.revision.lock().map_err(|_| credentials::LOCKED)?;
+        credentials::replace(path, &mut version, &raw)
     }
 }
 
@@ -367,7 +519,10 @@ mod tests {
     #[test]
     fn vault_backed_profiles_never_write_plaintext_and_migrate_legacy() {
         let dir = tempdir().unwrap();
-        let vault = Arc::new(DeviceVault::open_host(dir.path().to_path_buf(), "test-host").unwrap());
+        let vault =
+            Arc::new(DeviceVault::open_host(dir.path().to_path_buf(), "test-host").unwrap());
+
+        vault.set_external_kek([16; 32], rover_crypto::VaultSecurityBackend::SecretService);
 
         // 1. Seed a legacy plaintext api_profiles.json
         let legacy_json = r#"[{
@@ -390,7 +545,8 @@ mod tests {
         let raw = store.get_raw("prof_legacy1").unwrap();
         assert_eq!(raw.resolved_api_key(), "sk-legacy-super-secret-value");
         assert!(raw.key_in_vault);
-        let disk_after_migrate = std::fs::read_to_string(dir.path().join(API_PROFILES_FILE)).unwrap();
+        let disk_after_migrate =
+            std::fs::read_to_string(dir.path().join(API_PROFILES_FILE)).unwrap();
         assert!(!disk_after_migrate.contains("sk-legacy-super-secret-value"));
         assert!(disk_after_migrate.contains("\"keyInVault\": true"));
 
@@ -406,10 +562,12 @@ mod tests {
                 max_tokens: 4096,
                 context_window: 200_000,
                 cli_passthrough: true,
+                ..Default::default()
             })
             .unwrap();
         assert!(created.has_api_key);
-        let disk_after_upsert = std::fs::read_to_string(dir.path().join(API_PROFILES_FILE)).unwrap();
+        let disk_after_upsert =
+            std::fs::read_to_string(dir.path().join(API_PROFILES_FILE)).unwrap();
         assert!(!disk_after_upsert.contains("sk-ant-very-secret-key-9999"));
 
         // 4. Env var references stay as metadata without entering vault
@@ -427,7 +585,8 @@ mod tests {
         assert_eq!(env_prof.api_key_masked, "${MY_CUSTOM_API_KEY}");
 
         // 5. Re-open from disk + vault -> secrets hydrate intact
-        let reopened = ProfileStore::open_with_vault(Some(dir.path()), Some(vault.clone())).unwrap();
+        let reopened =
+            ProfileStore::open_with_vault(Some(dir.path()), Some(vault.clone())).unwrap();
         assert_eq!(
             reopened.get_raw(&created.id).unwrap().resolved_api_key(),
             "sk-ant-very-secret-key-9999"
@@ -438,10 +597,66 @@ mod tests {
         );
 
         // 6. Deleting removes the secret from DeviceVault too
+        let slot = reopened.get_raw(&created.id).unwrap().vault_key();
+        assert!(vault.secret_get(&slot).unwrap().is_some());
         assert!(reopened.delete(&created.id).unwrap());
-        assert_eq!(
-            vault.secret_get(&vault_secret_key(&created.id)).unwrap(),
-            None
-        );
+        assert_eq!(vault.secret_get(&slot).unwrap(), None);
+    }
+
+    #[test]
+    fn custom_pricing_persists_preserves_when_omitted_and_clears_on_null_or_zero() {
+        let dir = tempdir().unwrap();
+        let store = ProfileStore::open(Some(dir.path())).unwrap();
+
+        let created = store
+            .upsert(UpsertProfileInput {
+                name: "Custom Priced".into(),
+                protocol: API_PROTOCOL_OPENAI_COMPAT.into(),
+                base_url: "https://relay.example/v1".into(),
+                model: "custom-model".into(),
+                input_price_per_mtok: Some(Some(4.0)),
+                cached_input_price_per_mtok: Some(Some(0.4)),
+                output_price_per_mtok: Some(Some(12.0)),
+                price_multiplier: Some(Some(1.5)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(created.input_price_per_mtok, Some(4.0));
+        assert_eq!(created.cached_input_price_per_mtok, Some(0.4));
+        assert_eq!(created.output_price_per_mtok, Some(12.0));
+        assert_eq!(created.price_multiplier, Some(1.5));
+
+        // Omitting pricing fields on update preserves existing pricing.
+        let omitted: UpsertProfileInput = serde_json::from_value(serde_json::json!({
+            "id": created.id,
+            "name": "Custom Priced Renamed",
+            "protocol": "openai_compat",
+            "baseUrl": "https://relay.example/v1",
+            "model": "custom-model"
+        }))
+        .unwrap();
+        let preserved = store.upsert(omitted).unwrap();
+        assert_eq!(preserved.input_price_per_mtok, Some(4.0));
+        assert_eq!(preserved.output_price_per_mtok, Some(12.0));
+        assert_eq!(preserved.price_multiplier, Some(1.5));
+
+        // Explicit JSON null and sentinel <= 0 clear custom pricing.
+        let cleared_input: UpsertProfileInput = serde_json::from_value(serde_json::json!({
+            "id": created.id,
+            "name": "Custom Priced Cleared",
+            "protocol": "openai_compat",
+            "baseUrl": "https://relay.example/v1",
+            "model": "custom-model",
+            "inputPricePerMtok": null,
+            "cachedInputPricePerMtok": 0.0,
+            "outputPricePerMtok": -1.0,
+            "priceMultiplier": null
+        }))
+        .unwrap();
+        let cleared = store.upsert(cleared_input).unwrap();
+        assert_eq!(cleared.input_price_per_mtok, None);
+        assert_eq!(cleared.cached_input_price_per_mtok, None);
+        assert_eq!(cleared.output_price_per_mtok, None);
+        assert_eq!(cleared.price_multiplier, None);
     }
 }

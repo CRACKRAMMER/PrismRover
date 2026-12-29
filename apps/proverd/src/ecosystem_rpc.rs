@@ -1,20 +1,25 @@
 //! Registers all 35 Ecosystem Absorption v2 JSON-RPC methods onto `RpcServer`
 //! and constructs the real `DurableWorkflowEngine` step executor.
 
-use crate::rpc::DaemonHandles;
+mod artifacts;
+mod workflow_start;
+mod steps;
+mod schedule;
+pub use schedule::schedule_hook;
+use crate::rpc::{submission_key, DaemonHandles};
 use chrono::{Duration as ChronoDuration, Utc};
 use rover_agent::peer_handoff::PeerThreadHandoffBundle;
-use rover_agent::rate_limit_guard::RateLimitGuardConfig;
 use rover_agent::speech::SpeechDictationConfig;
 use rover_agent::{CreateThreadOptions, PromptOptions};
 use rover_git::review_tour::{build_review_stop_prompt, build_review_tour};
 use rover_git::space_cleanup::{
-    analyze_repo_worktrees_space, execute_worktree_cleanup, CleanupRuntimeContext,
+    analyze_repo_worktrees_space, CleanupRuntimeContext, ReviewedCleanup,
 };
 use rover_git::{CommitOptions, CreateWorktreeOptions, DiffOptions, GitManager};
 use rover_net::RpcServer;
 use rover_orchestrator::workflows::{
-    DurableWorkflowEngine, StepExecutionOutput, StepExecutorFn, UpsertWorkflowInput,
+    DurableWorkflowEngine, SignalDeliveryInput, StepExecutionOutput, StepExecutorFn,
+    UpsertWorkflowInput, WorkflowStepSpec,
 };
 use rover_protocol::RpcError;
 use rover_store::Store;
@@ -23,17 +28,54 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+struct OwnedWorkflowTurn {
+    agent: Arc<rover_agent::AgentManager>,
+    thread_id: String,
+    turn:i32,
+    armed:bool,
+}
+
+impl Drop for OwnedWorkflowTurn {
+    fn drop(&mut self){
+        if self.armed { self.agent.cancel_expected_turn(&self.thread_id,self.turn); }
+    }
+}
+
+fn workflow_target(agent:&rover_agent::AgentManager,spec:&WorkflowStepSpec)->Result<String,String>{
+    if spec.provider.trim().is_empty(){return Err("choose an agent for this workflow".into());}
+    let mut profile_id=spec.profile_id.clone();
+    let mut revision=String::new();
+    if !spec.instance_id.is_empty(){
+        let inst=agent.store.get_provider_instance(&spec.instance_id).map_err(|_| "workflow instance unavailable")?;
+        if !inst.enabled || inst.driver!=spec.provider || (!profile_id.is_empty() && !inst.api_profile_id.is_empty()
+            && inst.api_profile_id!=profile_id) {return Err("workflow instance no longer matches".into());}
+        revision=inst.updated_at;
+        if profile_id.is_empty(){profile_id=inst.api_profile_id;}
+    }
+    if spec.provider=="api" && profile_id.is_empty(){return Err("select a specific API profile for the workflow".into());}
+    if !profile_id.is_empty(){
+        let profile=agent.profiles.get_raw(&profile_id).ok_or("workflow profile unavailable")?;
+        revision.push('/');
+        revision.push_str(&profile.updated_at);
+    }
+    Ok(revision)
+}
+
 pub fn build_durable_workflow_engine(
     store: Arc<Store>,
     git: Arc<GitManager>,
     agent: Arc<rover_agent::AgentManager>,
 ) -> Arc<DurableWorkflowEngine> {
     let store_exec = store.clone();
-    let executor: StepExecutorFn = Arc::new(move |run, spec, _ctx| {
+    let executor: StepExecutorFn = Arc::new(move |run, spec, ctx| {
         let store = store_exec.clone();
         let git = git.clone();
         let agent = agent.clone();
         Box::pin(async move {
+            schedule::recheck(&agent, &run, &ctx).await?;
+            if rover_orchestrator::workflows::graph::action(&spec).is_some() {
+                return steps::execute(&agent,&run,&spec,&ctx).await;
+            }
             match spec.kind.as_str() {
                 "worktree_create" => {
                     let repo_id = if run.repo_id.is_empty() {
@@ -42,7 +84,7 @@ pub fn build_durable_workflow_engine(
                         run.repo_id.clone()
                     };
                     let branch = if spec.branch.trim().is_empty() {
-                        format!("wt/wf-{}", &run.id[..8.min(run.id.len())])
+                        format!("wt/{}",run.id)
                     } else {
                         spec.branch.trim().to_string()
                     };
@@ -50,7 +92,7 @@ pub fn build_durable_workflow_engine(
                         .create_worktree(CreateWorktreeOptions {
                             repo_id,
                             branch: branch.clone(),
-                            base_branch: String::new(),
+                            base_branch: spec.base_branch.clone(),
                             name: spec.title.clone(),
                             target_id: "local".into(),
                             run_setup: false,
@@ -62,7 +104,7 @@ pub fn build_durable_workflow_engine(
                         output: json!({
                             "worktreeId": wt.id,
                             "branch": wt.branch,
-                            "path": wt.path,
+                            "checkout": git.delivery_checkout(&wt).map_err(|_|"cannot verify new checkout")?,
                         }),
                         worktree_id: Some(wt.id),
                     })
@@ -74,22 +116,21 @@ pub fn build_durable_workflow_engine(
                     let wt = git
                         .get_worktree(&run.worktree_id)
                         .map_err(|e| e.to_string())?;
-                    let provider = if spec.provider.trim().is_empty() {
-                        "codex".to_string()
-                    } else {
-                        spec.provider.trim().to_string()
-                    };
+                    if workflow_target(&agent,&spec)? != spec.target_revision {
+                        return Err("workflow agent configuration changed; review and save the workflow".into());
+                    }
+                    let provider = spec.provider.clone();
                     let thread = agent
                         .create_thread(CreateThreadOptions {
                             worktree_id: wt.id.clone(),
                             title: format!("[Workflow] {}", spec.title),
                             provider,
                             model: spec.model.trim().to_string(),
-                            profile_id: String::new(),
-                            instance_id: String::new(),
+                            profile_id: spec.profile_id.clone(),
+                            instance_id: spec.instance_id.clone(),
                             view_mode: "chat".into(),
                             policy: "auto".into(),
-                            reasoning_effort: String::new(),
+                            reasoning_effort: spec.reasoning_effort.clone(),
                             role_id: String::new(),
                             parent_thread_id: String::new(),
                         })
@@ -99,94 +140,84 @@ pub fn build_durable_workflow_engine(
                     } else {
                         spec.prompt.clone()
                     };
-                    agent
-                        .prompt(PromptOptions {
-                            thread_id: thread.id.clone(),
-                            text: prompt_text,
-                            mode: "execute".into(),
-                            attachments: Vec::new(),
-                            trigger_provenance: format!("workflow:{}", run.id),
-                        })
-                        .await
+                    let req_id = format!("wf:{}:{}:{}", run.id, spec.id, run.active_attempt);
+                    let accepted = agent
+                        .prompt_with_receipt(
+                            PromptOptions {
+                                grill_me: false,
+                                thread_id: thread.id.clone(),
+                                text: prompt_text,
+                                mode: "execute".into(),
+                                attachments: Vec::new(),
+                                trigger_provenance: format!("workflow:{}", run.id),
+                            },
+                            Some(&req_id),
+                            Some("local"),
+                            None,
+                            0,
+                        )
                         .map_err(|e| e.to_string())?;
-                    Ok(StepExecutionOutput {
-                        output: json!({
-                            "threadId": thread.id,
-                            "dispatched": true,
-                        }),
-                        worktree_id: None,
-                    })
+                    // P1-38: Wait for real terminal completion of the bound turn before advancing
+                    // to verification steps (never treat async `accepted` as step completion!).
+                    let mut owned=OwnedWorkflowTurn{agent:agent.clone(),thread_id:thread.id.clone(),turn:accepted.turn,armed:true};
+                    let artifact = agent
+                        .wait_for_turn_terminal(
+                            &thread.id,
+                            accepted.turn,
+                            std::time::Duration::from_secs(600),
+                        )
+                        .await?;
+                    owned.armed = false;
+                    let mut output = json!({
+                        "threadId": thread.id,
+                        "turn": accepted.turn,
+                        "completed": true,
+                        "artifactRevision": artifact.revision,
+                        "outputEventId": artifact.event_id,
+                        "outputTurn": artifact.turn,
+                    });
+                    artifacts::capture(&git, &run, &mut output).await?;
+                    Ok(StepExecutionOutput { output, worktree_id: None })
                 }
                 "shell_verify" => {
-                    if run.worktree_id.is_empty() {
-                        return Err("shell_verify step requires an active worktreeId".into());
-                    }
-                    let wt = git
-                        .get_worktree(&run.worktree_id)
-                        .map_err(|e| e.to_string())?;
-                    let cmd = spec.command.trim().to_string();
-                    if cmd.is_empty() {
-                        return Err("shell_verify step requires non-empty command".into());
-                    }
-                    let wt_path = PathBuf::from(&wt.path);
-                    let mut child_cmd = if cfg!(windows) {
-                        let mut c = tokio::process::Command::new("cmd");
-                        c.args(["/C", &cmd]);
-                        c
-                    } else {
-                        let mut c = tokio::process::Command::new("sh");
-                        c.args(["-lc", &cmd]);
-                        c
-                    };
-                    child_cmd
-                        .current_dir(&wt_path)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .kill_on_drop(true);
-                    let child = child_cmd.spawn().map_err(|e| e.to_string())?;
-                    let output = tokio::time::timeout(
-                        std::time::Duration::from_secs(120),
-                        child.wait_with_output(),
-                    )
-                    .await
-                    .map_err(|_| "shell_verify timed out after 120s and was terminated".to_string())?
-                    .map_err(|e| e.to_string())?;
-                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                    if !output.status.success() {
-                        return Err(format!(
-                            "shell_verify exited {:?}: {}",
-                            output.status.code(),
-                            stderr.chars().take(400).collect::<String>()
-                        ));
-                    }
-                    Ok(StepExecutionOutput {
-                        output: json!({
-                            "exitCode": output.status.code().unwrap_or(0),
-                            "stdoutTail": stdout.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>(),
-                        }),
-                        worktree_id: None,
-                    })
+                    artifacts::verify(&agent, &git, &run, async {
+                        if spec.flow.is_some() {
+                            steps::verify(&agent, &git, &spec, &run.worktree_id).await
+                        } else {
+                            steps::verify_legacy(&agent, &git, &spec, &run.worktree_id).await
+                        }
+                    }).await
                 }
                 "git_commit" => {
                     if run.worktree_id.is_empty() {
                         return Err("git_commit step requires an active worktreeId".into());
                     }
+                    let previous=store.list_durable_workflow_steps(&run.id).map_err(|_|"review journal unavailable")?
+                        .into_iter().find(|s|s.step_index+1==run.current_step && s.step_kind=="human_signal" && s.status=="completed")
+                        .ok_or("a review is required before committing")?;
+                    let review:Value=serde_json::from_str(&previous.output_json).map_err(|_|"invalid review")?;
+                    let approved:rover_protocol::CommitReview=serde_json::from_value(review["approvedCommit"].clone())
+                        .map_err(|_| "a reviewed branch, HEAD and staged changes are required")?;
+                    let lease=crate::rpc::assert_checkout_idle_for_worktree(
+                        &git,
+                        &store,
+                        &agent,
+                        &run.worktree_id,
+                        "workflow git_commit",
+                    )
+                    .map_err(|e| e.message)?;
                     let msg = if spec.commit_message.trim().is_empty() {
                         format!("chore(workflow): {}", spec.title)
                     } else {
                         spec.commit_message.trim().to_string()
                     };
-                    let _ = store.get_worktree(&run.worktree_id, false);
-                    let _ = git.stage(&run.worktree_id, &[], true).await;
                     let res = git
-                        .commit(CommitOptions {
+                        .commit_reviewed(CommitOptions {
                             worktree_id: run.worktree_id.clone(),
                             message: msg,
                             amend: false,
-                            expected_index_tree: String::new(),
-                        })
+                            expected_index_tree: approved.index_tree.clone(),
+                        }, approved, &lease)
                         .await
                         .map_err(|e| e.to_string())?;
                     Ok(StepExecutionOutput {
@@ -204,31 +235,79 @@ pub fn build_durable_workflow_engine(
     DurableWorkflowEngine::new(store, executor)
 }
 
-fn collect_cleanup_ctx(server: &RpcServer, h: &DaemonHandles) -> CleanupRuntimeContext {
-    let mut ctx = CleanupRuntimeContext::default();
-    if let Ok(threads) = server.store.list_threads("", "") {
-        for th in threads {
-            if !th.worktree_id.is_empty()
-                && (th.status == "working"
-                    || th.status == "blocked"
-                    || h.agent.is_thread_running(&th.id))
-            {
-                ctx.active_thread_worktree_ids.insert(th.worktree_id);
+fn is_catastrophic_workflow_shell(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let normalized: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let destructive_root_rm = (normalized.contains("rm -rf /")
+        || normalized.contains("rm -fr /")
+        || normalized.contains("rm -rf /*")
+        || normalized.contains("rm -fr /*"))
+        && !normalized.contains("rm -rf /tmp/");
+    destructive_root_rm
+        || normalized.contains(":(){")
+        || normalized.contains("mkfs.")
+        || normalized.contains("dd if=/dev/")
+        || ((normalized.contains("curl ") || normalized.contains("wget "))
+            && (normalized.contains("| sh")
+                || normalized.contains("| bash")
+                || normalized.contains("|sh")
+                || normalized.contains("|bash")))
+}
+
+fn collect_cleanup_ctx(server:&RpcServer,h:&DaemonHandles)->Result<CleanupRuntimeContext,RpcError>{
+    let failure = |e:rover_store::StoreError| RpcError::internal(e.to_string());
+    let mut ctx = CleanupRuntimeContext {
+        active_workflow_worktree_ids: server.store.list_active_workflow_worktree_ids().map_err(failure)?,
+        queued_worktree_ids: server.store.queued_worktree_ids().map_err(failure)?,
+        ..Default::default()
+    };
+    for th in server.store.list_threads("","").map_err(failure)? {
+        if matches!(th.status.as_str(),"working"|"blocked") || h.agent.is_thread_running(&th.id) {
+            ctx.active_thread_worktree_ids.insert(th.worktree_id);
+        }
+    }
+    let terminals=server.pty.list("");
+    if terminals.iter().any(|item|item.status=="running") {
+        let trees=server.store.list_worktrees("",false).map_err(failure)?;
+        for terminal in terminals.iter().filter(|item|item.status=="running") {
+            ctx.active_pty_worktree_ids.insert(terminal.worktree_id.clone());
+            if terminal.target_id.is_empty() || terminal.target_id=="local" {
+                if let Ok(path)=Path::new(&terminal.cwd).canonicalize(){
+                    for tree in &trees {
+                        if path.starts_with(&tree.path) {ctx.active_pty_worktree_ids.insert(tree.id.clone());}
+                    }
+                }
             }
         }
     }
-    for sess in server.pty.list("") {
-        if sess.status == "running" && !sess.worktree_id.is_empty() {
-            ctx.active_pty_worktree_ids.insert(sess.worktree_id);
+    Ok(ctx)
+}
+
+async fn drive_workflow(
+    h: Arc<DaemonHandles>,run_id:String,
+    job: impl std::future::Future<Output=Result<rover_orchestrator::workflows::DurableWorkflowRunView,RpcError>>
+        + Send + 'static,
+)->Result<Value,RpcError>{
+    let bus=h.agent.bus.clone();
+    let handle=tokio::spawn(async move{
+        let view=job.await?;
+        let message=serde_json::to_value(view).map_err(|e|RpcError::internal(e.to_string()))?;
+        bus.publish_ephemeral(rover_protocol::EVENT_WORKFLOW_UPDATED,&message);
+        Ok::<Value,RpcError>(message)
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(300),handle).await{
+        Ok(outcome)=>outcome.map_err(|_|RpcError::internal("workflow executor stopped"))?,
+        Err(_)=>{
+            let view=h.workflows.get_run_view(&run_id).map_err(RpcError::internal)?;
+            let message=serde_json::to_value(view).map_err(|e|RpcError::internal(e.to_string()))?;
+            h.agent.bus.publish_ephemeral(rover_protocol::EVENT_WORKFLOW_UPDATED,&message);
+            Ok(message)
         }
     }
-    if let Ok(wf_wts) = server.store.list_active_workflow_worktree_ids() {
-        ctx.active_workflow_worktree_ids = wf_wts;
-    }
-    ctx
 }
 
 pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
+    schedule::register(server,&h);
     // ── 1. Shared MCP Process Pool ──────────────────────────────────────────
     {
         let h = h.clone();
@@ -293,14 +372,14 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                         .get_repository(repo_id)
                         .map_err(|e| RpcError::not_found(e.to_string()))?]
                 };
-                let runtime_ctx = collect_cleanup_ctx(&ctx.server, &h);
+                let runtime_ctx = collect_cleanup_ctx(&ctx.server, &h)?;
                 let mut reports = Vec::new();
                 for repo in repos {
                     let wts = ctx
                         .server
                         .store
                         .list_worktrees(&repo.id, false)
-                        .unwrap_or_default();
+                        .map_err(|e|RpcError::internal(e.to_string()))?;
                     let r_id = repo.id.clone();
                     let r_path = PathBuf::from(&repo.path);
                     let def_branch = repo.default_branch.clone();
@@ -325,57 +404,19 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                     .get("worktreeId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let mode = raw
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("prune_artifacts")
-                    .to_string();
-                let ack_holds: Vec<String> = raw
-                    .get("acknowledgedHolds")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(ToString::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                crate::rpc::assert_checkout_idle_for_worktree(
+                let checkout_guard=crate::rpc::assert_checkout_idle_for_worktree(
                     &h.git,
                     &ctx.server.store,
                     &h.agent,
                     wt_id,
                     "cleaning up",
                 )?;
-                let wt = ctx
-                    .server
-                    .store
-                    .get_worktree(wt_id, false)
-                    .map_err(|e| RpcError::not_found(e.to_string()))?;
-                let repo = ctx
-                    .server
-                    .store
-                    .get_repository(&wt.repo_id)
-                    .map_err(|e| RpcError::not_found(e.to_string()))?;
-                let runtime_ctx = collect_cleanup_ctx(&ctx.server, &h);
-                let repo_root = PathBuf::from(&repo.path);
-                let def_branch = repo.default_branch.clone();
-                let wt_clone = wt.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    execute_worktree_cleanup(
-                        &repo_root,
-                        &def_branch,
-                        &wt_clone,
-                        &mode,
-                        &ack_holds,
-                        &runtime_ctx,
-                    )
-                })
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-                .map_err(RpcError::conflict)?;
-                if result.removed_worktree {
-                    let _ = ctx.server.store.delete_worktree(&wt.id);
-                }
+                checkout_guard.require_no_local_terminal().map_err(|err| RpcError::conflict(err.to_string()))?;
+                let review: ReviewedCleanup = serde_json::from_value(raw.clone())
+                    .map_err(|_|RpcError::invalid_params("A cleanup mode and current preview revision are required."))?;
+                let runtime_ctx = collect_cleanup_ctx(&ctx.server, &h)?;
+                let result = h.git.execute_reviewed_cleanup(wt_id,runtime_ctx,review,checkout_guard)
+                    .await.map_err(RpcError::conflict)?;
                 serde_json::to_value(result).map_err(|e| RpcError::internal(e.to_string()))
             }
         });
@@ -384,10 +425,17 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
     // ── 3. AI Vault Cross-Agent FTS5 Search ─────────────────────────────────
     {
         let h = h.clone();
-        server.register_method("vault.search", move |_, raw| {
+        server.register_method("vault.search", move |ctx, raw| {
+            let visibility = if ctx.conn.local {
+                rover_store::VaultVisibility::Host
+            } else {
+                rover_store::VaultVisibility::Workspace
+            };
             let h = h.clone();
             async move {
-                let query = raw.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+                let query = raw.get("query").and_then(Value::as_str).unwrap_or("");
+                rover_store::validate_vault_query(query).map_err(RpcError::invalid_params)?;
+                let query = query.to_owned();
                 let source_kind = raw
                     .get("sourceKind")
                     .and_then(Value::as_str)
@@ -395,7 +443,7 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                 let limit = raw.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 let idx = h.agent.vault_indexer.clone();
                 let hits = tokio::task::spawn_blocking(move || {
-                    idx.search(&query, source_kind.as_deref(), limit)
+                    idx.search_visible(&query, source_kind.as_deref(), limit, visibility)
                 })
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?
@@ -425,13 +473,17 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
     }
     {
         let h = h.clone();
-        server.register_method("vault.stats", move |_, _| {
-            let h = h.clone();
+        server.register_method("vault.stats", move |ctx, _| {
+            let idx = h.agent.vault_indexer.clone();
+            let visibility = if ctx.conn.local {
+                rover_store::VaultVisibility::Host
+            } else {
+                rover_store::VaultVisibility::Workspace
+            };
             async move {
-                let stats = h
-                    .agent
-                    .vault_indexer
-                    .stats()
+                let stats = tokio::task::spawn_blocking(move || idx.visible_stats(visibility))
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?
                     .map_err(RpcError::internal)?;
                 serde_json::to_value(stats).map_err(|e| RpcError::internal(e.to_string()))
             }
@@ -457,32 +509,48 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                 let include_git = raw
                     .get("includeGitChanges")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                    .unwrap_or(false);
+                if include_git && !ctx.conn.local {
+                    return Err(RpcError::permission_denied("Export Git changes on the source host."));
+                }
                 let th = ctx
                     .server
                     .store
                     .get_thread(&thread_id)
                     .map_err(|e| RpcError::not_found(e.to_string()))?;
-                let wt_path = ctx
-                    .server
-                    .store
-                    .get_worktree(&th.worktree_id, false)
-                    .ok()
-                    .map(|w| PathBuf::from(w.path));
+                let git = h.git.clone();
+                let checkout = if include_git {
+                    let guard = crate::rpc::assert_checkout_idle_for_worktree(
+                        &git, &ctx.server.store, &h.agent, &th.worktree_id, "thread.handoffExport",
+                    )?;
+                    let wt = git.git_worktree(&th.worktree_id)
+                        .map_err(|_| RpcError::invalid_params("Choose a Git worktree."))?;
+                    if wt.repo_id != th.repo_id {
+                        return Err(RpcError::conflict("The source project changed."));
+                    }
+                    Some((wt, guard))
+                } else { None };
                 let source_node = ctx.server.options_snapshot().node_name;
                 let running = h.agent.is_thread_running(&thread_id);
-                let store = ctx.server.store.clone();
                 let coord = h.agent.peer_handoff.clone();
+                // A draining lease is also a state change, even though no
+                // bundle is returned. Only send an invalidation, never a bundle.
+                let bus = h.agent.bus.clone();
                 let bundle = tokio::task::spawn_blocking(move || {
-                    coord.export_bundle(
-                        &store,
+                    let result = coord.export_bundle(
                         &thread_id,
                         &source_node,
                         &target_node,
-                        wt_path.as_deref(),
+                        checkout.as_ref().map(|(wt, _)| (git.as_ref(), wt)),
                         running,
-                        include_git,
-                    )
+                    );
+                    if result.is_ok() || running {
+                        bus.publish_ephemeral(
+                            rover_protocol::EVENT_THREAD_HANDOFF_CHANGED,
+                            &json!({ "threadId": thread_id }),
+                        );
+                    }
+                    result
                 })
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?
@@ -532,21 +600,36 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                         "target worktreeId does not belong to target repoId",
                     ));
                 }
-                let wt_path = Some(PathBuf::from(wt.path));
-                let store = ctx.server.store.clone();
+                // A digest protects against corruption. Authority to create
+                // a checkout must be checked separately at the receiver.
+                let guard = if bundle.git_bundle.is_some() {
+                    if !ctx.conn.local {
+                        return Err(RpcError::permission_denied("Confirm file transfers on the destination host."));
+                    }
+                    if raw.get("confirmGit").and_then(Value::as_str) != Some(&bundle.checksum_sha256) {
+                        return Err(RpcError::invalid_params("Review the bundle and confirm a new checkout."));
+                    }
+                    Some(crate::rpc::assert_checkout_idle_for_worktree(
+                        &h.git, &ctx.server.store, &h.agent, &worktree_id, "thread.handoffImport",
+                    )?)
+                } else { None };
                 let coord = h.agent.peer_handoff.clone();
+                let git = h.git.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     coord.import_bundle(
-                        &store,
                         &repo_id,
                         &worktree_id,
-                        wt_path.as_deref(),
+                        guard.as_ref().map(|_| (git.as_ref(), &wt)),
                         &bundle,
                     )
                 })
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?
                 .map_err(RpcError::invalid_params)?;
+                if !res.replayed {
+                    h.agent.broadcast_thread_state(&res.thread.id);
+                    h.agent.history_imported(&res.thread.id);
+                }
                 serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
             }
         });
@@ -557,7 +640,7 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
             let h = h.clone();
             async move {
                 let thread_id = raw.get("threadId").and_then(Value::as_str).unwrap_or("");
-                let st = h.agent.peer_handoff.status(thread_id);
+                let st = h.agent.peer_handoff.status(thread_id).map_err(RpcError::conflict)?;
                 serde_json::to_value(st).map_err(|e| RpcError::internal(e.to_string()))
             }
         });
@@ -572,12 +655,14 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                     .get("markTransferred")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if mark_done {
-                    h.agent.peer_handoff.mark_transferred(thread_id);
-                    let st = h.agent.peer_handoff.status(thread_id);
-                    return serde_json::to_value(st).map_err(|e| RpcError::internal(e.to_string()));
-                }
-                let st = h.agent.peer_handoff.abort_handoff(thread_id);
+                let locked_at=raw.get("lockedAt").and_then(Value::as_str).unwrap_or("");
+                let st = h.agent.peer_handoff
+                    .settle(thread_id, locked_at, mark_done)
+                    .map_err(RpcError::conflict)?;
+                h.agent.bus.publish_ephemeral(
+                    rover_protocol::EVENT_THREAD_HANDOFF_CHANGED,
+                    &json!({ "threadId": thread_id }),
+                );
                 serde_json::to_value(st).map_err(|e| RpcError::internal(e.to_string()))
             }
         });
@@ -700,6 +785,7 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                 let updated = h
                     .agent
                     .prompt(PromptOptions {
+                        grill_me: false,
                         thread_id: thread_id.to_string(),
                         text: prompt_text,
                         mode: "execute".into(),
@@ -729,26 +815,30 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
         server.register_method("rateLimit.setConfig", move |ctx, raw| {
             let h = h.clone();
             async move {
-                let current = h.agent.rate_limits.config();
-                let next = RateLimitGuardConfig {
-                    managed_envs_enabled: raw
-                        .get("managedEnvsEnabled")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(current.managed_envs_enabled),
-                    api_auto_failover: raw
-                        .get("apiAutoFailover")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(current.api_auto_failover),
-                    default_cooldown_secs: raw
-                        .get("defaultCooldownSecs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(current.default_cooldown_secs),
-                };
-                let saved = h
-                    .agent
-                    .rate_limits
-                    .set_config(next)
-                    .map_err(RpcError::internal)?;
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct Patch {
+                    managed_envs_enabled: Option<bool>,
+                    api_auto_failover: Option<bool>,
+                    default_cooldown_secs: Option<u64>,
+                }
+                let patch: Patch = serde_json::from_value(raw)
+                    .map_err(|_| RpcError::invalid_params("invalid rate limit policy"))?;
+                let saved = h.agent.rate_limits.update_config(|cfg| {
+                    if let Some(enabled) = patch.managed_envs_enabled {
+                        cfg.managed_envs_enabled = enabled;
+                    }
+                    if let Some(enabled) = patch.api_auto_failover {
+                        cfg.api_auto_failover = enabled;
+                    }
+                    if let Some(seconds) = patch.default_cooldown_secs {
+                        cfg.default_cooldown_secs = seconds;
+                    }
+                }).map_err(|_| RpcError::internal("could not save rate limit policy"))?;
+                if patch.managed_envs_enabled.is_some() {
+                    rover_agent::invalidate_model_cache();
+                    h.agent.publish_providers_updated("managed_environments", false, "");
+                }
                 ctx.server.bus.publish_ephemeral(
                     rover_protocol::EVENT_RATE_LIMIT_UPDATED,
                     &serde_json::to_value(h.agent.rate_limits.status()).unwrap_or_else(|_| json!({})),
@@ -766,11 +856,12 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                 if target_key.is_empty() {
                     return Err(RpcError::invalid_params("targetKey is required"));
                 }
-                let cleared = h
-                    .agent
-                    .rate_limits
-                    .clear_cooldown(target_key)
-                    .map_err(RpcError::internal)?;
+                let updated_at = raw.get("expectedUpdatedAt")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| RpcError::invalid_params("expectedUpdatedAt is required"))?;
+                let cleared = ctx.server.store.clear_env_cooldown_if_current(target_key, Some(updated_at))
+                    .map_err(|_| RpcError::internal("could not clear cooldown"))?;
                 ctx.server.bus.publish_ephemeral(
                     rover_protocol::EVENT_RATE_LIMIT_UPDATED,
                     &serde_json::to_value(h.agent.rate_limits.status()).unwrap_or_else(|_| json!({})),
@@ -842,14 +933,32 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
     }
     {
         let h = h.clone();
+        server.register_method("workflow.preview",move |_,raw|{
+           let h=h.clone();
+           async move{
+              let mut specs:Vec<WorkflowStepSpec>=serde_json::from_value(raw["steps"].clone()).map_err(|_|RpcError::invalid_params("invalid graph"))?;
+              if specs.len()>32 || raw.to_string().len()>262144{return Err(RpcError::invalid_params("workflow is too large"));}
+              steps::prepare(&h.agent,&mut specs).map_err(RpcError::invalid_params)?;
+              let empty=json!({});
+              rover_orchestrator::workflows::graph::preview(&specs,raw.get("samples").unwrap_or(&empty)).map_err(RpcError::invalid_params)
+           }
+        });
+    }
+    {
+        let h=h.clone();
         server.register_method("workflow.upsert", move |_, raw| {
             let h = h.clone();
             async move {
-                let input: UpsertWorkflowInput = serde_json::from_value(raw)
+                let expected=raw.get("expectedVersion").and_then(Value::as_i64).unwrap_or(0);
+                let mut input: UpsertWorkflowInput = serde_json::from_value(raw)
                     .map_err(|e| RpcError::invalid_params(format!("invalid workflow: {e}")))?;
+                if input.steps.iter().any(|s|s.flow.is_some()) && (input.repo_id.trim().is_empty() || h.git.list_worktrees(&input.repo_id).map_err(|_|RpcError::invalid_params("unknown project"))?.is_empty()){
+                    return Err(RpcError::invalid_params("choose an active project before publishing"));
+                }
+                steps::prepare(&h.agent,&mut input.steps).map_err(RpcError::invalid_params)?;
                 let saved = h
                     .workflows
-                    .upsert_workflow(input)
+                    .upsert_version(input,Some(expected))
                     .map_err(RpcError::invalid_params)?;
                 Ok(json!({ "workflow": saved }))
             }
@@ -861,10 +970,11 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
             let h = h.clone();
             async move {
                 let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
-                let deleted = h
-                    .workflows
-                    .delete_workflow(id)
-                    .map_err(RpcError::internal)?;
+                let version=raw.get("expectedVersion").and_then(Value::as_i64).filter(|v| *v>0)
+                    .ok_or_else(||RpcError::invalid_params("select a workflow version before deleting"))?;
+                let deleted=h.agent.store.delete_workflow_version(id,version)
+                    .map_err(|_|RpcError::internal("cannot delete the workflow"))?;
+                if !deleted {return Err(RpcError::conflict("workflow changed; refresh before deleting"));}
                 Ok(json!({ "deleted": deleted }))
             }
         });
@@ -872,24 +982,16 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
     {
         let h = h.clone();
         server.register_method("workflow.start", move |ctx, raw| {
+            workflow_start::start(h.clone(),ctx,raw)
+        });
+    }
+    {
+        let h = h.clone();
+        server.register_method("workflow.pending", move |_, _| {
             let h = h.clone();
             async move {
-                let wf_id = raw.get("workflowId").and_then(Value::as_str).unwrap_or("");
-                let wt_id = raw
-                    .get("worktreeId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let init_ctx = raw.get("context").cloned();
-                let view = h
-                    .workflows
-                    .start_run(wf_id, wt_id, init_ctx)
-                    .await
-                    .map_err(RpcError::internal)?;
-                ctx.server.bus.publish_ephemeral(
-                    rover_protocol::EVENT_WORKFLOW_UPDATED,
-                    &serde_json::to_value(&view).unwrap_or_else(|_| json!({})),
-                );
-                serde_json::to_value(view).map_err(|e| RpcError::internal(e.to_string()))
+                h.agent.store.pending_workflow_requests()
+                    .map_err(|_| RpcError::internal("workflow inbox unavailable"))
             }
         });
     }
@@ -899,6 +1001,16 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
             let h = h.clone();
             async move {
                 let wf_id = raw.get("workflowId").and_then(Value::as_str);
+                if let Some(raw_id) = raw.get("runId") {
+                    let id = raw_id.as_str().filter(|s| !s.is_empty() && s.len() <= 128)
+                        .ok_or_else(|| RpcError::invalid_params("expected a runId"))?;
+                    let view = h.workflows.get_run_view(id)
+                        .map_err(|_| RpcError::invalid_params("workflow run unavailable"))?;
+                    if raw.get("workflowId").is_some() && wf_id != Some(view.run.workflow_id.as_str()) {
+                        return Err(RpcError::invalid_params("workflow run does not match"));
+                    }
+                    return Ok(json!({ "runs": [view] }));
+                }
                 let limit = raw.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
                 let runs = h
                     .workflows
@@ -912,20 +1024,85 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
         let h = h.clone();
         server.register_method("workflow.signal", move |ctx, raw| {
             let h = h.clone();
+            let epoch = ctx.server.auth_epoch();
             async move {
-                let run_id = raw.get("runId").and_then(Value::as_str).unwrap_or("");
-                let approved = raw.get("approved").and_then(Value::as_bool).unwrap_or(true);
-                let response = raw.get("response").and_then(Value::as_str).unwrap_or("");
-                let view = h
-                    .workflows
-                    .deliver_signal(run_id, approved, response)
-                    .await
-                    .map_err(RpcError::conflict)?;
-                ctx.server.bus.publish_ephemeral(
-                    rover_protocol::EVENT_WORKFLOW_UPDATED,
-                    &serde_json::to_value(&view).unwrap_or_else(|_| json!({})),
-                );
-                serde_json::to_value(view).map_err(|e| RpcError::internal(e.to_string()))
+                // An invalid optional binding must never become an unbound
+                // decision, even for clients which may omit it altogether.
+                let run_id = submission_key(&raw, "runId")?
+                    .ok_or_else(|| RpcError::invalid_params("runId is required"))?;
+                let request_id = submission_key(&raw, "requestId")?.map(str::to_owned);
+                let step_id = submission_key(&raw, "stepId")?.map(str::to_owned);
+                let decision_id = submission_key(&raw, "decisionId")?.map(str::to_owned);
+                if raw.get("commandId").is_some() {
+                    return Err(RpcError::invalid_params("workflow.signal uses decisionId"));
+                }
+                // P0-09: `approved` MUST be an explicit JSON boolean; missing/null/string/number
+                // MUST reject with InvalidParams and NEVER default to `true`.
+                let approved = raw
+                    .get("approved")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(
+                            "approved must be an explicit boolean (true or false)",
+                        )
+                    })?;
+                let response = match raw.get("response") {
+                    None => String::new(),
+                    Some(Value::String(text)) => text.clone(),
+                    Some(_) => return Err(RpcError::invalid_params("response must be a string")),
+                };
+                let attempt=raw.get("attempt").map(|v|v.as_i64().and_then(|n|i32::try_from(n).ok())
+                    .filter(|n| *n>0).ok_or_else(||RpcError::invalid_params("invalid attempt"))).transpose()?;
+                let expected_revision = raw
+                    .get("expectedRevision")
+                    .and_then(Value::as_i64);
+                let actor = if ctx.conn.local {
+                    "local".to_string()
+                } else {
+                    format!("device:{}", ctx.conn.paired_id())
+                };
+                if request_id.is_none() || expected_revision.is_none() || response.len()>16384 {
+                    return Err(RpcError::invalid_params("requestId and expectedRevision are required; use a short response"));
+                }
+                let view=h.workflows.get_run_view(run_id).map_err(RpcError::invalid_params)?;
+                // Bind a replay to the original reviewed tree even after the run has
+                // advanced. Never compare an old decision to a subsequent approval.
+                if raw.get("expectedIndexTree").is_some() {
+                    return Err(RpcError::invalid_params("review the branch, HEAD and staged files in an updated client"));
+                }
+                let approved_commit:Option<rover_protocol::CommitReview>=raw.get("expected").cloned()
+                    .map(serde_json::from_value).transpose()
+                    .map_err(|_|RpcError::invalid_params("invalid reviewed branch, HEAD or index"))?;
+                if view.run.status=="waiting_signal" && request_id.as_deref()==Some(&view.run.active_request_id) {
+                    if approved && view.steps.iter().any(|s|
+                        s.step_index==view.run.current_step+1 && s.step_kind=="git_commit") {
+                        let expected=approved_commit.as_ref()
+                            .ok_or_else(||RpcError::invalid_params("review and stage the files to commit first"))?;
+                        let status=h.git.status_with_index_tree(&view.run.worktree_id,true).await
+                            .map_err(|_|RpcError::conflict("cannot verify staged changes"))?;
+                        if !expected.matches(&status) {
+                            return Err(RpcError::conflict("the branch, HEAD or staged files changed; refresh the review"));
+                        }
+                    } else if approved_commit.is_some(){
+                        return Err(RpcError::invalid_params("unexpected commit approval"));
+                    }
+                }
+                let input=SignalDeliveryInput {
+                    run_id:run_id.to_string(), approved, response_text:response, request_id,
+                    step_id,attempt,expected_revision,decision_id,actor,approved_commit,
+                };
+                let engine=h.workflows.clone();
+                drive_workflow(h,run_id.to_owned(),async move{
+                    // Git review and the detached task boundary both yield. A
+                    // stale controller must not consume the pending decision.
+                    if !ctx.conn.is_active_access() || !ctx.conn.can_control()
+                        || (!ctx.conn.local && ctx.server.auth_epoch() != epoch)
+                    {
+                        return Err(RpcError::permission_denied("workflow authorization changed"));
+                    }
+                    engine.deliver_signal_checked(input).await.map_err(|e|
+                        RpcError::with_data(rover_protocol::ERR_CODE_CONFLICT,e.message,e.details))
+                }).await
             }
         });
     }
@@ -976,14 +1153,44 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                 let item_id = raw.get("itemId").and_then(Value::as_str).unwrap_or("");
                 let tool = raw.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = raw.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let user_approved = raw
-                    .get("userApproved")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                // An app's readOnlyHint and client-supplied approval flags
+                // cannot grant permissions. Validate before showing a prompt.
+                let published = h.agent.mcp_apps
+                    .prepare_scoped_tool_call(thread_id, item_id, tool, &args)
+                    .map_err(RpcError::permission_denied)?;
+                if h.agent.turn_is_read_only(thread_id) {
+                    return Err(RpcError::permission_denied("turn is read-only"));
+                }
+                {
+                    let (cmd_summary, desc) =
+                        rover_agent::mcp_apps::McpAppBridge::format_approval_details(
+                            &published.server_id,
+                            tool,
+                            &args,
+                        );
+                    let title = format!("MCP App · {}:{}", published.server_id, tool);
+                    let (allowed, why) = h
+                        .agent
+                        .request_external_approval(
+                            thread_id,
+                            "mcp_tool",
+                            &title,
+                            &cmd_summary,
+                            "",
+                            &desc,
+                        )
+                        .await;
+                    if !allowed {
+                        return Err(RpcError::permission_denied(format!(
+                            "MCP App tool '{}' denied: {why}",
+                            tool.trim()
+                        )));
+                    }
+                }
                 let res = h
                     .agent
                     .mcp_apps
-                    .call_scoped_tool(thread_id, item_id, tool, args, user_approved)
+                    .execute_approved_tool(thread_id, item_id, tool, args)
                     .await
                     .map_err(RpcError::permission_denied)?;
                 Ok(json!({ "result": res }))
@@ -1036,11 +1243,10 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
     // ── 10. Hybrid Speech Dictation ─────────────────────────────────────────
     {
         let h = h.clone();
-        server.register_method("speech.getConfig", move |_, _| {
+        server.register_method("speech.getConfig", move |ctx, _| {
             let h = h.clone();
             async move {
-                serde_json::to_value(h.agent.speech.config())
-                    .map_err(|e| RpcError::internal(e.to_string()))
+                Ok(h.agent.speech.client_config(ctx.conn.local,ctx.conn.can_control()))
             }
         });
     }
@@ -1062,7 +1268,7 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
     }
     {
         let h = h.clone();
-        server.register_method("speech.transcribe", move |_, raw| {
+        server.register_method("speech.transcribe", move |ctx, raw| {
             let h = h.clone();
             async move {
                 let audio_b64 = raw
@@ -1073,13 +1279,21 @@ pub fn register_ecosystem_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>
                     .get("mimeType")
                     .and_then(Value::as_str)
                     .unwrap_or("audio/webm");
-                let profile_id = raw.get("profileId").and_then(Value::as_str);
+                if raw.get("profileId").is_some() {
+                    return Err(RpcError::invalid_params("use the configured transcription destination"));
+                }
+                let revision=raw.get("destinationRevision").and_then(Value::as_str)
+                    .ok_or_else(||RpcError::invalid_params("refresh transcription settings"))?;
+                let epoch=ctx.server.auth_epoch();
                 let res = h
                     .agent
                     .speech
-                    .transcribe_audio(audio_b64, mime, profile_id)
+                    .transcribe_audio(audio_b64, mime, revision)
                     .await
                     .map_err(RpcError::invalid_params)?;
+                if epoch!=ctx.server.auth_epoch() || !ctx.conn.can_control(){
+                   return Err(RpcError::permission_denied("transcription access changed"));
+                }
                 serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
             }
         });

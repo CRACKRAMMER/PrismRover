@@ -1,23 +1,17 @@
 // Live end-to-end verification for Browser Use v2 & Computer Use v2 (Isolated Virtual Display).
+import { fixtureEnv, shutdownFixture } from "./automation-fixture.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [host, engine] = process.argv.slice(2).map((p) => resolve(p));
 const home = await mkdtemp(join(tmpdir(), "rover-v2-auto-"));
-const env = {
-  ...process.env,
-  HOME: home,
-  PRISM_ROVER_CONFIG_DIR: join(home, "cfg"),
-  PRISM_ROVER_DATA_DIR: home,
-  PRISM_ROVER_DESKTOP_LAUNCH: "1",
-};
-
+const env = fixtureEnv(home);
 const apiServer = createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
@@ -107,6 +101,7 @@ try {
   const call = await connect(rt);
 
   const eng = spawn(engine, [rt.instanceId, join(home, "daemon.json")], {
+    cwd: home,
     env,
     stdio: "inherit",
   });
@@ -142,6 +137,17 @@ try {
 
   // 3. Browser Use v2 Dev mode: iframe + "token" text NOT falsely redacted + cross-port API + coordinate virtual cursor click
   const appUrl = `http://127.0.0.1:${appServer.address().port}`;
+  const startProfile = profile=>run("start",{kind:"browser",mode:"dev",profile,url:appUrl});
+  const paths = join(env.XDG_DATA_HOME,"prism-rover","browser-profiles");
+  const foreign = join(home,"outside-preview");
+  await mkdir(paths,{recursive:true,mode:0o700});
+  await mkdir(foreign,{mode:0o700});
+  await symlink(foreign,join(paths,"linked"));
+  for (const invalid of ["../default"," a ","a.b","x".repeat(41),"linked"]) {
+    await assert.rejects(startProfile(invalid),/profile|directory|private/i);
+  }
+  assert.deepEqual(await readdir(foreign),[]);
+  assert(!(await run("capabilities")).browserProfiles.includes("linked"));
   const bSnap = await run("start", {
     kind: "browser",
     mode: "dev",
@@ -169,6 +175,10 @@ try {
   const vsnap = await run("visual_snapshot");
   assert(vsnap.imageBase64 && vsnap.imageBase64.length > 200);
   await run("stop");
+  assert((await run("capabilities")).browserProfiles.includes("v2-test-profile"));
+  assert.equal((await startProfile("v2-test-profile")).profile, "v2-test-profile");
+  await run("stop");
+  console.log("PASS private profiles reject aliases and linked directories, release on stop");
   console.log("PASS Browser Use v2 (multi-port Dev, no false redaction, virtual cursor click, viewport resize, visual snapshot)");
 
   // 4. Computer Use v2: Isolated Virtual Display (zero interference with physical desktop!)
@@ -198,7 +208,7 @@ Gtk.main()
   const vSnap = await run("start", {
     kind: "computer",
     desktopMode: "isolated",
-    command: "python3",
+    command: "/usr/bin/python3",
     args: [gtkScript],
     width: 640,
     height: 480,
@@ -228,12 +238,8 @@ Gtk.main()
   assert.equal(marker, "CLICKED_IN_ISOLATED_DISPLAY", "GTK3 button inside isolated virtual display MUST receive XTEST click!");
   assert(afterClick.image && afterClick.image.length > 200);
   await run("stop");
-  console.log("PASS Computer Use v2 Isolated Virtual Display (kwin_wayland/Xwayland + pure-Rust x11rb XTEST click + PNG virtual cursor screenshot + clean teardown)");
+  console.log("PASS Computer Use v2 virtual display (XTEST click, PNG virtual cursor, clean teardown)");
 } finally {
-  for (const s of sockets) s.close();
-  for (const c of children) if (c.exitCode === null) c.kill();
-  apiServer.close();
-  appServer.close();
-  await delay(400);
+  await shutdownFixture(children, sockets, apiServer, appServer);
   await rm(home, { recursive: true, force: true });
 }

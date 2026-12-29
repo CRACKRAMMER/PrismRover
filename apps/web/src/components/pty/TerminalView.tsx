@@ -1,3 +1,7 @@
+import {createPortal} from "react-dom";
+import {fitGrid} from "./terminalGrid.logic";
+import {TerminalWriter,validEpoch} from "@/store/terminalInput.logic";
+import {clearOwner,consumeTerminal,ownTerminal,useTerminalViews} from "@/store/terminalViews";
 import { Action, Field } from "@/components/ui/Controls";
 import { activeAppearance, useAppearance } from "@/theme/appearance";
 import { address } from "../documents/formats";
@@ -9,11 +13,12 @@ import {
 } from "@crackrammer/prism-design-terminal";
 import "@crackrammer/prism-design-terminal/styles.css";
 import { b64ToBytes } from "@/lib/b64";
-import { stripAnsi } from "@/store/terminalDrawer";
+import { TerminalLog } from "./terminalLog.logic";
 import { useResolvedTheme } from "@/theme/useTheme";
 import { useWorkbenchStore } from "@/store/useWorkbenchStore";
 
 export interface TerminalHandle {
+  viewId: string;
   sendInput: (data: string) => void;
   focus: () => void;
   fit: () => void;
@@ -22,6 +27,8 @@ export interface TerminalHandle {
 }
 
 interface TerminalViewProps {
+  actionsSlot?: HTMLElement|null;
+  ended?: boolean;
   sessionId: string;
   onHandle?: (handle: TerminalHandle | null) => void;
   className?: string;
@@ -88,11 +95,15 @@ const AMBER_THEME = {
   cursor: "#fcaf38",
 };
 
+
 export function TerminalView({
   sessionId,
   onHandle,
+  actionsSlot,
+  ended,
   className,
 }: TerminalViewProps) {
+  const [ready,setReady]=useState(false);
   const [attachError, setAttachError] = useState(false);
   const [sessionGone, setSessionGone] = useState(false);
   const retry = useRef(() => {});
@@ -103,14 +114,20 @@ export function TerminalView({
   const [command, setCommand] = useState("");
   const [sending, setSending] = useState(false);
   const [masked, setMasked] = useState(false);
-  const take = useRef<() => void>(() => {});
+  const take = useRef<(ifFree?:boolean) => void>(() => {});
+  const writer=useRef<TerminalWriter|null>(null);
+  const resize=useRef<(cols:number,rows:number)=>void>(()=>{});
+  const input=useRef<(data:string)=>void>(()=>{});
   const viewOnly = useWorkbenchStore((s) => s.access === "view");
   const zh = useWorkbenchStore((s) => s.locale === "zh");
 
+  const mountedScreen = useRef<Screen|null>(null);
   const termRef = useRef<Screen | null>(null);
+  const surface=useRef<HTMLDivElement>(null);
+  const onReady=useRef<()=>void>(()=>{});
   const hostBoxRef = useRef<HTMLDivElement | null>(null);
-  const tailTextRef = useRef<string>("");
   const transport = useWorkbenchStore((s) => s.transport);
+  const opening=useTerminalViews(s=>s.created.some(o=>o.transport===transport&&o.sessionId===sessionId));
   const themePreference = useWorkbenchStore((s) => s.themePreference);
   const { resolved } = useResolvedTheme(themePreference);
 
@@ -125,6 +142,10 @@ export function TerminalView({
           : DARK_THEME;
   useEffect(() => {
     const term = termRef.current!;
+    // Session, transport or access changes perform a fresh attach from byte zero.
+    // Never replay a second copy into a previous surface.
+    if (mountedScreen.current === term) term.reset();
+    mountedScreen.current = term;
     let disposed = false;
     setMissing(0);
     let lastSeq = 0;
@@ -132,34 +153,81 @@ export function TerminalView({
     let generation = 0;
     let ownership = 0;
     let pending: { seq: number; dataBase64: string }[] = [];
-    const control = (enabled: boolean) => {
-      if (disposed) return;
-      canWrite.current = enabled;
+    const viewId=crypto.randomUUID();
+    let lease:number|null=null;
+    let lastSize="";
+    let grid:{cols:number;rows:number}|undefined;
+    const fitView=()=>{
+      const root=surface.current;
+      if(!root||disposed)return;
+      if(!grid||canWrite.current){
+        root.style.width="100%";
+        root.style.height="100%";
+      }else{
+        fitGrid(grid,()=>term.fit(),()=>root.clientWidth,()=>root.clientHeight,
+          (w,h)=>{root.style.width=w+"px";root.style.height=h+"px";});
+      }
+      const dims=term.fit();
+      if(dims){
+        root.dataset.cols=String(dims.cols);
+        root.dataset.rows=String(dims.rows);
+      }
+    };
+    onReady.current=fitView;
+    const offSize=transport.on("pty.changed",({session})=>{
+      if(disposed||session.id!==sessionId)return;
+      grid=session;
+      if(!canWrite.current)fitView();
+    });
+
+    const control = (epoch: number|false|null) => {
+      if (disposed || (epoch===lease && epoch))return;
+      writer.current?.stop();
+      writer.current=null;
+      lease=null;
+      lastSize="";
+      clearOwner(viewId);
+      const enabled=validEpoch(epoch)&&useWorkbenchStore.getState().access!=="view";
+      canWrite.current=enabled;
       setControl(enabled);
+      if(!enabled){fitView();return;}
+      lease=epoch;
+      fitView();
+      const active=new TerminalWriter(async data=>{
+        if(disposed||lease!==epoch||useWorkbenchStore.getState().access==="view")throw Error("Terminal control changed");
+        return transport.call("pty.input",{sessionId,viewId,controlEpoch:epoch,data});
+      });
+      writer.current=active;
+      ownTerminal({transport,sessionId,viewId,controlEpoch:epoch,send:d=>active.send(d)});
     };
     control(false);
+    const failed=(epoch:number,error:unknown)=>{
+      if(disposed||lease!==epoch)return;
+      control(false);
+      useWorkbenchStore.getState().showToast(String(error),"error");
+    };
+    resize.current=(cols,rows)=>{
+      if(disposed||!lease||useWorkbenchStore.getState().access==="view"||cols<1||rows<1)return;
+      const size=cols+"x"+rows;
+      if(size===lastSize)return;
+      lastSize=size;
+      const controlEpoch=lease;
+      void transport.call("pty.resize",{sessionId,viewId,controlEpoch,cols,rows}).catch(e=>failed(controlEpoch,e));
+    };
     const safeFit = () => {
       if (disposed) return;
       const size = term.fit();
-      if (size && canWrite.current)
-        void transport
-          .call("pty.resize", { sessionId, ...size })
-          .catch(() => {});
+      if (size)resize.current(size.cols,size.rows);
     };
-    const sendInput = (data: string) => {
-      if (
-        disposed ||
-        useWorkbenchStore.getState().access === "view" ||
-        !canWrite.current ||
-        !data
-      )
-        return;
-      void transport.call("pty.input", { sessionId, data }).catch(() => {});
+    const sendInput=(data:string)=>{
+      if(disposed||!lease||!writer.current||useWorkbenchStore.getState().access==="view"||!data)return;
+      const controlEpoch=lease;
+      void writer.current.send(data).catch(e=>failed(controlEpoch,e));
     };
-
-    tailTextRef.current = "";
-    const decoder = new TextDecoder("utf-8", { fatal: false });
+    input.current=sendInput;
+    const log = new TerminalLog();
     onHandle?.({
+      viewId,
       sendInput,
       focus: () => (platform.isMobileOS ? line.current?.focus() : term.focus()),
       fit: safeFit,
@@ -175,32 +243,28 @@ export function TerminalView({
         }
         return sel.toString().trim();
       },
-      getRecentOutput: (maxLines = 35) => {
-        const cleaned = stripAnsi(tailTextRef.current).trim();
-        if (!cleaned) return "";
-        const lines = cleaned.split("\n");
-        return lines.slice(-maxLines).join("\n");
-      },
+      getRecentOutput: (maxLines = 35) => log.recent(maxLines),
     });
 
     const offControl = transport.on("pty.controlChanged", (event) => {
-      if (event.sessionId !== sessionId) return;
+      if (event.sessionId !== sessionId || event.viewId!==viewId || (lease&&lease!==event.controlEpoch)) return;
       ownership++;
-      control(event.controlling);
+      control(false);
     });
-    take.current = () => {
+    take.current = (ifFree=false) => {
       if (
         disposed ||
         !attached ||
         useWorkbenchStore.getState().access === "view"
       )
         return;
+      if(ifFree && !consumeTerminal(transport,sessionId))return;
       const request = ++ownership;
       void transport
-        .call("pty.takeControl", { sessionId })
+        .call("pty.takeControl", { sessionId, viewId, ifFree })
         .then((result) => {
           if (request !== ownership) return;
-          control(result.controlling);
+          control(result.controlling&&result.controlEpoch);
           if (!disposed) {
             safeFit();
             if (!platform.isMobileOS) term.focus();
@@ -226,17 +290,16 @@ export function TerminalView({
       const slice = bytes.subarray(Math.max(0, lastSeq - start));
       term.write(slice);
       if (slice.length > 0) {
-        const chunk = decoder.decode(slice, { stream: true });
-        if (chunk) {
-          const next = tailTextRef.current + chunk;
-          tailTextRef.current = next.length > 16384 ? next.slice(-16384) : next;
-        }
+        log.push(slice);
       }
       lastSeq = payload.seq;
     };
     const offOutput = transport.on("pty.output", (payload) => {
       if (payload.sessionId !== sessionId || disposed) return;
-      if (!attached) pending.push(payload);
+      if (!attached) {
+        if (pending.length>=256)pending.shift();
+        pending.push(payload);
+      }
       else write(payload);
     });
 
@@ -244,6 +307,7 @@ export function TerminalView({
       if (disposed) return;
       const request = ++generation;
       const previousControl = ++ownership;
+      setReady(false);
       setAttachError(false);
       setSessionGone(false);
       attached = false;
@@ -251,20 +315,26 @@ export function TerminalView({
       control(false);
       try {
         const snap = await transport.call("pty.attach", {
-          sessionId,
+          sessionId,viewId,
           sinceSeq: lastSeq,
         });
         if (disposed || request !== generation) return;
+        grid=snap.session;
+        fitView();
         write({ seq: snap.seq, dataBase64: snap.snapshotBase64 });
         pending.forEach(write);
         pending = [];
         attached = true;
-        if (previousControl === ownership) control(snap.controlling ?? true);
+        setReady(true);
+        if (previousControl === ownership) {
+          control(snap.controlling&&snap.controlEpoch);
+          if(!snap.controlling)take.current(true);
+        }
         requestAnimationFrame(() => safeFit());
       } catch (err) {
         if (disposed || request !== generation) return;
         pending = [];
-        attached = true;
+        attached = false;
         control(false);
         const msg = String(err);
         const missingSession = /session not found|not found/i.test(msg);
@@ -272,18 +342,7 @@ export function TerminalView({
         setSessionGone(missingSession);
         if (missingSession) {
           // Stale session from a prior daemon run: sync PTY/thread state automatically instead of dumping raw RpcCallError.
-          void transport
-            .call("pty.list", undefined)
-            .then((r) => {
-              useWorkbenchStore.setState((prev) => ({
-                ptySessions: r.sessions ?? [],
-                activePtyId:
-                  prev.activePtyId === sessionId
-                    ? (r.sessions?.[0]?.id ?? null)
-                    : prev.activePtyId,
-              }));
-            })
-            .catch(() => {});
+          if (useWorkbenchStore.getState().transport===transport) void useWorkbenchStore.getState().refreshAll();
           term.write(
             (zh
               ? "\r\n[终端会话已结束或宿主机服务已重启，请关闭此标签或重新打开终端]\r\n"
@@ -313,22 +372,39 @@ export function TerminalView({
         ownership++;
         pending = [];
         attached = false;
+        setReady(false);
         control(false);
       }
     });
 
     return () => {
       disposed = true;
+      writer.current?.stop();
+      writer.current=null;
+      canWrite.current=false;
+      clearOwner(viewId);
       onHandle?.(null);
       offOutput();
       offState();
       document.removeEventListener("visibilitychange", restore);
       window.removeEventListener("online", restore);
       offControl();
-      void transport.call("pty.detach", { sessionId }).catch(() => {});
+      offSize();
+      void transport.call("pty.detach", { sessionId,viewId }).catch(() => {});
     };
-  }, [sessionId, transport, onHandle]);
+  }, [sessionId, transport, onHandle, viewOnly]);
+  useEffect(()=>{if(opening&&!viewOnly)take.current(true)},[opening,viewOnly]);
 
+  const action = attachError ? (
+    <Action onClick={()=>retry.current()} className="shrink-0 px-3 py-1 text-xs text-[var(--accent-rose)]">
+      {sessionGone ? (zh ? "会话已失效 · 重试" : "Session expired · Retry") : (zh ? "重试连接" : "Retry attachment")}
+    </Action>
+  ) : !ended && !controlling && !viewOnly ? (
+    <Action disabled={!ready} onClick={()=>take.current()} className="shrink-0 px-3 py-1 text-xs text-[var(--accent-sky)]"
+          style={platform.isMobileOS ? { minHeight: 36 } : undefined}>
+      {zh ? "只读 · 接管终端" : "Watching · Take control"}
+    </Action>
+  ) : null;
   return (
     <div
       ref={hostBoxRef}
@@ -344,31 +420,13 @@ export function TerminalView({
           {zh ? "历史输出缺失" : "Output gap"} · {missing.toLocaleString()} B ×
         </Action>
       )}
-      {(attachError || !controlling || viewOnly) && (
-        <Action
-          disabled={viewOnly && !attachError}
-          onClick={() => (attachError ? retry.current() : take.current())}
-          className="absolute right-3 top-1 z-10 rounded bg-[var(--bg-elevated)] px-3 py-1 text-xs"
-        >
-          {attachError
-            ? sessionGone
-              ? zh
-                ? "会话已失效 · 重试"
-                : "Session expired · Retry"
-              : zh
-                ? "重试连接"
-                : "Retry attachment"
-            : viewOnly
-              ? zh
-                ? "只读"
-                : "Read only"
-              : zh
-                ? "只读 · 接管终端"
-                : "Watching · Take control"}
-        </Action>
-      )}
-      <Terminal
+      {actionsSlot ? createPortal(action, actionsSlot) : action}
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto" style={{backgroundColor:terminalTheme.background}}>
+       <div ref={surface} data-testid="terminal-surface" className="h-full w-full">
+       <Terminal
         key={sessionId}
+        style={{height:"100%"}}
+        onReady={()=>onReady.current()}
         ref={termRef}
         theme={terminalTheme}
         readOnly={viewOnly || platform.isMobileOS || !controlling}
@@ -376,18 +434,8 @@ export function TerminalView({
         fontSize={12.5}
         lineHeight={1.32}
         scrollback={50000}
-        onInput={(data) => {
-          if (!viewOnly && canWrite.current)
-            void transport
-              .call("pty.input", { sessionId, data })
-              .catch(() => {});
-        }}
-        onResize={(cols, rows) => {
-          if (!viewOnly && canWrite.current)
-            void transport
-              .call("pty.resize", { sessionId, cols, rows })
-              .catch(() => {});
-        }}
+        onInput={(data) => input.current(data)}
+        onResize={(cols, rows) => resize.current(cols,rows)}
         onLink={(url) => {
           const store = useWorkbenchStore.getState();
           try {
@@ -406,7 +454,9 @@ export function TerminalView({
         }
         className={`min-h-0 w-full flex-1 overflow-hidden bg-[var(--bg-canvas)] ${className ?? ""}`}
         aria-label="Interactive PTY terminal"
-      />
+       />
+       </div>
+      </div>
       {platform.isMobileOS && controlling && !viewOnly && (
         <form
           className="flex shrink-0 items-center gap-2 border-t border-[var(--border-subtle)] px-3 py-2 text-xs"
@@ -420,10 +470,8 @@ export function TerminalView({
               return;
             setSending(true);
             try {
-              await transport.call("pty.input", {
-                sessionId,
-                data: command + "\r",
-              });
+              if(!writer.current)return;
+              await writer.current.send(command+"\r");
               setCommand((previous) => (previous === command ? "" : previous));
             } catch (error) {
               useWorkbenchStore.getState().showToast(String(error), "error");

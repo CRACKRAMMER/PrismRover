@@ -1,0 +1,24 @@
+.quota-meter {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; font-size: 12px;
+  min-height: 30px; max-width: 108px; overflow: hidden; white-space: nowrap; padding-inline: 5px;
+  color: var(--text-secondary); border-radius: 8px; font-variant-numeric: tabular-nums;
+}
+.quota-meter[data-low=true] { color: var(--accent-amber); }
+.quota-meter:hover, .quota-meter[aria-expanded=true], .quota-menu button:hover { background: var(--bg-hover); }
+.quota-menu {
+  position: fixed; z-index: 160; width: 286px; padding: 13px 9px; border-radius: 15px;
+  background: var(--bg-surface); color: var(--text-primary); border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 28px #121c391c; overflow-y: auto; font-size: 13px;
+}
+.quota-menu button { display: flex; width: 100%; align-items: center; gap: 8px; padding: 9px 8px; border-radius: 8px; text-align: left; }
+.quota-menu button span:first-child { flex:1; }
+.quota-menu button span:nth-child(2) { text-align: end; font-variant-numeric: tabular-nums; }
+.quota-menu small, .quota-menu p { display:block; color:var(--text-secondary); font-size: 11px; }
+.quota-menu > :is(strong,small,p) { display: block; margin: 3px 8px; }
+.quota-menu > small { margin-top: 9px; }
+.quota-menu button[aria-pressed=true] { color: var(--accent); }
+@media (max-width: 600px) {
+  .quota-meter { font-size: 11px; padding-inline: 2px; max-width: 72px; }
+  .quota-meter svg { display:none; }
+  .quota-menu button { min-height: 44px; }
+}

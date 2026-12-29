@@ -1,68 +1,84 @@
 //! Lightweight zero-dependency cross-platform host telemetry sampler.
 //!
-//! Samples real host CPU utilization and physical memory usage in a 3-second
-//! background loop so `node.telemetry` RPC calls return instantaneously with
-//! fresh OS metrics instead of blocking or returning zeros.
+//! Uses on-demand sampling with a 3-second TTL cache instead of an unconditional
+//! background subprocess loop, keeping idle CPU and subprocess overhead at zero
+//! while serving fresh OS metrics to `node.telemetry` and `diagnostics.telemetry`.
 
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, Default)]
+const TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HostMetrics {
     pub cpu_percent: f64,
     pub memory_used_bytes: u64,
     pub memory_total_bytes: u64,
 }
 
+struct CachedTelemetry {
+    metrics: HostMetrics,
+    sampled_at: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    prev_cpu: Option<LinuxCpuTimes>,
+    #[cfg(target_os = "windows")]
+    prev_cpu: Option<WindowsCpuTimes>,
+}
+
 pub struct TelemetrySampler {
-    latest: Arc<RwLock<HostMetrics>>,
+    ttl: Duration,
+    state: Mutex<CachedTelemetry>,
 }
 
 impl TelemetrySampler {
-    /// Creates a sampler, takes an immediate baseline reading, and spawns a
-    /// lightweight 3-second periodic refresh task when running inside a Tokio runtime.
+    /// Creates an on-demand sampler and primes lightweight OS baseline state
+    /// without spawning background subprocess loops.
     pub fn start() -> Arc<Self> {
-        let latest = Arc::new(RwLock::new(HostMetrics::default()));
-        #[cfg(target_os = "linux")]
-        let mut prev_cpu = read_linux_cpu_times();
-
-        // Populate immediate memory snapshot so the very first RPC has real bytes.
-        let initial = sample_once(
-            #[cfg(target_os = "linux")]
-            &mut prev_cpu,
-        );
-        if let Ok(mut guard) = latest.write() {
-            *guard = initial;
-        }
-
-        let latest_bg = latest.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(3));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                ticker.tick().await;
-                #[cfg(target_os = "linux")]
-                let mut prev = prev_cpu;
-                loop {
-                    ticker.tick().await;
-                    #[cfg(target_os = "linux")]
-                    let next = sample_once(&mut prev);
-                    #[cfg(not(target_os = "linux"))]
-                    let next = tokio::task::spawn_blocking(sample_once)
-                        .await
-                        .unwrap_or_default();
-                    if let Ok(mut guard) = latest_bg.write() {
-                        *guard = next;
-                    }
-                }
-            });
-        }
-
-        Arc::new(Self { latest })
+        Self::with_ttl(TELEMETRY_CACHE_TTL)
     }
 
+    fn with_ttl(ttl: Duration) -> Arc<Self> {
+        #[cfg(target_os = "linux")]
+        let prev_cpu = read_linux_cpu_times();
+        #[cfg(target_os = "windows")]
+        let prev_cpu = read_windows_cpu_times();
+
+        Arc::new(Self {
+            ttl,
+            state: Mutex::new(CachedTelemetry {
+                metrics: HostMetrics::default(),
+                sampled_at: None,
+                #[cfg(target_os = "linux")]
+                prev_cpu,
+                #[cfg(target_os = "windows")]
+                prev_cpu,
+            }),
+        })
+    }
+
+    /// Returns cached host metrics if sampled within the 3-second TTL window,
+    /// otherwise refreshes on demand.
     pub fn snapshot(&self) -> HostMetrics {
-        *self.latest.read().expect("telemetry lock poisoned")
+        self.snapshot_at(Instant::now())
+    }
+
+    fn snapshot_at(&self, now: Instant) -> HostMetrics {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sampled_at) = guard.sampled_at {
+            if now.saturating_duration_since(sampled_at) < self.ttl {
+                return guard.metrics;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let next = sample_once(&mut guard.prev_cpu);
+        #[cfg(target_os = "windows")]
+        let next = sample_once(&mut guard.prev_cpu);
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let next = sample_once();
+
+        guard.metrics = next;
+        guard.sampled_at = Some(now);
+        next
     }
 }
 
@@ -159,26 +175,43 @@ fn sample_once(prev_cpu: &mut Option<LinuxCpuTimes>) -> HostMetrics {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_static_hw_info() -> (u64, f64) {
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    static HW_INFO: OnceLock<(u64, f64)> = OnceLock::new();
+    *HW_INFO.get_or_init(|| {
+        let total = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let ncpu = std::thread::available_parallelism()
+            .map(|n| n.get() as f64)
+            .ok()
+            .or_else(|| {
+                Command::new("sysctl")
+                    .args(["-n", "hw.ncpu"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+            })
+            .unwrap_or(1.0)
+            .max(1.0);
+        (total, ncpu)
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn sample_once() -> HostMetrics {
     use std::process::Command;
-    let total = Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let (total, ncpu) = macos_static_hw_info();
     let used = Command::new("vm_stat")
         .output()
         .ok()
         .map(|o| parse_macos_vm_stat(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or(0);
-    let ncpu = Command::new("sysctl")
-        .args(["-n", "hw.ncpu"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
-        .unwrap_or(1.0)
-        .max(1.0);
     let cpu_sum: f64 = Command::new("ps")
         .args(["-A", "-o", "%cpu"])
         .output()
@@ -238,37 +271,122 @@ fn parse_macos_vm_stat(raw: &str) -> u64 {
         .saturating_mul(page_size)
 }
 
-#[cfg(target_os = "windows")]
-fn sample_once() -> HostMetrics {
-    use std::process::Command;
-    let script = r#"
-$os = Get-CimInstance Win32_OperatingSystem
-$cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
-if ($null -eq $cpu) { $cpu = 0 }
-Write-Output "$cpu,$($os.TotalVisibleMemorySize),$($os.FreePhysicalMemory)"
-"#;
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let line = String::from_utf8_lossy(&o.stdout);
-            let parts: Vec<&str> = line.trim().split(',').collect();
-            if parts.len() == 3 {
-                let cpu = parts[0].trim().parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
-                let total_kb = parts[1].trim().parse::<u64>().unwrap_or(0);
-                let free_kb = parts[2].trim().parse::<u64>().unwrap_or(0);
-                let total = total_kb.saturating_mul(1024);
-                let used = total.saturating_sub(free_kb.saturating_mul(1024));
-                return HostMetrics {
-                    cpu_percent: (cpu * 10.0).round() / 10.0,
-                    memory_used_bytes: used,
-                    memory_total_bytes: total,
-                };
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowsCpuTimes {
+    total: u64,
+    idle: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compute_windows_cpu_percent(prev: Option<WindowsCpuTimes>, cur: Option<WindowsCpuTimes>) -> f64 {
+    match (prev, cur) {
+        (Some(p), Some(c)) => {
+            let total_d = c.total.saturating_sub(p.total);
+            let idle_d = c.idle.saturating_sub(p.idle);
+            if total_d > 0 {
+                let busy = total_d.saturating_sub(idle_d) as f64;
+                let pct = ((busy / (total_d as f64)) * 100.0).clamp(0.0, 100.0);
+                (pct * 10.0).round() / 10.0
+            } else {
+                0.0
             }
         }
+        _ => 0.0,
     }
-    HostMetrics::default()
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn GetSystemTimes(
+        lp_idle_time: *mut FileTime,
+        lp_kernel_time: *mut FileTime,
+        lp_user_time: *mut FileTime,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn filetime_to_u64(ft: FileTime) -> u64 {
+    ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64)
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_cpu_times() -> Option<WindowsCpuTimes> {
+    let mut idle = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: `GetSystemTimes` writes to the three valid, properly aligned `FileTime` pointers.
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    // Per Win32 GetSystemTimes docs, `kernel` already includes `idle`.
+    let idle_u64 = filetime_to_u64(idle);
+    let total_u64 = filetime_to_u64(kernel).saturating_add(filetime_to_u64(user));
+    Some(WindowsCpuTimes {
+        total: total_u64,
+        idle: idle_u64,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_memory() -> (u64, u64) {
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `dw_length` is initialized to `size_of::<MemoryStatusEx>()` as required by Win32.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return (0, 0);
+    }
+    let total = status.ull_total_phys;
+    let used = total.saturating_sub(status.ull_avail_phys);
+    (used, total)
+}
+
+#[cfg(target_os = "windows")]
+fn sample_once(prev_cpu: &mut Option<WindowsCpuTimes>) -> HostMetrics {
+    let (mem_used, mem_total) = read_windows_memory();
+    let cur = read_windows_cpu_times();
+    let cpu_percent = compute_windows_cpu_percent(*prev_cpu, cur);
+    *prev_cpu = cur;
+    HostMetrics {
+        cpu_percent,
+        memory_used_bytes: mem_used,
+        memory_total_bytes: mem_total,
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -303,5 +421,45 @@ Pages wired down:                        100000.
 Pages occupied by compressor:             50000.
 ";
         assert_eq!(parse_macos_vm_stat(sample), 350_000 * 16384);
+    }
+
+    #[test]
+    fn computes_windows_cpu_percent_from_system_times() {
+        let prev = WindowsCpuTimes {
+            total: 10_000,
+            idle: 8_000,
+        };
+        let cur = WindowsCpuTimes {
+            total: 20_000,
+            idle: 15_500,
+        };
+        // delta total = 10_000, delta idle = 7_500 => busy = 2_500 => 25.0%
+        assert_eq!(compute_windows_cpu_percent(Some(prev), Some(cur)), 25.0);
+        assert_eq!(compute_windows_cpu_percent(None, Some(cur)), 0.0);
+        assert_eq!(compute_windows_cpu_percent(Some(cur), Some(cur)), 0.0);
+    }
+
+    #[test]
+    fn telemetry_sampler_caches_within_ttl_and_refreshes_on_expiry() {
+        let sampler = TelemetrySampler::start();
+        let t0 = Instant::now();
+        let first = sampler.snapshot_at(t0);
+        assert!(first.cpu_percent >= 0.0 && first.cpu_percent <= 100.0);
+        #[cfg(target_os = "linux")]
+        assert!(first.memory_total_bytes > 0);
+
+        // Within the 3-second TTL window, cached metrics are returned directly.
+        let cached = sampler.snapshot_at(t0 + Duration::from_secs(1));
+        assert_eq!(cached, first);
+
+        // Regular `snapshot()` also returns cleanly with zero panics.
+        let live = sampler.snapshot();
+        assert!(live.cpu_percent >= 0.0 && live.cpu_percent <= 100.0);
+
+        // Past TTL expiry, sampler refreshes cleanly without panicking.
+        let refreshed = sampler.snapshot_at(t0 + Duration::from_secs(4));
+        assert!(refreshed.cpu_percent >= 0.0 && refreshed.cpu_percent <= 100.0);
+        #[cfg(target_os = "linux")]
+        assert!(refreshed.memory_total_bytes > 0);
     }
 }

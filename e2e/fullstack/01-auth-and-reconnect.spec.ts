@@ -59,12 +59,27 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
       const unauthCtx = await browser.newContext({ viewport: { width: 1366, height: 860 } });
       const unauthPage = await unauthCtx.newPage();
       const unauthErrors = attachBrowserErrorCollector(unauthPage);
+      // Collect booleans only. Playwright diffs and artifacts must not
+      // include the credential even when a regression appears.
+      const leaks: boolean[] = [];
+      let sockets=0, probes=0;
+      const watch=(target: typeof unauthPage,secret:string)=>{
+        const check=(text:string)=>leaks.push(text.includes(secret) ||
+          text.includes(Buffer.from(secret).toString("base64url")) || /[?&]token=/i.test(text));
+        target.on("websocket",ws=>{sockets++;check(ws.url());});
+        target.on("request",r=>{
+          if(r.url().includes("/api/auth/check"))probes++;
+          check(r.url());
+        });
+        target.on("console",m=>check(m.text()));
+      };
+      watch(unauthPage,badToken);
       await seedLiveConnection(unauthPage, {
         localHttpUrl: daemon.runtime.localHttpUrl,
         authToken: badToken,
         locale: "en",
       });
-      await unauthPage.goto(`${web.url}/?token=${encodeURIComponent(badToken)}`);
+      await unauthPage.goto(web.url);
 
       // Explicit unauthorized notice is surfaced and persisted repo is never exposed.
       await expect(
@@ -95,12 +110,14 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
       const ctx = await browser.newContext({ viewport: { width: 1366, height: 860 } });
       const page = await ctx.newPage();
       const errors = attachBrowserErrorCollector(page);
+      watch(page,daemon.token);
       await seedLiveConnection(page, {
         localHttpUrl: daemon.runtime.localHttpUrl,
         authToken: daemon.token,
+        viaQuery: true,
         locale: "en",
       });
-      await page.goto(`${web.url}/?token=${encodeURIComponent(daemon.token)}`);
+      await page.goto(web.url);
 
       // Pairing token must be scrubbed from browser address bar immediately.
       await expect
@@ -156,6 +173,9 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
         timeout: 20_000,
       });
 
+      expect(sockets).toBeGreaterThanOrEqual(3);
+      expect(probes).toBeGreaterThanOrEqual(1);
+      expect(leaks.some(Boolean)).toBe(false);
       // Zero pageerrors even across daemon restart; only transient WS reconnect errors allowed.
       errors.assertClean([
         /WebSocket connection to .* failed/i,
@@ -165,6 +185,55 @@ test.describe("01 · Auth rejection, first-launch pairing & reconnect recovery",
       await ctx.close();
     } finally {
       await llm.close();
+      await daemon.cleanup(testInfo);
+    }
+  });
+
+  test("an incompatible hello stays offline, does not dispatch business calls, and allows explicit retry", async ({
+    page,
+  }, testInfo) => {
+    const daemon = await startIsolatedProverd();
+    try {
+      let wrong = true;
+      let attempts = 0;
+      const methods: string[] = [];
+      const errors = attachBrowserErrorCollector(page);
+      await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (client) => {
+        const host = client.connectToServer();
+        const pending = new Set<unknown>();
+        client.onMessage((raw) => {
+          const request = JSON.parse(raw.toString());
+          if (request.method === "sync.hello") {
+            attempts++;
+            if (wrong) pending.add(request.id);
+          } else methods.push(request.method);
+          host.send(raw);
+        });
+        host.onMessage((raw) => {
+          const reply = JSON.parse(raw.toString());
+          if (pending.delete(reply.id)) {
+            reply.result.node.protocolVersion = "2.0.0";
+            client.send(JSON.stringify(reply));
+          } else client.send(raw);
+        });
+      });
+      await seedLiveConnection(page, {
+        localHttpUrl: daemon.runtime.localHttpUrl,
+        authToken: daemon.runtime.authToken,
+        locale: "en",
+      });
+      await page.goto(web.url);
+      await expect(page.getByRole("status").filter({hasText: /incompatible protocol/i})).toBeVisible({timeout:5000});
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect(page.getByRole("status").filter({hasText: /incompatible protocol/i})).toBeVisible();
+      expect(attempts).toBe(1);
+      expect(methods).toEqual([]);
+      wrong = false;
+      await page.reload();
+      await expect.poll(()=>methods.includes("repo.list")).toBe(true);
+      expect(attempts).toBe(2);
+      errors.assertClean();
+    } finally {
       await daemon.cleanup(testInfo);
     }
   });

@@ -70,6 +70,18 @@ impl NativeVault {
         self.inner.pin_host(host_id, fingerprint)
     }
 
+    pub fn check_host_pin(
+        &self, endpoint: &str, host: Option<&str>, fingerprint: &str, previous: Option<&str>,
+    ) -> Result<(), String> {
+        self.inner.check_host_pin(endpoint, host, fingerprint, previous)
+    }
+
+    pub fn commit_host_pin(
+        &self, endpoint: &str, host: Option<&str>, fingerprint: &str, previous: Option<&str>,
+    ) -> Result<String, String> {
+        self.inner.commit_host_pin(endpoint, host, fingerprint, previous)
+    }
+
     pub fn list_pinned_hosts(&self) -> Result<HashMap<String, String>, String> {
         self.inner.list_pinned_hosts()
     }

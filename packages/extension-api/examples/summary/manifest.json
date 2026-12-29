@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 1,
+  "id": "fixture.summary",
+  "publisher": "fixture",
+  "version": "1.0.0",
+  "engines": {
+    "rover": ">=1.5.0 <2.0.0"
+  },
+  "surfaces": [
+    "desktop"
+  ],
+  "activationEvents": [
+    "command:fixture.summary.open",
+    "file:csv"
+  ],
+  "requires": [],
+  "permissions": [
+    {
+      "id": "draft.insert",
+      "reason": "Offer a summary request for review in the active draft."
+    },
+    {
+      "id": "workflow.template",
+      "reason": "Create an editable workflow draft. It will not run automatically."
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "fixture.summary.open",
+        "title": "Prepare a summary",
+        "view": "fixture.summary.page"
+      }
+    ],
+    "views": [
+      {
+        "id": "fixture.summary.page",
+        "kind": "isolated",
+        "asset": "views/summary.json"
+      }
+    ]
+  },
+  "assets": [
+    "views/summary.json"
+  ],
+  "services": [],
+  "dataSchema": 1
+}

@@ -5,6 +5,7 @@
 import { createInterface } from "node:readline";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
 
 const send = (obj) => {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -16,6 +17,36 @@ const rl = createInterface({
 });
 
 let pendingPerm = null;
+let mcp;
+function checkContract(frame, patch = false) {
+  const finish = (text) => {
+    send({jsonrpc:"2.0",method:"session/update",params:{update:{sessionUpdate:"agent_message_chunk",content:{text}}}});
+    send({jsonrpc:"2.0",id:frame.id,result:{stopReason:"end_turn"}});
+  };
+  if(!mcp?.command) return finish("MISSING_MCP_SERVER");
+  const env = Object.fromEntries(mcp.env.map(({name,value})=>[name,value]));
+  const child=execFile(mcp.command,mcp.args,{env:{HOME:process.env.HOME,PATH:process.env.PATH,...env},timeout:35_000},(err,stdout)=>{
+    if(err)return finish("MCP_PROCESS_ERROR");
+    try{
+      const replies=stdout.trim().split("\n").map(JSON.parse);
+      const tools=replies.find(r=>r.id===2).result.tools.map(t=>t.name);
+      if(!tools.includes("bi__selected")||tools.includes("bi__studio")||tools.includes("bi__save"))return finish("MCP_WRONG_CATALOG");
+      const reply=replies.find(r=>r.id===3);
+      if(patch){
+        if(!tools.includes("bi__patch"))return finish("PATCH_NOT_DECLARED");
+        return finish(reply.error || reply.result?.isError ? "ACP_EDIT_DENIED" : "ACP_EDIT_CALLED");
+      }
+      const result=reply.result;
+      if(result.isError)return finish("MCP_CALL_FAILED");
+      const data=JSON.parse(result.content[0].text);
+      return finish(data.rows[0][0]==="North"&&data.rows[0][1]===122&&!data.internal&&!data.connection?"ACP_CONFIRMED_CHART":"MCP_UNEXPECTED_RESULT");
+    }catch{return finish("MCP_INVALID_REPLY")}
+  });
+  for(const [id,method,params] of [[1,"initialize",{}],[2,"tools/list",{}],[3,"tools/call",patch ? {name:"bi__patch",arguments:{title:"Not approved"}} : {name:"bi__selected",arguments:{}}]]){
+    child.stdin.write(JSON.stringify({jsonrpc:"2.0",id,method,params})+"\n");
+  }
+  child.stdin.end();
+}
 
 function handlePrompt(frame) {
   const parts = Array.isArray(frame.params?.prompt) ? frame.params.prompt : [];
@@ -24,9 +55,11 @@ function handlePrompt(frame) {
     .join("\n")
     .trim();
 
+  if (promptText.includes("[ACP_BI_PATCH]")) return checkContract(frame, true);
+  if (promptText.includes("[ACP_BI_CHART]")) return checkContract(frame);
   if (promptText.includes("[ACP_STDERR_CRASH]")) {
     process.stderr.write(
-      "FAKE_STDERR_DIAG_MARKER: simulated fatal subprocess crash before JSON-RPC response\n",
+      "FAKE_STDERR_DIAG_MARKER: Permission denied for /private/test-file.py\nPROBE_TOKEN=NOT_A_SECRET\nprint(\"private test statement\")\n",
     );
     setTimeout(() => process.exit(42), 20);
     return;
@@ -38,7 +71,7 @@ function handlePrompt(frame) {
       id: frame.id,
       error: {
         code: -32000,
-        message: "FAKE_ACP_SCRIPTED_ERROR: simulated external agent failure",
+        message: "FAKE_ACP_SCRIPTED_ERROR: /private/test-file.py PROBE_TOKEN=NOT_A_SECRET",
       },
     });
     process.exitCode = 2;
@@ -172,6 +205,7 @@ rl.on("line", (line) => {
   }
 
   if (frame.method === "session/new") {
+    mcp = frame.params?.mcpServers?.find(s=>s.name==="prismrover");
     send({
       jsonrpc: "2.0",
       id: frame.id,

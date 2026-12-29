@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   restoreMessage,
+  documentOf,
   safeLink,
   serialize,
   type Message,
@@ -74,4 +75,30 @@ it("round-trips terminal, diff_comment, and thread_ref inline atomic chips", () 
     "diff_comment",
     "thread_ref",
   ]);
+});
+
+it("keeps ambient shell variables literal and restores persisted references at the caret", () => {
+  const message:Message = {
+    text:"$PATH $HOME x$cost [[ref:abc]] 后 $plan",
+    attachments:[{refId:"abc",type:"external",label:"sample.md",snippet:"source"}],
+  };
+  const doc = documentOf(message);
+  const chips = doc.content?.[0].content?.filter(i=>i.type==="roverRef").map(i=>i.attrs?.label);
+  expect(chips).toEqual(["sample.md","plan"]);
+  const result = serialize(doc,new Map([["abc",message.attachments[0]]]));
+  expect(result.text).toBe(message.text);
+  expect(result.attachments).toHaveLength(1);
+});
+
+it("restores only commands offered here, keeps shell paths and code literal on re-edit",()=>{
+  const text = "看看/weekly-check /mcp:db /home /tmp/weekly-check /weekly-check/file https://site/weekly-check " +
+    String.fromCharCode(96)+"/weekly-check"+String.fromCharCode(96) + " $HOME /other";
+  const doc = restoreMessage({text,attachments:[]}, [
+    {provider:"api", name:"/weekly-check",category:"skill",description:"Chart comparison"},
+    {provider:"api",name:"/mcp:db",category:"mcp",description:"Database",serverName:"db"},
+  ]).doc!;
+  const tags=doc.content![0].content!.filter(node=>node.type==="roverRef");
+  expect(tags.map(tag=>[tag.attrs?.kind,tag.attrs?.label])).toEqual([["skill","weekly-check"],["mcp","db"]]);
+  expect(serialize(doc,new Map()).text).toBe(text);
+  expect(restoreMessage({text,attachments:[]},[]).doc?.content![0].content?.some(n=>n.type==="roverRef")).toBe(false);
 });

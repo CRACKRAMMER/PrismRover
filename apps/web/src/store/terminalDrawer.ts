@@ -22,28 +22,18 @@ export function clampTerminalDrawerHeight(
 }
 
 /** Strips ANSI CSI/OSC escape sequences so terminal excerpts read cleanly in chat prompts. */
-export function stripAnsi(raw: string): string {
-  return raw
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n");
-}
+export { cleanLog as stripAnsi } from "@/components/pty/terminalLog.logic";
+import { cleanLog } from "@/components/pty/terminalLog.logic";
 
 export function buildTerminalAttachment(
   snippet: string,
   title?: string,
   sessionId?: string,
 ): ContextAttachment | null {
-  const cleaned = stripAnsi(snippet).trim();
+  const cleaned = cleanLog(snippet).trim();
   if (!cleaned) return null;
   const lines = cleaned.split("\n");
-  const clipped =
-    lines.length > 80
-      ? lines.slice(-80).join("\n")
-      : cleaned.length > 6000
-        ? cleaned.slice(-6000)
-        : cleaned;
+  const clipped = lines.slice(-80).join("\n").slice(-6000);
   const head = (title?.trim() || "Terminal").slice(0, 28);
   return {
     type: "terminal",
@@ -68,18 +58,19 @@ function syncRightTerminalTab(action: "open" | "close" | "toggle") {
   });
 }
 
+type RunOrigin={activeNodeId:string|null;activeWorktreeId:string|null;activeThreadId:string|null};
 interface TerminalDrawerState {
   open: boolean;
   heightPx: number;
-  pendingRunCommand: { id: number; command: string } | null;
-  pendingComposerAttachment: { id: number; attachment: ContextAttachment } | null;
+  pendingRunCommand: ({ id: number; command: string } & RunOrigin) | null;
+  pendingComposerAttachment: { id: number; attachment: ContextAttachment; scopeKey:string } | null;
   setOpen: (open: boolean) => void;
   toggle: () => void;
   setHeightPx: (px: number, viewportHeight?: number) => void;
   resetHeight: () => void;
-  openAndRunCommand: (command: string) => void;
+  openAndRunCommand: (command: string, origin:RunOrigin) => void;
   consumePendingRunCommand: (id: number) => void;
-  queueComposerAttachment: (attachment: ContextAttachment) => void;
+  queueComposerAttachment: (attachment: ContextAttachment,scopeKey:string) => boolean;
   consumeComposerAttachment: (id: number) => void;
 }
 
@@ -104,12 +95,12 @@ export const useTerminalDrawer = create<TerminalDrawerState>((set, get) => ({
   resetHeight: () => {
     set({ heightPx: TERMINAL_DRAWER_DEFAULT_HEIGHT });
   },
-  openAndRunCommand: (command) => {
+  openAndRunCommand: (command,{activeNodeId,activeThreadId,activeWorktreeId}) => {
     const trimmed = command.trim();
     syncRightTerminalTab("open");
     set({
       open: true,
-      pendingRunCommand: trimmed ? { id: ++seq, command: trimmed } : null,
+      pendingRunCommand: trimmed ? { id: ++seq, command: trimmed,activeNodeId,activeThreadId,activeWorktreeId } : null,
     });
   },
   consumePendingRunCommand: (id) => {
@@ -117,8 +108,10 @@ export const useTerminalDrawer = create<TerminalDrawerState>((set, get) => ({
       set({ pendingRunCommand: null });
     }
   },
-  queueComposerAttachment: (attachment) => {
-    set({ pendingComposerAttachment: { id: ++seq, attachment } });
+  queueComposerAttachment: (attachment,scopeKey) => {
+    if(!scopeKey||get().pendingComposerAttachment)return false;
+    set({ pendingComposerAttachment: { id: ++seq, attachment,scopeKey } });
+    return true;
   },
   consumeComposerAttachment: (id) => {
     if (get().pendingComposerAttachment?.id === id) {

@@ -1,28 +1,51 @@
 //! Parallel Racing + Auto Judge:
 //! Spawns N isolated Git Worktrees + parallel Agent threads for the same prompt,
 //! scores them via Verification Gates + Diff minimalism + Cost (+ optional Judge
-//! API Profile), and adopts the winner while cleaning up losing worktrees.
+//! API Profile). Scoring does not apply results or remove any checkout.
+mod judge;
+pub use judge::JudgePreview;
 
 use chrono::Utc;
 use rand::RngCore;
 use rover_agent::{AgentManager, CreateThreadOptions, PromptOptions};
-use rover_git::{CreateWorktreeOptions, DiffOptions, GitManager};
+use rover_git::{GitError, GitManager};
 use rover_net::EventBus;
-use rover_protocol::{
-    RacingCandidate, RacingSession, EVENT_RACING_UPDATED,
-};
+use rover_protocol::{RacingCandidate, RacingSession, EVENT_RACING_UPDATED};
 use rover_store::Store;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RacingCleanupOutcome {
+    pub thread_id: String,
+    pub worktree_id: String,
+    pub branch: String,
+    /// "cleaned" | "skipped_active" | "skipped_dirty" | "failed"
+    pub status: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RacingAdoptOutcome {
+    pub session: RacingSession,
+    pub cleanup_requested: bool,
+    pub cleanup_results: Vec<RacingCleanupOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RacingContestant {
     pub provider: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub profile_id: String,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
     #[serde(default)]
     pub label: String,
 }
@@ -33,7 +56,15 @@ pub struct StartRacingOptions {
     pub repo_id: String,
     #[serde(default)]
     pub base_branch: String,
+    #[serde(default)]
+    pub source_worktree_id: String,
+    #[serde(default)]
+    pub request_review: bool,
+    #[serde(default)]
+    pub snapshot_stamp: String,
+    pub include_paths: Option<Vec<String>>,
     pub prompt: String,
+    #[serde(alias = "candidates")]
     pub contestants: Vec<RacingContestant>,
 }
 
@@ -42,6 +73,7 @@ pub struct RacingOrchestrator {
     git: Arc<GitManager>,
     agent: Arc<AgentManager>,
     bus: Arc<EventBus>,
+    tickets: judge::Tickets,
 }
 
 impl RacingOrchestrator {
@@ -56,82 +88,118 @@ impl RacingOrchestrator {
             git,
             agent,
             bus,
+            tickets: Default::default(),
         }
     }
 
-    pub async fn start(&self, opts: StartRacingOptions) -> Result<RacingSession, String> {
-        if opts.prompt.trim().is_empty() || opts.contestants.len() < 2 {
-            return Err("racing requires a prompt and at least 2 contestants".into());
+    pub async fn start(&self, opts: StartRacingOptions, subject: &str) -> Result<RacingSession, String> {
+        if opts.prompt.trim().is_empty()
+            || opts.prompt.len() > 131072
+            || !(2..=8).contains(&opts.contestants.len())
+        {
+            return Err("choose 2 to 8 candidates and enter a bounded task".into());
         }
-        let race_id = format!("race_{}", rand_hex(5));
-        let mut candidates = Vec::with_capacity(opts.contestants.len());
-
+        let race_id = format!("race_{}", rand_hex(10));
+        let source = self
+            .git
+            .delivery_source(&opts.repo_id, &opts.source_worktree_id)
+            .map_err(|e| e.to_string())?;
+        let bindings = opts
+            .contestants
+            .iter()
+            .map(|c| {
+                self.agent
+                    .prepare_candidate(CreateThreadOptions {
+                        worktree_id: source.id.clone(),
+                        provider: c.provider.clone(),
+                        instance_id: c.instance_id.clone(),
+                        profile_id: c.profile_id.clone(),
+                        model: c.model.clone(),
+                        reasoning_effort: c.reasoning_effort.clone(),
+                        policy: if opts.request_review {
+                            "request_review"
+                        } else {
+                            "auto"
+                        }
+                        .into(),
+                        ..Default::default()
+                    }, subject)
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let _guard = self
+            .git
+            .try_acquire_checkout_lease(&source.id, "prepare race snapshot")
+            .map_err(|e| e.to_string())?;
+        if source.git_enabled() && !opts.base_branch.is_empty() && opts.base_branch != source.branch
+        {
+            return Err("Choose the workspace checked out on this branch".into());
+        }
+        let baseline = self
+            .git
+            .freeze_delivery(
+                &race_id,
+                &source,
+                &opts.snapshot_stamp,
+                opts.include_paths.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut candidates = Vec::new();
+        let mut copies = Vec::new();
         for (idx, c) in opts.contestants.iter().enumerate() {
-            let label = if c.label.is_empty() {
+            let label = if c.label.trim().is_empty() {
                 format!("{}-{}", c.provider, idx + 1)
             } else {
-                c.label.clone()
+                c.label.chars().take(80).collect()
             };
-            let wt = self
-                .git
-                .create_worktree(CreateWorktreeOptions {
-                    repo_id: opts.repo_id.clone(),
-                    name: format!("{race_id}-{label}"),
-                    branch: format!("wt/{race_id}-{label}"),
-                    base_branch: opts.base_branch.clone(),
-                    target_id: "local".into(),
-                    run_setup: false,
-                    trust_setup: false,
-                })
-                .await
-                .map_err(|e| format!("create racing worktree: {e}"))?;
-
+            let wt=self.git.copy_baseline(&baseline,&format!("wt/{race_id}-{}",idx+1),&label).await
+               .map_err(|e|format!("Candidate {} could not be prepared. No tasks launched. Existing copies are retained: {e}",idx+1))?;
+            copies.push((wt, label));
+        }
+        self.git
+            .verify_source(&baseline)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut pins = Vec::with_capacity(copies.len());
+        for ((wt, label), (binding, mut pin)) in copies.into_iter().zip(bindings) {
+            let (checkout, branch) = self.git.delivery_checkout(&wt).map_err(|e| e.to_string())?;
+            pin["worktreeId"] = serde_json::json!(wt.id);
+            pin["checkout"] = serde_json::json!(checkout);
+            pin["checkoutBranch"] = serde_json::json!(branch);
+            pins.push(pin);
             let th = self
                 .agent
                 .create_thread(CreateThreadOptions {
                     worktree_id: wt.id.clone(),
                     title: format!("Race · {label}"),
-                    provider: c.provider.clone(),
-                    profile_id: c.profile_id.clone(),
-                    model: c.model.clone(),
-                    policy: "auto".into(),
-                    ..Default::default()
+                    ..binding
                 })
                 .map_err(|e| format!("create racing thread: {e}"))?;
-
-            self.agent
-                .prompt(PromptOptions {
-                    thread_id: th.id.clone(),
-                    text: opts.prompt.clone(),
-                    mode: "race".into(),
-                    trigger_provenance: format!("Parallel Race {race_id}"),
-                    attachments: Vec::new(),
-                })
-                .await
-                .map_err(|e| format!("prompt racing thread: {e}"))?;
 
             candidates.push(RacingCandidate {
                 thread_id: th.id,
                 worktree_id: wt.id,
                 branch: wt.branch,
-                provider: c.provider.clone(),
+                provider: th.provider,
                 model: th.model,
-                status: "working".into(),
+                status: "preparing".into(),
                 additions: 0,
                 deletions: 0,
                 verification_passed: None,
                 duration_ms: 0,
                 estimated_cost_usd: 0.0,
+                judge_report_id: String::new(),
                 judge_score: None,
                 judge_notes: String::new(),
             });
         }
 
-        let session = RacingSession {
+        let mut session = RacingSession {
             id: race_id,
             repo_id: opts.repo_id,
             prompt: opts.prompt,
-            status: "running".into(),
+            status: "preparing".into(),
             winner_thread_id: String::new(),
             candidates,
             created_at: Utc::now().to_rfc3339(),
@@ -139,156 +207,39 @@ impl RacingOrchestrator {
         self.store
             .save_racing_session(session.clone())
             .map_err(|e| e.to_string())?;
-        let _ = self
-            .bus
-            .publish_durable("racing", EVENT_RACING_UPDATED, &session);
-        Ok(session)
-    }
-
-    /// Evaluates every racing candidate deterministically using Verification Gate pass/fail,
-    /// diff cleanliness, completion status, and cost, picking the top-ranked winner.
-    pub async fn judge(&self, session_id: &str) -> Result<RacingSession, String> {
-        let mut session = self
-            .store
-            .get_racing_session(session_id)
-            .map_err(|e| e.to_string())?;
-
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_tid = String::new();
-        let mut diff_summaries: Vec<String> = Vec::new();
-
-        for cand in &mut session.candidates {
-            if let Ok(th) = self.store.get_thread(&cand.thread_id) {
-                cand.status = th.status;
-                cand.estimated_cost_usd = th.estimated_cost_usd.unwrap_or(0.0);
+        // Persist all bindings before dispatch. A partial launch is never
+        // retried automatically, including after a daemon restart.
+        for (i, pin) in pins.iter().enumerate() {
+            let candidate = &mut session.candidates[i];
+            let result = self
+                .agent
+                .prompt_candidate(PromptOptions {
+                    grill_me: false,
+                    thread_id: candidate.thread_id.clone(),
+                    text: session.prompt.clone(),
+                    mode: "race".into(),
+                    trigger_provenance: format!("Parallel Race {}", session.id),
+                    attachments: vec![],
+                }, pin, &format!("{}-{i}",session.id));
+            candidate.status = if result.is_ok() {
+                "working"
+            } else {
+                "launch_failed"
             }
-            let mut patch_preview = String::new();
-            if let Ok(diff) = self
-                .git
-                .diff(DiffOptions {
-                    worktree_id: cand.worktree_id.clone(),
-                    ..Default::default()
-                })
-                .await
-            {
-                cand.additions = diff.total_additions;
-                cand.deletions = diff.total_deletions;
-                for f in diff.files.iter().take(6) {
-                    patch_preview.push_str(&format!(
-                        "--- {} (+{} -{}) ---\n{}\n",
-                        f.path,
-                        f.additions,
-                        f.deletions,
-                        f.raw_patch.chars().take(1200).collect::<String>()
-                    ));
-                }
+            .into();
+            if result.is_err() {
+                candidate.judge_notes = "Not accepted. The copy was kept.".into();
             }
-            let ver_passed = self
-                .store
-                .list_verification_reports(&cand.thread_id)
-                .ok()
-                .and_then(|r| r.first().map(|v| v.passed));
-            cand.verification_passed = ver_passed;
-
-            diff_summaries.push(format!(
-                "Candidate threadId={} provider={} model={} status={} verification={:?} diff=+{} -{} cost=${:.4}\n{}",
-                cand.thread_id,
-                cand.provider,
-                cand.model,
-                cand.status,
-                ver_passed,
-                cand.additions,
-                cand.deletions,
-                cand.estimated_cost_usd,
-                patch_preview
-            ));
-
-            // Deterministic baseline score (0..100), refined below if Judge LLM Profile is configured.
-            let mut score = if cand.status == "idle" { 50.0 } else { 15.0 };
-            let mut notes = Vec::new();
-            match ver_passed {
-                Some(true) => {
-                    score += 35.0;
-                    notes.push("Verification gates passed".to_string());
-                }
-                Some(false) => {
-                    score -= 30.0;
-                    notes.push("Verification gates failed".to_string());
-                }
-                None => notes.push("No verification gate run".to_string()),
-            }
-            let churn = (cand.additions + cand.deletions) as f64;
-            if churn > 0.0 && churn <= 400.0 {
-                score += 10.0;
-                notes.push(format!("Focused diff (+{} -{})", cand.additions, cand.deletions));
-            } else if churn > 400.0 {
-                score += 3.0;
-                notes.push(format!("Large diff (+{} -{})", cand.additions, cand.deletions));
-            }
-            score -= (cand.estimated_cost_usd * 5.0).min(15.0);
-            score = score.clamp(0.0, 100.0);
-
-            cand.judge_score = Some((score * 10.0).round() / 10.0);
-            cand.judge_notes = notes.join(" · ");
-            if score > best_score {
-                best_score = score;
-                best_tid = cand.thread_id.clone();
-            }
+            self.store
+                .save_racing_session(session.clone())
+                .map_err(|e| e.to_string())?;
         }
-
-        // Optional LLM Auto-Judge using `telemetry.judge_profile_id`
-        let judge_pid = self
-            .agent
-            .cfg
-            .lock()
-            .expect("cfg lock")
-            .telemetry
-            .judge_profile_id
-            .clone();
-        if !judge_pid.is_empty() {
-            if let Some(prof) = self.agent.profiles.get_raw(&judge_pid) {
-                let eval_prompt = format!(
-                    "Original task prompt:\n{}\n\nCandidates:\n{}",
-                    session.prompt,
-                    diff_summaries.join("\n===\n")
-                );
-                if let Ok(raw) = rover_agent::run_llm_judge(&prof, &eval_prompt).await {
-                    let trimmed = raw
-                        .trim()
-                        .trim_start_matches("```json")
-                        .trim_start_matches("```")
-                        .trim_end_matches("```")
-                        .trim();
-                    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
-                        best_score = f64::NEG_INFINITY;
-                        for cand in &mut session.candidates {
-                            if let Some(entry) = arr.iter().find(|v| {
-                                v.get("threadId").and_then(serde_json::Value::as_str)
-                                    == Some(cand.thread_id.as_str())
-                            }) {
-                                if let Some(s) = entry.get("score").and_then(serde_json::Value::as_f64) {
-                                    let clamped = s.clamp(0.0, 100.0);
-                                    cand.judge_score = Some((clamped * 10.0).round() / 10.0);
-                                }
-                                if let Some(n) = entry.get("notes").and_then(serde_json::Value::as_str) {
-                                    if !n.trim().is_empty() {
-                                        cand.judge_notes = format!("LLM Judge: {}", n.trim());
-                                    }
-                                }
-                            }
-                            let cur = cand.judge_score.unwrap_or(0.0);
-                            if cur > best_score {
-                                best_score = cur;
-                                best_tid = cand.thread_id.clone();
-                            }
-                        }
-                    }
-                }
-            }
+        session.status = if session.candidates.iter().all(|c| c.status == "working") {
+            "running"
+        } else {
+            "partial"
         }
-
-        session.status = "judged".to_string();
-        session.winner_thread_id = best_tid;
+        .into();
         self.store
             .save_racing_session(session.clone())
             .map_err(|e| e.to_string())?;
@@ -304,6 +255,21 @@ impl RacingOrchestrator {
         winner_thread_id: &str,
         cleanup_losers: bool,
     ) -> Result<RacingSession, String> {
+        self.adopt_detailed(session_id, winner_thread_id, cleanup_losers)
+            .await
+            .map(|out| out.session)
+    }
+
+    /// Marks `winner_thread_id` as the selected candidate without mutating the target branch
+    /// or cancelling running candidates. When `cleanup_losers` is explicitly true, performs
+    /// per-candidate fail-closed idle + cleanliness checks and removes ONLY clean, idle
+    /// worktrees (preserving branches) while honestly reporting every skipped/failed item.
+    pub async fn adopt_detailed(
+        &self,
+        session_id: &str,
+        winner_thread_id: &str,
+        cleanup_losers: bool,
+    ) -> Result<RacingAdoptOutcome, String> {
         let mut session = self
             .store
             .get_racing_session(session_id)
@@ -315,25 +281,139 @@ impl RacingOrchestrator {
         {
             return Err(format!("winner thread {winner_thread_id} not in session"));
         }
+        if session.status == "preparing"
+            || session.status == "cancelled"
+            || (session.status == "adopted" && session.winner_thread_id != winner_thread_id)
+        {
+            return Err("The selection changed. Review the candidates again.".into());
+        }
         session.winner_thread_id = winner_thread_id.to_string();
         session.status = "adopted".to_string();
 
-        if cleanup_losers {
-            for c in &session.candidates {
-                if c.thread_id != winner_thread_id {
-                    let _ = self.agent.cancel_turn(&c.thread_id);
-                    let _ = self.git.remove_worktree(&c.worktree_id, true, true).await;
-                }
-            }
-        }
-
+        // Reserve the selected winner before inspecting losers. Two conflicting
+        // adopters must never be able to remove each other's chosen checkout.
         self.store
             .save_racing_session(session.clone())
             .map_err(|e| e.to_string())?;
+        let mut cleanup_results = Vec::new();
+        if cleanup_losers {
+            for c in &session.candidates {
+                if c.thread_id == winner_thread_id {
+                    continue;
+                }
+                let outcome = self.cleanup_losing_candidate(c).await;
+                cleanup_results.push(outcome);
+            }
+        }
+
         let _ = self
             .bus
             .publish_durable("racing", EVENT_RACING_UPDATED, &session);
-        Ok(session)
+        Ok(RacingAdoptOutcome {
+            session,
+            cleanup_requested: cleanup_losers,
+            cleanup_results,
+        })
+    }
+
+    async fn cleanup_losing_candidate(&self, c: &RacingCandidate) -> RacingCleanupOutcome {
+        let make = |status: &str, reason: String| RacingCleanupOutcome {
+            thread_id: c.thread_id.clone(),
+            worktree_id: c.worktree_id.clone(),
+            branch: c.branch.clone(),
+            status: status.to_string(),
+            reason,
+        };
+
+        // Never auto-cancel a still-running candidate.
+        if self.agent.is_thread_running(&c.thread_id) {
+            return make(
+                "skipped_active",
+                format!(
+                    "candidate thread '{}' is still running; not cancelled or removed",
+                    c.thread_id
+                ),
+            );
+        }
+
+        // Acquire exclusive checkout lease fail-closed before inspecting/removing.
+        let checkout_guard = match self
+            .git
+            .try_acquire_checkout_lease(&c.worktree_id, "racing.adopt cleanup")
+        {
+            Ok(guard) => guard,
+            Err(GitError::Conflict(msg)) => return make("skipped_active", msg),
+            Err(err) => return make("failed", err.to_string()),
+        };
+
+        // Fail-closed checkout idle verification across all worktrees and active/blocked threads.
+        let all_wts = match self.git.list_worktrees("") {
+            Ok(wts) => wts,
+            Err(err) => {
+                return make(
+                    "failed",
+                    format!("unable to list worktrees to verify candidate idle: {err}"),
+                );
+            }
+        };
+        let all_threads = match self.store.list_threads("", "") {
+            Ok(ths) => ths,
+            Err(err) => {
+                return make(
+                    "failed",
+                    format!("unable to list threads to verify candidate idle: {err}"),
+                );
+            }
+        };
+        let running = self.agent.running_thread_ids();
+        if let Err((code, msg)) = rover_git::manager::verify_checkout_idle_against_threads(
+            checkout_guard.canonical_path(),
+            &all_wts,
+            &all_threads,
+            &running,
+            "racing.adopt cleanup",
+        ) {
+            let status = if code == "checkout_busy" {
+                "skipped_active"
+            } else {
+                "failed"
+            };
+            return make(status, msg);
+        }
+
+        // Never force-delete dirty worktrees with uncommitted or untracked changes.
+        let status = match self.git.status(&c.worktree_id).await {
+            Ok(st) => st,
+            Err(err) => {
+                return make(
+                    "failed",
+                    format!("unable to inspect candidate worktree status: {err}"),
+                );
+            }
+        };
+        if !status.clean {
+            return make(
+                "skipped_dirty",
+                format!(
+                    "worktree has {} uncommitted or untracked change(s); preserved",
+                    status.files.len()
+                ),
+            );
+        }
+
+        // Remove only clean, idle worktree without `--force` and without deleting its branch.
+        match self
+            .git
+            .remove_worktree_with_guard(&c.worktree_id, false, false, Some(&checkout_guard))
+            .await
+        {
+            Ok(true) => make(
+                "cleaned",
+                "removed clean, idle worktree (branch preserved)".to_string(),
+            ),
+            Ok(false) => make("failed", "worktree record was not deleted".to_string()),
+            Err(err) => make("failed", err.to_string()),
+        }
     }
 
     pub fn list(&self, repo_id: &str) -> Result<Vec<RacingSession>, String> {
@@ -347,4 +427,46 @@ fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn racing_adopt_outcome_serializes_honest_per_candidate_statuses() {
+        let outcome = RacingAdoptOutcome {
+            session: RacingSession {
+                id: "race_1".into(),
+                repo_id: "repo_1".into(),
+                prompt: "fix bug".into(),
+                status: "adopted".into(),
+                winner_thread_id: "th_a".into(),
+                candidates: vec![],
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+            cleanup_requested: true,
+            cleanup_results: vec![
+                RacingCleanupOutcome {
+                    thread_id: "th_b".into(),
+                    worktree_id: "wt_b".into(),
+                    branch: "wt/race-b".into(),
+                    status: "skipped_dirty".into(),
+                    reason: "worktree has 1 uncommitted or untracked change(s); preserved".into(),
+                },
+                RacingCleanupOutcome {
+                    thread_id: "th_c".into(),
+                    worktree_id: "wt_c".into(),
+                    branch: "wt/race-c".into(),
+                    status: "skipped_active".into(),
+                    reason: "candidate thread 'th_c' is still running; not cancelled or removed"
+                        .into(),
+                },
+            ],
+        };
+        let v = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(v["cleanupRequested"], true);
+        assert_eq!(v["cleanupResults"][0]["status"], "skipped_dirty");
+        assert_eq!(v["cleanupResults"][1]["status"], "skipped_active");
+    }
 }

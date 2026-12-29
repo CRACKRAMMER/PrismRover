@@ -1,0 +1,125 @@
+/* Touch actions participate in layout. Sidebar hover overlays would cover
+   the provider, unread and diff badges on touch or mixed-input devices. */
+.rover-root .rover-drawer {
+  width: min(352px, 91dvw);
+}
+.rover-root .rover-drawer .wb-brand {
+  min-height: 48px;
+  padding-inline: 13px;
+  font-size: 13px;
+}
+.rover-drawer .wb-brand > div {
+  justify-content: space-between;
+}
+.rover-drawer .wb-brand .side-host-pill {
+  min-height: 36px;
+  max-width: min(164px, 45dvw);
+  padding-inline: 10px;
+  font-size: 13px;
+}
+.rover-drawer :is(.side-thread, .side-repo) .truncate {
+  font-size: 13px;
+}
+.rover-root .rover-drawer .session-row {
+  gap: 0;
+  border-radius: 10px;
+}
+.rover-root .rover-drawer .session-row:has(.side-thread[aria-current="true"]) {
+  background: var(--bg-row-active);
+}
+.rover-root .rover-drawer .session-row .side-thread {
+  min-height: 44px;
+  padding-inline: 10px 5px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.rover-root .rover-drawer .session-row .side-thread-meta {
+  opacity: 1;
+}
+.rover-root .rover-drawer .session-row :is(.side-pin-btn, .session-more) {
+  position: static;
+  transform: none;
+  min-width: 38px;
+  height: 42px;
+  background: transparent;
+  opacity: 1;
+  pointer-events: auto;
+}
+.rover-root .rover-drawer .session-row :is(.side-pin-btn, .session-more) svg {
+  width: 16px;
+  height: 16px;
+}
+.rover-root
+  .rover-drawer
+  :is(
+    .side-more,
+    .side-pin,
+    .side-new,
+    .side-new-top,
+    .side-search-kbd,
+    .side-search-clear
+  ) {
+  height: 38px;
+  width: 38px;
+  flex-shrink: 0;
+  opacity: 1;
+  pointer-events: auto;
+}
+.rover-root .rover-drawer .side-search-box {
+  height: 40px;
+  padding-right: 0;
+}
+.rover-root .rover-drawer .side-search-kbd {
+  display: grid;
+  place-items: center;
+  border: none;
+  background: transparent;
+}
+.rover-root .rover-drawer .side-mode-btn {
+  min-height: 36px;
+  font-size: 12px;
+}
+.rover-root .rover-drawer .side-repo {
+  min-height: 42px;
+}
+.rover-root .mobile-header > button {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+}
+@media (max-width: 370px) {
+  .rover-root .rover-drawer .session-row .side-thread-meta {
+    display: none;
+  }
+  .rover-root .rover-drawer .side-mode-btn svg {
+    display: none;
+  }
+}
+
+/* Include both lines of the thread title at large text sizes. */
+.rover-root .mobile-header:has(.mobile-thread) {
+  height: auto;
+  min-height: 46px;
+  padding-block: 3px;
+}
+.rover-root .mobile-thread h2 { padding-block: 0; }
+.rover-root .mobile-thread .drawer-label { display:none; }
+.rover-root .mobile-thread [data-testid="summarize-title-btn"] {
+  width:32px;
+  height:28px;
+}
+.rover-root .mobile-thread [data-testid="summarize-title-btn"] svg {
+  width:15px;
+  height:15px;
+}
+.rover-root .mobile-thread input { min-width:0; width:100%; }
+@media (max-width:767px) {
+  .rover-root .thread-find {
+    inset-inline:8px;
+    min-width:0;
+    max-width:calc(100% - 16px);
+  }
+  .thread-find input { min-width:0; flex:1; }
+}
+

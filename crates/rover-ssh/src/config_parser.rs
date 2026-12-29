@@ -384,7 +384,7 @@ fn block_explicitly_names(b: &HostBlock, alias: &str) -> bool {
         .any(|p| !p.starts_with('!') && !p.contains('*') && !p.contains('?') && p == alias)
 }
 
-fn wildcard_match(pat: &str, text: &str) -> bool {
+pub(crate) fn wildcard_match(pat: &str, text: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);

@@ -1,0 +1,105 @@
+.workflow-studio .flow-clock {
+  border-top: 1px solid var(--flow-line);
+  padding-top: 6px;
+  margin-top: 8px;
+}
+.workflow-studio .flow-clock > .flow-actions {
+  margin-top: 0;
+  gap: 5px;
+}
+.workflow-studio .flow-clock > .flow-actions > button {
+  max-width: 100%;
+  white-space: normal;
+  line-height: 1.45;
+}
+.workflow-studio fieldset.clock-editor {
+  display: grid;
+  gap: 12px;
+  padding: 10px 4px 2px;
+  max-width: 100%;
+}
+.workflow-studio .clock-inputs {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+}
+.workflow-studio .clock-inputs label {
+  display: grid;
+  align-content: end;
+  min-width: 0;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.workflow-studio .clock-inputs label > * {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-primary);
+}
+.workflow-studio .clock-inputs .rover-choice {
+  width: 100%;
+}
+.workflow-studio .clock-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+.workflow-studio .clock-days > button {
+  background: transparent;
+  border: 1px solid var(--flow-line);
+  color: var(--text-secondary);
+  border-radius: 9px;
+  font: inherit;
+  min-height: 34px;
+  padding: 2px;
+  cursor: pointer;
+}
+.workflow-studio .clock-days > button:hover {
+  background: var(--flow-tone);
+}
+.workflow-studio .clock-days > button[aria-pressed="true"] {
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  border-color: transparent;
+}
+.workflow-studio :is(.clock-grant, .clock-preview, .flow-receipts) {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--flow-tone);
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.workflow-studio .clock-preview span {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.workflow-studio .clock-grant label {
+  margin-top: 5px;
+  align-items: start;
+  flex-wrap: nowrap;
+  cursor: pointer;
+}
+.workflow-studio .clock-editor > small svg {
+  display: inline;
+  vertical-align: text-bottom;
+}
+.workflow-studio .clock-editor > .flow-actions {
+  margin-top: 0;
+}
+.workflow-studio .flow-receipts {
+  margin-bottom: 16px;
+  border: 1px solid var(--flow-line);
+}
+@container (max-width:420px) {
+  .workflow-studio .clock-days > button {
+    font-size: 11px;
+    min-height: 38px;
+  }
+  .workflow-studio .flow-clock > .flow-actions > .flow-spacer {
+    display: none;
+  }
+  .workflow-studio .flow-receipts .flow-spacer {
+    flex-basis: 100%;
+  }
+}

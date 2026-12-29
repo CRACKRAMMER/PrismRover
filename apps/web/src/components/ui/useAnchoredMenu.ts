@@ -3,8 +3,10 @@ export function useAnchoredMenu(
   menu: { anchor: HTMLElement; page: string; target?: string; hover?:boolean } | null,
   dismissAction: () => void,
   backAction?: () => void,
+  loading = false,
 ) {
   const popup = useRef<HTMLDivElement>(null);
+  const pendingFocus = useRef<HTMLElement | null>(null);
   const dismissMenu = useEffectEvent(dismissAction);
   const backMenu = useEffectEvent(() => backAction?.());
   useLayoutEffect(() => {
@@ -27,8 +29,9 @@ export function useAnchoredMenu(
       const reverse = picker && rect.left + (w>=820?786:580) > left+w-8;
       el.toggleAttribute("data-reverse",reverse);
       el.toggleAttribute("data-above",above>=below);
+      const preferredLeft = el.dataset.align === "end" ? rect.right - el.offsetWidth : rect.left;
       el.style.left =
-        Math.max(left + 8, Math.min(reverse?Math.max(rect.right,left+(w>=820?794:588))-el.offsetWidth:rect.left, left + w - el.offsetWidth - 8)) +
+        Math.max(left + 8, Math.min(reverse?Math.max(rect.right,left+(w>=820?794:588))-el.offsetWidth:preferredLeft, left + w - el.offsetWidth - 8)) +
         "px";
       el.style.top =
         Math.max(
@@ -56,7 +59,10 @@ export function useAnchoredMenu(
       }
     };
     const key = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return;
+      // Editors with their own cancel affordance get the first Escape.
+      if (event.key === "Escape" && event.target instanceof HTMLInputElement &&
+          event.target.hasAttribute("data-menu-escape")) return;
       const editing =
         event.target instanceof HTMLInputElement ||
         event.target instanceof HTMLSelectElement;
@@ -88,10 +94,8 @@ export function useAnchoredMenu(
       } else if (
         event.key === "ArrowRight" &&
         !editing &&
-        (event.target as HTMLElement)?.closest?.(
-          ".runtime-agents, .runtime-detail",
-        ) &&
-        event.target instanceof HTMLButtonElement
+        event.target instanceof HTMLButtonElement &&
+        event.target.matches(".runtime-agents .model-row[data-provider], .runtime-detail .model-row[data-submenu]")
       ) {
         event.preventDefault();
         event.target.click();
@@ -106,9 +110,14 @@ export function useAnchoredMenu(
       el.querySelector(".runtime-detail") ??
       el;
     const focus =
-      group.querySelector<HTMLElement>('.model-row[aria-pressed="true"]') ??
-      group.querySelector<HTMLElement>(".model-row");
-    if(!menu.hover) (focus ?? el).focus({ preventScroll: true });
+      group.querySelector<HTMLElement>('.model-row:enabled[aria-pressed="true"]') ??
+      group.querySelector<HTMLElement>(".model-row:enabled");
+    if (!menu.hover) {
+      pendingFocus.current = focus ?? el;
+      (focus ?? el).focus({ preventScroll: true });
+      // A focused row below the fold made Enter act on an invisible item.
+      focus?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
     document.addEventListener("pointerdown", dismiss, true);
     document.addEventListener("focusin", dismiss, true);
     window.addEventListener("keydown", key, true);
@@ -118,6 +127,7 @@ export function useAnchoredMenu(
     window.visualViewport?.addEventListener("resize", place);
     window.visualViewport?.addEventListener("scroll", place);
     return () => {
+      pendingFocus.current = null;
       resize.disconnect();
       document.removeEventListener("pointerdown", dismiss, true);
       document.removeEventListener("focusin", dismiss, true);
@@ -129,5 +139,18 @@ export function useAnchoredMenu(
       window.visualViewport?.removeEventListener("scroll", place);
     };
   }, [menu]);
+  // The applied row can arrive after the first frame of a remote list.
+  // Only continue the original focus action if the user hasn't navigated.
+  useLayoutEffect(() => {
+    const pending = pendingFocus.current;
+    if (loading || !pending) return;
+    pendingFocus.current = null;
+    if (document.activeElement !== pending || menu?.page !== "model") return;
+    const row = popup.current?.querySelector<HTMLElement>(
+      '.runtime-detail .model-row:enabled[aria-pressed="true"]',
+    );
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [loading, menu]);
   return popup;
 }

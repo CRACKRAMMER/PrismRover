@@ -5,8 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::process::Command;
+use std::process::Stdio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,7 +46,6 @@ pub struct DiscoveryResult {
 /// Inspects active host network interfaces (read-only) to classify LAN, Tailscale,
 /// ZeroTier, and global unicast IPv6 candidates.
 pub fn discover_routes() -> DiscoveryResult {
-    let ts_dns = query_tailscale_magic_dns();
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return DiscoveryResult::default();
     };
@@ -65,25 +65,17 @@ pub fn discover_routes() -> DiscoveryResult {
         if !seen.insert(key) {
             continue;
         }
-        let dns_name = if kind == RouteKind::Tailscale {
-            ts_dns.clone()
-        } else {
-            String::new()
-        };
         routes.push(Route {
             kind,
             interface: iface.name,
             ip: ip_str,
-            dns_name,
+            dns_name: String::new(),
             priority,
         });
     }
 
     routes.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.ip.cmp(&b.ip)));
-    let mut res = DiscoveryResult {
-        tailscale_dns_name: ts_dns,
-        ..Default::default()
-    };
+    let mut res = DiscoveryResult::default();
     for r in &routes {
         match r.kind {
             RouteKind::Lan => res.has_lan = true,
@@ -173,11 +165,7 @@ pub fn resolve_bind_addr(mode: &str, port: u16, disc: &DiscoveryResult) -> Resul
     }
 }
 
-pub fn build_advertised_endpoints(
-    disc: &DiscoveryResult,
-    port: u16,
-    scheme: &str,
-) -> Vec<String> {
+pub fn build_advertised_endpoints(disc: &DiscoveryResult, port: u16, scheme: &str) -> Vec<String> {
     let scheme = if scheme.is_empty() { "wss" } else { scheme };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -248,33 +236,147 @@ fn is_ipv6_global(v6: Ipv6Addr) -> bool {
 }
 
 fn is_container_bridge(lower: &str) -> bool {
-    ["docker", "br-", "veth", "virbr", "cni", "flannel", "kube", "podman"]
-        .iter()
-        .any(|p| lower.starts_with(p))
+    [
+        "docker", "br-", "veth", "virbr", "cni", "flannel", "kube", "podman",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
 }
 
-fn query_tailscale_magic_dns() -> String {
-    let Ok(out) = Command::new("tailscale").args(["status", "--json"]).output() else {
-        return String::new();
-    };
-    if !out.status.success() {
-        return String::new();
+/// Only advertise addresses the active TLS socket actually serves. In
+/// particular a loopback daemon must not enumerate or export LAN candidates.
+pub async fn listener_endpoints(disc: &DiscoveryResult, bound: SocketAddr) -> Vec<String> {
+    let mut reachable = DiscoveryResult::default();
+    let ip = bound.ip();
+    if ip.is_loopback() {
+        return Vec::new();
     }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return String::new();
-    };
-    if val.get("BackendState").and_then(|v| v.as_str()) != Some("Running") {
-        return String::new();
+    for route in &disc.routes {
+        if let Ok(addr) = route.ip.parse::<IpAddr>() {
+            if addr == ip || (ip.is_unspecified() && addr.is_ipv4() == ip.is_ipv4()) {
+                reachable.routes.push(route.clone());
+            }
+        }
     }
-    val.pointer("/Self/DNSName")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().trim_end_matches('.').to_string())
-        .unwrap_or_default()
+    if reachable
+        .routes
+        .iter()
+        .any(|r| r.kind == RouteKind::Tailscale)
+        && !rover_platform::cli_env::explicit_discovery()
+    {
+        reachable.tailscale_dns_name = query_tailscale_magic_dns().await.unwrap_or_default();
+    }
+    let mut endpoints = build_advertised_endpoints(&reachable, bound.port(), "wss");
+    if !ip.is_unspecified() && endpoints.is_empty() {
+        endpoints.push(format!("wss://{bound}/ws"));
+    }
+    endpoints
+}
+
+async fn query_tailscale_magic_dns() -> Option<String> {
+    use rover_platform::process::ProcessTree;
+    use tokio::io::AsyncReadExt;
+    let path = std::env::var_os("PATH")?;
+    let binary = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(format!("tailscale{}", std::env::consts::EXE_SUFFIX)))
+        .find(|file| rover_platform::cli_env::is_executable_file(file))?;
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // A slow CLI must not hold up host startup, leak a child or fill memory.
+    tokio::time::timeout(std::time::Duration::from_millis(900), async move {
+        let mut tree = ProcessTree::spawn(cmd).ok()?;
+        let child = tree.child_mut().ok()?;
+        let mut data = Vec::new();
+        const MAX: u64 = 1024 * 1024;
+        let count = child
+            .stdout()
+            .take()?
+            .take(MAX + 1)
+            .read_to_end(&mut data)
+            .await
+            .ok()?;
+        if count as u64 > MAX || !std::pin::Pin::from(child.wait()).await.ok()?.success() {
+            return None;
+        }
+        tree.reaped();
+        tailscale_name(&data)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn tailscale_name(data: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<serde_json::Value>(data).ok()?;
+    if val.get("BackendState")?.as_str()? != "Running" {
+        return None;
+    }
+    let name = val
+        .pointer("/Self/DNSName")?
+        .as_str()?
+        .trim()
+        .trim_end_matches('.');
+    (name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        }))
+    .then(|| name.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_listener_never_advertises_addresses_outside_its_binding() {
+        let mut disc = DiscoveryResult::default();
+        for ip in ["192.168.4.6", "192.168.5.7", "fd30::1"] {
+            disc.routes.push(Route {
+                kind: RouteKind::Lan,
+                interface: "wlan0".into(),
+                priority: 10,
+                ip: ip.into(),
+                dns_name: String::new(),
+            });
+        }
+        assert!(listener_endpoints(&disc, "127.0.0.1:23".parse().unwrap())
+            .await
+            .is_empty());
+        assert_eq!(
+            listener_endpoints(&disc, "0.0.0.0:45".parse().unwrap())
+                .await
+                .len(),
+            2
+        );
+        assert_eq!(
+            listener_endpoints(&disc, "192.168.5.7:12".parse().unwrap()).await,
+            ["wss://192.168.5.7:12/ws"]
+        );
+        assert_eq!(
+            listener_endpoints(&disc, "[::]:12".parse().unwrap()).await,
+            ["wss://[fd30::1]:12/ws"]
+        );
+        assert!(tailscale_name(
+            br#"{"BackendState":"Running","Self":{"DNSName":"other/host.example"}}"#
+        )
+        .is_none());
+        assert_eq!(
+            tailscale_name(
+                br#"{"BackendState":"Running","Self":{"DNSName":"dev.office.ts.net."}}"#
+            )
+            .as_deref(),
+            Some("dev.office.ts.net")
+        );
+    }
 
     #[test]
     fn classifies_lan_tailscale_zerotier_ipv6_and_skips_docker_bridges() {

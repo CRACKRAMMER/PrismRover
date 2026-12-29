@@ -16,7 +16,6 @@ use std::{
     env, fs,
     io::Cursor,
     os::unix::fs::PermissionsExt,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -82,54 +81,6 @@ pub fn available_backend() -> Option<&'static str> {
     } else {
         None
     }
-}
-
-/// Internal entrypoint invoked by `kwin_wayland --exit-with-session <rover-engine>`
-/// when `ROVER_VIRTUAL_LAUNCH=1`. Writes the isolated Xwayland `DISPLAY` & `XAUTHORITY`
-/// to `ROVER_VDISPLAY_OUT` and executes the requested debug application directly
-/// (never via a shell, preventing command injection).
-pub fn maybe_run_virtual_launch_helper() -> Option<Result<()>> {
-    if env::var("ROVER_VIRTUAL_LAUNCH").ok().as_deref() != Some("1") {
-        return None;
-    }
-    Some(run_virtual_launch_helper())
-}
-
-fn run_virtual_launch_helper() -> Result<()> {
-    let out_path = env::var("ROVER_VDISPLAY_OUT").context("ROVER_VDISPLAY_OUT missing")?;
-    let cmd_bin = env::var("ROVER_VAPP_CMD").context("ROVER_VAPP_CMD missing")?;
-    let args_raw = env::var("ROVER_VAPP_ARGS_JSON").unwrap_or_else(|_| "[]".to_string());
-    let args: Vec<String> = serde_json::from_str(&args_raw).unwrap_or_default();
-    let cwd = env::var("ROVER_VAPP_CWD").unwrap_or_default();
-
-    let display = env::var("DISPLAY").unwrap_or_default();
-    let xauth = env::var("XAUTHORITY").unwrap_or_default();
-    let wayland = env::var("WAYLAND_DISPLAY").unwrap_or_default();
-    let info = json!({
-        "display": display,
-        "xauthority": xauth,
-        "waylandDisplay": wayland,
-    });
-    let tmp = format!("{out_path}.tmp");
-    fs::write(&tmp, info.to_string())?;
-    fs::rename(&tmp, &out_path)?;
-
-    let mut cmd = Command::new(&cmd_bin);
-    cmd.args(&args)
-        .env("GDK_BACKEND", "x11")
-        .env("QT_QPA_PLATFORM", "xcb")
-        .env("SDL_VIDEODRIVER", "x11")
-        .env("ELECTRON_OZONE_PLATFORM_HINT", "x11")
-        .env_remove("ROVER_VIRTUAL_LAUNCH")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if !cwd.is_empty() {
-        cmd.current_dir(cwd);
-    }
-    let mut child = cmd.spawn().with_context(|| format!("spawn {cmd_bin}"))?;
-    let _ = child.wait();
-    Ok(())
 }
 
 /// Generates a `0600` Xauthority file containing a random 16-byte `MIT-MAGIC-COOKIE-1`
@@ -343,10 +294,9 @@ impl IsolatedVirtualSession {
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0);
+                .stderr(Stdio::null());
                 let mut comp = ManagedGroup {
-                    child: cmd.spawn().context("spawn Xvfb")?,
+                    child: crate::owned_group(&mut cmd).spawn().context("spawn Xvfb")?,
                 };
                 wait_for_path(&sock, &mut comp.child, Duration::from_secs(6))
                     .context("Xvfb socket did not become ready")?;
@@ -362,13 +312,12 @@ impl IsolatedVirtualSession {
                     .env("ELECTRON_OZONE_PLATFORM_HINT", "x11")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0);
+                    .stderr(Stdio::null());
                 if !cwd.is_empty() {
                     app_cmd.current_dir(cwd);
                 }
                 let app_child = ManagedGroup {
-                    child: app_cmd
+                    child: crate::owned_group(&mut app_cmd)
                         .spawn()
                         .with_context(|| format!("spawn isolated app {command}"))?,
                 };
@@ -399,10 +348,9 @@ impl IsolatedVirtualSession {
                     .env("QT_QPA_PLATFORM", "wayland")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0);
+                    .stderr(Stdio::null());
                 let mut comp = ManagedGroup {
-                    child: comp_cmd.spawn().context("spawn kwin_wayland --virtual")?,
+                    child: crate::owned_group(&mut comp_cmd).spawn().context("spawn kwin_wayland --virtual")?,
                 };
                 wait_for_path(&wayland_sock_path, &mut comp.child, Duration::from_secs(8))
                     .context("kwin_wayland virtual Wayland socket did not become ready")?;
@@ -430,10 +378,9 @@ impl IsolatedVirtualSession {
                     .env("WAYLAND_DISPLAY", &wayland_sock)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0);
+                    .stderr(Stdio::null());
                 let mut xw = ManagedGroup {
-                    child: xw_cmd.spawn().context("spawn rootful Xwayland")?,
+                    child: crate::owned_group(&mut xw_cmd).spawn().context("spawn rootful Xwayland")?,
                 };
                 wait_for_path(&x11_sock, &mut xw.child, Duration::from_secs(8))
                     .context("rootful Xwayland socket did not become ready")?;
@@ -451,13 +398,12 @@ impl IsolatedVirtualSession {
                     .env_remove("WAYLAND_DISPLAY")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0);
+                    .stderr(Stdio::null());
                 if !cwd.is_empty() {
                     app_cmd.current_dir(cwd);
                 }
                 let app_child = ManagedGroup {
-                    child: app_cmd
+                    child: crate::owned_group(&mut app_cmd)
                         .spawn()
                         .with_context(|| format!("spawn isolated app {command}"))?,
                 };

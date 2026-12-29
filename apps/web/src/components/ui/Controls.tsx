@@ -36,10 +36,13 @@ type ChoiceProps = Pick<
   | "children"
   | "className"
   | "aria-label"
+  | "aria-invalid"
+  | "name"
   | "id"
   | "disabled"
   | "title"
 > & {
+  "data-testid"?: string;
   onChange?: (event: { target: { value: string } }) => void;
 };
 export function Choice({
@@ -51,6 +54,9 @@ export function Choice({
   id,
   title,
   "aria-label": label,
+  "aria-invalid": invalid,
+  "data-testid": testId,
+  name,
 }: ChoiceProps) {
   const options = Children.toArray(children).flatMap((node) => {
     if (!isValidElement<ComponentProps<"option">>(node)) return [];
@@ -66,10 +72,13 @@ export function Choice({
   const key = String(value ?? options[0]?.value ?? "");
   const selected = options.find((o) => o.value === key);
   return (
-    <span className={"rover-choice " + (className ?? "")} title={title}>
+    <span className={"rover-choice " + (className ?? "")} title={title || selected?.label}
+      data-testid={testId} aria-invalid={invalid}>
+      {name && selected && <input type="hidden" name={name} value={key} disabled={disabled} />}
       <Select.List
         id={id}
         label={label || title || selected?.label || "Select"}
+        renderValue={([item]) => <span className="min-w-0 truncate">{item?.label}</span>}
         options={options}
         value={[key]}
         disabled={disabled || !options.length}

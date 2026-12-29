@@ -1,3 +1,5 @@
+import { indexToolResults, visibleTool } from "./activityRuns.logic";
+import { displayReply } from "./eventTimeline.logic";
 import type { ThreadEvent } from "@prism-rover/protocol";
 
 export type MinimapTickKind = "user" | "tool" | "error" | "approval" | "assistant";
@@ -114,16 +116,24 @@ export function buildMinimapTicks(events: ThreadEvent[]): MinimapTick[] {
 export function findTimelineMatches(
   events: ThreadEvent[],
   query: string,
+  indexedResults?: ReturnType<typeof indexToolResults>["results"],
 ): TimelineSearchMatch[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
   const matches: TimelineSearchMatch[] = [];
+  const results = indexedResults ?? indexToolResults(events).results;
   for (const ev of events) {
     let haystack = "";
     switch (ev.kind) {
       case "user_message":
+        haystack = ev.payload.text ?? "";
+        break;
       case "assistant_message":
-        haystack = (ev.payload as { text?: string })?.text ?? "";
+        haystack = displayReply(ev.payload.text ?? "") ?? "";
+        break;
+      case "reasoning":
+        if (ev.payload.phase !== "agentMessage") continue;
+        haystack = ev.payload.content || ev.payload.summary || "";
         break;
       case "tool_call": {
         const p = ev.payload as {
@@ -132,7 +142,9 @@ export function findTimelineMatches(
           command?: string;
           filePath?: string;
         };
-        haystack = [p.toolName, p.summary, p.command, p.filePath]
+        const result = results.get(ev.id);
+        if (!visibleTool(ev, result)) continue;
+        haystack = [p.toolName, p.summary, p.command, p.filePath, result?.payload.output]
           .filter(Boolean)
           .join(" ");
         break;

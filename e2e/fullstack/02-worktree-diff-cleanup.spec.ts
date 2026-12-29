@@ -56,7 +56,7 @@ test.describe("02 · Repo -> Isolated Worktree -> Diff Inline Comment -> Fail-Cl
         authToken: daemon.token,
         locale: "en",
       });
-      await page.goto(`${web.url}/?token=${encodeURIComponent(daemon.token)}`);
+      await page.goto(web.url);
 
       // 1. Add isolated temp Git repository via Onboarding UI
       await expect(page.getByRole("heading", { name: /Welcome to/i })).toBeVisible();
@@ -78,7 +78,7 @@ test.describe("02 · Repo -> Isolated Worktree -> Diff Inline Comment -> Fail-Cl
 
       // Verify branch and filesystem path isolation
       const { worktrees } = await daemon.rpcCall<{
-        worktrees: Array<{ id: string; branch: string; path: string; isMain: boolean }>;
+        worktrees: Array<{ id: string; repoId: string; branch: string; path: string; isMain: boolean }>;
       }>("worktree.list");
       const isolatedWt = worktrees.find((w) => w.branch === "wt/e2e-isolated");
       expect(isolatedWt, "isolated worktree wt/e2e-isolated should exist").toBeTruthy();
@@ -132,9 +132,9 @@ test.describe("02 · Repo -> Isolated Worktree -> Diff Inline Comment -> Fail-Cl
       await expect(commentBox).toBeVisible();
       await commentBox.fill("Please rename VERSION to RELEASE_TAG");
       await page.getByRole("button", { name: "Queue for Batch", exact: true }).click();
-      await expect(page.getByText("1 queued inline comment")).toBeVisible();
+      await expect(page.getByTestId("inline-queue").getByText("1 comment", { exact: true })).toBeVisible();
 
-      await page.getByRole("button", { name: "Send Batch to Agent", exact: true }).click();
+      await page.getByRole("button", { name: "Send batch", exact: true }).click();
       await expect(
         page.getByText("INLINE_COMMENT_RECEIVED: Will rename VERSION constant."),
       ).toBeVisible();
@@ -145,8 +145,14 @@ test.describe("02 · Repo -> Isolated Worktree -> Diff Inline Comment -> Fail-Cl
 
       // 5. Fail-Closed Cleanup Protection on Dirty Worktree
       // Unacknowledged removal of dirty worktree must be rejected by daemon (never silently deleted).
+      const {reports} = await daemon.rpcCall<{reports:{entries:{worktreeId:string;revision:string}[]}[]}>(
+        "worktree.spaceAnalysis", {repoId:isolatedWt!.repoId}
+      );
+      const expectedRevision = reports.flatMap(r=>r.entries).find(e=>e.worktreeId===isolatedWt!.id)?.revision;
+      expect(expectedRevision).toBeTruthy();
       await expect(
         daemon.rpcCall("worktree.cleanupExecute", {
+          expectedRevision,
           worktreeId: isolatedWt!.id,
           mode: "remove_worktree",
           acknowledgedHolds: [],
@@ -182,7 +188,9 @@ test.describe("02 · Repo -> Isolated Worktree -> Diff Inline Comment -> Fail-Cl
         .first()
         .click();
       const cleanupDialog2 = page.locator("dialog[open]");
-      await expect(cleanupDialog2.getByText("wt/e2e-isolated")).toBeVisible();
+      await expect(
+        cleanupDialog2.getByText("wt/e2e-isolated", { exact: true }).first(),
+      ).toBeVisible();
       await expect(cleanupDialog2.getByText(/未提交修改/)).toHaveCount(0);
 
       const removeBtn = cleanupDialog2
@@ -190,6 +198,8 @@ test.describe("02 · Repo -> Isolated Worktree -> Diff Inline Comment -> Fail-Cl
         .first();
       await expect(removeBtn).toBeVisible();
       await removeBtn.click();
+      expect(await pathExists(isolatedWt!.path)).toBe(true);
+      await cleanupDialog2.getByRole("button",{name:"Confirm removal",exact:true}).click();
 
       // Verify worktree was removed from both daemon and filesystem
       await expect

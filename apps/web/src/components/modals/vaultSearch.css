@@ -1,0 +1,116 @@
+.history-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  container-type: inline-size;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.history-field {
+  position: relative;
+}
+.history-field > svg {
+  position: absolute;
+  top: 50%;
+  left: 12px;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  pointer-events: none;
+  z-index: 1;
+}
+.history-field input {
+  width: 100%;
+  padding-left: 36px;
+}
+.history-scopes,
+.history-scopes > div,
+.history-refresh,
+.history-search [role="status"],
+.history-search [role="alert"] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.history-scopes,
+.history-search [role="alert"] {
+  justify-content: space-between;
+}
+.history-search button {
+  color: inherit;
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  min-height: 32px;
+}
+.history-search button:hover,
+.history-search button:focus-visible {
+  background: var(--bg-hover);
+}
+.history-search button:focus-visible {
+  outline: 2px solid var(--accent-sky);
+  outline-offset: -2px;
+}
+.history-search [aria-pressed="true"] {
+  background: var(--bg-selected, var(--bg-hover));
+  color: var(--accent-sky);
+  font-weight: 600;
+}
+.history-hits {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: 48dvh;
+}
+.history-hits:empty {
+  display: none;
+}
+.history-hits > button {
+  display: grid;
+  text-align: left;
+  align-items: center;
+  grid-template-columns: 16px minmax(0, 1fr) 16px;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 10px;
+}
+.history-hit b {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 550;
+}
+.history-hit > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin-top: 2px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+.history-hit mark {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent-amber) 26%, transparent);
+  border-radius: 3px;
+}
+.history-search [role="alert"] {
+  overflow-wrap: anywhere;
+  color: var(--accent-rose);
+}
+.history-search [role="status"] {
+  padding: 8px 5px;
+  gap: 7px;
+}
+@container (max-width: 400px) {
+  .history-refresh > span {
+    display: none;
+  }
+  .history-scopes button {
+    padding: 6px;
+    min-height: 38px;
+  }
+}

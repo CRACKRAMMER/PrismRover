@@ -16,6 +16,7 @@ const DESTRUCTIVE_CHECKOUT_PATTERNS = [
   /^git\.discard/,
   /^git\.reset/,
   /^checkpoint\.rollback/,
+  /^racing\.restore$/,
 ];
 
 function walkRsFiles(root, dir, out = []) {

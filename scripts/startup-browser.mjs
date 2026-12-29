@@ -7,7 +7,7 @@ const { chromium } = createRequire(import.meta.url)(
 );
 const server = await preview({
   root: "apps/web",
-  preview: { host: "127.0.0.1", port: 4296 },
+  preview: { host: "127.0.0.1", port: 0 },
   logLevel: "error",
 });
 const browser = await chromium.launch();
@@ -17,7 +17,7 @@ try {
   });
   page.setDefaultTimeout(5000);
   const errors = [];
-  page.on("pageerror", (err) => errors.push(err.message));
+  page.on("pageerror", (err) => errors.push(err.stack || err.message));
   await page.addInitScript(() => {
     localStorage.setItem("prismrover.locale", "en");
     const mode = location.search.slice(1);
@@ -79,9 +79,10 @@ try {
           case "prover_list_pinned_hosts":
             return {};
           case "prover_rpc_call": {
+            const node = { id: "mock", name: "Local", hostname: "computer", protocolVersion: "1.0.0" };
             const data = {
-              "node.info": { id: "mock", name: "Local", hostname: "computer" },
-              "sync.hello": { latestEventId: 0, missedEvents: [] },
+              "node.info": node,
+              "sync.hello": { node, latestEventId: 0, missedEvents: [], truncated: false },
               "engine.status": { remote: false },
               "device.access": { access: "control" },
               "repo.list": { repositories: repos },
@@ -89,6 +90,7 @@ try {
               "thread.list": { threads },
               "thread.get": {
                 thread: threads.find((t) => t.id === args.params.threadId),
+                // Older shells omitted checkpoint and decision projections.
                 events: [],
               },
               "permission.list": { permissions: [] },

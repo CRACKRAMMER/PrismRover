@@ -17,6 +17,19 @@ function ev(partial: Partial<ThreadEvent> & { id: string; kind: ThreadEvent["kin
 }
 
 describe("timelineNavigation (Minimap & Thread Find)", () => {
+  it("routes an output hit to its visible tool, skipping hidden successes and orphan output", () => {
+    const rows = ["Read", "rover_inventory"].flatMap((toolName, i) => {
+      const tool = {callId: "c" + i, toolName, source: "native" as const};
+      return [
+        ev({id:"call"+i,turn:1,kind:"tool_call",payload:{...tool,summary:toolName}}),
+        ev({id:"result"+i,turn:1,kind:"tool_result",payload:{...tool,ok:true,output:"a rare phrase"}}),
+      ];
+    });
+    expect(findTimelineMatches(rows,"rare phrase").map(m=>m.eventId)).toEqual(["call0"]);
+    expect(findTimelineMatches(rows,"rover_inventory")).toEqual([]);
+    expect(findTimelineMatches(rows.slice(1),"rare phrase")).toEqual([]);
+  });
+
   const sample: ThreadEvent[] = [
     ev({ id: "e1", turn: 1, kind: "user_message", payload: { text: "Fix ConPTY ring buffer drop count" } }),
     ev({ id: "e2", turn: 1, kind: "tool_call", payload: { callId: "c1", toolName: "read", source: "native", summary: "crates/rover-pty/src/ring_buffer.rs" } }),

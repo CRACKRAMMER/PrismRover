@@ -13,15 +13,51 @@ use regex::Regex;
 use rover_protocol::{DiscoveredPort, PortForward};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, RwLock};
-use tokio::io::copy_bidirectional;
+use std::time::Duration;
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 pub const PROXY_PATH_PREFIX: &str = "/proxy/";
 pub const PREVIEW_PATH_PREFIX: &str = "/preview/";
 const PREVIEW_TICKET_TTL_SECS: i64 = 3600;
+const MAX_FORWARDS: usize = 64;
+
+/// Dropping a registry entry shuts down both the listener and its existing sockets.
+/// A JoinSet bounds memory and aborts pending connects on all exit paths.
+pub(crate) fn start_tunnel<T, F, Fut>(listener: TcpListener, connect: F) -> watch::Sender<bool>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Option<T>> + Send + 'static,
+{
+    let (stop, mut stopping) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut active = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => break,
+                _ = active.join_next(), if !active.is_empty() => (),
+                accepted = listener.accept(), if active.len() < 32 => {
+                    let Ok((mut client, _)) = accepted else { break };
+                    let pending = connect();
+                    active.spawn(async move {
+                        if let Ok(Some(mut server)) = tokio::time::timeout(Duration::from_secs(10),pending).await {
+                            let _ = copy_bidirectional(&mut client, &mut server).await;
+                        }
+                    });
+                }
+            }
+        }
+        active.shutdown().await;
+    });
+    stop
+}
+
 pub type BearerAuthVerifier = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 static DEV_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -54,6 +90,9 @@ impl PortForwardManager {
             forwards: RwLock::new(HashMap::new()),
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
             ticket_secret: secret,
@@ -86,10 +125,22 @@ impl PortForwardManager {
         constant_time_eq(&got, &expected)
     }
 
-    fn decorate_proxy_url(&self, mut meta: PortForward) -> PortForward {
-        let ticket = self.issue_preview_ticket(&meta.id, PREVIEW_TICKET_TTL_SECS);
-        meta.proxy_url = format!("{PREVIEW_PATH_PREFIX}{}/?pt={ticket}", meta.id);
-        meta
+    /// Validates that a local port forward only targets loopback addresses (prevents SSRF).
+    fn validate_local_forward_target(
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<String, String> {
+        if remote_port == 0 {
+            return Err("remotePort must be a valid port in 1..=65535".to_string());
+        }
+        let host = match remote_host.trim().to_ascii_lowercase().as_str() {
+            "" | "localhost" => "127.0.0.1".parse().ok(),
+            "[::1]" => "::1".parse().ok(),
+            other => other.parse::<std::net::IpAddr>().ok(),
+        };
+        host.filter(|ip| ip.is_loopback())
+            .map(|ip| ip.to_string())
+            .ok_or_else(|| "local port forwards are restricted to loopback hosts".to_owned())
     }
 
     /// Registers a local loopback TCP forward or direct preview entry.
@@ -102,11 +153,7 @@ impl PortForwardManager {
         label: &str,
         auto_detected: bool,
     ) -> Result<PortForward, String> {
-        let host = if remote_host.trim().is_empty() {
-            "127.0.0.1".to_string()
-        } else {
-            remote_host.trim().to_string()
-        };
+        let host = Self::validate_local_forward_target(remote_host, remote_port)?;
         let id = format!("pf_{}", rand_hex(6));
 
         let (bound_port, stop_tx) = if local_port == 0 || local_port == remote_port {
@@ -115,29 +162,10 @@ impl PortForwardManager {
             let listener = TcpListener::bind(("127.0.0.1", local_port))
                 .await
                 .map_err(|e| format!("bind local port {local_port}: {e}"))?;
-            let actual = listener
-                .local_addr()
-                .map_err(|e| e.to_string())?
-                .port();
-            let (tx, mut rx) = watch::channel(false);
-            let upstream = format!("{host}:{remote_port}");
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() { break; }
-                        }
-                        accepted = listener.accept() => {
-                            let Ok((mut inbound, _)) = accepted else { break };
-                            let up = upstream.clone();
-                            tokio::spawn(async move {
-                                if let Ok(mut outbound) = TcpStream::connect(&up).await {
-                                    let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
-                                }
-                            });
-                        }
-                    }
-                }
+            let actual = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let address = SocketAddr::new(host.parse().map_err(|_| "invalid host")?, remote_port);
+            let tx = start_tunnel(listener, move || async move {
+                TcpStream::connect(address).await.ok()
             });
             (actual, Some(tx))
         };
@@ -156,39 +184,62 @@ impl PortForwardManager {
                 label.to_string()
             },
             auto_detected,
+            share_with_devices: false,
             status: "active".to_string(),
             created_at: Utc::now().to_rfc3339(),
         };
 
-        self.forwards
-            .write()
-            .expect("forwards lock poisoned")
-            .insert(
-                id,
-                ActiveForward {
-                    meta: meta.clone(),
-                    stop_tx,
-                },
-            );
-        Ok(self.decorate_proxy_url(meta))
+        self.register_external_forward(meta.clone(), stop_tx)?;
+        Ok(meta)
     }
 
     pub fn register_external_forward(
         &self,
         meta: PortForward,
         stop_tx: Option<watch::Sender<bool>>,
-    ) {
-        self.forwards
+    ) -> Result<(), String> {
+        let mut guard = self
+            .forwards
             .write()
-            .expect("forwards lock poisoned")
-            .insert(meta.id.clone(), ActiveForward { meta, stop_tx });
+            .map_err(|_| "forward registry unavailable")?;
+        guard.retain(|_, f| f.stop_tx.as_ref().is_none_or(|s| !s.is_closed()));
+        if guard.len() >= MAX_FORWARDS {
+            return Err("too many active previews".to_owned());
+        }
+        if guard.contains_key(&meta.id) {
+            return Err("preview id collision".to_owned());
+        }
+        guard.insert(meta.id.clone(), ActiveForward { meta, stop_tx });
+        Ok(())
+    }
+
+    /// Only a direct host-local service can be opted into peer tunnelling.
+    /// An SSH listener or a bound alias is never a valid shared destination.
+    pub fn share_with_devices(&self, id: &str) -> Result<PortForward, String> {
+        let mut guard = self
+            .forwards
+            .write()
+            .map_err(|_| "forward registry unavailable")?;
+        let entry = guard.get(id).ok_or("preview not found")?;
+        if entry.meta.target_id != "local"
+            || entry.stop_tx.is_some()
+            || guard
+                .values()
+                .any(|f| f.stop_tx.is_some() && f.meta.local_port == entry.meta.local_port)
+        {
+            return Err("only direct local services can be shared".to_owned());
+        }
+        let entry = guard.get_mut(id).ok_or("preview not found")?;
+        entry.meta.share_with_devices = true;
+        Ok(entry.meta.clone())
     }
 
     pub fn list(&self, worktree_id: &str) -> Vec<PortForward> {
         let guard = self.forwards.read().expect("forwards lock poisoned");
         let mut out: Vec<PortForward> = guard
             .values()
-            .map(|f| self.decorate_proxy_url(f.meta.clone()))
+            .filter(|f| f.stop_tx.as_ref().is_none_or(|tx| !tx.is_closed()))
+            .map(|f| f.meta.clone())
             .filter(|m| worktree_id.is_empty() || m.worktree_id == worktree_id)
             .collect();
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
@@ -198,13 +249,39 @@ impl PortForwardManager {
     /// Resolves ONLY explicitly registered `pf_*` port forwards.
     /// Security red line: never resolves arbitrary unregistered localhost port numbers.
     pub fn resolve_target(&self, id: &str) -> Option<String> {
+        self.resolve(id, false)
+    }
+
+    pub fn resolve_paired(&self, id: &str) -> Option<String> {
+        self.resolve(id, true)
+    }
+
+    fn resolve(&self, id: &str, paired: bool) -> Option<String> {
         if !id.starts_with("pf_") {
             return None;
         }
-        let guard = self.forwards.read().expect("forwards lock poisoned");
-        guard
-            .get(id)
-            .map(|f| format!("127.0.0.1:{}", f.meta.local_port))
+        let guard = self.forwards.read().ok()?;
+        let f = guard.get(id)?;
+        if f.stop_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || (paired
+                && (!f.meta.share_with_devices
+                    || f.meta.target_id != "local"
+                    || guard.values().any(|other| {
+                        other.stop_tx.is_some() && other.meta.local_port == f.meta.local_port
+                    })))
+        {
+            return None;
+        }
+        let host = if f.meta.target_id == "local" && f.stop_tx.is_none() {
+            f.meta
+                .remote_host
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .filter(|ip| ip.is_loopback())?
+        } else {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        };
+        Some(SocketAddr::new(host, u16::try_from(f.meta.local_port).ok()?).to_string())
     }
 
     pub fn remove(&self, id: &str) -> bool {
@@ -216,6 +293,12 @@ impl PortForwardManager {
             return true;
         }
         false
+    }
+
+    pub fn has_listeners(&self) -> bool {
+        self.forwards.read().map_or(true, |entries| {
+            entries.values().any(|f| f.stop_tx.as_ref().is_some_and(|tx| !tx.is_closed()))
+        })
     }
 
     pub fn close_all(&self) {
@@ -232,7 +315,7 @@ impl PortForwardManager {
         self.router_with_auth(None)
     }
 
-    /// Builds an Axum router enforcing scoped HMAC ticket/cookie or Bearer auth for non-loopback requests.
+    /// Scoped tickets are mandatory, except for authenticated loopback owner requests.
     pub fn router_with_auth(self: Arc<Self>, bearer_auth: Option<BearerAuthVerifier>) -> Router {
         let state = PreviewRouterState {
             mgr: self,
@@ -264,91 +347,101 @@ impl PortForwardManager {
         };
 
         let (pt_param, cleaned_query) = strip_preview_ticket_param(raw_query);
-        let mut set_cookie_ticket: Option<String> = None;
-
-        if !is_local {
-            let mut authorized = false;
-            if let Some(ref pt) = pt_param {
-                if self.verify_preview_ticket(id, pt) {
-                    authorized = true;
-                    set_cookie_ticket = Some(pt.clone());
-                }
-            }
-            if !authorized {
-                if let Some(cookie_val) = extract_preview_cookie(&headers, id) {
-                    if self.verify_preview_ticket(id, &cookie_val) {
-                        authorized = true;
-                    }
-                }
-            }
-            if !authorized {
-                if let (Some(verifier), Some(bearer)) = (bearer_auth, extract_bearer_token(&headers)) {
-                    if verifier(&bearer) {
-                        authorized = true;
-                    }
-                }
-            }
-            if !authorized {
-                return (StatusCode::UNAUTHORIZED, "preview authentication required")
-                    .into_response();
-            }
-        } else if let Some(ref pt) = pt_param {
-            if self.verify_preview_ticket(id, pt) {
-                set_cookie_ticket = Some(pt.clone());
-            }
+        let set_cookie_ticket = pt_param.filter(|pt| self.verify_preview_ticket(id, pt));
+        let from_cookie = extract_preview_cookie(&headers, id)
+            .is_some_and(|v| self.verify_preview_ticket(id, &v));
+        let owner = is_local
+            && bearer_auth
+                .zip(extract_bearer_token(&headers))
+                .is_some_and(|(verify, token)| verify(&token));
+        if !owner && !from_cookie && set_cookie_ticket.is_none() {
+            return (StatusCode::UNAUTHORIZED, "preview authentication required").into_response();
         }
-
+        if !matches!(method, Method::GET | Method::HEAD) && !owner {
+            return (StatusCode::METHOD_NOT_ALLOWED, "read-only preview").into_response();
+        }
+        // Build the request from the original URI, never the decoded wildcard.
+        // In particular, an encoded question mark cannot smuggle a query parameter.
         let mut url = format!("http://{target}/{subpath}");
         if !cleaned_query.is_empty() {
             url.push('?');
             url.push_str(&cleaned_query);
         }
 
-        let body_bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(_) => {
-                return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
-            }
+        let body_bytes = match tokio::time::timeout(
+            Duration::from_secs(15),
+            axum::body::to_bytes(body, 16 * 1024 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         };
         let mut req = self.client.request(method, &url).body(body_bytes);
         for (k, v) in &headers {
-            let name = k.as_str();
-            if name.eq_ignore_ascii_case("host")
-                || name.eq_ignore_ascii_case("connection")
-                || name.eq_ignore_ascii_case("content-length")
-                || name.eq_ignore_ascii_case("authorization")
-            {
-                continue;
+            if matches!(
+                k.as_str(),
+                "accept" | "accept-language" | "content-type" | "range" | "if-range"
+            ) {
+                req = req.header(k, v);
             }
-            req = req.header(k, v);
         }
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                let resp_headers = resp.headers().clone();
-                let bytes = resp.bytes().await.unwrap_or_default();
-                let mut builder = Response::builder().status(status);
-                for (k, v) in &resp_headers {
-                    if k.as_str().eq_ignore_ascii_case("transfer-encoding") {
-                        continue;
-                    }
-                    builder = builder.header(k, v);
-                }
-                if let Some(ticket) = set_cookie_ticket {
-                    let cookie_hdr = format!(
-                        "prover_pt_{id}={ticket}; HttpOnly; SameSite=Lax; Path={prefix}{id}/; Max-Age={PREVIEW_TICKET_TTL_SECS}"
-                    );
-                    if let Ok(hv) = HeaderValue::from_str(&cookie_hdr) {
-                        builder = builder.header(axum::http::header::SET_COOKIE, hv);
-                    }
-                }
-                builder
-                    .body(Body::from(bytes))
-                    .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "invalid upstream response").into_response())
+        let Ok(mut resp) = req.send().await else {
+            return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+        };
+        const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE as u64)
+        {
+            return (StatusCode::BAD_GATEWAY, "upstream response too large").into_response();
+        }
+        // The legacy proxy shares the daemon's origin. It is a passive document
+        // viewer. Interactive previews use the isolated browser/direct frame.
+        let mut builder = Response::builder().status(resp.status())
+            .header("cache-control","no-store")
+            .header("content-security-policy","sandbox; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'")
+            .header("referrer-policy","no-referrer")
+            .header("x-content-type-options","nosniff");
+        for (k, v) in resp.headers() {
+            if matches!(
+                k.as_str(),
+                "content-type" | "content-range" | "accept-ranges" | "content-encoding"
+            ) {
+                builder = builder.header(k, v);
             }
-            Err(e) => (StatusCode::BAD_GATEWAY, format!("upstream unavailable: {e}"))
-                .into_response(),
         }
+        let mut bytes = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(None) => break,
+                Ok(Some(data)) if data.len() <= MAX_RESPONSE - bytes.len() => {
+                    bytes.extend_from_slice(&data)
+                }
+                _ => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "invalid or oversized upstream response",
+                    )
+                        .into_response()
+                }
+            }
+        }
+        if self.resolve_target(id).as_ref() != Some(&target) {
+            return StatusCode::GONE.into_response();
+        }
+        if let Some(ticket) = set_cookie_ticket {
+            let cookie_hdr = format!(
+                "prover_pt_{id}={ticket}; HttpOnly; SameSite=Strict; Secure; Path={prefix}{id}/; Max-Age={PREVIEW_TICKET_TTL_SECS}"
+            );
+            if let Ok(hv) = HeaderValue::from_str(&cookie_hdr) {
+                builder = builder.header(axum::http::header::SET_COOKIE, hv);
+            }
+        }
+        builder
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
     }
 }
 
@@ -392,7 +485,7 @@ async fn handle_preview_sub(
     State(st): State<PreviewRouterState>,
     connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     OriginalUri(uri): OriginalUri,
-    AxumPath((id, rest)): AxumPath<(String, String)>,
+    AxumPath((id, _)): AxumPath<(String, String)>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -401,7 +494,7 @@ async fn handle_preview_sub(
         .forward_http(
             PREVIEW_PATH_PREFIX,
             &id,
-            &rest,
+            uri.path().splitn(4, '/').nth(3).unwrap_or_default(),
             uri.query(),
             is_loopback_peer(connect_info),
             st.bearer_auth.as_ref(),
@@ -440,7 +533,7 @@ async fn handle_proxy_sub(
     State(st): State<PreviewRouterState>,
     connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     OriginalUri(uri): OriginalUri,
-    AxumPath((id, rest)): AxumPath<(String, String)>,
+    AxumPath((id, _)): AxumPath<(String, String)>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -449,7 +542,7 @@ async fn handle_proxy_sub(
         .forward_http(
             PROXY_PATH_PREFIX,
             &id,
-            &rest,
+            uri.path().splitn(4, '/').nth(3).unwrap_or_default(),
             uri.query(),
             is_loopback_peer(connect_info),
             st.bearer_auth.as_ref(),
@@ -467,13 +560,11 @@ fn strip_preview_ticket_param(raw_query: Option<&str>) -> (Option<String>, Strin
     let mut ticket = None;
     let mut kept = Vec::new();
     for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "pt" && ticket.is_none() {
-                ticket = Some(v.to_string());
+        if let Some((key, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
+            if key.eq_ignore_ascii_case("pt") {
+                ticket.get_or_insert_with(|| value.into_owned());
                 continue;
             }
-        } else if pair == "pt" {
-            continue;
         }
         kept.push(pair);
     }
@@ -622,10 +713,9 @@ pub fn discover_listening_ports(exclude_ports: &[i32]) -> Vec<DiscoveredPort> {
             .output()
         {
             if out.status.success() {
-                for item in parse_lsof_listen_output(
-                    &String::from_utf8_lossy(&out.stdout),
-                    &excluded,
-                ) {
+                for item in
+                    parse_lsof_listen_output(&String::from_utf8_lossy(&out.stdout), &excluded)
+                {
                     found.entry(item.port).or_insert(item);
                 }
             }
@@ -639,10 +729,9 @@ pub fn discover_listening_ports(exclude_ports: &[i32]) -> Vec<DiscoveredPort> {
             .output()
         {
             if out.status.success() {
-                for item in parse_netstat_windows_output(
-                    &String::from_utf8_lossy(&out.stdout),
-                    &excluded,
-                ) {
+                for item in
+                    parse_netstat_windows_output(&String::from_utf8_lossy(&out.stdout), &excluded)
+                {
                     found.entry(item.port).or_insert(item);
                 }
             }
@@ -742,4 +831,159 @@ fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_forward_rejects_non_loopback_hosts_and_zero_port() {
+        let pm = PortForwardManager::new();
+        for bad_host in ["169.254.169.254", "10.0.0.1", "example.com", "0.0.0.0"] {
+            let err = pm
+                .create_local_forward("wt_1", bad_host, 80, 0, "ssrf", false)
+                .await
+                .expect_err("non-loopback host must be rejected");
+            assert!(
+                err.contains("loopback"),
+                "unexpected err for {bad_host}: {err}"
+            );
+        }
+        assert!(pm
+            .create_local_forward("wt_1", "127.0.0.1", 0, 0, "zero", false)
+            .await
+            .is_err());
+
+        for ok_host in ["", "127.0.0.1", "localhost", "::1", "[::1]"] {
+            let pf = pm
+                .create_local_forward("wt_1", ok_host, 5173, 0, "ok", false)
+                .await
+                .expect("loopback host should succeed");
+            assert_eq!(pf.remote_port, 5173);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use tokio::{io::AsyncReadExt, time::timeout};
+
+    #[tokio::test]
+    async fn active_tcp_sockets_are_closed_on_stop_and_on_registry_drop() {
+        for stop in [true, false] {
+            let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+            let addr = upstream.local_addr().expect("address");
+            let forward = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+            let dest = forward.local_addr().expect("endpoint");
+            let tx = start_tunnel(forward, move || async move {
+                TcpStream::connect(addr).await.ok()
+            });
+            let mut client = TcpStream::connect(dest).await.expect("accept");
+            let (mut remote, _) = timeout(Duration::from_secs(2), upstream.accept())
+                .await
+                .expect("timeout")
+                .expect("server");
+            if stop {
+                tx.send(true).expect("signal");
+            }
+            drop(tx);
+            for socket in [&mut client, &mut remote] {
+                assert_eq!(
+                    timeout(Duration::from_secs(2), socket.read(&mut [0; 1]))
+                        .await
+                        .expect("close")
+                        .expect("EOF"),
+                    0
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_never_forwards_bearers_cookies_or_tickets_and_rejects_ambient_loopback() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+        let port = upstream.local_addr().expect("address").port();
+        let app = Router::new().fallback(any(
+            |headers: HeaderMap, OriginalUri(uri): OriginalUri| async move {
+                let mut response = format!("{uri} {headers:?}").into_response();
+                response
+                    .headers_mut()
+                    .insert("set-cookie", HeaderValue::from_static("upstream=bad"));
+                response
+                    .headers_mut()
+                    .insert("location", HeaderValue::from_static("/other"));
+                response
+            },
+        ));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(upstream, app).await;
+        });
+        let ports = PortForwardManager::new();
+        let pf = ports
+            .create_local_forward("wt", "127.0.0.1", port, 0, "", false)
+            .await
+            .expect("preview");
+        let ticket = ports.issue_preview_ticket(&pf.id, 60);
+        let mut headers = HeaderMap::new();
+        for name in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "referer",
+            "x-api-key",
+        ] {
+            headers.insert(name, HeaderValue::from_static("Bearer SENSITIVE"));
+        }
+        let request = |query, local, verify, method| {
+            ports.forward_http(
+                PREVIEW_PATH_PREFIX,
+                &pf.id,
+                "preview",
+                query,
+                local,
+                verify,
+                method,
+                headers.clone(),
+                Body::empty(),
+            )
+        };
+        let verify: BearerAuthVerifier = Arc::new(|token| token == "SENSITIVE");
+        assert_eq!(request(None, true, None, Method::GET).await.status(), 401);
+        assert_eq!(
+            request(None, false, Some(&verify), Method::GET)
+                .await
+                .status(),
+            401
+        );
+        assert_eq!(
+            request(None, true, Some(&verify), Method::GET)
+                .await
+                .status(),
+            200
+        );
+        let query = format!("pt={ticket}&x=3&pt=SENSITIVE&%70t=SENSITIVE&PT=SENSITIVE&a=1%2B3");
+        assert_eq!(
+            request(Some(&query), false, None, Method::POST)
+                .await
+                .status(),
+            405
+        );
+        let response = request(Some(&query), false, None, Method::GET).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        assert!(response.headers().get("location").is_none());
+        assert_eq!(response.headers().get_all("set-cookie").iter().count(), 1);
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("short response")
+                .to_vec(),
+        )
+        .expect("text");
+        assert!(text.starts_with("/preview?x=3&a=1%2B3 "));
+        assert!(!text.contains("SENSITIVE") && !text.contains(&ticket));
+        task.abort();
+    }
 }
