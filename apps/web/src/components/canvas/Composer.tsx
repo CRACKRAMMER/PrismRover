@@ -37,7 +37,7 @@ import {DestinationNotice,DraftUnavailable,OtherWindowDrafts,useChatWindow} from
 import {useOtherPrompts,releaseSubmission, changeStash, settleSubmission, stageSubmission, usePromptStash } from "@/store/promptStash";
 import { useTerminalDrawer } from "@/store/terminalDrawer";
 import { parseBtwCommand, useBtwQuickAsk } from "@/store/btwQuickAsk";
-import { isUsageCommand } from "./workbenchCommands";
+import { usageCommand } from "./usageCommand.logic";
 import { usePromptPredictionPrefs } from "@/store/promptPredictionPrefs";
 import {
   computeLocalPromptPrediction,
@@ -519,6 +519,16 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     mode==="execute" && !queue?.queue.length && !editingQueueId && !/^[!/]/.test(text.trim());
   const steer = delivery==="steer" && maySteer;
   const pendingLabel = steer ? (zh ? "引导" : "Steer") : (zh ? "排队" : "Queue");
+  const openUsage = (selected?: string) => {
+    const action = usageCommand(message, keys.workbench, selected);
+    if (!action) return false;
+    if (action === "consume" && !editingQueueId && !previous && !borrowed && mode === "execute") {
+      edit(emptyMessage);
+      refreshEditor((n) => n + 1);
+    }
+    useWorkbenchStore.getState().openSettings("usage");
+    return true;
+  };
   const submit = async (interrupt = false, intent?: "send.alternate"|"send.next"|"send.new") => {
     const willSteer = intent==="send.alternate" ? maySteer && !steer : steer;
     if (!canSend || inFlight.current) return;
@@ -533,7 +543,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
     }
     const btw = !relay && parseBtwCommand(text, keys.workbench);
     if (hasFanOut && (!isFanOutReady || interrupt || relay || btw ||
-        isUsageCommand(text,keys.workbench) || /^\/plan(?:\s|$)/i.test(text.trim()) ||
+        usageCommand(message,keys.workbench) || /^\/plan(?:\s|$)/i.test(text.trim()) ||
         attachments.length || message.grillMe || isInterviewCommand(text,keys) ||
         mode==="plan" || previous || editingQueueId || message.submission)) {
       showError(zh?"请单独发送普通文本进行并行执行，或退出并行模式。已保留草稿和引用。":"Parallel runs need a plain text task. Exit parallel mode to send this message. Draft and references kept.", "info");
@@ -552,16 +562,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
         return;
       }
     }
-    if (!relay && isUsageCommand(text, keys.workbench)) {
-      // Navigation may consume only a standalone command. Keep queued edits,
-      // pending submissions and all in-flow attachments intact.
-      if (!attachments.length && !editingQueueId && !previous && !message.submission && !message.grillMe && mode === "execute") {
-        edit(emptyMessage);
-        refreshEditor((n) => n + 1);
-      }
-      s.openSettings("usage");
-      return;
-    }
+    if (!relay && openUsage()) return;
     const planMatch = relay ? null : text.trim().match(/^\/plan(?:\s+([\s\S]*))?$/i);
     if (planMatch && !(planMatch[1] ?? "").trim()) {
       setMode("plan");
@@ -1077,6 +1078,7 @@ function ScopedComposer({ thread,changedDraft }: { thread: Thread; changedDraft:
             key={revision}
             autoFocus={revision > 0}
             value={message}
+            openUsage={openUsage}
             onChange={(next) => {
               inputGeneration.current++;
               if (historyRef.current.cursor !== null && next.text !== message.text) {

@@ -69,20 +69,20 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
   {
     id: "cost",
     name: "cost",
-    descZh: "打开 Token 用量与费用分析面板",
-    descEn: "Open Token Usage & Cost analytics workspace",
+    descZh: "查看总用量与预估费用",
+    descEn: "Show estimated costs in settings",
   },
   {
     id: "usage",
     name: "usage",
-    descZh: "打开 Token 用量与费用分析面板 (/cost 别名)",
-    descEn: "Open Token Usage & Cost analytics workspace (alias for /cost)",
+    descZh: "查看设置中的总用量",
+    descEn: "Show total usage in settings",
   },
   {
     id: "settings",
     name: "settings",
-    descZh: "打开左下角设置与控制面",
-    descEn: "Open Settings & Appearance modal",
+    descZh: "打开设置",
+    descEn: "Open settings",
   },
   {
     id: "doctor",
@@ -91,13 +91,3 @@ export const WORKBENCH_COMMANDS: WorkbenchCmd[] = [
     descEn: "Open Environment Doctor for PATH, CLI auth, and Git health",
   },
 ];
-
-/**
- * Matches `/cost`, `/usage`, or `<workbenchPrefix>cost` / `<workbenchPrefix>usage`.
- */
-export function isUsageCommand(raw: string, workbenchPrefix = "!"): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  const escaped = workbenchPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^(?:/|${escaped})(?:cost|usage)$`, "i").test(trimmed);
-}

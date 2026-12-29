@@ -16,6 +16,7 @@ import { LocalDrafts } from "@/store/persistent";
 import { isDraftTarget, type DraftTarget } from "@/store/draftTarget.logic";
 import type { Draft } from "@/store/promptStash.logic";
 import { useKeys } from "../modals/Shortcuts";
+import { usageCommand } from "../canvas/usageCommand.logic";
 import { isInterviewCommand } from "../canvas/promptInput.logic";
 import { PromptInput } from "../canvas/PromptInput";
 import { Action } from "../ui/Controls";
@@ -107,6 +108,13 @@ function ScopedStart({
     persistComposer(key, next);
     if (!target && draftTarget) setTarget(draftTarget);
   }
+  function openUsage(selected?: string) {
+    const action = usageCommand(draft, keys.workbench, selected);
+    if (!action) return false;
+    if (action === "consume" && draft.mode === "execute") update({ text: "", doc: undefined });
+    workbench.getState().openSettings("usage");
+    return true;
+  }
   function openSide() {
     useBtwQuickAsk.getState().openDraft("rover_main");
   }
@@ -114,6 +122,7 @@ function ScopedStart({
   async function submit(question?: string) {
     const start = workbench.getState();
     const popup = question !== undefined;
+    if (!popup && openUsage()) return;
     const side = popup ? { question } : parseBtwCommand(draft.text, keys.workbench);
     if (!popup && side && draft.attachments.length) {
       start.showToast(zh ? "侧聊仅支持纯文本，引用已保留。" : "Use plain text for a side chat. Your references are kept.", "info");
@@ -242,6 +251,7 @@ function ScopedStart({
         startSideChat={openSide}
         draftSelection={selection}
         value={draft}
+        openUsage={openUsage}
         plan={draft.mode === "plan"}
         onChange={update}
         toggle={() =>

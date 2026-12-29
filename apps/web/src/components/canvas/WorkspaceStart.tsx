@@ -1,5 +1,5 @@
 import { useInterface } from "@/store/interfacePreferences";
-import { isUsageCommand } from "./workbenchCommands";
+import { usageCommand } from "./usageCommand.logic";
 import { isInterviewCommand, needsChartRole } from "./promptInput.logic";
 import {ChartRoleNotice,RolePicker,roleFor} from "../ui/RolePicker";
 import { product,brandName } from "@/platform/workspaces";
@@ -209,16 +209,19 @@ function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
   const keys=useKeys();
  const chartNeedsRole=needsChartRole(draft.attachments, role?.id);
  const unavailable=chartNeedsRole || (agent?.roleAccess==="full" && policy!=="turbo") || draft.attachments?.some(a=>a.type==="external"&&!a.snippet);
+  const openUsage = (selected?: string) => {
+    const action = usageCommand(draft, keys.workbench, selected);
+    if (!action) return false;
+    if (action === "consume" && !draft.plan) update({text:"", doc:undefined});
+    store().openSettings("usage");
+    return true;
+  };
  const submit = async (background=false) => {
  if(unavailable)return;
  const grillMe=draft.grillMe || isInterviewCommand(draft.text, keys);
     if (!tree || !draft.text.trim() || !agent || viewOnly || sending || inFlight.current ||
         store().activeNodeId!==host || store().activeWorktreeId!==tree.id) return;
-    if (isUsageCommand(draft.text, keys.workbench)) {
-      if (!draft.attachments?.length && !draft.submission && !draft.plan && !draft.grillMe) update({text:""});
-      store().openSettings("usage");
-      return;
-    }
+    if (openUsage()) return;
     const receiver=JSON.stringify([agent.id, selection, role?.id, policy]);
     const retry=!!submissionId(draft.submission);
     if(retry && draft.submission?.receiver!==receiver){
@@ -320,7 +323,7 @@ function WorkspaceEditor({tree,changed}:{tree?:Worktree;changed:()=>void}){
                   disabled={sending}
                   onChange={(plan) => update({ plan })}
                 />
-<PromptInput value={{...draft,attachments:draft.attachments??[]}} onChange={m=>update({...m,agent:agent.id})} plan={draft.plan} toggle={()=>update({plan:!draft.plan})} submit={()=>void submit()} disabled={sending} worktree={tree.id} provider={agent.id} roleId={role?.id} draftSelection={selection}>
+<PromptInput openUsage={openUsage} value={{...draft,attachments:draft.attachments??[]}} onChange={m=>update({...m,agent:agent.id})} plan={draft.plan} toggle={()=>update({plan:!draft.plan})} submit={()=>void submit()} disabled={sending} worktree={tree.id} provider={agent.id} roleId={role?.id} draftSelection={selection}>
                   <div className="compose-tools">
                   {agent.supportsPolicy && !agent.readOnly && !role?.readOnly && (
                       <PolicyPicker localActions={role?.localActions}

@@ -95,6 +95,7 @@ type Props = {
   plan: boolean;
   toggle: () => void;
   submit: () => void;
+  openUsage: (selected: string) => void;
   onHistoryNav?: (dir: "up" | "down") => boolean;
   continueHere?: (anchor:HTMLElement)=>void;
   drafts?: DraftTools;
@@ -157,6 +158,7 @@ export function PromptInput({
   plan,
   toggle,
   submit,
+  openUsage,
   onHistoryNav,
   continueHere,
   drafts,
@@ -250,6 +252,8 @@ export function PromptInput({
       (threadId || (c.id === "btw" && startSideChat) ||
         [
           "grill-me",
+          "cost",
+          "usage",
           "settings",
           "doctor",
           "theme",
@@ -371,6 +375,10 @@ export function PromptInput({
     replace([token(a.label, a.type, "", id)]);
   }
   function command(c: AgentCommandItem) {
+    if (keys.agent === "/" && (c.name === "/usage" || c.name === "/cost")) {
+      action(c.name.slice(1));
+      return;
+    }
     if (c.name === "/grill-me") {
       action("grill-me");
       return;
@@ -415,6 +423,12 @@ export function PromptInput({
     if (!ed) return;
     const prefix = keys.workbench;
     show(undefined);
+    if (id === "cost" || id === "usage") {
+      const selected = range.current;
+      range.current = undefined;
+      openUsage(selected ? ed.state.doc.textBetween(selected.from, selected.to) : "");
+      return;
+    }
     if (id === "grill-me") {
       const raw = prefix + id;
       if (!range.current) range.current = { from: 1, to: 1 };
@@ -545,6 +559,13 @@ export function PromptInput({
     ])].filter((m):m is string => !!m && m.toLowerCase().includes(query)).slice(0, 8)
       .map(model => ({label:model, hint:zh?"仅引用名称":"Name only", Icon:Layers,
         section:zh?"模型":"Models", run:() => replace([token(model,"model",model)])}));
+  // Only promote an unambiguous prefix, so /c and /co still offer /compact.
+  const aliases = search?.menu === "agent" && keys.agent === "/" && query.length >= 2
+    ? work.filter(c =>
+        (c.id === "usage" || c.id === "cost") && c.name.startsWith(query) &&
+        (query === c.name || !cmds.some(native => native.name.startsWith("/" + query))),
+      )
+    : [];
   const rows: {label:string;hint:string;Icon:typeof Folder;section?:string;run:()=>void}[] =
     search?.menu === "expand" || search?.menu === "skill"
       ? cmds.filter(c => c.category === "skill" &&
@@ -584,6 +605,14 @@ export function PromptInput({
         }))
       : search?.menu === "agent"
         ? [
+            // /status mentions "usage" in its help. A literal /usage or /cost
+            // must win before any description matches or provider completions.
+            ...aliases.map(c => ({
+              label: "/" + c.name,
+              hint: zh ? c.descZh : c.descEn,
+              Icon: Command,
+              run: () => action(c.id),
+            })),
             ...((threadId || startSideChat) &&
             !visible.some((c) => c.name === "/btw") &&
             "btw".includes(query)
@@ -630,7 +659,7 @@ export function PromptInput({
                   },
                 ]
               : []),
-            ...cmds.map((c) => ({
+            ...cmds.filter(c => !aliases.some(local => c.name === "/" + local.name)).map((c) => ({
               label: c.name,
               hint:
                 c.category === "mcp"
@@ -937,7 +966,9 @@ export function PromptInput({
         );
       return;
     }
-    if (pos !== undefined) range.current = { from: pos, to: pos };
+    // Files from a picker, clipboard or another panel are inserted at the
+    // selection. Only choosing a suggestion may consume its trigger text.
+    range.current = pos === undefined ? undefined : { from: pos, to: pos };
     const items = inputs.map((file) => ({
       id: newRef(),
       file,
