@@ -5,6 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
+test("Android owner WSS uses one I/O loop and reports a lost request before querying UI", {
+  skip: process.platform === "win32",
+}, () => {
+  const result = spawnSync("python3", ["-I", "-B", "e2e/android/owner_rpc_test.py"], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test(
   "Android smoke entry points require an explicit disposable emulator before using adb",
   { skip: process.platform === "win32" },

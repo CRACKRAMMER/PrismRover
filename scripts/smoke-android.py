@@ -11,20 +11,22 @@ import shutil
 import ssl
 import struct
 from collections import Counter
-from contextlib import contextmanager
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from websockets.sync.client import connect
+from websockets.asyncio.client import connect
 
 ui = runpy.run_path(str(Path(__file__).with_name("android-back-test.py")))
 shell, tap, nodes, wait_for, find = (
     ui[k] for k in ("shell", "tap", "nodes", "wait_for", "find")
 )
-Api = runpy.run_path(str(Path(__file__).resolve().parents[1] / "e2e/android/offline_chat.py"))["Api"]
+fixtures = Path(__file__).resolve().parents[1] / "e2e/android"
+Api = runpy.run_path(str(fixtures / "offline_chat.py"))["Api"]
+owner_rpc = runpy.run_path(str(fixtures / "owner_rpc.py"))
+pending_response = owner_rpc["pending_response"]
 app = ui["app"]
 serial = ui["serial"]
 
@@ -38,36 +40,8 @@ def setup(directory):
     ctx.check_hostname = False
 
 
-@contextmanager
 def owner_channel():
-    with connect(
-        runtime["localWsUrl"],
-        ssl=ctx,
-        proxy=None,
-        open_timeout=5,
-        additional_headers={"Authorization": "Bearer " + runtime["authToken"]},
-    ) as client:
-        request_id = 0
-
-        def call(method, **params):
-            nonlocal request_id
-            request_id += 1
-            client.send(json.dumps({
-                "jsonrpc": "2.0", "id": request_id, "method": method, "params": params,
-            }))
-            while True:
-                result = json.loads(client.recv(
-                    timeout=180 if method in ("permission.request", "question.ask") else 15
-                ))
-                if result.get("id") != request_id:
-                    continue
-                if "error" in result:
-                    raise RuntimeError(
-                        method + " failed: " + str(result["error"].get("message"))
-                    )
-                return result["result"]
-
-        yield call
+    return owner_rpc["owner_channel"](runtime, ctx, connect)
 
 
 def rpc(method, **params):
@@ -494,7 +468,9 @@ def approve(no_notifications, tunnel):
         )
         try:
             wait_for(
-                lambda: rpc("permission.list", status="pending")["permissions"],
+                lambda: pending_response(
+                    task, lambda: rpc("permission.list", status="pending")["permissions"]
+                ),
                 "pending permission",
             )
             if not no_notifications:
@@ -768,7 +744,9 @@ def verify_prompt_resume():
         task = pool.submit(rpc, "permission.request", threadId=target["id"], toolName="smoke",
                            input={"command":"echo CrossDecision"}, reason="Approval return test")
         try:
-            banner = wait_for(lambda: find(["CrossDecision"]), "banner with keyboard")
+            banner = wait_for(
+                lambda: pending_response(task, lambda: find(["CrossDecision"])), "banner with keyboard"
+            )
             assert ui["ime_visible"](), "incoming approval dismissed the keyboard"
             ui["capture"]("mobile-banner")
             check_banner_paint(banner, wait_for(editor, "draft under banner"))
@@ -880,7 +858,9 @@ def revoked_wake(device_id, reclaim):
         )
         try:
             pending = wait_for(
-                lambda: rpc("permission.list", status="pending")["permissions"],
+                lambda: pending_response(
+                    task, lambda: rpc("permission.list", status="pending")["permissions"]
+                ),
                 "host decision after revoke",
             )
             assert deliver("next") and deliver("next")
