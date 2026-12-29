@@ -263,6 +263,11 @@ if __name__ == "__main__":
             from native_shell import private_kwin
             with private_kwin():
                 check(app)
+        elif os.environ.get("PRISM_TEST_ATSPI") == "1":
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e/desktop"))
+            from native_shell import private_accessibility
+            with private_accessibility():
+                check(app)
         else:
             check(app)
     else:
@@ -299,6 +304,9 @@ if __name__ == "__main__":
                 PRISM_ROVER_CONFIG_DIR=home + "/cfg",
                 PRISM_ROVER_DATA_DIR=home + "/data",
             )
+            if os.environ.get("PRISM_TEST_ATSPI") == "1" and not sys.argv[2:]:
+                del env["NO_AT_BRIDGE"]
+                env.update(PRISM_TEST_ATSPI="1", GTK_A11Y="atspi", ACCESSIBILITY_ENABLED="1")
             if app.name == "AppRun":
                 image = Path(os.environ["PRISM_TEST_APPIMAGE"]).resolve(strict=True)
                 assert image.is_file() and image.suffix == ".AppImage"

@@ -53,6 +53,88 @@ def wait_for(predicate, name, seconds=7):
 
 
 @contextmanager
+def private_accessibility():
+    # The disposable session bus intentionally cannot auto-start services.
+    # Provide its own registry, with no connection to a real desktop.
+    require_private_desktop()
+    children = []
+
+    def start(name, *args):
+        exe = next((path for base in ("/usr/lib", "/usr/libexec", "/usr/lib/at-spi2-core")
+                    if (path := Path(base) / name).is_file()), None)
+        if not exe:
+            raise FileNotFoundError(name)
+        children.append(subprocess.Popen([exe, *args], start_new_session=True))
+
+    try:
+        start("at-spi-bus-launcher", "--launch-immediately")
+        bus = dbus.SessionBus(private=True)
+        wait_for(lambda: bus.name_has_owner("org.a11y.Bus"), "private accessibility bus")
+        address = dbus.Interface(bus.get_object("org.a11y.Bus", "/org/a11y/bus"),
+                                 "org.a11y.Bus").GetAddress()
+        registry = dbus.bus.BusConnection(str(address))
+        if not registry.name_has_owner("org.a11y.atspi.Registry"):
+            start("at-spi2-registryd")
+            wait_for(lambda: registry.name_has_owner("org.a11y.atspi.Registry"), "private registry")
+        yield
+    finally:
+        for child in reversed(children):
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+
+
+def activate_usage_via_atspi(js):
+    require_private_desktop()
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+
+    # Resolve labels in the active locale, then navigate using the native
+    # accessibility tree and the actual button action, without a JS click.
+    labels = js("""
+        return Object.fromEntries(Array.from(
+            document.querySelectorAll('[data-testid^=settings-group-]'),
+            el => [el.dataset.testid.slice('settings-group-'.length), el.innerText.trim()]
+        ))
+    """)
+    assert len(set(labels.values())) == 12 and all(labels.values())
+    # Older libatspi uses PUSH_BUTTON for the same role.
+    button_role = Atspi.Role.BUTTON if hasattr(Atspi.Role, "BUTTON") else Atspi.Role.PUSH_BUTTON
+    Atspi.init()
+
+    def find_usage():
+        context = GLib.MainContext.default()
+        for _ in range(100):
+            if not context.pending():
+                break
+            context.iteration(False)
+        stack = [Atspi.get_desktop(0)]
+        visible = {}
+        while stack:
+            node = stack.pop()
+            if node is None:
+                continue
+            try:
+                if node.get_role() == button_role and node.get_n_actions():
+                    visible[node.get_name()] = node
+                stack.extend(node.get_child_at_index(i) for i in range(node.get_child_count()))
+            except GLib.Error:
+                # An old document or modal may have disappeared mid-traversal.
+                continue
+        if all(label in visible for label in labels.values()):
+            return visible[labels["usage"]]
+
+    button = wait_for(find_usage, "twelve named settings actions in the AT-SPI tree")
+    assert button.do_action(0), "AT-SPI failed to activate usage"
+    print("PASS AT-SPI exposes all 12 settings actions and activates total usage")
+
+
+@contextmanager
 def private_kwin():
     require_private_desktop()
     runtime = ROOT / "run"
@@ -408,7 +490,10 @@ class Desktop:
             const rows = nav?.querySelectorAll('[data-testid^=settings-group-]');
             return rows?.length === 12 && Array.from(rows).every(row => row.offsetHeight > 0);
         """), "three sections with twelve settings destinations")
-        js("document.querySelector('[data-testid=settings-group-usage]').click()")
+        if os.environ.get("PRISM_TEST_ATSPI") == "1":
+            activate_usage_via_atspi(js)
+        else:
+            js("document.querySelector('[data-testid=settings-group-usage]').click()")
         wait_for(lambda: js("""
             const usage = document.querySelector(
                 '.settings-center[data-page=usage] [data-testid=usage-workspace]');

@@ -62,6 +62,12 @@ bash scripts/smoke-appimage.sh apps/native/src-tauri/target/release
 node scripts/package-digests.mjs apps/native/src-tauri/target/release/bundle deb,appimage
 ```
 
+To exercise native accessibility on Linux, install the AT-SPI 2 launcher, registry daemon and Python GI bindings for `Atspi`. The test starts them inside the disposable Xvfb desktop. It finds all twelve settings actions through the accessibility tree, activates **Total usage** and verifies keyboard focus in WebKit. The optional KWin check runs in a second private desktop.
+
+```bash
+PRISM_TEST_ATSPI=1 PRISM_TEST_KWIN=1 bash scripts/smoke-appimage.sh apps/native/src-tauri/target/release
+```
+
 ### Windows and macOS on GitHub Actions (Manual Dispatch Only)
 
 The [CI workflow](../.github/workflows/ci.yml) runs on main pushes, pull requests, a schedule and manual dispatch. The [release build](../.github/workflows/release.yml) requires manual dispatch. It packages the selected commit. Changes present only in a local working tree cannot be verified by that run.

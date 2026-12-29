@@ -311,6 +311,11 @@ def deliver(sample="normal"):
     return "result=200" in result
 
 
+def wait_for_usage():
+    wait_for(lambda: find(["总 Token", "Total tokens", "本时段暂无用量记录",
+                           "No requests in this period"]), "paired usage loaded")
+
+
 def register():
     # Explicitly wake the newly installed distributor before implicit registration.
     deliver()
@@ -318,8 +323,7 @@ def register():
     wait_for(lambda: exact("总用量", "Total usage"), "settings directory")
     ui["capture"]("mobile-settings")
     hit("总用量", "Total usage")
-    wait_for(lambda: find(["总 Token", "Total tokens", "本时段暂无用量记录",
-                           "No requests in this period"]), "paired usage loaded")
+    wait_for_usage()
     ui["capture"]("mobile-usage")
     shell("input", "keyevent", "BACK")
     hit("主机与设备", "Host & devices")
@@ -601,12 +605,14 @@ def chat_review():
         if append:
             shell("input", "keyevent", "KEYCODE_MOVE_END")
         shell("input", "text", text)
-        if text == "/grill-me":
+        if text in ("/grill-me", "/usage"):
             def slash_option():
                 return next((n for n in nodes() if visible(n)
                              and n["class"] in ("android.view.View", "android.widget.Button")
-                             and "/grill-me" in (n["text"], n["content-desc"])), None)
-            tap(wait_for(slash_option, "Grill-Me menu item", attempts=5))
+                             and text in (n["text"], n["content-desc"])), None)
+            tap(wait_for(slash_option, text + " menu item", attempts=5))
+            if text == "/usage":
+                return
         if ui["ime_visible"]():
             shell("input", "keyevent", "BACK")
         hit("发送", "Send")
@@ -625,6 +631,14 @@ def chat_review():
     type_message("Again", append=True)
     see("Edit received")
     print("PASS Android streamed Markdown and re-edit as a new message")
+
+    type_message("/usage")
+    wait_for_usage()
+    ui["capture"]("mobile-usage-shortcut")
+    hit("完成", "Done")
+    see("Edit received")
+    assert len(api.history) == 2, "Usage navigation submitted a prompt"
+    print("PASS Android /usage opens total usage and returns to the chat without sending")
 
     type_message("/grill-me")
     see("Choose a channel")
