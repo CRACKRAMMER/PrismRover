@@ -13,6 +13,32 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Local preview only. Never include the execution pin's inputs such as
+/// endpoint URLs, checkout paths, CLI commands, configuration or secrets.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDestination {
+    thread_id: String,
+    repo_id: String,
+    worktree_id: String,
+    branch: String,
+    created_at: String,
+    provider: String,
+    profile_id: String,
+    profile_revision: String,
+    instance_id: String,
+    instance_revision: String,
+    model: String,
+    reasoning_effort: String,
+    policy: String,
+}
+
+#[derive(Debug)]
+pub struct ScheduleReview {
+    pub receiver_hash: String,
+    pub schedule_destination: ScheduleDestination,
+}
+
 const DESK_META_KEY: &str = "workbench.sessions.v1";
 const SEEN_EVENTS_META_KEY: &str = "automations.seen_events.v1";
 const SEEN_EVENTS_CAP: usize = 500;

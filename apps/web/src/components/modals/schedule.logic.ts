@@ -1,4 +1,4 @@
-import type { Desk, Schedule, Thread, Worktree } from "@prism-rover/protocol";
+import type { Desk, Schedule, ScheduleDestination, Thread, Worktree } from "@prism-rover/protocol";
 
 const labels: Record<string, [string, string]> = {
   missed: ["错过执行时间", "Missed"],
@@ -142,6 +142,34 @@ export function scheduleTarget(source: Thread | undefined, tree: Worktree | unde
     source.reasoningEffort,
     source.policy,
   ]);
+}
+
+// The display can lag behind a provider update. Never pair a fresh hash with
+// stale labels, or let an older host authorize a preview it cannot attest.
+export function matchesScheduleDestination(
+  destination: ScheduleDestination | undefined,
+  source: Thread | undefined,
+  tree: Worktree | undefined,
+  profileRevision: string | undefined,
+  instanceRevision: string | undefined,
+): boolean {
+  if (!destination || !source || !tree || tree.id !== source.worktreeId) return false;
+  if ((source.profileId && !profileRevision) || (source.instanceId && !instanceRevision)) return false;
+  return (
+    destination.threadId === source.id &&
+    destination.repoId === source.repoId &&
+    destination.worktreeId === tree.id &&
+    destination.branch === tree.branch &&
+    destination.createdAt === tree.createdAt &&
+    destination.provider === source.provider &&
+    destination.profileId === (source.profileId ?? "") &&
+    destination.profileRevision === (profileRevision ?? "") &&
+    destination.instanceId === (source.instanceId ?? "") &&
+    destination.instanceRevision === (instanceRevision ?? "") &&
+    destination.model === (source.model ?? "") &&
+    destination.reasoningEffort === (source.reasoningEffort ?? "") &&
+    destination.policy === source.policy
+  );
 }
 
 export function scheduleProblem(

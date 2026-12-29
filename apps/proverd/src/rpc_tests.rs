@@ -3541,9 +3541,33 @@ async fn t03_automation_target_binding_roundtrip_tree_isolation_and_missed_sched
         enabled: true,
         ..Default::default()
     };
-    let reviewed = rover_orchestrator::DeskSchedule::review_target(
+    let reviewed = rover_orchestrator::DeskSchedule::review_snapshot(
         &d.handles.agent, th_a_id.clone(), "tree".into(),
     ).unwrap();
+    let profile = d.handles.agent.profiles.get_raw(&fixture).unwrap();
+    assert_eq!(
+        reviewed.receiver_hash,
+        rover_orchestrator::DeskSchedule::review_target(
+            &d.handles.agent, th_a_id.clone(), "tree".into(),
+        ).unwrap()
+    );
+    let projection = serde_json::to_value(&reviewed.schedule_destination).unwrap();
+    // This is an allowlist. No profile URLs, paths, credentials or queue internals.
+    assert_eq!(projection, json!({
+        "threadId": th_a_id,
+        "repoId": repo_a.id,
+        "worktreeId": wt_a.id,
+        "branch": wt_a.branch,
+        "createdAt": wt_a.created_at,
+        "provider": "api",
+        "profileId": fixture,
+        "profileRevision": profile.updated_at,
+        "instanceId": "",
+        "instanceRevision": "",
+        "model": "schedule-model",
+        "reasoningEffort": "",
+        "policy": th_a_res["result"]["thread"]["policy"],
+    }));
     let stale = d.handles.desk.edit_as("local", rover_orchestrator::DeskEditRequest {
         action: "job.save".into(),
         job: Some(job_tree.clone()),
@@ -3556,7 +3580,7 @@ async fn t03_automation_target_binding_roundtrip_tree_isolation_and_missed_sched
         .desk
         .edit_as("local",rover_orchestrator::DeskEditRequest {
             action: "job.save".into(),
-            receiver_hash: reviewed,
+            receiver_hash: reviewed.receiver_hash,
             job: Some(job_tree),
             ..Default::default()
         },Some(&d.handles.agent))

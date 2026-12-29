@@ -6,8 +6,16 @@ use rover_protocol::{Thread,Worktree};
 use rover_store::canonical_json_digest;
 use serde_json::json;
 
+struct Source {
+    thread: Thread,
+    checkout: Worktree,
+    binding: String,
+    profile_revision: String,
+    instance_revision: String,
+}
+
 impl DeskSchedule {
-    fn source(&self, agent:&AgentManager) -> Result<(Thread,Worktree,String),String> {
+    fn source(&self, agent:&AgentManager) -> Result<Source,String> {
         let src=agent.get_thread(&self.thread_id).map_err(|_|"choose an available source session")?;
         let mut wt=agent.git.get_worktree(&src.worktree_id).map_err(|_|"source checkout unavailable")?;
         if src.repo_id!=wt.repo_id || src.worktree_id!=wt.id || src.repo_id.is_empty()
@@ -17,28 +25,62 @@ impl DeskSchedule {
             || !agent.store.load_thread_aggregate(&src.id).is_ok_and(|a|a.lifecycle==ThreadLifecycle::Active) {
             return Err("choose an independent, active session without full access".into());
         }
-        let receiver=agent.automation_receiver(&src).map_err(|e|e.to_string())?;
+        let snapshot = agent.automation_snapshot(&src).map_err(|e| e.to_string())?;
+        let receiver = snapshot.pin;
         if self.mode == "tree" {
             wt.branch = receiver["checkoutBranch"].as_str()
                 .filter(|s| !s.is_empty() && !s.starts_with("HEAD @ "))
                 .ok_or("select a local Git branch before scheduling an isolated checkout")?.to_owned();
         }
         let binding=canonical_json_digest(&json!([src.id,receiver,wt.created_at,wt.path,wt.branch,wt.target_id]));
-        Ok((src,wt,binding))
+        Ok(Source {
+            thread: src,
+            checkout: wt,
+            binding,
+            profile_revision: snapshot.profile_revision,
+            instance_revision: snapshot.instance_revision,
+        })
     }
 
-    /// A preview contains no prompt, path, account configuration or authority.
+    /// Kept for callers that only need the original opaque pin.
     pub fn review_target(agent: &AgentManager, thread_id: String, mode: String) -> Result<String, String> {
+        Self::review_snapshot(agent, thread_id, mode).map(|snapshot| snapshot.receiver_hash)
+    }
+
+    /// Both the pin and the display revisions come from the same read, even
+    /// when the provider list and the preview arrive in reverse order.
+    pub fn review_snapshot(
+        agent: &AgentManager,
+        thread_id: String,
+        mode: String,
+    ) -> Result<ScheduleReview, String> {
         if !matches!(mode.as_str(), "session" | "reuse" | "tree") {
             return Err("invalid schedule mode".into());
         }
         let preview = Self { thread_id, mode, ..Self::default() };
-        let (_, _, binding) = preview.source(agent)?;
-        Ok(binding)
+        let Source { thread, checkout, binding, profile_revision, instance_revision } = preview.source(agent)?;
+        Ok(ScheduleReview {
+            receiver_hash: binding,
+            schedule_destination: ScheduleDestination {
+                thread_id: thread.id,
+                repo_id: thread.repo_id,
+                worktree_id: checkout.id,
+                branch: checkout.branch,
+                created_at: checkout.created_at,
+                provider: thread.provider,
+                profile_id: thread.profile_id,
+                profile_revision,
+                instance_id: thread.instance_id,
+                instance_revision,
+                model: thread.model,
+                reasoning_effort: thread.reasoning_effort,
+                policy: thread.policy,
+            },
+        })
     }
 
     pub(super) fn bind(&mut self,agent:&AgentManager)->Result<(),String>{
-        let (src,wt,pin)=self.source(agent)?;
+        let Source { thread: src, checkout: wt, binding: pin, .. } = self.source(agent)?;
         if (!self.repo_id.is_empty() && self.repo_id!=wt.repo_id)
             || (!self.worktree_id.is_empty() && self.worktree_id!=wt.id)
             || (!self.provider.is_empty() && self.provider!=src.provider)
@@ -62,7 +104,7 @@ impl DeskSchedule {
     }
 
     pub(super) fn verify(&self,agent:&AgentManager)->Result<(Thread,Worktree),String>{
-        let (th,wt,pin)=self.source(agent)?;
+        let Source { thread: th, checkout: wt, binding: pin, .. } = self.source(agent)?;
         if self.binding!=pin || self.target_status!="bound" || self.worktree_id!=wt.id
             || self.repo_id!=wt.repo_id || self.provider!=th.provider || self.profile_id!=th.profile_id
             || self.model!=th.model || self.instance_id!=th.instance_id || self.reasoning_effort!=th.reasoning_effort {

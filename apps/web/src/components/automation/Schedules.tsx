@@ -12,6 +12,7 @@ import {
   lastScheduleTime,
   localScheduleTime,
   manualAction,
+  matchesScheduleDestination,
   runLabel,
   validReceiver,
   scheduleProblem,
@@ -125,7 +126,18 @@ function ScheduleList() {
       if (active) showPreview({ connection: host, key, hash: validReceiver(hash) ? hash : "" });
     };
     void host.call("desk.edit", { action: "job.review", threadId, scheduleMode: mode }).then(
-      (result) => finish(result.receiverHash),
+      (result) =>
+        finish(
+          matchesScheduleDestination(
+            result.scheduleDestination,
+            source,
+            tree,
+            profile?.updatedAt,
+            instance?.updatedAt,
+          )
+            ? result.receiverHash
+            : undefined,
+        ),
       () => finish(),
     );
     return () => {
@@ -378,7 +390,17 @@ function ScheduleList() {
               </small>
             )}
             {problem === "unavailable" && (
-              <Action type="button" onClick={() => retry((n) => n + 1)}>
+              <Action
+                type="button"
+                onClick={() => {
+                  const state = store.getState();
+                  if (state.transport !== host || !state.canManageAgents || state.access !== "control") return;
+                  // A stale view can include the branch or session as well as
+                  // the provider. Refresh on explicit retry without saving.
+                  void state.refreshAll();
+                  retry((n) => n + 1);
+                }}
+              >
                 {t("重试", "Retry")}
               </Action>
             )}

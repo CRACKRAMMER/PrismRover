@@ -7,6 +7,7 @@ mod extensions;
 mod references;
 mod relay;
 mod queued;
+pub use queued::ReceiverSnapshot;
 pub(crate) mod steering;
 mod provider_binding;
 mod review;

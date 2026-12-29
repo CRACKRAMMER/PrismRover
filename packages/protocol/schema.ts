@@ -552,6 +552,22 @@ export interface QuestionRequest {
 export type Schedule={id:string;threadId:string;revision?:number;binding?:string;profileId?:string;model?:string;provider?:string;instanceId?:string;reasoningEffort?:string;repoId?:string;worktreeId?:string;targetStatus?:"bound"|"requiresBinding";missedPolicy?:"skip"|"catchup_latest";name:string;text:string;mode:"session"|"reuse"|"tree";every:"once"|"daily"|"weekly";next:number;enabled:boolean;running?:boolean;catchUp:boolean;history?:Array<{at:number;result:string;threadId?:string;manual?:boolean;nominalAt?:number;runId?:string}>};
 export type SessionInfo={title?:string;version?:number; state?:"archived"|"archiving"|"removing"|"trash";removed?:number;queue:Array<{id:string;text:string;sending:boolean;revision?:number;state?:"queued"|"sending"|"blocked"|"uncertain";blockReason?:string;prompt?:RpcMethodMap["thread.prompt"]["params"]}>;paused:boolean};
 export type Desk={version:number;cleanupSkipped?:Record<string,string>;sessions:Record<string,SessionInfo>;jobs:Schedule[];retention:number;power:string;awake:boolean;powerFailed:boolean};
+// Owner-only job.review projection. Paired clients never receive provider settings.
+export interface ScheduleDestination {
+  threadId: string;
+  repoId: string;
+  worktreeId: string;
+  branch: string;
+  createdAt: string;
+  provider: string;
+  profileId: string;
+  profileRevision: string;
+  instanceId: string;
+  instanceRevision: string;
+  model: string;
+  reasoningEffort: string;
+  policy: string;
+}
 export type QueueReview={version:number;revision:number;checkoutBranch?:string;provider:string;model:string;profileId:string;policy:string;receiverHash:string};
 export type DelegationRoute = {
   origin: string; child: string; turn: number; worktreeId: string; roleId: string;
@@ -2365,7 +2381,7 @@ export interface RpcMethodMap {
     result: {revision:string};
   };
   "reference.preview":{params:{worktreeId:string;threadId:string;before?:number;event?:string;scope?:string;sourceEvents?:string[]};result:{scope?:string;messages?:{id:string;eventId:number;kind:string;turn:number;text:string}[];content?:string;revision?:string}};
-  "desk.edit": {params:DeskEdit;result:{ok:boolean;desk?:Desk;review?:QueueReview;receiverHash?:string;revokedPending?:number;idempotentReplay?:boolean;delivery?:"interrupted"|"interrupted_and_sent"|"queued"|"steered"|"review"|"pending";turn?:number}};
+  "desk.edit": {params:DeskEdit;result:{ok:boolean;desk?:Desk;review?:QueueReview;receiverHash?:string;scheduleDestination?:ScheduleDestination;revokedPending?:number;idempotentReplay?:boolean;delivery?:"interrupted"|"interrupted_and_sent"|"queued"|"steered"|"review"|"pending";turn?:number}};
   "chart.share": { params: ChartAction; result: ChartShares };
   "chart.snapshots": { params: ChartScope & {snapshotId?: string}; result: ChartView };
   "continuity.status": { params: { threadId: string }; result: ContinuationStatus };

@@ -1,11 +1,12 @@
 import { expect, it } from "vitest";
-import type { Schedule, Desk, Thread, Worktree } from "@prism-rover/protocol";
+import type { Schedule, ScheduleDestination, Desk, Thread, Worktree } from "@prism-rover/protocol";
 import {
   acceptsSchedule,
   destinationHost,
   lastScheduleTime,
   localScheduleTime,
   manualAction,
+  matchesScheduleDestination,
   runLabel,
   scheduleProblem,
   scheduleSources,
@@ -55,7 +56,47 @@ const source = {
   profileId: "p",
   policy: "auto",
 } as Thread;
-const tree = { id: "tree", repoId: "repo", branch: "main", status: "ready" } as Worktree;
+const tree = { id: "tree", repoId: "repo", branch: "main", status: "ready", createdAt: "v1" } as Worktree;
+
+it("keeps schedule confirmation locked until preview and visible revisions agree", () => {
+  const preview: ScheduleDestination = {
+    threadId: source.id,
+    repoId: source.repoId,
+    worktreeId: tree.id,
+    branch: tree.branch,
+    createdAt: tree.createdAt,
+    provider: source.provider,
+    profileId: "p",
+    profileRevision: "v2",
+    instanceId: "",
+    instanceRevision: "",
+    model: source.model,
+    reasoningEffort: "",
+    policy: source.policy,
+  };
+  const matches = (view?: ScheduleDestination, revision?: string) =>
+    matchesScheduleDestination(view, source, tree, revision, undefined);
+  expect(matches(preview, "v2")).toBe(true);
+  expect(matches(undefined, "v2")).toBe(false);
+  expect(matches(preview)).toBe(false);
+  expect(matches(preview, "v1")).toBe(false);
+  expect(matches({ ...preview, profileRevision: "" })).toBe(false);
+  for (const field of Object.keys(preview)) {
+    expect(matches({ ...preview, [field]: "other" }, "v2")).toBe(false);
+  }
+  const cli = { ...source, provider: "codex", profileId: "", instanceId: "office" } as Thread;
+  const cliView = {
+    ...preview,
+    provider: "codex",
+    profileId: "",
+    profileRevision: "",
+    instanceId: "office",
+    instanceRevision: "v2",
+  };
+  expect(matchesScheduleDestination(cliView, cli, tree, undefined, "v1")).toBe(false);
+  expect(matchesScheduleDestination(cliView, cli, tree, undefined, "v2")).toBe(true);
+  expect(matchesScheduleDestination(cliView, cli, tree, undefined, undefined)).toBe(false);
+});
 const desk = { jobs: [], sessions: {}, version: 33 } as unknown as Desk;
 const review = "a".repeat(64);
 const draft = {

@@ -190,6 +190,9 @@ test("130 · a rotated profile invalidates a saved schedule even if its ID and m
         .getByTestId("design-drafts")
         .getByRole("button", { name: /Guard this/ })
         .click();
+      // The invalidation event and listProfiles response are separate frames.
+      // Keep review unavailable until the editor is bound to the new revision.
+      await expect(form.locator(".trigger-destination")).toContainText("Different deployment");
       await expect(form.getByRole("alert")).toContainText("cannot verify");
       await expect(enable).toBeDisabled();
       await expect(button("Confirm destination")).toHaveCount(0);
@@ -209,6 +212,7 @@ test("130 · a rotated profile invalidates a saved schedule even if its ID and m
         baseUrl: api.baseUrl,
         apiKey: "dummy",
       });
+      await expect(form.locator(".trigger-destination")).toContainText("New deployment");
       await expect(button("Confirm destination")).toBeVisible();
       await expect(enable).toBeDisabled();
       await expect(form.getByPlaceholder("Instructions")).toHaveValue("Summarize.");
@@ -218,6 +222,78 @@ test("130 · a rotated profile invalidates a saved schedule even if its ID and m
       await enable.click();
       await expect(page.locator(".schedule-row")).toContainText("Guard this");
       expect(writes).toBe(1);
+    },
+    { policy: "auto" },
+  );
+});
+
+test("130 · a fresh schedule review cannot authorize a destination under a stale profile label", async ({
+  page,
+}) => {
+  const held: (() => void)[] = [];
+  let delaying = false;
+  let reviews = 0;
+  let writes = 0;
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (client) => {
+    const server = client.connectToServer();
+    const profiles = new Set<number>();
+    const previews = new Set<number>();
+    client.onMessage((raw) => {
+      const req = JSON.parse(raw.toString());
+      if (delaying && req.method === "provider.listProfiles") profiles.add(req.id);
+      if (req.method === "desk.edit") {
+        if (delaying && req.params?.action === "job.review") previews.add(req.id);
+        if (req.params?.action === "job.save") writes++;
+      }
+      server.send(raw);
+    });
+    server.onMessage((raw) => {
+      const res = JSON.parse(raw.toString());
+      if (delaying && profiles.delete(res.id)) {
+        held.push(() => client.send(raw));
+        return;
+      }
+      if (previews.delete(res.id)) reviews++;
+      client.send(raw);
+    });
+  });
+  await withChat(
+    page,
+    async ({ host, api, profileId }) => {
+      await page.getByTestId("nav-automations").click();
+      await start(page, "schedule");
+      const form = page.getByTestId("schedule-editor");
+      const destination = form.locator(".trigger-destination");
+      const enable = form.getByRole("button", { name: "Save and enable" });
+      const confirm = form.getByRole("button", { name: "Confirm destination" });
+      await form.getByPlaceholder("Task name").fill("Read back");
+      await form.getByPlaceholder("Instructions").fill("Stay here.");
+      await expect(destination).toContainText("Primary");
+      await expect(enable).toBeEnabled();
+      delaying = true;
+      await host.rpcCall("provider.upsertProfile", {
+        id: profileId,
+        name: "New destination",
+        model: "fixture",
+        protocol: "openai_compat",
+        baseUrl: api.baseUrl + "/other",
+        apiKey: "dummy",
+      });
+      await expect.poll(() => held.length).toBeGreaterThan(0);
+      await expect.poll(() => reviews).toBeGreaterThan(0);
+      await expect(destination).toContainText("Primary");
+      await expect(form.getByRole("alert")).toContainText("cannot verify");
+      await expect(confirm).toHaveCount(0);
+      await expect(enable).toBeDisabled();
+      delaying = false;
+      for (const send of held) send();
+      await expect(destination).toContainText("New destination");
+      await expect(confirm).toBeVisible();
+      await expect(enable).toBeDisabled();
+      await confirm.click();
+      await expect(enable).toBeEnabled();
+      expect(writes).toBe(0);
+      expect(api.requests).toHaveLength(0);
     },
     { policy: "auto" },
   );

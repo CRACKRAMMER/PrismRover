@@ -25,7 +25,15 @@ test("69 · manual schedule receipts survive retries without advancing the clock
       host.rpcCall<RpcResult<"desk.edit">>("desk.edit", params);
     const target = { action: "job.review", threadId: source, scheduleMode: job.mode };
     await expect(peer.call("desk.edit", target)).rejects.toThrow();
-    const {receiverHash} = await desk(target);
+    const { receiverHash, scheduleDestination } = await desk(target);
+    expect(scheduleDestination).toMatchObject({
+      threadId: source,
+      profileId,
+      profileRevision: expect.any(String),
+      instanceId: "",
+      provider: "api",
+      model: "fixture",
+    });
     expect(receiverHash).toMatch(/^[a-f0-9]{64}$/);
     const { desk: initial } = await desk({ action: "job.save", job, receiverHash });
     const run = {
@@ -89,7 +97,9 @@ test("69 · manual schedule receipts survive retries without advancing the clock
       baseUrl: api.baseUrl,
       apiKey: "dummy",
     });
-    expect((await desk(target)).receiverHash).not.toEqual(receiverHash);
+    const rotated = await desk(target);
+    expect(rotated.receiverHash).not.toEqual(receiverHash);
+    expect(rotated.scheduleDestination!.profileRevision).not.toEqual(scheduleDestination!.profileRevision);
     await expect(desk({
       action: "job.save", id: job.id, job, receiverHash,
       expectedRevision: again.desk!.jobs[0].revision,

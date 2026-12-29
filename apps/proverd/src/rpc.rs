@@ -2650,12 +2650,16 @@ pub fn register_all_methods(server: &Arc<RpcServer>, h: Arc<DaemonHandles>) {
                     else { format!("device:{}",ctx.conn.paired_id()) };
                 if req.action == "job.review" {
                     let receiver = tokio::task::spawn_blocking(move || {
-                        rover_orchestrator::DeskSchedule::review_target(&agent, req.thread_id, req.schedule_mode)
+                        rover_orchestrator::DeskSchedule::review_snapshot(&agent, req.thread_id, req.schedule_mode)
                     })
                     .await
                     .map_err(|_| RpcError::invalid_params("schedule preview unavailable"))?
                     .map_err(RpcError::invalid_params)?;
-                    return Ok(json!({"ok":true, "receiverHash":receiver}));
+                    return Ok(json!({
+                        "ok": true,
+                        "receiverHash": receiver.receiver_hash,
+                        "scheduleDestination": receiver.schedule_destination,
+                    }));
                 }
                 if req.action=="job.run" {
                     // A connection closing after confirmation must not abandon a

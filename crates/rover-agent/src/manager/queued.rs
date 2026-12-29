@@ -15,10 +15,22 @@ fn changed() -> AgentError {
     AgentError::InvalidParams("receiver_drifted: check the model, account and permissions".into())
 }
 
+/// The local schedule editor also needs to verify the labels it is showing.
+/// These revisions travel beside the pin, never in the persisted queue digest.
+pub struct ReceiverSnapshot {
+    pub pin: Value,
+    pub profile_revision: String,
+    pub instance_revision: String,
+}
+
 impl AgentManager {
     // Only an opaque revision goes into the queue. The deployment endpoint,
     // instance configuration, command and environment never leave the host.
     pub fn queue_snapshot(&self, th: &Thread, subject: &str) -> AgentResult<Value> {
+        self.receiver_snapshot(th, subject).map(|snapshot| snapshot.pin)
+    }
+
+    fn receiver_snapshot(&self, th: &Thread, subject: &str) -> AgentResult<ReceiverSnapshot> {
         let access = self.store.queue_access_revision(subject)?;
         let profile = if th.profile_id.is_empty() {
             None
@@ -68,7 +80,11 @@ impl AgentManager {
             pin["relayOrigin"]=json!(origin);
             pin["relayBinding"]=json!(binding);
         }
-        Ok(pin)
+        Ok(ReceiverSnapshot {
+            pin,
+            profile_revision: profile.map(|p| p.0).unwrap_or_default(),
+            instance_revision: instance.unwrap_or_default(),
+        })
     }
 
     pub fn prompt_claimed(
@@ -311,7 +327,15 @@ impl AgentManager {
         self.batch_receiver(th, "local")
     }
 
+    pub fn automation_snapshot(&self, th: &Thread) -> AgentResult<ReceiverSnapshot> {
+        self.checked_snapshot(th, "local")
+    }
+
     pub(super) fn batch_receiver(&self, th: &Thread, subject: &str) -> AgentResult<Value> {
+        self.checked_snapshot(th, subject).map(|snapshot| snapshot.pin)
+    }
+
+    fn checked_snapshot(&self, th: &Thread, subject: &str) -> AgentResult<ReceiverSnapshot> {
         if !matches!(th.provider.as_str(),"api" | "cursor")
             && !super::BUILTIN_CLI_OVERRIDE_IDS.contains(&th.provider.as_str())
             && !self.list_custom_providers().iter().any(|c| c.id == th.provider)
@@ -322,7 +346,7 @@ impl AgentManager {
             return Err(AgentError::InvalidParams("select an available automation profile".into()));
         }
         self.checked_instance(&th.provider,&th.instance_id,&th.profile_id)?;
-        self.queue_snapshot(th, subject)
+        self.receiver_snapshot(th, subject)
     }
 
     /// Only the checkout is expected to differ from the source. Preserve the
