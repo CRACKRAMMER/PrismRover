@@ -373,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn shell_bounds_output_and_stops_descendants() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_owned();
+        let path = dir.path().canonicalize().unwrap();
         let out=execute_sandbox_tool(&path,"run_shell",&serde_json::json!({"command":"printf x; yes 中文 | head -c 80000; yes stderr | head -c 80000 >&2"})).await.unwrap();
         assert!(out.ends_with("[truncated]") && out.len() < 25000);
         let cancelled = path.clone();
@@ -381,7 +381,7 @@ mod tests {
             execute_sandbox_tool(
                 &cancelled,
                 "run_shell",
-                &serde_json::json!({"command":"touch ready; (sleep 1; touch orphan) & wait"}),
+                &serde_json::json!({"command":"(touch ready; sleep 1; touch orphan) & wait"}),
             )
             .await
         });
@@ -397,13 +397,15 @@ mod tests {
         assert!(execute_sandbox_tool(
             &path,
             "run_shell",
-            &serde_json::json!({"command":"(sleep 1.2; touch late) & wait","timeoutSec":1})
+            &serde_json::json!({"command":"(touch running; sleep 2; touch late) & wait","timeoutSec":1})
         )
         .await
         .unwrap_err()
         .contains("timed out"));
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-        assert!(!path.join("late").exists() && !path.join("orphan").exists());
+        assert!(path.join("running").exists(), "timeout must exercise a live helper");
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(!path.join("orphan").exists(), "cancelled child survived");
+        assert!(!path.join("late").exists(), "timed out child survived");
     }
 
     #[test]
@@ -441,12 +443,13 @@ mod tests {
         std::fs::write(&outside_file, "TOP_SECRET_NEEDLE_123\n").unwrap();
 
         let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path().canonicalize().unwrap();
         std::fs::write(worktree.path().join("inside.txt"), "INSIDE_MATCH_OK\n").unwrap();
         std::os::unix::fs::symlink(outside.path(), worktree.path().join("link_dir")).unwrap();
         std::os::unix::fs::symlink(&outside_file, worktree.path().join("link_file.txt")).unwrap();
 
         let secret_out = execute_sandbox_tool(
-            worktree.path(),
+            &root,
             "grep_search",
             &json!({ "query": "TOP_SECRET_NEEDLE_123" }),
         )
@@ -455,7 +458,7 @@ mod tests {
         assert_eq!(secret_out, "no matches");
 
         let direct_err = execute_sandbox_tool(
-            worktree.path(),
+            &root,
             "grep_search",
             &json!({ "query": "TOP_SECRET_NEEDLE_123", "path": "link_dir" }),
         )
@@ -463,7 +466,7 @@ mod tests {
         assert!(direct_err.is_err());
 
         let inside_out = execute_sandbox_tool(
-            worktree.path(),
+            &root,
             "grep_search",
             &json!({ "query": "INSIDE_MATCH_OK" }),
         )
@@ -475,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn read_and_search_bound_a_single_long_line_with_utf8() {
         let worktree=tempfile::tempdir().unwrap();
-        let root=worktree.path();
+        let root = &worktree.path().canonicalize().unwrap();
         std::fs::write(root.join("large"),"测试".repeat(42000)).unwrap();
         for tool in ["read_file","grep_search"] {
             let response=execute_sandbox_tool(root,tool,&json!({"path":"large","query":"测试"})).await.unwrap();
@@ -495,6 +498,7 @@ mod tests {
     async fn edit_file_rejects_symlinked_parent_escaping_worktree() {
         let outside = tempfile::tempdir().unwrap();
         let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path().canonicalize().unwrap();
         std::os::unix::fs::symlink(outside.path(), worktree.path().join("escape_dir")).unwrap();
         std::os::unix::fs::symlink(
             outside.path().join("nonexistent_dir"),
@@ -503,7 +507,7 @@ mod tests {
         .unwrap();
 
         let err1 = execute_sandbox_tool(
-            worktree.path(),
+            &root,
             "edit_file",
             &json!({ "path": "escape_dir/sub/pwn.txt", "content": "pwned" }),
         )
@@ -512,7 +516,7 @@ mod tests {
         assert!(!outside.path().join("sub").exists());
 
         let err2 = execute_sandbox_tool(
-            worktree.path(),
+            &root,
             "edit_file",
             &json!({ "path": "dangling_dir/sub/pwn.txt", "content": "pwned" }),
         )
@@ -521,7 +525,7 @@ mod tests {
         assert!(!outside.path().join("nonexistent_dir").exists());
 
         let ok = execute_sandbox_tool(
-            worktree.path(),
+            &root,
             "edit_file",
             &json!({ "path": "nested/ok.txt", "content": "safe" }),
         )

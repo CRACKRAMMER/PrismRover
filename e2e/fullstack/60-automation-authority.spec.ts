@@ -1,4 +1,6 @@
 import { test, expect } from "@playwright/test";
+import { access, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { pairDevice } from "../fixtures/proverd";
 import { withChat } from "../fixtures/chat";
 import type {
@@ -272,5 +274,58 @@ test("60 · paired desk pause is revision bound, job scope is checked and change
     } finally {
       await remote.close();
     }
+  });
+});
+
+test("60 · host setup approval runs the reviewed command and reaps redirected helpers", async ({
+  page,
+}) => {
+  test.skip(process.platform === "win32", "The fixture uses a POSIX shell");
+  await withChat(page, async ({ host, repoPath }) => {
+    const { worktrees: [base] } =
+      await host.rpcCall<RpcResult<"worktree.list">>("worktree.list");
+    // Redirect both pipes. The command can complete successfully while a
+    // background helper still lives. Release that helper only after the RPC.
+    const command = [
+      "(touch ready; for i in 1 2 3 4 5 6 7 8; do",
+      "if test -e release; then touch escaped; exit; fi; sleep 0.1;",
+      "done) </dev/null >/dev/null 2>&1 &",
+      "while ! test -e ready; do sleep 0.02; done; printf setup-complete",
+    ].join(" ");
+    await writeFile(
+      join(repoPath, "prover.yaml"),
+      JSON.stringify({ worktree: { setupCommands: [command] } }),
+    );
+    const { worktree, setupTrustRequired } = await host.rpcCall<
+      RpcResult<"worktree.create">
+    >("worktree.create", {
+      repoId: base.repoId,
+      branch: "check-setup-owner",
+      runSetupCommands: true,
+    });
+    expect(setupTrustRequired?.commands).toEqual([command]);
+    const ready = join(worktree.path, "ready");
+    await expect(access(ready)).rejects.toMatchObject({ code: "ENOENT" });
+    const approval = {
+      repoId: base.repoId,
+      worktreeId: worktree.id,
+      sha256: setupTrustRequired!.sha256,
+    };
+    const controller = await pairDevice(host, "Controller");
+    await expect(controller.call("repo.trustSetup", approval)).rejects.toThrow(
+      /-3200[13]|permission|not allowed|denied|local owner|forbidden/i,
+    );
+    await expect(access(ready)).rejects.toMatchObject({ code: "ENOENT" });
+    const outcome = await host.rpcCall<RpcResult<"repo.trustSetup">>(
+      "repo.trustSetup", approval,
+    );
+    expect(outcome.trusted).toBe(true);
+    expect(outcome.setupLogs?.[0]).toMatch(/\nsetup-complete\s*$/);
+    await access(ready);
+    await writeFile(join(worktree.path, "release"), "");
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    await expect(access(join(worktree.path, "escaped"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 });

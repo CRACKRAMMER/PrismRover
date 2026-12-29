@@ -338,11 +338,8 @@ async fn run_in_sandbox(copy: &Path, command: &str, budget: Duration) -> Option<
             command,
         ]);
     let mut tree = rover_platform::process::ProcessTree::spawn(cmd).ok()?;
-    match tokio::time::timeout(budget, std::pin::Pin::from(tree.child_mut().ok()?.wait())).await {
-        Ok(Ok(status)) => {
-            tree.reaped();
-            Some(status.code().unwrap_or(-1))
-        }
+    match tokio::time::timeout(budget, tree.finish()).await {
+        Ok(Ok(status)) => Some(status.code().unwrap_or(-1)),
         _ => {
             tree.kill_and_wait().await;
             Some(124)

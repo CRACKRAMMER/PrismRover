@@ -97,14 +97,20 @@ impl ProcessTree {
         })
     }
 
-    /// Disarm only after the wrapper and its pipe drains have completed.
-    pub fn reaped(mut self) {
-        self.0.take();
+    fn stop_tree(child: &mut dyn process_wrap::tokio::TokioChildWrapper) {
+        // Stop the shell before signalling the group. Otherwise a concurrent
+        // fork during group traversal can leave a newly created child alive.
+        // After finish() has reaped the leader, only the group is left.
+        #[cfg(unix)]
+        if child.id().is_some() {
+            let _ = child.inner_mut().start_kill();
+        }
+        let _ = child.start_kill();
     }
 
     pub async fn kill_and_wait(&mut self) {
         if let Some(mut proc) = self.0.take() {
-            let _ = proc.start_kill();
+            Self::stop_tree(&mut *proc);
             let _ = std::pin::Pin::from(proc.wait()).await;
         }
     }
@@ -113,7 +119,7 @@ impl ProcessTree {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.start_kill();
+            Self::stop_tree(&mut *child);
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     let _ = std::pin::Pin::from(child.wait()).await;

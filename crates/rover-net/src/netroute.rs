@@ -275,7 +275,6 @@ pub async fn listener_endpoints(disc: &DiscoveryResult, bound: SocketAddr) -> Ve
 
 async fn query_tailscale_magic_dns() -> Option<String> {
     use rover_platform::process::ProcessTree;
-    use tokio::io::AsyncReadExt;
     let path = std::env::var_os("PATH")?;
     let binary = std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
@@ -288,22 +287,11 @@ async fn query_tailscale_magic_dns() -> Option<String> {
         .stderr(Stdio::null());
     // A slow CLI must not hold up host startup, leak a child or fill memory.
     tokio::time::timeout(std::time::Duration::from_millis(900), async move {
-        let mut tree = ProcessTree::spawn(cmd).ok()?;
-        let child = tree.child_mut().ok()?;
-        let mut data = Vec::new();
-        const MAX: u64 = 1024 * 1024;
-        let count = child
-            .stdout()
-            .take()?
-            .take(MAX + 1)
-            .read_to_end(&mut data)
-            .await
-            .ok()?;
-        if count as u64 > MAX || !std::pin::Pin::from(child.wait()).await.ok()?.success() {
+        let output = ProcessTree::output(cmd, 1024 * 1024).await.ok()?;
+        if !output.status.success() {
             return None;
         }
-        tree.reaped();
-        tailscale_name(&data)
+        tailscale_name(&output.stdout)
     })
     .await
     .ok()

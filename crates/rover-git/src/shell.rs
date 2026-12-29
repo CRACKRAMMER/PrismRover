@@ -233,7 +233,7 @@ async fn capture_command(
         tokio::try_join!(
             drain_pipe(stdout, capture),
             drain_pipe(stderr, capture),
-            std::pin::Pin::from(proc.wait())
+            child.finish()
         )
     })
     .await;
@@ -250,7 +250,6 @@ async fn capture_command(
             });
         }
     };
-    child.reaped();
     Ok((stdout, stderr, status))
 }
 
@@ -283,12 +282,39 @@ async fn drain_pipe(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_shell_does_not_leave_redirected_background_children_running() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // The helper closes both pipes. Read completion alone is not proof
+        // the group has exited. Release it only after the shell has returned.
+        let script = r#"
+            (touch ready; for i in 1 2 3 4 5; do
+                if test -e release; then touch leak; exit; fi
+                sleep 0.1
+            done) </dev/null >/dev/null 2>&1 &
+            while ! test -e ready; do sleep 0.02; done
+            printf finished
+        "#;
+        let (out, _, status) = run(&root, script, Duration::from_secs(5), Capture::Head)
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(out, b"finished");
+        assert!(root.join("ready").is_file());
+        std::fs::write(root.join("release"), "").unwrap();
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(!root.join("leak").exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn read_only_commands_get_a_private_filesystem_without_daemon_credentials() {
         use super::*;
         let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("checkout");
+        let root = d.path().canonicalize().unwrap().join("checkout");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join("message"), "content").unwrap();
         std::fs::write(d.path().join("sibling"), "other").unwrap();

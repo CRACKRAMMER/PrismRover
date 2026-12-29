@@ -203,6 +203,7 @@ async fn sandbox_tools_confines_file_ops_to_worktree_rejects_escape_and_terminat
     let tmp = tempdir().unwrap();
     let wt = tmp.path().join("wt");
     std::fs::create_dir_all(&wt).unwrap();
+    let wt = wt.canonicalize().unwrap();
     std::fs::write(tmp.path().join("secret.txt"), "OUTSIDE").unwrap();
     std::fs::write(wt.join("hello.txt"), "alpha\nbeta\n").unwrap();
 
@@ -270,13 +271,14 @@ async fn sandbox_tools_confines_file_ops_to_worktree_rejects_escape_and_terminat
 async fn permission_waiter_lifecycle_handles_allow_once_allow_always_deny_reason_and_cancel_unblock()
 {
     let dir = tempdir().unwrap();
-    let (agent, store) = make_test_agent(dir.path());
+    let root = dir.path().canonicalize().unwrap();
+    let (agent, store) = make_test_agent(&root);
     store
         .upsert_repository(rover_protocol::Repository {
             id: "repo_perm".into(),
             kind: "folder".into(),
             name: "perm-demo".into(),
-            path: dir.path().to_string_lossy().into_owned(),
+            path: root.to_string_lossy().into_owned(),
             default_branch: "main".into(),
             ..Default::default()
         })
@@ -291,7 +293,7 @@ async fn permission_waiter_lifecycle_handles_allow_once_allow_always_deny_reason
             target_id: "local".into(),
             name: "main".into(),
             branch: "main".into(),
-            path: dir.path().to_string_lossy().into_owned(),
+            path: root.to_string_lossy().into_owned(),
             ..Default::default()
         })
         .unwrap();
