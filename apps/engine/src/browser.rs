@@ -541,6 +541,16 @@ impl Drop for Browser {
     }
 }
 
+fn check_startup(status: Option<std::process::ExitStatus>, elapsed: Duration) -> Result<()> {
+    // An early exit is not a timeout. Report only its status, never the
+    // browser's stderr, command line, profile path or debugging endpoint.
+    if let Some(status) = status {
+        bail!("Chromium exited before opening its debugging endpoint ({status}). Check the selected browser and its sandbox support.");
+    }
+    ensure!(elapsed < Duration::from_secs(10), "Chromium did not start within 10s");
+    Ok(())
+}
+
 impl Browser {
     pub async fn open(
         raw_url: &str,
@@ -594,10 +604,7 @@ impl Browser {
             let leader = &mut proc.child;
             #[cfg(windows)]
             let leader = proc.child.leader()?;
-            ensure!(
-                leader.try_wait()?.is_none() && start.elapsed().as_secs() < 10,
-                "Chromium did not start within 10s"
-            );
+            check_startup(leader.try_wait()?, start.elapsed())?;
             if let Some(endpoint) = devtools_endpoint(&proc.backing)? {
                 break endpoint;
             }
@@ -2032,6 +2039,18 @@ fn parse_key_combo(combo: &str) -> Result<ParsedKeyCombo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_exiting_before_cdp_is_not_a_slow_start() {
+        assert!(check_startup(None, Duration::from_millis(9999)).is_ok());
+        let timeout = check_startup(None, Duration::from_secs(10)).unwrap_err();
+        assert!(timeout.to_string().contains("10s"));
+        // Even a successful launcher exit cannot provide a usable browser.
+        let early = check_startup(Some(std::process::ExitStatus::default()), Duration::ZERO)
+            .unwrap_err().to_string();
+        assert!(early.contains("exited before"));
+        assert!(!early.contains("10s"));
+    }
 
     #[test]
     fn profiles_use_exact_portable_names_and_lock_before_cleanup() {

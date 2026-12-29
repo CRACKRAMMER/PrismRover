@@ -89,8 +89,17 @@ jobs:
       - name: Exercise Chromium CDP, privacy revocation and PTY recovery
         timeout-minutes: 4
         run: |
-          export PRISM_ROVER_BROWSER="$(node -p "require('playwright').chromium.executablePath()")"
+          # The engine starts a sandboxed browser itself. Prefer the image's
+          # system Chrome, which has the OS sandbox integration. Playwright's
+          # downloaded binary still serves the separate Playwright suites.
+          if test -x /opt/google/chrome/chrome; then
+            PRISM_ROVER_BROWSER=/opt/google/chrome/chrome
+          else
+            PRISM_ROVER_BROWSER="$(node -p "require('playwright').chromium.executablePath()")"
+          fi
+          export PRISM_ROVER_BROWSER
           test -x "$PRISM_ROVER_BROWSER"
+          "$PRISM_ROVER_BROWSER" --version
           node scripts/engine-automation.mjs target/release/proverd target/release/rover-engine
           node scripts/verify-automation-v2.mjs target/release/proverd target/release/rover-engine
 

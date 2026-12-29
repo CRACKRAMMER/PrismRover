@@ -86,7 +86,7 @@ jobs:
       - run: npm run protocol:check
       - run: npm --prefix apps/web run test
       - run: npm --prefix apps/web run build
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test --locked
         working-directory: apps/native/src-tauri
       - name: Package with matching Rust sidecars

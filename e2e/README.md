@@ -54,7 +54,11 @@ npm run test:timeline -- --soak
 PRISM_SOAK=1 PRISM_TEST_PYTHON=/usr/bin/python3 npm run test:stability
 
 # Chromium CDP and virtual desktop integration, using only local pages
-export PRISM_ROVER_BROWSER="$(node -p "require('playwright').chromium.executablePath()")"
+if test -x /opt/google/chrome/chrome; then
+  export PRISM_ROVER_BROWSER=/opt/google/chrome/chrome
+else
+  export PRISM_ROVER_BROWSER="$(node -p "require('playwright').chromium.executablePath()")"
+fi
 node scripts/engine-automation.mjs "$PROVERD" target/release/rover-engine
 node scripts/verify-automation-v2.mjs "$PROVERD" target/release/rover-engine
 
