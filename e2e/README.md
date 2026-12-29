@@ -121,6 +121,18 @@ On a separate fresh disposable emulator with both test packages installed, run `
 
 The distributor is a test-only APK without network permission. With `--adb-reverse` the emulator reaches a private WSS host on an ephemeral loopback mapping. The script removes only that mapping. The fallback for a local emulator with a working virtual network is `10.0.2.2`. A signed coordinator test captures the webhook body independently. No production push provider, FCM delivery, OEM background policy or internet traversal is exercised. Pull requests, main, manual and scheduled runs exercise both notification modes. The CI entry point clears the two disposable apps between runs. Local invocations must not point to developer devices.
 
+### Upgrade an installed release
+
+Use a separate, empty disposable emulator with the same isolation flags and loopback-only host setup. Install the previous signed PrismRover release and keep `aapt2` from the SDK build tools in `PATH`. Both APKs must use the same signing identity.
+
+```bash
+adb -s "$ANDROID_SERIAL" install --no-incremental "$PREVIOUS_APK"
+adb -s "$ANDROID_SERIAL" shell settings put secure show_ime_with_hard_keyboard 1
+python3 scripts/smoke-android.py --adb-reverse --upgrade-to "$NEW_APK"
+```
+
+The journey pairs with a temporary host, confirms the pending device suffix, creates an unsent draft, then uses `adb install -r`. It verifies the device identity, role, unchanged session list, draft isolation across two same-titled chats and return from Total usage. A failed replacement ends the run. The test never falls back to uninstalling or clearing data. Both normal pairing journeys also check the Android suffix before granting access. The second journey verifies that a rejected pin leaves the original invitation usable with Enter.
+
 ## Adding a New Golden Journey
 
 1. Create `e2e/fullstack/NN-your-journey.spec.ts`.

@@ -399,7 +399,7 @@ def tap_offline(tunnel):
                        check=True, timeout=10, stdout=subprocess.DEVNULL)
 
 
-def choose_current(project):
+def choose_current(project, *, previous_release=False):
     """Select one of two same-titled conversations by its project in the drawer."""
     def row():
         sections = {}
@@ -425,8 +425,10 @@ def choose_current(project):
                 matches[sections[max(previous)]] = n
         return matches.get(project) if len(matches) == 2 else None
     tap(wait_for(row, "matching project and thread", attempts=4))
-    wait_for(lambda: find([project]) and not exact("关闭", "Close"),
-             "current project in chat header", attempts=5)
+    # Older releases only displayed the title, even for same-titled chats.
+    header = "Current chat" if previous_release else project
+    wait_for(lambda: find([header]) and not exact("关闭", "Close"),
+             "current conversation in chat header", attempts=5)
 
 
 def verify_twin_draft():
@@ -910,6 +912,70 @@ def revoked_wake(device_id, reclaim):
                     rpc("permission.resolve", permissionId=p["id"], decision="deny")
 
 
+def verify_upgrade(apk):
+    """Run only in a fresh emulator with the prior signed release installed."""
+    assert shell("getprop", "ro.kernel.qemu").strip() == "1"
+    package = subprocess.check_output(
+        ["aapt2", "dump", "badging", str(apk)], text=True, timeout=30
+    ).splitlines()
+    assert any(line.startswith(f"package: name='{app}' ") for line in package), (
+        "Expected a PrismRover upgrade APK"
+    )
+
+    def start():
+        result = shell("am", "start", "-W", "-n", app + "/.MainActivity")
+        assert "Status: ok" in result
+        wait_for(ui["current"], "app foreground after launch", attempts=90)
+
+    def open_threads():
+        hit("打开节点与 Worktree 抽屉", "Open nodes and worktrees drawer")
+        wait_for(lambda: find(["Review target"]), "paired host drawer")
+
+    shell("am", "force-stop", app)
+    start()
+    init_repo()
+    init_repo("second-project")
+    device = pair()
+    open_threads()
+    choose_current("mobile-project", previous_release=True)
+    tap(wait_for(lambda: next((n for n in reversed(nodes())
+                               if n["class"] == "android.widget.EditText"
+                               and n["password"] == "false"
+                               and n["bounds"] != "[0,0][0,0]"), None), "chat composer"))
+    shell("input", "text", "BeforeUpdate")
+    wait_for(lambda: find(["BeforeUpdate"]), "draft before upgrade")
+    if ui["ime_visible"]():
+        shell("input", "keyevent", "BACK")
+    assert not api.history
+    before = sorted(t["id"] for t in rpc("thread.list")["threads"])
+    print("PASS previous release paired and kept an unsent draft")
+
+    # A normal package replacement retains the existing app's private storage.
+    # Never retry as a fresh install, permit a downgrade, or copy any secrets.
+    shell("input", "keyevent", "HOME")
+    wait_for(lambda: not ui["current"](), "background before package replacement")
+    subprocess.run(["adb", "-s", serial, "install", "--no-incremental", "-r", str(apk)],
+                   check=True, timeout=120)
+    start()
+    open_threads()
+    choose_current("second-project")
+    assert not find(["BeforeUpdate"]), "draft appeared in a different conversation"
+    open_threads()
+    choose_current("mobile-project")
+    wait_for(lambda: find(["BeforeUpdate"]), "same draft after Android package update")
+    print("PASS prior draft in exact original project after update")
+    devices = rpc("device.list")["devices"]
+    assert len(devices) == 1 and devices[0]["id"] == device and devices[0]["access"] == "control"
+    hit("设置", "Settings")
+    hit("总用量", "Total usage")
+    wait_for_usage()
+    hit("完成", "Done")
+    wait_for(lambda: find(["BeforeUpdate"]), "draft after settings return")
+    assert before == sorted(t["id"] for t in rpc("thread.list")["threads"])
+    assert not api.history
+    print("PASS upgrade on the same identity, activity, permission and usage, without a prompt or new session")
+
+
 def journey(no_notifications, tunnel):
     assert shell("getprop", "ro.kernel.qemu").strip() == "1"
     # The preceding Back test can still be finishing its activity on the launcher.
@@ -1000,7 +1066,15 @@ if __name__ == "__main__":
     parser.add_argument("--no-notifications", action="store_true")
     parser.add_argument("--adb-reverse", action="store_true",
                         help="Use an ephemeral TCP tunnel on an emulator with no network interface")
+    parser.add_argument("--upgrade-to", type=Path,
+                        help="Check in-place replacement of a prior release on a fresh test emulator")
     args = parser.parse_args()
+    if args.upgrade_to:
+        if args.no_notifications or not args.adb_reverse:
+            parser.error("--upgrade-to requires --adb-reverse and its own fresh emulator")
+        args.upgrade_to = args.upgrade_to.resolve(strict=True)
+        if not args.upgrade_to.is_file() or args.upgrade_to.suffix != ".apk":
+            parser.error("Expected an APK file")
     with tempfile.TemporaryDirectory(prefix="rover-android-") as home:
         tools = Path(home, "bin")
         tools.mkdir()
@@ -1048,7 +1122,10 @@ if __name__ == "__main__":
                 else:
                     runtime["phoneUrl"] = runtime["localWsUrl"].replace("127.0.0.1", "10.0.2.2")
                 with Api() as api:
-                    journey(args.no_notifications, tunnel)
+                    if args.upgrade_to:
+                        verify_upgrade(args.upgrade_to)
+                    else:
+                        journey(args.no_notifications, tunnel)
             finally:
                 if tunnel is not None:
                     subprocess.run(["adb", "-s", serial, "reverse", "--remove", f"tcp:{tunnel}"],
