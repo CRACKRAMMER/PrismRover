@@ -54,6 +54,7 @@
 | 编辑文件后误报检出目录被替换 | 在 Windows 兼容环境里，增删子项后三次读到不同的目录创建时间，物理目录没有更换。Windows 上的[检出校验](../../crates/rover-git/src/manager/checkout_binding.rs)改用[卷号和完整文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)。**此前使用时间戳绑定的 Windows 待执行操作可能需要重新确认**。无法核对物理目录时继续禁止自动写入。 |
 | 目录监听线程在 Windows 退出 | 将文件通知库从 7.0.0 升至 8.2.2，增加[连续短文件名和中文文件名回归](../../crates/rover-git/src/fs.rs)，验证后续文件通知仍能到达。监听测试先收到源目录的探针事件，再写入顶层和嵌套的 `target`，逐批检查上报的相对路径，直到收到 `src/main.rs` 的真实改动。 |
 | 初始化命令退出后子进程仍在写入 | 在改动前用[主机审批端到端测试](../../e2e/fullstack/60-automation-authority.spec.ts)复现，修复后连续三轮通过。命令完成、取消或超时均由[进程所有者](../../crates/rover-platform/src/process.rs)终止同组助手。测试同时验证配对控制端无法替主机授权。 |
+| Linux 归档工具冷启动使整组测试提前退出 | [包验证回归](../../scripts/native-isolation.test.mjs)为每个异常包单独建目录，按步骤限时并核对具体失败原因。Debian 和 AppImage 均验证缺失、无执行权、软链接、替换内容四种异常。给 `tar` 和 `objcopy` 分别注入启动延迟后，旧检查均超时，新检查按预期拦截全部八种异常。 |
 | macOS 检查主程序时提示缺少签名资源 | [原生包校验](../../scripts/smoke-macos-app.sh)按 [Apple 的完整应用包验证方法](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)检查 `PrismRover.app` 及其资源，另行校验三个辅助程序。[离线回归](../../scripts/native-isolation.test.mjs)覆盖应用签名、辅助程序、缺失签名和损坏的资源封装。 |
 | 清理预览遇到非标准文件名 | [文件名回归](../../crates/rover-git/src/space_cleanup/scan_tests.rs)覆盖反斜线、换行和非法 UTF-8。在不允许创建非法文件名的卷上，仍通过临时 Git 索引注入原始字节，验证预览和执行都拒绝清理，保留原文件。 |
 | 隔离桌面首帧没有窗口 | [虚拟显示测试](../../scripts/verify-automation-v2.mjs)让 GTK 应用在首帧之后才显示。在同一隔离显示器上重新取景，按标题确认目标窗口，只点击一次，并核对 GTK 的点击回执。 |

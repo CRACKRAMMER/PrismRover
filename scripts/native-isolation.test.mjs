@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, existsSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -142,56 +144,87 @@ test("packaged CLI probes run outside the checkout without inherited user enviro
   }finally{rmSync(root,{force:true,recursive:true});}
 });
 
-test("Debian smoke fails before launch for missing, inactive or substituted sidecars", {skip:process.platform!=="linux"},()=>{
-  const root=mkdtempSync(join(tmpdir(),"rover-deb-"));
-  try {
-    const env={HOME:root,PATH:"/usr/bin:/bin",TMPDIR:root};
-    const result=spawnSync("bash",["-eu","-c",[
-      'cd "$1"', "mkdir -p bundle/deb usr/bin",
-      'printf "2.0\\n" > debian-binary',
-      'for name in prism-rover-native prover proverd rover-engine; do echo stub > "$name"; chmod 700 "$name"; done',
-      'for state in missing inactive wrong; do',
-      '  cp -p prism-rover-native prover proverd usr/bin/',
-      '  if test "$state" = inactive; then cp -p rover-engine usr/bin/; chmod 600 usr/bin/rover-engine; fi',
-      '  if test "$state" = wrong; then echo changed > usr/bin/rover-engine; chmod 700 usr/bin/rover-engine; fi',
-      '  tar czf data.tar.gz usr; ar rc bundle/deb/app.deb debian-binary data.tar.gz',
-      '  if bash "$2" "$1" 2>diagnostic; then exit 5; fi',
-      '  grep -q "packaged executable rover-engine" diagnostic',
-      'done'
-    ].join("\n"),"bash",root,join(process.cwd(),"scripts/smoke-deb.sh")],{env,timeout:6000});
-    assert.ifError(result.error);
-    assert.equal(result.status,0, result.stderr.toString());
-  }finally{rmSync(root,{force:true,recursive:true});}
+// Each case gets a fresh package. Bound each tool independently so a cold
+// compiler or archive tool cannot consume the budget for the next check.
+function invalidSidecars(format, verify) {
+  for (const state of ["missing", "inactive", "linked", "wrong"]) {
+    const root = mkdtempSync(join(tmpdir(), `rover-${format}-`));
+    try {
+      const run = (command, args, status = 0) => {
+        const result = spawnSync(command, args, {
+          cwd: root,
+          env: { HOME: root, PATH: "/usr/bin:/bin", TMPDIR: root, LC_ALL: "C" },
+          encoding: "utf8",
+          timeout: 15_000,
+        });
+        const stage = `${format} ${state} / ${command}`;
+        if (result.error) throw new Error(stage, { cause: result.error });
+        const diagnostic = result.stdout + result.stderr;
+        assert.equal(result.status, status, `${stage}: ${diagnostic}`);
+        return diagnostic;
+      };
+
+      const bin = join(root, format === "deb" ? "" : "fixture", "usr", "bin");
+      const bundle = join(root, "bundle", format);
+      mkdirSync(bin, { recursive: true });
+      mkdirSync(bundle, { recursive: true });
+      // A link to a real, identical executable must still be rejected.
+      const stub = readFileSync("/usr/bin/true");
+      for (const name of ["prover", "proverd", "rover-engine"]) {
+        writeFileSync(join(root, name), stub, { mode: 0o700 });
+        if (name !== "rover-engine") writeFileSync(join(bin, name), stub, { mode: 0o700 });
+      }
+      const engine = join(bin, "rover-engine");
+      if (state === "inactive") writeFileSync(engine, stub, { mode: 0o600 });
+      if (state === "linked") symlinkSync("prover", engine);
+      if (state === "wrong") writeFileSync(engine, readFileSync("/usr/bin/false"), { mode: 0o700 });
+      verify({ root, bin, bundle, state, run });
+      assert.equal(existsSync(join(root, "launched")), false, state);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+}
+
+test("Debian smoke rejects missing, inactive, linked and substituted sidecars before launch", {
+  skip: process.platform !== "linux",
+}, () => {
+  const script = join(process.cwd(), "scripts/smoke-deb.sh");
+  invalidSidecars("deb", ({ root, bin, state, run }) => {
+    writeFileSync(join(root, "debian-binary"), "2.0\n");
+    const stub = '#!/bin/sh\n: > "$HOME/launched"\n';
+    for (const path of [bin, root]) {
+      writeFileSync(join(path, "prism-rover-native"), stub, { mode: 0o700 });
+    }
+    run("tar", ["czf", "data.tar.gz", "usr"]);
+    run("ar", ["rc", "bundle/deb/app.deb", "debian-binary", "data.tar.gz"]);
+    const diagnostic = run("bash", [script, root], 2);
+    assert.match(diagnostic, state === "wrong"
+      ? /Mismatched packaged executable rover-engine/
+      : /Missing or invalid packaged executable rover-engine/, state);
+  });
 });
 
 test("AppImage checks the packaged code and data before running the launcher", {
-  skip:process.platform!=="linux"
-},()=>{
-  const root=mkdtempSync(join(tmpdir(),"rover-appimage-"));
-  try {
-    const env={HOME:root,PATH:"/usr/bin:/bin",TMPDIR:root};
-    const result=spawnSync("bash",["-eu","-c",[
-      'cd "$1"', 'mkdir -p bundle/appimage fixture/usr/bin',
-      'printf "%s\\n" "#!/bin/bash" \'test "$1" = "--appimage-extract" || exit 1\' \'cp -r "$HOME/fixture" squashfs-root\' >bundle/appimage/test.AppImage',
-      'printf "%s\\n" "#!/bin/bash" \'touch "$HOME/launched"\' >fixture/AppRun',
-      'chmod 700 bundle/appimage/test.AppImage fixture/AppRun',
-      'echo \'const char tag[] = "__TAURI_BUNDLE_TYPE_VAR_UNK"; int main(){return 0;}\' >launcher.c',
-      'cc launcher.c -o prism-rover-native',
-      'sed s/VAR_UNK/VAR_APP/ launcher.c | cc -x c - -o fixture/usr/bin/prism-rover-native',
-      'for name in prover proverd rover-engine; do cp /usr/bin/true "$name"; cp "$name" fixture/usr/bin/; done',
-      'for state in inactive symlink changed; do',
-      '  engine=fixture/usr/bin/rover-engine; rm "$engine"',
-      '  if test "$state" = inactive; then cp rover-engine "$engine"; chmod 600 "$engine"; fi',
-      '  if test "$state" = symlink; then ln -s "$HOME/rover-engine" "$engine"; fi',
-      '  if test "$state" = changed; then cp /usr/bin/false "$engine"; fi',
-      '  if bash "$2" "$1" >diagnostic 2>&1; then exit 5; fi',
-      '  test ! -e launched',
-      '  grep -Eq "packaged executable rover-engine|packed-(data|code) differ" diagnostic || { cat diagnostic >&2; exit 1; }',
-      'done'
-    ].join("\n"),"bash",root,join(process.cwd(),"scripts/smoke-appimage.sh")],{env,timeout:10000});
-    assert.ifError(result.error);
-    assert.equal(result.status,0,result.stderr.toString());
-  }finally{rmSync(root,{force:true,recursive:true});}
+  skip: process.platform !== "linux",
+}, () => {
+  const script = join(process.cwd(), "scripts/smoke-appimage.sh");
+  invalidSidecars("appimage", ({ root, bin, bundle, state, run }) => {
+    writeFileSync(join(bundle, "test.AppImage"), `#!/bin/bash
+test "$1" = "--appimage-extract" || exit 1
+cp -r "$HOME/fixture" squashfs-root
+`, { mode: 0o700 });
+    writeFileSync(join(root, "fixture/AppRun"), '#!/bin/bash\ntouch "$HOME/launched"\n', { mode: 0o700 });
+    const launcher = 'const char tag[] = "__TAURI_BUNDLE_TYPE_VAR_UNK"; int main(){return 0;}\n';
+    writeFileSync(join(root, "launcher.c"), launcher);
+    run("cc", ["launcher.c", "-o", "prism-rover-native"]);
+    writeFileSync(join(root, "launcher.c"), launcher.replace("VAR_UNK", "VAR_APP"));
+    run("cc", ["launcher.c", "-o", join(bin, "prism-rover-native")]);
+    const diagnostic = run("bash", [script, root], state === "wrong" ? 1 : 2);
+    assert.match(diagnostic, state === "wrong"
+      ? /packed-(data|code) differ/
+      : /Missing or invalid packaged executable rover-engine/, state);
+  });
 });
 
 test("macOS verifies the app resource seal and each sidecar before launch", {
