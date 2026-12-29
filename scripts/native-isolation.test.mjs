@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -47,6 +47,59 @@ test(
     }
   },
 );
+
+test("Android waits for a completed launcher transition before probing the app", {
+  skip: process.platform === "win32",
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), "prism-home-transition-"));
+  try {
+    // Keep all commands in the disposable fixture. Model an accepted HOME
+    // key whose delayed effect would steal focus after am start -W.
+    mkdirSync(join(dir, "scripts"));
+    writeFileSync(join(dir, "scripts/smoke-android-vault.sh"), ":\n");
+    writeFileSync(join(dir, "scripts/install-smoke-distributor.sh"), ': > "$HOME/installed"\n');
+    writeFileSync(join(dir, "adb"), `#!/bin/sh
+case "$*" in
+  devices) echo 'List of devices attached'; echo 'emulator-5554 device';;
+  get-serialno) echo emulator-5554;;
+  '-s emulator-5554 shell getprop ro.kernel.qemu') echo 1;;
+  'shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME')
+    if [ -e "$HOME/installed" ]; then
+      if [ "$STALL" = 1 ]; then echo 'Status: timeout'; exit 0; fi
+      : > "$HOME/ready"
+    fi
+    echo 'Status: ok';;
+  'shell input keyevent KEYCODE_HOME') : > "$HOME/racing";;
+esac
+`, { mode: 0o700 });
+    // Exit at the real back-test boundary. Never start another interpreter.
+    writeFileSync(join(dir, "python3"), `#!/bin/sh
+: > "$HOME/probed"
+test -f "$HOME/ready" && test ! -f "$HOME/racing" || exit 31
+exit 42
+`, { mode: 0o700 });
+    const probe = (stall) => spawnSync("bash", [join(process.cwd(), "scripts/ci-android.sh")], {
+      cwd: dir,
+      env: {
+        HOME: dir, PATH: dir + ":/usr/bin:/bin", RUNNER_TEMP: dir,
+        PRISM_DISPOSABLE_ANDROID: "1", STALL: stall,
+      },
+      timeout: 5000, encoding: "utf8",
+    });
+    const result = probe("0");
+    assert.ifError(result.error);
+    assert.equal(result.status, 42, result.stderr);
+    rmSync(join(dir, "probed"));
+    rmSync(join(dir, "ready"));
+    const stalled = probe("1");
+    assert.ifError(stalled.error);
+    assert.notEqual(stalled.status, 0);
+    assert.equal(existsSync(join(dir, "probed")), false);
+    assert.match(stalled.stderr, /launcher/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("packaged CLI probes run outside the checkout without inherited user environment", {skip:process.platform==="win32"},()=>{
   const root=mkdtempSync(join(tmpdir(),"rover-cli-env-"));
