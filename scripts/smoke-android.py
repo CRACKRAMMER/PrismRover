@@ -315,7 +315,15 @@ def register():
     # Explicitly wake the newly installed distributor before implicit registration.
     deliver()
     hit("设置", "Settings")
+    wait_for(lambda: exact("总用量", "Total usage"), "settings directory")
+    ui["capture"]("mobile-settings")
+    hit("总用量", "Total usage")
+    wait_for(lambda: find(["总 Token", "Total tokens", "本时段暂无用量记录",
+                           "No requests in this period"]), "paired usage loaded")
+    ui["capture"]("mobile-usage")
+    shell("input", "keyevent", "BACK")
     hit("主机与设备", "Host & devices")
+    print("PASS paired usage in settings, Android back to directory and open host devices")
     hit("io.heckel.ntfy")
     shell("input", "keyevent", "KEYCODE_MOVE_END")
     shell("input", "keyevent", *(["KEYCODE_DEL"] * 18))

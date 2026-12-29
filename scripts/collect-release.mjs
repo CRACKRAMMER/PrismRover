@@ -33,20 +33,24 @@ async function regular(path) {
 
 const bundle = `${native}/target/release/bundle`;
 const apk = `${native}/gen/android/app/build/outputs/apk/universal/release`;
+const appImage = [
+  `${bundle}/appimage/PrismRover_${version}_amd64.AppImage`,
+  "linux-x86_64.AppImage",
+];
 const targets = {
+  appimage: [appImage],
   linux: [
-    [
-      `${bundle}/appimage/PrismRover_${version}_amd64.AppImage`,
-      "linux-x86_64.AppImage",
-    ],
+    appImage,
     [`${bundle}/deb/PrismRover_${version}_amd64.deb`, "linux-amd64.deb"],
   ],
   android: [[`${apk}/app-universal-release.apk`, "android-universal.apk"]],
 };
 const inputs = [];
-for (const target of new Set(process.argv.slice(2))) {
+const requested = new Set(process.argv.slice(2));
+if (requested.has("linux")) requested.delete("appimage");
+for (const target of requested) {
   if (!Object.hasOwn(targets, target))
-    throw new Error("Expected linux or android");
+    throw new Error("Expected linux, appimage or android");
   if (target === "android") {
     const metadata = join(apk, "output-metadata.json");
     await regular(metadata);

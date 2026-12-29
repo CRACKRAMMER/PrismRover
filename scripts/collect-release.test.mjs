@@ -55,7 +55,7 @@ test("collect verified names flat, hashing retained packages without deleting ot
   f.write("releases/history/retained.apk", "history");
   f.write("releases/PrismRover-0.8.0-test.dmg", "prior");
   f.write("releases/" + dest, "obsolete");
-  const result = f.run("linux", "linux");
+  const result = f.run("linux", "linux", "appimage");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(f.read("releases/" + dest), "image");
   assert.equal(f.read("releases/history/retained.apk"), "history");
@@ -71,6 +71,21 @@ test("collect verified names flat, hashing retained packages without deleting ot
     );
   }
   assert.equal(readdirSync(f.path("releases")).length, 5);
+});
+test("an AppImage-only build does not require or replace an older deb", (t) => {
+  const f = setup(t);
+  const retained = "PrismRover-1.0.2-linux-amd64.deb";
+  f.write("releases/" + retained, "prior-deb");
+  rmSync(f.path(deb));
+  const result = f.run("appimage");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(f.read("releases/" + dest), "image");
+  assert.equal(f.read("releases/" + retained), "prior-deb");
+  const entries = f.read("releases/SHA256SUMS.txt");
+  for (const name of [dest, retained]) {
+    const digest = createHash("sha256").update(f.read("releases/" + name)).digest("hex");
+    assert.ok(entries.includes(`${digest}  ${name}\n`));
+  }
 });
 test("a failed second destination cannot replace a known good image or checksum list", (t) => {
   const f = setup(t);

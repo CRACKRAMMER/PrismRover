@@ -400,6 +400,24 @@ class Desktop:
             view.close()
         print("PASS XDG shortcut portal on private D-Bus, denial, assignment, activation, revoke and cancel")
 
+    def verify_settings(self, js):
+        # Exercise the packaged WebKit view reached from the real tray. The
+        # previous toolbar routed usage to a different, top-level surface.
+        wait_for(lambda: js("""
+            const nav = document.querySelector('[data-testid=settings-nav-groups]');
+            const rows = nav?.querySelectorAll('[data-testid^=settings-group-]');
+            return rows?.length === 12 && Array.from(rows).every(row => row.offsetHeight > 0);
+        """), "three sections with twelve settings destinations")
+        js("document.querySelector('[data-testid=settings-group-usage]').click()")
+        wait_for(lambda: js("""
+            const usage = document.querySelector(
+                '.settings-center[data-page=usage] [data-testid=usage-workspace]');
+            return !!usage?.querySelector('[data-testid=usage-kpi-tokens], .usage-status[role=status]')
+                && document.activeElement?.id === 'settings-page'
+                && !Array.from(usage.querySelectorAll('select')).some(el => el.offsetHeight);
+        """), "loaded usage in settings with page focus and themed controls")
+        print("PASS WebKit settings navigation, total usage and keyboard focus")
+
     def verify_window_shortcut(self, invoke, js):
         # Record through the actual settings view. Only inject input into
         # the private X display, with no access to the host desktop.

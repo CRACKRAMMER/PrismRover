@@ -1,5 +1,6 @@
 """Run the packaged WebView in a private bus, vault, runtime and X server."""
 
+import base64
 import json
 import os
 import secrets
@@ -62,6 +63,15 @@ def check(app):
         )
         with urllib.request.urlopen(req, timeout=30) as response:
             return json.load(response)["value"]
+
+    def capture(page):
+        if os.environ.get("PRISM_TEST_SETTINGS_CAPTURE") == "1":
+            # Only the app WebView on two known settings pages. Never export
+            # the screen, pairing flow or account configuration.
+            assert js("return document.querySelector('.settings-center')?.dataset.page") == page
+            png = base64.b64decode(request(session + "/screenshot"), validate=True)
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            (root / f"desktop-{page}.png").write_bytes(png)
 
     def invoke(command, **params):
         reply = request(
@@ -182,6 +192,9 @@ def check(app):
                 desktop.verify_power(invoke)
                 desktop.verify_portal(invoke)
                 desktop.verify_tray(invoke, js)
+                capture("general")
+                desktop.verify_settings(js)
+                capture("usage")
                 desktop.verify_window_shortcut(invoke, js)
                 verify_sharing(invoke, js, request, session, record)
                 worktree = prepare_project(invoke)
@@ -290,6 +303,9 @@ if __name__ == "__main__":
                 image = Path(os.environ["PRISM_TEST_APPIMAGE"]).resolve(strict=True)
                 assert image.is_file() and image.suffix == ".AppImage"
                 env["APPIMAGE"] = str(image)
+            output = os.environ.get("DESKTOP_TEST_OUTPUT") if not sys.argv[2:] else None
+            if output:
+                env["PRISM_TEST_SETTINGS_CAPTURE"] = "1"
             (root / "run").mkdir(mode=0o700)
             # No activation directory. Host portal services can otherwise mount
             # a FUSE document store in our temporary XDG_RUNTIME_DIR during exit.
@@ -323,3 +339,9 @@ if __name__ == "__main__":
                 cwd=home,
                 check=True,
             )
+            if output:
+                for name in ("desktop-general.png", "desktop-usage.png"):
+                    src = root / name
+                    assert not src.is_symlink() and src.is_file()
+                    with (Path(output) / name).open("xb") as file:
+                        file.write(src.read_bytes())

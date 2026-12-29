@@ -45,7 +45,7 @@ node scripts/smoke-engine.mjs target/release
 
 ## 3. Native Packages (Desktop & Android)
 
-Keep local installers and a single `SHA256SUMS.txt` directly in `releases/`. After verifying a Linux x64 build (AppImage and `.deb`) or a signed APK, run `npm run release:collect -- linux android` from the repository root (omitting any platform you did not build).
+Keep local installers and a single `SHA256SUMS.txt` directly in `releases/`. After verifying a Linux x64 build (AppImage and `.deb`) or a signed APK, run `npm run release:collect -- linux android` from the repository root (omitting any platform you did not build). For just AppImage and the signed universal APK, use `npm run release:collect -- appimage android`. This retains the existing `.deb` and includes it in the checksum file.
 
 The web, desktop, and Android builds write to separate output directories under `apps/web` (`dist`, `dist-desktop`, and `dist-android`). Run one target build at a time.
 
