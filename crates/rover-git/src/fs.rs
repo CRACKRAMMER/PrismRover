@@ -1065,16 +1065,49 @@ mod tests {
         mgr.watch_worktree(&wt.id).unwrap();
         assert!(mgr.has_watcher(&wt.id));
 
-        // Give the blocking watcher setup a brief moment to attach watches.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Validate every batch, including late events delivered with the next
+        // source change. Windows can report directory metadata for src/ while
+        // attaching watches; the entire event bus need not be silent.
+        let saw_source = |expected: &str| {
+            let events = bus.events.lock().unwrap();
+            let mut found = false;
+            for (method, payload) in events.iter() {
+                assert_eq!(method, EVENT_FS_CHANGED);
+                assert_eq!(payload["worktreeId"], wt.id);
+                let paths = payload["paths"].as_array().unwrap();
+                assert!(!paths.is_empty());
+                for path in paths {
+                    let path = path.as_str().unwrap();
+                    assert!(
+                        (path == "src" || path.starts_with("src/"))
+                            && !path.split('/').any(|s| s.eq_ignore_ascii_case("target")),
+                        "unexpected fs.changed path in watcher fixture: {path:?}"
+                    );
+                    found |= path == expected;
+                }
+            }
+            found
+        };
 
-        // Writes inside `target/` must be ignored.
+        // Prove the nested watcher is actually live before the negative
+        // check. A fixed startup sleep can miss the whole ignored write.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for attempt in 0.. {
+                std::fs::write(folder.join("src/ready"), attempt.to_string()).unwrap();
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if saw_source("src/ready") {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("watcher never reported the readiness write");
+
         std::fs::write(folder.join("target/debug/artifact.o"), "noise").unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            bus.events.lock().unwrap().is_empty(),
-            "writes inside ignored target/ must not emit fs.changed"
-        );
+        std::fs::create_dir_all(folder.join("src/target/debug")).unwrap();
+        std::fs::write(folder.join("src/target/debug/artifact.o"), "nested noise").unwrap();
+        tokio::time::sleep(WATCH_DEBOUNCE_WINDOW * 2).await;
+        assert!(!saw_source("src/main.rs"));
 
         // Mix short and odd-length names in one burst before the sentinel.
         // A watcher that exits while decoding packed Windows file notices
@@ -1085,23 +1118,18 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         // Writes inside `src/` must trigger debounced `fs.changed`.
-        std::fs::write(folder.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
-        let mut saw_src = false;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let guard = bus.events.lock().unwrap();
-            if guard.iter().any(|(m, v)| {
-                m == EVENT_FS_CHANGED
-                    && v["worktreeId"] == wt.id
-                    && v["paths"]
-                        .as_array()
-                        .is_some_and(|arr| arr.iter().any(|p| p == "src/main.rs"))
-            }) {
-                saw_src = true;
-                break;
+        std::fs::write(
+            folder.join("src/main.rs"),
+            "fn main() { println!(\"hi\"); }\n",
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !saw_source("src/main.rs") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        }
-        assert!(saw_src, "expected debounced fs.changed for src/main.rs");
+        })
+        .await
+        .expect("expected debounced fs.changed for src/main.rs");
 
         mgr.stop_watcher(&wt.id);
         assert!(!mgr.has_watcher(&wt.id));

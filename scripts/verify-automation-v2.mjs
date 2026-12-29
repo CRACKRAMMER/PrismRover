@@ -184,13 +184,21 @@ try {
   // 4. Computer Use v2: Isolated Virtual Display (zero interference with physical desktop!)
   const sentinel = join(home, "virtual-clicked.txt");
   const gtkScript = join(home, "virtual_app.py");
+  const gtkProgress = join(home, "gtk-progress.txt");
+  const showWindow = join(home, "show-window");
+  const windowTitle = "PrismRover Virtual App";
   await writeFile(
     gtkScript,
     `
-import gi, pathlib
+import os, pathlib
+os.environ["NO_AT_BRIDGE"] = "1"
+progress = pathlib.Path(${JSON.stringify(gtkProgress)})
+progress.write_text("loading PyGObject")
+import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
-win = Gtk.Window(title="PrismRover Virtual App")
+from gi.repository import Gtk, GLib
+progress.write_text("connecting to isolated X11")
+win = Gtk.Window(title=${JSON.stringify(windowTitle)})
 win.set_default_size(640, 480)
 win.move(0, 0)
 btn = Gtk.Button(label="Virtual Click Target")
@@ -200,12 +208,19 @@ def on_click(b):
     pathlib.Path(${JSON.stringify(sentinel)}).write_text("CLICKED_IN_ISOLATED_DISPLAY")
 btn.connect("clicked", on_click)
 win.add(btn)
-win.show_all()
+progress.write_text("waiting for first snapshot")
+def show_when_ready():
+    if not pathlib.Path(${JSON.stringify(showWindow)}).exists():
+        return True
+    win.show_all()
+    progress.write_text("window shown")
+    return False
+GLib.timeout_add(50, show_when_ready)
 Gtk.main()
 `,
   );
 
-  const vSnap = await run("start", {
+  const firstFrame = await run("start", {
     kind: "computer",
     desktopMode: "isolated",
     command: "/usr/bin/python3",
@@ -213,7 +228,26 @@ Gtk.main()
     width: 640,
     height: 480,
   });
-  assert.equal(vSnap.isolated, true);
+  assert.equal(firstFrame.isolated, true);
+  const findWindow = (frame) => frame.items.find((item) => item.label === windowTitle);
+  // Deliberately map the window *after* start returns. The first frame is
+  // allowed to be empty, especially with cold font caches on CI runners.
+  assert.equal(findWindow(firstFrame), undefined);
+  await writeFile(showWindow, "show");
+  const deadline = performance.now() + 12_000;
+  let vSnap;
+  let targetWin;
+  do {
+    await delay(150);
+    vSnap = await run("visual_snapshot");
+    assert.equal(vSnap.isolated, true);
+    assert.equal(vSnap.display, firstFrame.display);
+    targetWin = findWindow(vSnap);
+  } while (!targetWin && performance.now() < deadline);
+  if (!targetWin) {
+    const phase = await readFile(gtkProgress, "utf8").catch(() => "before Python startup");
+    assert.fail(`Isolated GTK3 window did not appear (last phase: ${phase})`);
+  }
   assert.equal(vSnap.imageFormat, "png");
   const pngBytes = Buffer.from(vSnap.image, "base64");
   assert.deepEqual(
@@ -221,10 +255,8 @@ Gtk.main()
     [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
     "Virtual display screenshot must be a valid PNG",
   );
-  assert(vSnap.items.length >= 1, "Isolated GTK3 window must be mapped inside virtual display");
 
-  // Click dead-center of the isolated window via pure-Rust x11rb XTEST!
-  const targetWin = vSnap.items[0];
+  // Click exactly once, only on the expected isolated test window.
   const afterClick = await run("click", { x: targetWin.cx, y: targetWin.cy, button: "left", clickCount: 1 });
   let marker = "";
   for (let i = 0; i < 20; i++) {

@@ -52,8 +52,10 @@
 | 新版 Clippy 拒绝旧写法 | 保留最低版本兼容，改用定长切片、条件匹配和原子预算扣减。新增 [OpenSSH 主机记录](../../crates/rover-ssh/src/known_hosts.rs) 与 [8 路插件预算争用](../../crates/rover-agent/src/manager/extensions.rs) 回归。 |
 | Windows 路径与 Git 操作 | Git for Windows 会拒绝一部分带设备前缀的本地目录。[仅转换传给 Git 的参数](../../crates/rover-git/src/git_path.rs)，内部仍然用规范路径校验。临时仓库覆盖中文、空格、保留设备名、目录替换、子工作树、提交和恢复。 |
 | 编辑文件后误报检出目录被替换 | 在 Windows 兼容环境里，增删子项后三次读到不同的目录创建时间，物理目录没有更换。Windows 上的[检出校验](../../crates/rover-git/src/manager/checkout_binding.rs)改用[卷号和完整文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)。**此前使用时间戳绑定的 Windows 待执行操作可能需要重新确认**。无法核对物理目录时继续禁止自动写入。 |
-| 目录监听线程在 Windows 退出 | 将文件通知库从 7.0.0 升至 8.2.2，增加[连续短文件名和中文文件名回归](../../crates/rover-git/src/fs.rs)，验证后续文件通知仍能到达。 |
+| 目录监听线程在 Windows 退出 | 将文件通知库从 7.0.0 升至 8.2.2，增加[连续短文件名和中文文件名回归](../../crates/rover-git/src/fs.rs)，验证后续文件通知仍能到达。监听测试先收到源目录的探针事件，再写入顶层和嵌套的 `target`，逐批检查上报的相对路径，直到收到 `src/main.rs` 的真实改动。 |
 | 初始化命令退出后子进程仍在写入 | 在改动前用[主机审批端到端测试](../../e2e/fullstack/60-automation-authority.spec.ts)复现，修复后连续三轮通过。命令完成、取消或超时均由[进程所有者](../../crates/rover-platform/src/process.rs)终止同组助手。测试同时验证配对控制端无法替主机授权。 |
+| 清理预览遇到非标准文件名 | [文件名回归](../../crates/rover-git/src/space_cleanup/scan_tests.rs)覆盖反斜线、换行和非法 UTF-8。在不允许创建非法文件名的卷上，仍通过临时 Git 索引注入原始字节，验证预览和执行都拒绝清理，保留原文件。 |
+| 隔离桌面首帧没有窗口 | [虚拟显示测试](../../scripts/verify-automation-v2.mjs)让 GTK 应用在首帧之后才显示。在同一隔离显示器上重新取景，按标题确认目标窗口，只点击一次，并核对 GTK 的点击回执。 |
 | macOS 临时目录别名和 Windows 文本换行 | 隔离测试目录先取物理路径。逐字节核对 LF 的用例只在临时 Git 仓库里指定换行规则。临时目录指向软链接、Git 默认自动转换换行的环境通过 529 项测试。 |
 | CI 浏览器提前退出却报等待超时 | [启动检查](../../apps/engine/src/browser.rs)区分提前退出和超时，保留浏览器沙箱，分别用系统 Chrome 和 Playwright Chromium 走完浏览器控制、权限撤销及虚拟桌面操作。 |
 | Android 冷启动配对等待超时 | [配对脚本](../../scripts/smoke-android.py)确认完整输入，等待 Android 显示审批界面后核对主机设备尾号，只批准一次。额外验证错误指纹拒绝后可在重启客户端时通过回车提交同一份有效邀请。另支持[原地升级测试](../../e2e/README.md#upgrade-an-installed-release)。 |

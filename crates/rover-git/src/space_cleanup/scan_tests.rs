@@ -86,6 +86,27 @@ fn missing_from_index_nested_repository_and_pending_messages_are_protected() {
     }
 }
 
+// Use stdin to preserve raw Git path bytes even on volumes that can't store them.
+#[cfg(unix)]
+fn stage_non_utf8_path(path: &Path) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let blob = probe::read(path, &["rev-parse", "HEAD:app.rs"]).unwrap();
+    let mut index = Command::new("git")
+        .current_dir(path)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut record = format!("100644 {}\t", String::from_utf8(blob).unwrap().trim()).into_bytes();
+    record.extend_from_slice(b"other/dist/opaque-\xff\0");
+    index.stdin.take().unwrap().write_all(&record).unwrap();
+    assert!(index.wait().unwrap().success());
+    assert!(probe::read(path, &["ls-files", "-z"])
+        .unwrap()
+        .contains(&0xff));
+}
+
 #[cfg(unix)]
 #[test]
 fn nonportable_names_never_alias_another_directory() {
@@ -98,10 +119,32 @@ fn nonportable_names_never_alias_another_directory() {
     assert!(!preview(path, &wt, &ctx).can_prune_artifacts);
     assert!(execute_worktree_cleanup(path, "main", &wt, "prune_artifacts", &[], &ctx).is_err());
     fs::remove_dir_all(path.join(r"other\dist")).unwrap();
-    make(
-        &path.join(std::ffi::OsStr::from_bytes(b"opaque-\xff")),
-        "keep",
-    );
+    for name in ["line\nbreak", "line\rbreak"] {
+        let file = path.join(name);
+        make(&file, "keep");
+        assert!(!preview(path, &wt, &ctx).can_prune_artifacts);
+        assert!(execute_worktree_cleanup(path, "main", &wt, "prune_artifacts", &[], &ctx).is_err());
+        fs::remove_file(file).unwrap();
+    }
+    let file = path.join(std::ffi::OsStr::from_bytes(b"opaque-\xff"));
+    match fs::write(&file, "keep") {
+        Ok(()) => {
+            assert!(!preview(path, &wt, &ctx).can_prune_artifacts);
+            assert!(
+                execute_worktree_cleanup(path, "main", &wt, "prune_artifacts", &[], &ctx).is_err()
+            );
+            fs::remove_file(file).unwrap();
+        }
+        // APFS rejects invalid UTF-8 at creation. The same bytes can still
+        // arrive in Git metadata from another filesystem.
+        Err(e) => assert_eq!(
+            e.raw_os_error(),
+            Some(rustix::io::Errno::ILSEQ.raw_os_error())
+        ),
+    }
+    assert!(preview(path, &wt, &ctx).can_prune_artifacts);
+    stage_non_utf8_path(path);
+    assert!(!preview(path, &wt, &ctx).can_prune_artifacts);
     assert!(execute_worktree_cleanup(path, "main", &wt, "prune_artifacts", &[], &ctx).is_err());
     assert_eq!(
         fs::read_to_string(path.join("other/dist/source")).unwrap(),
