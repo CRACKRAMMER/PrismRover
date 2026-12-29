@@ -82,16 +82,16 @@ The Windows job installs into a unique runner directory, checks executable archi
 
 ### Android APK
 
-Keep signing keystores (`keystore/`, `*.jks`, `keystore.properties`) strictly outside Git:
+Keep signing keystores and `keystore.properties` outside Git. For a universal APK covering all four ABIs, run the following from the repository root.
 
 ```bash
-rustup target add aarch64-linux-android x86_64-linux-android
-cd apps/native
-npm run android:init -- --ci
-npm run android:build -- --apk --target aarch64
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+# On a fresh checkout, initialize once before configuring local signing.
+npm --prefix apps/native run android:init -- --ci
+npm --prefix apps/native run android:build -- --apk
 ```
 
-Verify signed release APKs with `apksigner verify --verbose --print-certs <apk>`.
+Verify the signed release with `apksigner verify --verbose --print-certs <apk>`. Compare the certificate digest with the previous release before collecting. For a single emulator build, append `--target x86_64` to the build command and use the [native test guide](../e2e/README.md#native-checks).
 
 ---
 

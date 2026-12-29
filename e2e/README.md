@@ -2,7 +2,7 @@
 
 PrismRover tests use disposable projects and local transports. Install the build dependencies and browser ahead of time. Run the tests with external networking disabled and loopback enabled. Never point the fixtures at a running user daemon, personal device, real profile or paid model.
 
-The [acceptance matrix](../docs/prismrover-implementation/review/acceptance.md) maps behaviors to individual specs, native scripts and Rust tests. For the exact list in this checkout run `npm run test:e2e -- --list`. The BI contract and the resource tests are separate commands.
+The [workbench acceptance report](../docs/ui-redesign/acceptance.md) maps A01–A20 to the current tests and screenshots. The [earlier acceptance matrix](../docs/prismrover-implementation/review/acceptance.md) covers the underlying platform and RPCs. For the exact list in this checkout run `npm run test:e2e -- --list`. The BI contract and the resource tests are separate commands.
 
 ## Structure
 
@@ -20,6 +20,9 @@ The [acceptance matrix](../docs/prismrover-implementation/review/acceptance.md) 
   - 30–49 cover visual automation, host-only settings, scheduling, remote access, task lifetimes, delegated prompts, keyboard navigation and usage.
   - 50–69 cover adapters, permissions, terminal and process cleanup, event order, activity history, triggers, worktrees and Git.
   - 70–88 cover shared charts, mobile navigation, references, source changes, multi-window editing, host transfers, approvals, races and workbooks.
+  - 89–108 cover storage recovery, Skills, MCP, delegation, workflow start and results, decision replay, focus and approval scope.
+  - 109–121 cover tools, context navigation, memory disclosure, host-only history import, search, draft ownership, reader position and command identity.
+  - 122–134 cover the twelve settings pages, usage commands, automation and team drafts, form conflicts, responsive layout, accessibility and design imports.
 - `e2e/bi/` uses a private host with a known local service fixture. Tests include inline references, native CLI protocol simulation, denied calls, filters, changed input, approval, export and recovery across a host replacement. See [BI release evidence](../docs/prismrover-implementation/review/bi-release.md) for the separate release requirements.
 - `e2e/perf/` measures mounted rows, interaction latency, tab changes, PTY pressure, process counts, memory and file descriptors. The Linux power test runs a private login service on its own D-Bus.
 - `e2e/desktop/` and `e2e/android/` contain native helpers. A small Chromium viewport exercises responsive behavior only.
@@ -92,6 +95,8 @@ bash scripts/smoke-deb.sh apps/native/src-tauri/target/release
 bash scripts/smoke-appimage.sh apps/native/src-tauri/target/release
 ```
 
+Set `PRISM_TEST_ATSPI=1` on the AppImage command to start a second private bus for AT-SPI and use an accessibility action to open Total usage. This requires the AT-SPI 2 launcher, registry and Python GI bindings. With `PRISM_TEST_KWIN=1` as well, the first run tests Xvfb accessibility and the second tests Wayland.
+
 Use a disposable x86_64 emulator with a fresh APK, an unlocked screen, and the soft keyboard enabled. Set ANDROID_HOME, JAVA_HOME, ANDROID_SERIAL and PATH for the emulator. The CI workflow shows the test signing steps. The Python interpreter for the journey needs websockets 15–17.
 
 ```bash
@@ -101,6 +106,10 @@ bash scripts/install-smoke-distributor.sh
 python3 scripts/android-back-test.py
 python3 scripts/smoke-android.py --adb-reverse
 ```
+
+Before starting the app, `scripts/ci-android.sh` waits for Android to finish showing the launcher. On a cold emulator it retries only this launcher operation, up to three attempts. Installation, pairing, approvals and task execution all fail on their first error. The owner fixture keeps the WSS handshake, requests and replies on one event loop per connection. A failed approval request surfaces the transport error immediately. See the [owner RPC tests](android/owner_rpc_test.py) and [launcher checks](../scripts/native-isolation.test.mjs).
+
+The paired chat journey activates `/usage` in the touch menu, returns to the existing conversation and checks the model request count before starting Grill-Me. Both notification cases visit the settings directory, open Total usage and use Android back to find Host & devices. The separate vault instrumentation in `scripts/ci-android.sh` requires the temporary CI test signature. Leave the distribution APK unchanged.
 
 The distributor APK also supplies an offline input method for the first journey. It writes one fixed Chinese phrase to PrismRover through Android composing spans. The script enables it only in the chat step, restores the emulator keyboard, and verifies the committed text on the local model and on re-edit. Do not run these checks concurrently against the same emulator.
 

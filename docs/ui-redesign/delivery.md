@@ -2,7 +2,7 @@
 
 [工作台设计](README.md)　·　[设置规范](settings.md)　·　[编排边界](orchestration.md)　·　[视觉图册](index.html)
 
-本页是未来应用实施清单。下方「原型已走查」只验证设计稿内交互。所有产品验收项需在改动后的真实应用上重新执行。
+本页保留 P0–P3 的实施约束、改版前代码位置及验收标准。请参阅[应用验收报告](acceptance.md)查看当前实现与测试结果。下方「原型已走查」仅用于追溯设计稿。
 
 ## 一　实现边界
 
@@ -35,15 +35,15 @@
 
 ## 三　入口迁移
 
-下表为当前工作树的定位提示。修改前重新定位符号。实施后优先按目标动作验收。
+下表记录改版前的入口与符号，部分旧分支已删除或迁移。回归时按目标动作验收。
 
-| 旧入口或症状 | 当前代码 | 目标处理 |
+| 旧入口或症状 | 原代码位置 | 目标处理 |
 |---|---|---|
 | 四项横向分区、项目工具密集 | [Sidebar.tsx](../../apps/web/src/components/layout/Sidebar.tsx) 约 865–1130 行 | 换成纵向动作、置顶、可选分组与项目树。保留筛选、批量、打开仓库、工作树与导入入口。 |
 | 右栏关闭时旧工具排复现 | [ThreadControlBar.tsx](../../apps/web/src/components/canvas/ThreadControlBar.tsx) 的 `drawerButtons` 与 `!inspectorOpen`，[WorkspaceOverview.tsx](../../apps/web/src/components/canvas/WorkspaceOverview.tsx) | 桌面和移动端复用总览。查找不再仅限移动，终端接续的可用性与确认整体迁移。去除旧按钮、无用订阅和样式。 |
 | 七个设置分组吞掉细分类 | [SettingsManagementModal.tsx](../../apps/web/src/components/modals/SettingsManagementModal.tsx) 的 `normalizeSettingsGroup`、分类和内容分支 | 拆分类注册与页面。`appearance`、`sessions`、`shortcuts`、`agents` 独立。`archive` 定位会话管理，`profiles` 定位模型，`guardrails/budget` 去权限与预算，`coord/ssh` 去主机。 |
 | `extensions` 含义不清 | 同上与 [WorkspaceOverview.tsx](../../apps/web/src/components/canvas/WorkspaceOverview.tsx) | 保留旧技能入口语义。明确的「管理插件」直接定位 `plugins`。`schedules` 导向编排触发器。 |
-| 总用量改变工作区 | [useWorkbenchStore.ts](../../apps/web/src/store/useWorkbenchStore.ts) 约 91、1707、1936 行，[App.tsx](../../apps/web/src/App.tsx) 约 424 行，[ContextualSidebar.tsx](../../apps/web/src/components/layout/ContextualSidebar.tsx) 约 267 行 | 新导航统一走设置。旧 `usage` 仅做迁移入口，保留进入前的会话或编排选择。移除专属外层侧栏，内部锚点改在用量页。 |
+| 总用量改变工作区 | [useWorkbenchStore.ts](../../apps/web/src/store/useWorkbenchStore.ts) 约 91、1707、1936 行，[App.tsx](../../apps/web/src/App.tsx) 约 424 行，旧版 `ContextualSidebar.tsx`（已删除），现由[导航逻辑](../../apps/web/src/store/navigation.logic.ts)路由 | 新导航统一走设置。旧 `usage` 仅做迁移入口，保留进入前的会话或编排选择。移除专属外层侧栏，内部锚点改在用量页。 |
 | 用量命令散落 | [Composer.tsx](../../apps/web/src/components/canvas/Composer.tsx) 约 533 行，[CommandPaletteModal.tsx](../../apps/web/src/components/modals/CommandPaletteModal.tsx) 约 200 行，[TelemetryPolicyTab.tsx](../../apps/web/src/components/modals/TelemetryPolicyTab.tsx) 约 146 行 | 都进入同一目标。在已有设置中切页不先关闭。兼容 `/usage`、`/cost` 及使用自定义工作台前缀的同名指令。仅消费有效单独指令，保留其他草稿与附件。 |
 | 用量热键、实时刷新、查看详情 | [workbench.ts](../../apps/web/src/shortcuts/workbench.ts) 约 206、335、365 行，[keymap.logic.ts](../../apps/web/src/shortcuts/keymap.logic.ts)，[useV2Store.ts](../../apps/web/src/store/useV2Store.ts) 约 223 行，[UsageWorkspace.tsx](../../apps/web/src/components/workspaces/UsageWorkspace.tsx) | 按设置实际页面与焦点启用，不穿透浮层。概览和明细共用主机身份。跳转有效会话时退出设置，无法访问时留在原页。 |
 | 工作流和团队各占一个一级入口 | [AutomationsWorkspace.tsx](../../apps/web/src/components/workspaces/AutomationsWorkspace.tsx)、[SwarmView.tsx](../../apps/web/src/components/workspaces/SwarmView.tsx) | 两者归入编排。保留团队、任务板、调度与角色深链接。原有合并预览继续做冲突检查。 |
@@ -61,7 +61,7 @@
 
 每阶段独立可回退。保存前兼容读取旧偏好，写入新版本时保持已有用户自定义值。回退只切换界面与偏好映射，不能清库、杀死正在运行的任务或擅自重绑外部会话。
 
-## 五　未来产品验收清单
+## 五　产品验收清单
 
 下列条目均为实施后的验收目标。每个发现的真实缺陷都补最近的快速回归层，涉及多组件再补全栈测试。
 

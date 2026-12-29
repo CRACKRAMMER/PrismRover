@@ -2,6 +2,8 @@
 
 PrismRover is a local-first development workbench for **Windows, macOS, Linux and Android**. A React interface in Tauri v2 connects to a Rust host daemon (`proverd`). Open a project, edit files, review Git changes or use the terminal without an account, AI provider or coordination service. Configure an existing coding agent or a model endpoint to add AI assistance.
 
+Open **Overview** in a conversation for files, changes, the browser and terminals. **Settings → Total usage** shows recorded usage and estimated costs. **Orchestration** brings together workflow steps, multi-agent Swarm teams, triggers, roles and run history. See the [workbench walkthrough](docs/ui-redesign/acceptance.md) for screenshots and verified scenarios.
+
 ## Core Capabilities (Rust v2)
 
 - **Remote access** uses direct connections with certificate pinning or a pinned WebRTC data channel. The optional coordinator (`prover-coord`) handles device discovery, pairing, signaling and blind wakeups. Project data stays on the direct link. There is no TURN fallback.

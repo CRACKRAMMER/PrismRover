@@ -21,28 +21,29 @@ nav [aria-current=page],nav [aria-current=page]:hover{background:#e0e7f6;color:#
 main>section{min-width:0}h1{font-size:22px;line-height:1.35;letter-spacing:-.03em}
 #intro{margin:6px 0 18px;color:var(--dim)}#compare,section button{background:#fff;box-shadow:inset 0 0 0 1px var(--line);padding:5px 13px}
 section button:hover{background:#f8faff}#compare[aria-pressed=true]{background:#202329;color:#fff}
-#compare[hidden]{display:none}figure{display:grid;place-items:center;position:relative;padding:0;margin:0}
+button[hidden]{display:none}header{flex-wrap:wrap}figure{display:grid;place-items:center;position:relative;padding:0;margin:0}
 figure a{display:block;max-width:100%;cursor:zoom-in}figure img{display:block;width:auto;height:auto;max-width:100%;max-height:calc(100vh - 230px);object-fit:contain;border-radius:12px;box-shadow:0 0 0 1px #10182a0d,0 10px 30px #10182a0b}
 figcaption{text-align:center;margin-top:15px}aside{display:none}footer{padding:12px 0;color:var(--dim);font-size:12px}
 #menu{display:none}nav button:focus-visible{outline-offset:-2px}
-@media(max-width:860px){body{padding:0 14px 12px}header{min-height:58px}header .muted{display:none}main{display:block;padding:14px 0}nav{display:none}nav.open{display:block;max-height:none}nav.open+section{display:none}#menu{display:block;padding:5px 8px;background:#fff}h1{font-size:19px}#intro{font-size:13px}section .flex{gap:6px}section button,#compare{font-size:13px;padding:6px 10px;min-height:40px}figure img{max-height:none}footer{text-align:center}nav button{height:42px}header{gap:6px}header strong{font-size:15px}header a{font-size:12px}}
+@media(max-width:860px){body{padding:0 14px 12px}header{min-height:58px}header .muted{display:none}main{display:block;padding:14px 0}nav{display:none}nav.open{display:block;max-height:none}nav.open+section{display:none}#menu{display:block;padding:5px 8px;background:#fff}h1{font-size:19px}#intro{font-size:13px}header strong{display:none}section .flex{gap:6px}section button,#compare{font-size:13px;padding:6px 10px;min-height:40px}figure img{max-height:none}footer{text-align:center}nav button{height:42px}header{gap:6px}@media(min-width:415px){header strong{display:inline;font-size:15px}}header a{font-size:12px}}
 </style>
 <header><svg viewBox="0 0 32 30" width="23" aria-hidden="true"><path fill="#16b7c5" d="M1 28 16 1 13 21Z"/><path fill="#4252bd" d="M1 28 13 21 31 28Z"/><path fill="#75dbff" d="M16 1 13 21 22 14Z"/><path fill="#988aff" d="m13 21 9-7 9 14Z"/><path fill="#536bfa" d="m16 1 6 13 9 14Z"/></svg>
-<strong>PrismRover</strong><span class="muted">工作台设计图册　/　方案评审</span>
-<a class="right" href="README.md">设计说明</a><a href="delivery.md">实施与验收</a><button id="menu" aria-expanded="false">目录</button></header>
+<strong>PrismRover</strong><span class="muted">工作台图册　/　实测与设计</span>
+<a class="right" href="README.md">设计说明</a><a href="acceptance.md">验收报告</a><button id="menu" aria-expanded="false">目录</button></header>
 <main>
 <nav aria-label="界面目录" id="nav"></nav>
 <section>
 <div class="flex"><h1 id="name"></h1><span class="muted" id="count"></span>
-<div class="right flex"><button id="compare" aria-pressed="false" hidden>查看现状</button>
+<div class="right flex"><button id="pair" hidden>查看设计</button>
+<button id="compare" aria-pressed="false" hidden>查看旧版</button>
 <button id="prev" aria-label="上一张">←</button><button id="next" aria-label="下一张">→</button></div></div>
 <p id="intro" aria-live="polite"></p>
 <figure><a id="zoom" target="_blank" rel="noopener" aria-label="打开原尺寸图像"><img id="shot" alt=""></a><figcaption class="muted" id="note"></figcaption></figure>
-<footer>点击图片查看原尺寸。使用 ← / → 翻页，网址中的定位符可直接打开当前设计。</footer>
+<footer>点击图片查看原尺寸。使用 ← / → 翻页，可将带有页面定位的链接发给评审者。</footer>
 </section>
 </main>
 <script>
-const data=[
+const designs=[
  [
   "会话",
   "01-chat",
@@ -232,6 +233,24 @@ const data=[
   "320 像素时收短次要标签，保留发送、权限和额度。"
  ]
 ];
+// Each entry links a runtime capture to one of the original designs.
+// Keep the original hashes stable, including bookmarks from review.
+const captures=[
+ ["chat-reply","会话与审查","工具收为一行。本轮改动可以直接审查，回复的复制与分支动作保留在下方。","01-chat"],
+ ["chat-ask","提问与输入","问题展开时，普通草稿留在下方的单行输入区。跳过、停止和提交答案分别处理。","13-confirm"],
+ ["pick-other","切换模型","正在浏览 alpha，已选模型仍为 fixture。菜单中不再显示手输模型 ID 的表单。","08-picker"],
+ ["desktop-general","桌面设置","从托盘返回全页设置，右上角区分本机和主机生效范围。图中关闭行为来自验收配置。","02-general","AppImage · WebKitGTK"],
+ ["used-ledger","用量与费用","深色模式。这里按模型分组，示例请求、总量和预估费用来自临时主机。","04-usage"],
+ ["auto-new","编排入口","运行记录集中展示来源和等待步骤。新建菜单按工作方式选择。","10-choose"],
+ ["flow-template","工作流画布","周报模板展示固定步骤、条件、人工确认和汇合。浏览草稿没有执行工具。","11-flow"],
+ ["auto-swarm","团队与预算","创建团队时明确目标、工作区、成员权限和协作上限。检查并启动需要单独确认。","12-swarm"],
+ ["mobile-settings","手机设置","手机先打开目录。选择总用量后，系统返回键可以退回此页。","21-sections","APK · Android 模拟器"],
+ ["mobile-question","手机提问","配对主机提出问题，在手机上作答。下方可保留会话草稿。","19-phone","APK · Android 模拟器"],
+ ["mobile-review","手机审查","在已配对的主机上查看本轮文件修改。","24-review","APK · Android 模拟器"]
+];
+const data=captures.map(([key,name,intro,design,source])=>[
+ "应用实测",key,name,intro,designs.find(d=>d[1]===design)?.[4],design,source||'生产前端 · Chromium'
+]).concat(designs);
 const el=id=>document.getElementById(id);
 let n=0,before=false;
 data.forEach(([group,key,name],idx)=>{
@@ -246,18 +265,22 @@ data.forEach(([group,key,name],idx)=>{
 function showMenu(on){el('nav').classList.toggle('open',on);el('menu').setAttribute('aria-expanded',String(on))}
 function show(i,original=false){
  n=(i+data.length)%data.length;
- const [group,key,name,intro,prev]=data[n];
+ const [,key,name,intro,prev,design,source]=data[n];
  before=Boolean(original&&prev);
- const path='screens/'+(before?'current-'+prev:key)+'.png';
+ const path=(before?'screens/current-'+prev:(design?'verified/':'screens/')+key)+'.png';
+ const other=data.findIndex(d=>design?d[1]===design:d[5]===key);
+ el('pair').hidden=other<0;
+ el('pair').textContent=design?'查看设计':'查看实测';
+ el('pair').onclick=()=>show(other);
  el('name').textContent=name;
  el('count').textContent=(n+1)+' / '+data.length;
- el('intro').textContent=before?'当前构建的隔离测试画面。用于比较页面结构和入口位置，示例项目与会话内容不同。':intro;
+ el('intro').textContent=before?'改版前的隔离测试画面。可对比页面结构和入口位置，示例项目与会话内容不同。':intro;
  el('compare').hidden=!prev;
- el('compare').textContent=before?'查看新设计':'查看现状';
+ el('compare').textContent=before?(design?'返回实测':'返回设计'):'查看旧版';
  el('compare').setAttribute('aria-pressed',before?'true':'false');
- el('shot').alt=name+(before?' · 当前构建':' · 设计稿');
+ el('shot').alt=name+(before?' · 旧版':design?' · 应用实测':' · 设计稿');
  el('zoom').href=path;
- el('shot').onload=()=>{el('note').textContent=(before?'现状截图 · 隔离测试数据':'新设计 · 模拟数据，尚未实装')+'　·　'+el('shot').naturalWidth+' × '+el('shot').naturalHeight};
+ el('shot').onload=()=>{el('note').textContent=(before?'旧版截图 · 隔离测试数据':design?source+' · 隔离测试数据':'原设计稿 · 模拟数据')+'　·　'+el('shot').naturalWidth+' × '+el('shot').naturalHeight};
  el('shot').src=path;
  el('nav').querySelectorAll('button').forEach((btn,i)=>{
   if(i===n){btn.setAttribute('aria-current','page');if(btn.offsetTop-el('nav').scrollTop>el('nav').clientHeight||btn.getBoundingClientRect().top<el('nav').getBoundingClientRect().top)btn.scrollIntoView({block:'nearest'})}
