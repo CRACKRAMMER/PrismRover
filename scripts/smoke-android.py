@@ -117,6 +117,7 @@ def pair(invitation=None, wrong_pin=False):
     wait_for(ui["ime_visible"], "pairing keyboard")
     # Issue only once the editor is ready. Software-rendered CI emulators
     # dispatch each character as key events. Stay inside the 5 minute expiry.
+    resubmitting = invitation is not None
     if invitation is None:
         invitation = json.loads(rpc("device.invite")["code"])
         invitation["urls"] = [runtime["phoneUrl"]]
@@ -140,14 +141,15 @@ def pair(invitation=None, wrong_pin=False):
         stderr=subprocess.DEVNULL,
         timeout=180,
     )
-    if ui["ime_visible"]():
+    if not resubmitting and ui["ime_visible"]():
         shell("input", "keyevent", "BACK")
+        wait_for(lambda: not ui["ime_visible"](), "pairing keyboard dismissal")
     # The navigation tab and the submit button both say "Pair". Select the
     # button aligned with the invitation field, never the first matching tab.
     def submit_invite():
         snapshot = nodes()
         editor = next((n for n in snapshot if n["class"] == "android.widget.EditText"
-                       and n["password"] == "true" and len(n["text"]) > 0), None)
+                       and n["password"] == "true" and len(n["text"]) == len(raw)), None)
         if not editor:
             return None
         def row(node):
@@ -157,7 +159,13 @@ def pair(invitation=None, wrong_pin=False):
         return next((n for n in snapshot if n["enabled"] == "true"
                      and (n["text"] or n["content-desc"]) in ("Pair", "配对", "Pair device", "请求配对")
                      and row(n)[0] < bottom and row(n)[1] > top), None)
-    tap(wait_for(submit_invite, "pair button beside invitation"))
+    button = wait_for(submit_invite, "complete invitation and enabled button")
+    if resubmitting:
+        # Exercise the editor's Enter handler on the cold start. Avoid a
+        # coordinate tap while the keyboard and the WebView are resizing.
+        shell("input", "keyevent", "ENTER")
+    else:
+        tap(button)
     if wrong_pin:
         wait_for(lambda: find(["Cannot reach host", "无法直连主机", "fingerprint mismatch", "指纹不匹配"]),
                  "certificate rejection")
@@ -167,6 +175,24 @@ def pair(invitation=None, wrong_pin=False):
         shell("am", "start", "-W", "-n", app + "/.MainActivity")
         wait_for(ui["current"], "app foreground after wrong pin", attempts=90)
         return invitation
+    # Allow the native handshake to finish before opening the owner's
+    # connection. The earlier 7s owner poll could expire on a cold emulator.
+    # Record fixed error categories only. Never echo an editor or alert.
+    def awaiting_approval():
+        snapshot = [n["text"] + n["content-desc"] for n in nodes()]
+        for text, category in [
+            ("Invalid or expired invitation", "invalid or expired invitation"),
+            ("Cannot reach host", "pinned transport failed"),
+            ("Pairing failed", "device identity or keystore unavailable"),
+        ]:
+            if any(text in item for item in snapshot):
+                raise RuntimeError("Android pairing: " + category)
+        if any(label in item for item in snapshot
+               for label in ("Connect after approval", "已确认，连接")):
+            return snapshot
+        return None
+
+    confirmation = wait_for(awaiting_approval, "Android pairing confirmation")
     # The owner's approval is one interaction. Do not drop its connection
     # between observing a pending device and granting it, or retry a write
     # whose result is unknown. The Android app still connects independently.
@@ -177,11 +203,14 @@ def pair(invitation=None, wrong_pin=False):
             ),
             "pending device",
         )
+        assert any(device["id"][-6:] in item for item in confirmation), (
+            "pending device does not match the code displayed on Android"
+        )
         result = owner("device.setAccess", id=device["id"], access="control")
         assert result.get("updated") is True
         allowed = [d["id"] for d in owner("device.list")["devices"] if d["access"] == "control"]
         assert allowed == [device["id"]], "unexpected device after pairing approval"
-        print("PASS owner confirmed the pending device once on the same WSS connection")
+        print("PASS owner checked the displayed suffix and approved once on the same WSS connection")
     hit("已确认，连接", "Connect after approval")
     return device["id"]
 
