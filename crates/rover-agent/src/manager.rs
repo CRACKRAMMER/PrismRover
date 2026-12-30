@@ -5530,8 +5530,14 @@ for line in sys.stdin:
         let after_handoff = mgr.get_thread(&th.id).unwrap();
         assert_eq!(after_handoff.view_mode, "chat");
         assert!(after_handoff.pty_session_id.is_empty());
-        let _ = pty.kill(&pty_meta.id);
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        // A successful kill requests termination. The PTY remains active until
+        // its reader drains and the child has actually been reaped.
+        let terminal = pty.get(&pty_meta.id).unwrap();
+        pty.kill(&pty_meta.id).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), terminal.wait_done())
+            .await
+            .expect("handoff shell failed to exit");
+        assert_eq!(terminal.metadata().status, "exited");
         assert_eq!(pty.active_count(), 0);
 
         let question = mgr.create_question_card(&th, "pending", crate::sandbox_tools::questions::sample_question()).unwrap();

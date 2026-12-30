@@ -1,10 +1,10 @@
 import {expect,test,type Page} from "@playwright/test";
 import {join} from "node:path";
-import {readFile} from "node:fs/promises";
+import {readFile, writeFile} from "node:fs/promises";
 import {withChat} from "../fixtures/chat";
 import {attachBrowserErrorCollector, seedLiveConnection} from "../fixtures/webServer";
 import {pairDevice} from "../fixtures/proverd";
-import type {PtySession} from "../../packages/protocol/schema";
+import type {PtySession, RpcResult} from "../../packages/protocol/schema";
 
 const button=(page:Page,name:string)=>page.getByRole("button",{name,exact:true});
 const own=(page:Page)=>page.getByText("In control",{exact:true});
@@ -71,6 +71,64 @@ test("22 · observer cannot resize, takeover changes control, closing and reopen
    }finally{await other.close();}
  });
 });
+
+for (const mode of ["close on exit", "pin after stop", "no exit confirmation"] as const) {
+  test(`22 · independent handoff waits for the process · ${mode}`, async ({ page }) => {
+    await withChat(page, async ({ host, threadId, repoPath }) => {
+      // Keep this process alive after receiving the stop request. Only the
+      // release marker, not a delay in Playwright, determines when it exits.
+      await writeFile(join(repoPath, "finish.sh"), [
+        "#!/bin/sh",
+        "trap 'echo stop >> received' HUP",
+        "echo ready > started",
+        "n=0",
+        "while [ ! -f release ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done",
+        "exit 19",
+        "",
+      ].join("\n"));
+      const { session, command: kind } = await host.rpcCall<RpcResult<"thread.handoffToTerminal">>(
+        "thread.handoffToTerminal", { threadId, expectedProvider: "api", expectedTurn: 0 },
+      );
+      expect(kind).toBe("shell");
+      const status = async () => (await host.rpcCall<RpcResult<"pty.list">>("pty.list"))
+        .sessions.find(p => p.id === session.id);
+      const read = (name: string) => readFile(join(repoPath, name), "utf8").catch(() => "");
+      try {
+        await page.keyboard.press("Control+Backquote");
+        await take(page).click();
+        await command(page, "exec /bin/sh ./finish.sh");
+        await expect.poll(() => read("started")).toBe("ready\n");
+        await button(page, "Stop process").click();
+        await button(page, "Confirm stop").click();
+        await expect.poll(() => read("received")).toBe("stop\n");
+        await expect(button(page, "Confirm stop")).toHaveCount(0);
+        expect(await status()).toMatchObject({ status: "running", pid: session.pid });
+        await expect(page.getByTestId("terminal-surface")).toBeVisible({ timeout: 2000 });
+        await expect(background(page)).toHaveCount(0);
+        await expect(page.getByText("Stopping…", { exact: true })).toBeVisible();
+        await expect(button(page, "Stop process")).toHaveCount(0);
+        if (mode === "pin after stop") await button(page, "Pin terminal log").click();
+        if (mode === "no exit confirmation") {
+          await expect(page.getByText("Exit not confirmed.", { exact: false })).toBeVisible({ timeout: 10_000 });
+          await expect(button(page, "Stop process")).toBeEnabled();
+          await expect(page.getByTestId("terminal-surface")).toBeVisible();
+          expect(await read("received")).toBe("stop\n");
+          expect(await status()).toMatchObject({ status: "running", pid: session.pid });
+        }
+      } finally {
+        await writeFile(join(repoPath, "release"), "");
+      }
+      await expect.poll(status).toMatchObject({ status: "exited", exitCode: 19 });
+      if (mode !== "close on exit") {
+        await expect(page.locator(".term-tools")).toContainText("Exited");
+        await button(page, "Close terminal log").click();
+      }
+      await expect(page.getByTestId("terminal-surface")).toHaveCount(0);
+      await expect(background(page)).toHaveCount(0);
+      expect(await read("received")).toBe("stop\n");
+    });
+  });
+}
 
 test("22 · a pinned shell retains exit logs, successful unpinned shells close automatically",async({page})=>{
  await withChat(page,async()=>{

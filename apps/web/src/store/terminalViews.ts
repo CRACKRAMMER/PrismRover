@@ -1,6 +1,7 @@
 import {create} from "zustand";
 import type {RoverTransport} from "../transport/types";
 import type {Lease} from "./terminalInput.logic";
+import {sameTerminal, type StopTarget} from "./terminalStop.logic";
 
 // Only immutable IDs and local tab preferences persist. Never persist a
 // lease, input, scrollback, or an intent to take control after reconnecting.
@@ -17,9 +18,10 @@ export type Owner=Target & Lease & {send:(text:string)=>Promise<void>};
 type Views={
   prefs:Record<string,Pref>;
   owners:Owner[];
+  stopping:StopTarget[];
   created:Target[];
 };
-export const useTerminalViews=create<Views>(()=>({prefs:saved(),owners:[],created:[]}));
+export const useTerminalViews=create<Views>(()=>({prefs:saved(),owners:[],created:[],stopping:[]}));
 export const terminalKey=(node:string|null,id:string)=>JSON.stringify([node,id]);
 export function preference(node:string|null,id:string,pref?:Pref){
  const prefs={...useTerminalViews.getState().prefs};
@@ -28,6 +30,12 @@ export function preference(node:string|null,id:string,pref?:Pref){
  if(pref)prefs[k]=pref;
  useTerminalViews.setState({prefs});
  try{localStorage.setItem(key,JSON.stringify(Object.fromEntries(Object.entries(prefs).slice(-512))))}catch{/* this window only */}
+}
+// One pending request per physical terminal, even across pane remounts.
+export function beginTerminalStop(target: StopTarget) {
+  if (useTerminalViews.getState().stopping.some(t => sameTerminal(t, target))) return;
+  useTerminalViews.setState(s => ({ stopping: [...s.stopping, target] }));
+  return () => useTerminalViews.setState(s => ({ stopping: s.stopping.filter(t => t !== target) }));
 }
 export function ownTerminal(owner:Owner){
  useTerminalViews.setState(s=>({owners:[...s.owners.filter(o=>o.sessionId!==owner.sessionId||o.transport!==owner.transport),owner]}));
