@@ -78,7 +78,13 @@ Use a trusted ref containing the reviewed changes and a version matching the nat
 gh workflow run release.yml --ref main -f version=0.2.0 -f windows_macos_only=true -f build_android=false
 ```
 
-The Windows job installs into a unique runner directory, checks executable architecture, reports the presence of embedded signature metadata and verifies the sidecars. The macOS jobs verify and mount the DMG read-only, then check the application version, executable name and CPU architecture. The [macOS smoke test](../scripts/smoke-macos-app.sh) checks the signature and sealed resources on the [whole app bundle](https://developer.apple.com/library/archive/technotes/tn2206/_index.html) and checks each bundled tool separately. An unsigned Intel build is reported explicitly. A failed signature check stops the test before launch. All three run the bundled CLI and host in a private environment. Treat desktop interaction, publisher trust and notarization as separate acceptance items. See the [native test guide](../e2e/README.md#native-checks).
+The Windows job installs into a unique runner directory, checks executable architecture, reports the presence of embedded signature metadata and verifies the sidecars. The macOS jobs verify and mount the DMG read-only, then check the application version, executable name and CPU architecture.
+
+The [macOS configuration](../apps/native/src-tauri/tauri.macos.conf.json) enables [Tauri ad-hoc signing](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing) for verification builds. Tauri signs the nested executables and then seals the application before creating the DMG. A linker signature on the arm64 executable alone leaves the bundle without `Contents/_CodeSignature/CodeResources`. The [macOS smoke test](../scripts/smoke-macos-app.sh) requires that manifest and checks the [whole app bundle](https://developer.apple.com/library/archive/technotes/tn2206/_index.html) and each helper separately on both architectures. Missing or invalid signatures stop the test before launch.
+
+For a Developer ID build, set `APPLE_SIGNING_IDENTITY` to the certificate identity in the signing environment, including when importing a certificate. [The pinned Tauri CLI](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.13.1/crates/tauri-cli/src/interface/rust.rs#L1467-L1474) gives the environment variable precedence. The verification workflow uses no Apple account and does not establish a trusted publisher or notarize the application.
+
+All three jobs run the bundled CLI and host in a private environment. Treat desktop interaction as a separate acceptance item. See the [native test guide](../e2e/README.md#native-checks).
 
 ### Android APK
 

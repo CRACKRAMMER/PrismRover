@@ -2,7 +2,7 @@
 
 [打开实测图册](index.html#chat-reply) · [设计约定](README.md) · [设置](settings.md) · [编排](orchestration.md) · [A01–A20 验收标准](delivery.md)
 
-**本地构建 0.2.0**　应用源码 `434bc3b70e36`，主机构建号 `1798596193000`。最终验收用例对应 `4795f5667bef`，较应用源码只更新测试和文档。此次交付覆盖 Linux x86_64 AppImage 与 Android 通用 APK。保留原版本号，不发 GitHub Release。
+**本地构建 0.2.0**　应用源码 `434bc3b70e36`，主机构建号 `1798596193000`。上述两个包的全栈验收用例对应 `4795f5667bef`。后续 macOS 签名配置只影响 Mac 构建。此次交付覆盖 Linux x86_64 AppImage 与 Android 通用 APK。保留原版本号，不发 GitHub Release。
 
 ## 先试这四件事
 
@@ -56,7 +56,7 @@
 | 目录监听线程在 Windows 退出 | 将文件通知库从 7.0.0 升至 8.2.2，增加[连续短文件名和中文文件名回归](../../crates/rover-git/src/fs.rs)，验证后续文件通知仍能到达。监听测试先收到源目录的探针事件，再写入顶层和嵌套的 `target`，逐批检查上报的相对路径，直到收到 `src/main.rs` 的真实改动。 |
 | 初始化命令退出后子进程仍在写入 | 在改动前用[主机审批端到端测试](../../e2e/fullstack/60-automation-authority.spec.ts)复现，修复后连续三轮通过。命令完成、取消或超时均由[进程所有者](../../crates/rover-platform/src/process.rs)终止同组助手。测试同时验证配对控制端无法替主机授权。 |
 | Linux 归档工具冷启动使整组测试提前退出 | [包验证回归](../../scripts/native-isolation.test.mjs)为每个异常包单独建目录，按步骤限时并核对具体失败原因。Debian 和 AppImage 均验证缺失、无执行权、软链接、替换内容四种异常。给 `tar` 和 `objcopy` 分别注入启动延迟后，旧检查均超时，新检查按预期拦截全部八种异常。 |
-| macOS 检查主程序时提示缺少签名资源 | [原生包校验](../../scripts/smoke-macos-app.sh)按 [Apple 的完整应用包验证方法](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)检查 `PrismRover.app` 及其资源，另行校验三个辅助程序。[离线回归](../../scripts/native-isolation.test.mjs)覆盖应用签名、辅助程序、缺失签名和损坏的资源封装。 |
+| Apple Silicon 的 DMG 可挂载，`codesign` 仍报告缺少资源清单 | [首次复验](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52665042674)定位到链接器只签了可执行文件。通过 [macOS 配置](../../apps/native/src-tauri/tauri.macos.conf.json)启用 [Tauri 临时签名](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)，打包前先签辅助程序，再封装整个应用。[原生包校验](../../scripts/smoke-macos-app.sh)严格检查挂载后的应用、`CodeResources` 和三个辅助程序。Intel 和 Apple Silicon 任一清单缺失、空白、被软链接替换，或签名无效均不启动。[离线回归](../../scripts/native-isolation.test.mjs)覆盖上述路径。 |
 | 清理预览遇到非标准文件名 | [文件名回归](../../crates/rover-git/src/space_cleanup/scan_tests.rs)覆盖反斜线、换行和非法 UTF-8。在不允许创建非法文件名的卷上，仍通过临时 Git 索引注入原始字节，验证预览和执行都拒绝清理，保留原文件。 |
 | 隔离桌面首帧没有窗口 | [虚拟显示测试](../../scripts/verify-automation-v2.mjs)让 GTK 应用在首帧之后才显示。在同一隔离显示器上重新取景，按标题确认目标窗口，只点击一次，并核对 GTK 的点击回执。 |
 | macOS 临时目录别名和 Windows 文本换行 | 隔离测试目录先取物理路径。逐字节核对 LF 的用例只在临时 Git 仓库里指定换行规则。临时目录指向软链接、Git 默认自动转换换行的环境通过 531 项测试。 |
@@ -181,7 +181,7 @@ node_modules/.bin/playwright test -c e2e/playwright.config.ts 130-automation-dra
 
 在全新 Android 16 模拟器上安装上述签名 APK，直接连接从 AppImage 解出的主机。29 项检查全部通过，包含正确和错误的证书指纹、同名会话草稿、中文输入、指令、文件审查、审批、终端、通知拒绝与实时撤权。Keystore 故障注入另用一次性签名的应用副本和同签名的[独立测试探针](../../scripts/smoke-android-vault.sh)，不对交付 APK 注入故障。
 
-[提交 2ffdd20 的 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52665034218)在 GitHub 的隔离运行器上通过了 Linux WebKitGTK 和 Android 15 模拟器检查，同时暴露了上文的定时任务测试时序问题。平台验证包与本地交付包分别构建，后续运行见[主分支 CI](https://github.com/CRACKRAMMER/PrismRover/actions/workflows/ci.yml?query=branch%3Amain)。
+[提交 2ffdd20 的 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52665034218)在 GitHub 的隔离运行器上通过了 Linux WebKitGTK 和 Android 15 模拟器检查，同时暴露了上文的定时任务测试时序问题。修复后[提交 631e352 的四组 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52671311986)全部通过，包含 453 项 UI 与全栈测试。平台验证包与本地交付包分别构建，后续运行见[主分支 CI](https://github.com/CRACKRAMMER/PrismRover/actions/workflows/ci.yml?query=branch%3Amain)。
 
 ### 验收边界
 

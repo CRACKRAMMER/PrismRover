@@ -236,6 +236,10 @@ test("macOS verifies the app resource seal and each sidecar before launch", {
     const bin = join(app, "Contents", "MacOS");
     mkdirSync(bin, { recursive: true });
     writeFileSync(join(app, "Contents", "Info.plist"), "fixture");
+    const mac = JSON.parse(readFileSync("apps/native/src-tauri/tauri.macos.conf.json", "utf8"));
+    assert.equal(mac.bundle.macOS.signingIdentity, "-");
+    const signatures = join(app, "Contents", "_CodeSignature");
+    const seal = join(signatures, "CodeResources");
     const members = ["prism-rover-native", "prover", "proverd", "rover-engine"];
     for (const file of members) writeFileSync(join(bin, file), "", { mode: 0o700 });
 
@@ -279,6 +283,22 @@ echo launched`);
       assert.ifError(result.error);
       return result;
     };
+    // A linker can sign the main binary without a seal for the enclosing .app.
+    const expectNoSeal = arch => {
+      const result = probe("", arch);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /CodeResources/);
+      assert.doesNotMatch(result.stdout, /launched/);
+    };
+    expectNoSeal("arm64");
+    mkdirSync(signatures);
+    writeFileSync(seal, "");
+    expectNoSeal("x86_64");
+    rmSync(seal);
+    symlinkSync("../Info.plist", seal);
+    expectNoSeal("arm64");
+    rmSync(seal);
+    writeFileSync(seal, "resource seal");
     const ok = probe("");
     assert.equal(ok.status, 0, ok.stderr);
     assert.deepEqual(ok.stdout.split("\n").filter(line => /^(verified |launched)/.test(line)),
@@ -288,13 +308,12 @@ echo launched`);
       assert.notEqual(refused.status, 0, fault);
       assert.doesNotMatch(refused.stdout, /launched/);
     }
-    const intel = probe("unsigned", "x86_64");
+    const intel = probe("", "x86_64");
     assert.equal(intel.status, 0, intel.stderr);
-    assert.match(intel.stdout, /signature=unsigned/);
-    mkdirSync(join(app, "Contents", "_CodeSignature"));
-    const damaged = probe("unsigned", "x86_64");
-    assert.notEqual(damaged.status, 0);
-    assert.doesNotMatch(damaged.stdout, /launched/);
+    assert.match(intel.stdout, /architecture=x86_64 signature=ad-hoc/);
+    const unsigned = probe("unsigned", "x86_64");
+    assert.notEqual(unsigned.status, 0);
+    assert.doesNotMatch(unsigned.stdout, /launched/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

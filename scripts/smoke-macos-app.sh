@@ -13,6 +13,12 @@ for dir in "$app" "$app/Contents" "$bin"; do
   [[ -d $dir && ! -L $dir ]]
 done
 [[ -f $info && ! -L $info ]]
+# A linker signature on an arm64 executable is not a bundle resource seal.
+seal="$app/Contents/_CodeSignature"
+if [[ ! -d $seal || -L $seal || ! -f $seal/CodeResources || ! -s $seal/CodeResources || -L $seal/CodeResources ]]; then
+  echo "Missing or invalid macOS bundle resource seal (CodeResources)" >&2
+  exit 1
+fi
 [[ $(plutil -extract CFBundleShortVersionString raw -o - "$info") == "$version" ]]
 [[ $(plutil -extract CFBundleExecutable raw -o - "$info") == prism-rover-native ]]
 
@@ -29,18 +35,13 @@ for file in prism-rover-native prover proverd rover-engine; do
     target=$app
     verify+=(--deep)
   fi
-  if meta=$(LC_ALL=C codesign -dv --verbose=2 "$target" 2>&1); then
-    codesign "${verify[@]}" "$target"
-    signature=embedded
-    if grep -q 'Signature=adhoc' <<<"$meta"; then signature=ad-hoc; fi
-  elif [[ $arch == x86_64 && ! -e "$app/Contents/_CodeSignature" ]] &&
-       grep -q 'not signed at all' <<<"$meta"; then
-    # A local Intel build may be unsigned. A damaged seal must still fail.
-    signature=unsigned
-  else
+  if ! meta=$(LC_ALL=C codesign -dv --verbose=2 "$target" 2>&1); then
     echo "Cannot verify signature status for $file" >&2
     exit 1
   fi
+  codesign "${verify[@]}" "$target"
+  signature=embedded
+  if grep -q 'Signature=adhoc' <<<"$meta"; then signature=ad-hoc; fi
   echo "$file architecture=$arch signature=$signature"
 done
 
