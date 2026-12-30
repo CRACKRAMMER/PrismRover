@@ -2,7 +2,7 @@
 
 [打开实测图册](index.html#chat-reply) · [设计约定](README.md) · [设置](settings.md) · [编排](orchestration.md) · [A01–A20 验收标准](delivery.md)
 
-**本地构建 0.2.0**　应用源码 `efa49675a653`，主机构建号 `1798591407000`。此次交付覆盖 Linux x86_64 AppImage 与 Android 通用 APK。保留原版本号，不发 GitHub Release。
+**本地构建 0.2.0**　应用源码 `434bc3b70e36`，主机构建号 `1798596193000`。此次交付覆盖 Linux x86_64 AppImage 与 Android 通用 APK。保留原版本号，不发 GitHub Release。
 
 ## 先试这四件事
 
@@ -62,6 +62,9 @@
 | macOS 临时目录别名和 Windows 文本换行 | 隔离测试目录先取物理路径。逐字节核对 LF 的用例只在临时 Git 仓库里指定换行规则。临时目录指向软链接、Git 默认自动转换换行的环境通过 531 项测试。 |
 | CI 浏览器提前退出却报等待超时 | [启动检查](../../apps/engine/src/browser.rs)区分提前退出和超时，保留浏览器沙箱，分别用系统 Chrome 和 Playwright Chromium 走完浏览器控制、权限撤销及虚拟桌面操作。 |
 | Android 冷启动配对等待超时 | [配对脚本](../../scripts/smoke-android.py)确认完整输入，等待 Android 显示审批界面后核对主机设备尾号，只批准一次。额外验证错误指纹拒绝后可在重启客户端时通过回车提交同一份有效邀请。另支持[原地升级测试](../../e2e/README.md#upgrade-an-installed-release)。 |
+| 发出终止请求后，仍运行的终端提前消失 | 在 [E2E](../../e2e/fullstack/22-terminal-control.spec.ts) 中让真实 shell 接收信号后继续运行，复现旧界面立即丢失终端。[等待主机确认退出](../../apps/web/src/store/terminalStop.logic.ts)期间保留终端并阻止重复请求。退出时按最新的固定偏好收起标签或保留日志。5 秒仍未确认时显示提示，保留手动重试。覆盖延迟退出、等待中固定和超时，另单独连续运行 3 轮，9 次通过。 |
+| Intel Mac 偶发终端清理断言失败 | [原测试](../../crates/rover-agent/src/manager.rs)固定等 120 毫秒就检查活动进程数。在本地临时延迟 320 毫秒复现。改为等待退出完成通知，最多等 5 秒，再一起核对状态和活动数量。移除故障注入后，用两个 Rust 版本各连续验证 100 次。 |
+| 重新选择当前会话后，快捷键打开的模型列表偶发消失 | 终端修复后的一轮全量测试中[模型目录隔离](../../e2e/fullstack/52-catalog-isolation.spec.ts)有 1 项失败。重新选择当前会话会让编辑器在下一帧抢回焦点，关闭刚打开的菜单。[输入框](../../apps/web/src/components/canvas/PromptInput.tsx)改为同步恢复焦点与光标。[固定操作顺序的回归](../../e2e/fullstack/44-picker-keys.spec.ts)在同一帧点选会话和按下快捷键，确认下一帧焦点仍在生效模型上，返回后能在原草稿末尾继续输入。修复前稳定复现，修复后与原用例各单独验证 10 次，再重跑完整测试。另在 AppImage 的 WebKitGTK 窗口里模拟组合键，连续 5 次核对 3 帧后菜单可见且焦点仍在其中。 |
 
 ## 验收结果
 
@@ -69,29 +72,29 @@
 |---|---|
 | 协议与架构 | 276 个 RPC 分为 77 个配对可读、99 个控制、100 个主机专属，43 种事件。6 条检出保护路径。12 个 PrismDesign 1.1.0 归档校验通过。SDK、打包脚本和隔离设施的 25 项单测及平台检查均通过。 |
 | Rust | 工作区 531 项，Tauri 28 项。另由 [WebRTC 专用脚本](../../scripts/smoke-rtc.py) 在隔离主机执行 `rtc::native_interop`。Rust 1.93.1 和 1.101.0 各完成一次。工作区和原生端在 1.93.1、1.100.1、1.101.0 均通过严格 Clippy。 |
-| Web | TypeScript、生产构建、121 个测试文件共 547 项 Vitest。设置布局共 408 次检查，12 页 × 17 档宽度 × 两种场景。英文浅色鼠标与中文深色触屏分别覆盖 320–1920 像素。另从 Git 提交导出干净源码，复用离线依赖独立重建。独立构建的 Web 产物与当前工作区逐字节一致。两份源码都通过了 547 项 Vitest 和 448 项端到端测试，逐项核对了测试标识。 |
+| Web | TypeScript、生产构建、122 个测试文件共 550 项 Vitest。设置布局共 408 次检查，12 页 × 17 档宽度 × 两种场景。英文浅色鼠标与中文深色触屏分别覆盖 320–1920 像素。另从 Git 提交导出干净源码，复用离线依赖独立重建。独立构建的 Web 产物与当前工作区逐字节一致。两份源码都通过了 550 项 Vitest 和 452 项端到端测试，逐项核对了测试标识。 |
 | 补充走查 | 在 11 种低高度窗口检查设置页滚动末端，逐一核对 12 页、两种语言、折叠与展开状态，共 528 组。折叠时检查展开入口，展开后检查最后一个可见控件。模型高级设置另加[横竖屏命中回归](../../e2e/fullstack/132-settings-layout.spec.ts)。20 像素大字下，鼠标与触摸各检查 10 种矮窗口的聊天和模型菜单。另用 axe 检查 21 个界面状态，未检出违规。补充走查在本地验收环境运行，不计入下方的仓库 E2E 数量。 |
-| UI 与全栈 | UI 与主机共 448 项通过，0 失败，0 跳过，未重试。其中 3 项为 UI 测试组，445 项为全栈用例。本轮在 `61e0b1b` 基础上新增 13 个全栈测试文件，更新 43 个已有文件。Playwright 加载生产前端和本次构建的 Rust 主机，独立回环端口、临时仓库、本地模型夹具。 |
+| UI 与全栈 | UI 与主机共 452 项通过，0 失败，0 跳过，未重试。其中 3 项为 UI 测试组，449 项为全栈用例。本轮在 `61e0b1b` 基础上新增 13 个全栈测试文件，更新 44 个已有文件。Playwright 加载生产前端和本次构建的 Rust 主机，独立回环端口、临时仓库、本地模型夹具。 |
 | BI | 23 项契约测试通过。使用真实 CLI、临时 BI 宿主和本地服务夹具，覆盖图表引用、页级读取、审批、变更、导出和断点恢复。普通版不捆绑独立的 BI 生产服务。 |
 | 升级与辅助程序 | 从上次 AppImage 的主机切换到本次主机，验证活动终端、模型执行、问题、审批、拒绝和定时任务保护。空 PATH 启动、独占控制、浏览器与隔离桌面操作、回放与断开恢复通过。 |
 | 原生 Linux | AppImage 实际启动 WebKitGTK。核对启动器、图标、3 个辅助程序的代码和只读数据，内嵌 141 个本次 JS/CSS 文件名，桌面前端目录与测试构建逐字节一致。KWin Wayland 窗口最大化、托盘恢复与 8 项待办同步、工作保护、XDG 文件与快捷键门户、SSH、Secret Service 失效处理和 WSS 指纹校验通过。另用 AT-SPI 找到 12 项设置并实际打开总用量。 |
-| Android | Android 16 x86_64 模拟器，回环直连临时主机。在全新模拟器中安装与交付文件一致的原签名 APK，29 项检查全部通过。另用一次性测试证书签名的副本，重复相同的 29 项检查，再验证 Keystore 异常保护、初次密钥、后台服务和重置，共通过 33 项。两轮均覆盖允许与拒绝通知的路径，检查中文输入、流式 Markdown、重编辑、`/usage`、`/grill-me`、审批与文件审查、BI 共享、轮转、终端键条、盲唤醒和权限撤销。4 个 ABI 比对编译产物、原生代码段与资源，64 位库通过 16 KB 对齐检查，签名证书与上一版一致。移走构建目录的 APK 再执行打包，两次输出的 SHA-256 完全相同。另用 12 月 26 日的本地签名 APK 原地升级至此次版本，4 项检查通过，核对配对设备身份、控制权限、会话列表和同名会话的草稿隔离。升级期间未发起模型请求。 |
+| Android | Android 16 x86_64 模拟器，回环直连临时主机。在全新模拟器中安装与交付文件一致的原签名 APK，29 项检查全部通过。另用一次性测试证书签名的副本，重复相同的 29 项检查，再验证 Keystore 异常保护、初次密钥、后台服务和重置，共通过 33 项。两轮均覆盖允许与拒绝通知的路径，检查中文输入、流式 Markdown、重编辑、`/usage`、`/grill-me`、审批与文件审查、BI 共享、轮转、终端键条、盲唤醒和权限撤销。4 个 ABI 比对编译产物、原生代码段与资源，64 位库通过 16 KB 对齐检查，签名证书与上一版一致。移走构建目录的旧 APK 后重新打包，核对新索引与全部前端资源。另用 12 月 26 日的本地签名 APK 原地升级至此次版本，4 项检查通过，核对配对设备身份、控制权限、会话列表和同名会话的草稿隔离。升级期间未发起模型请求。 |
 | 图册 | 在 320、390、861 和 1360 像素宽度下，逐张检查 45 张图。验证窄屏目录、翻页、原图和旧版对照。 |
 
 ### 性能与长时间运行
 
-在同一台 Linux 测试机上做了 50 次终端重新连接和任务取消。采样时始终只有一个窗口和一条主连接，退出后测试确认没有遗留子进程。并行启动空闲和活动两台临时主机，各观察 30 分钟，每台采样 61 次。空闲主机的文件描述符保持 26 个，运行终端的主机保持 31 个。空闲主机 RSS 从 32,236 KiB 降至 28,756 KiB，活动主机从 32,328 KiB 降至 28,700 KiB。解除防休眠后，终端仍在运行，测试总线上的防休眠请求数归零。
+在同一台 Linux 测试机上做了 50 次终端重新连接和任务取消。采样时始终只有一个窗口和一条主连接，退出后测试确认没有遗留子进程。并行启动空闲和活动两台临时主机，各观察 30 分钟，每台采样 61 次。空闲主机的文件描述符保持 26 个，运行终端的主机保持 31 个。空闲主机 RSS 从 31,440 KiB 降至 27,832 KiB，活动主机从 32,872 KiB 降至 29,264 KiB。解除防休眠后，终端仍在运行，测试总线上的防休眠请求数归零。
 
 每个宽度预热后各跑 5 轮，每轮加载 10,000 条事件、250 轮对话并持续更新 60 秒。时延取各轮 P95 的最大值。两种宽度下，时间线同时挂载的对话轮次最多为 10。读数来自本机 Chromium 与本地测试数据，390 px 代表手机宽度，不代表手机芯片上的运行时间。
 
 | 视口 | 末尾更新到绘制 | 输入到绘制 | 阅读历史时更新到绘制 | 最大阅读偏移 |
 |---|---:|---:|---:|---:|
-| 1366 px | 33.9 ms | 32.4 ms | 25.6 ms | 0 px |
-| 390 px | 33.9 ms | 32.5 ms | 26.4 ms | 0 px |
+| 1366 px | 33.7 ms | 32.2 ms | 25.6 ms | 0 px |
+| 390 px | 33.9 ms | 32.5 ms | 25.5 ms | 0 px |
 
 ## 场景索引
 
-编号沿用 [A01–A20](delivery.md)。下表链接代表性自动化断言，覆盖范围以测试实际执行的场景为准。手机和桌面原生流程另由上方脚本验证。
+编号沿用 [A01–A20](delivery.md)。下表链接代表性测试。对照 Playwright 的 JUnit 报告，20 行中引用的 63 个 UI 与全栈测试文件都实际运行，去重后共 223 项，计入上述 452 项。手机和桌面原生流程另由上方脚本验证。
 
 | 编号 | 场景 | 检查重点 | 代表性测试 |
 |---|---|---|---|
@@ -113,7 +116,7 @@
 | A16 | Swarm 和并行结果 | 明确成员、隔离、基线和预算。确认前后分别校验，审查后再采纳。 | [79](../../e2e/fullstack/79-swarm-navigation.spec.ts) · [80](../../e2e/fullstack/80-parallel-composer.spec.ts) · [125](../../e2e/fullstack/125-design-drafts.spec.ts) · [29](../../e2e/fullstack/29-delivery.spec.ts) |
 | A17 | 主机权限 | 配对设备不能编辑长期自动化、授权初始化脚本或搜索导入外部历史。控制设备可按权限暂停和停止。 | [60](../../e2e/fullstack/60-automation-authority.spec.ts) · [61](../../e2e/fullstack/61-triggers.spec.ts) · [114](../../e2e/fullstack/114-cli-history.spec.ts) · [130](../../e2e/fullstack/130-automation-drafts.spec.ts) |
 | A18 | 插件和 BI | 验证启停、权限变化、图表引用、专业布局与原稿保护。见上方 BI 契约测试。 | [28](../../e2e/fullstack/28-plugins.spec.ts) · [70](../../e2e/fullstack/70-shared-chart.spec.ts) · [131](../../e2e/fullstack/131-workspace-layout.spec.ts) · [看板](../../e2e/bi/board.spec.ts) · [周报](../../e2e/bi/weekly.spec.ts) |
-| A19 | 终端和服务 | 区分关闭视图与结束进程，正常退出与异常状态分开。预览按实际对象打开。 | [22](../../e2e/fullstack/22-terminal-control.spec.ts) · [33](../../e2e/fullstack/33-ports.spec.ts) · [54](../../e2e/fullstack/54-terminal-lifetime.spec.ts) · [59](../../e2e/fullstack/59-workspace-tabs.spec.ts) |
+| A19 | 终端和服务 | 区分关闭视图、请求终止和进程已退出。等待时可以固定日志，超时后可手动重试。预览按实际对象打开。 | [22](../../e2e/fullstack/22-terminal-control.spec.ts) · [33](../../e2e/fullstack/33-ports.spec.ts) · [54](../../e2e/fullstack/54-terminal-lifetime.spec.ts) · [59](../../e2e/fullstack/59-workspace-tabs.spec.ts) |
 | A20 | 跨端布局与辅助功能 | 窄屏、缩放、中英文、触摸与键盘。验证可访问名称、焦点和颜色对比度。 | [71](../../e2e/fullstack/71-mobile-drawer.spec.ts) · [98](../../e2e/fullstack/98-workbench-size.spec.ts) · [101](../../e2e/fullstack/101-workbench-zoom.spec.ts) · [132](../../e2e/fullstack/132-settings-layout.spec.ts) · [133](../../e2e/fullstack/133-workbench-accessibility.spec.ts) |
 
 ## 如何复验
@@ -134,7 +137,7 @@ npm --prefix apps/web run typecheck
 npm --prefix apps/web run test
 
 # 为桌面包和待验收主机使用同一时间戳及提交标识
-build_ref=efa49675a653
+build_ref=434bc3b70e36
 export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$build_ref")"
 export ROVER_BUILD="${SOURCE_DATE_EPOCH}000" PROVER_COMMIT="$(git rev-parse --short=7 "$build_ref")"
 cargo build --release --locked --bin proverd
@@ -147,24 +150,33 @@ npm run test:timeline -- --soak
 PRISM_TEST_PYTHON=/usr/bin/python3 PRISM_SOAK=1 npm run test:stability
 ```
 
+只复查本轮的两个交互问题时，保留同样的临时环境与 `PROVERD`，可在仓库根目录单独运行下列用例。两条命令都使用固定次数重复执行，任何一次失败都会保留失败结果。
+
+```bash
+node_modules/.bin/playwright test -c e2e/playwright.config.ts 22-terminal-control \
+  --workers=1 -g 'independent handoff' --repeat-each=3 --timeout 30000 --reporter=line
+node_modules/.bin/playwright test -c e2e/playwright.config.ts 44-picker-keys 52-catalog-isolation \
+  --workers=1 -g 'reselecting a session|CLI discovery never' --repeat-each=10 --timeout 30000 --reporter=line
+```
+
 有可执行的前一版主机时，用 [升级脚本](../../scripts/upgrade-engine.mjs) 在临时目录验证保护运行中工作和空闲接续。Linux 原生包与 Android 测试签名的步骤见[构建指南](../build-guide.md#3-native-packages-desktop--android)。运行 Android 测试只使用可清空的专用模拟器。
 
 ## 本地交付
 
 | 文件 | 字节 | SHA-256 |
 |---|---:|---|
-| `PrismRover-0.2.0-linux-x86_64.AppImage` | 147,274,232 | `5ff02be8a419cad8d336f465fed1fe8e1119c99aefafc3d67a9820b39262d98f` |
-| `PrismRover-0.2.0-android-universal.apk` | 127,122,225 | `e84613118b2dbd9d5973bb69614e697cca4a8c394c2c5e03b83887d161ca0d9c` |
+| `PrismRover-0.2.0-linux-x86_64.AppImage` | 147,278,328 | `ac2fb39c032dba1a5421a93637652c7bec0bcb5c4075d8c3f113c2a3191badbb` |
+| `PrismRover-0.2.0-android-universal.apk` | 127,122,089 | `5c6b2d90763d4a5eb5ef1961dc8983eaf5241e8fe8285aebe1b669b857c95655` |
 
 两个文件直接保存在本地 `releases/`。在该目录运行 `sha256sum -c SHA256SUMS.txt` 复核。保留原有其他平台文件，安装包和签名材料没有加入 Git。
 
 ### 交付包联测
 
-从上述 AppImage 直接解出 `proverd`、`prover` 和 `rover-engine`，逐一比对代码段、只读数据和重定位后只读数据。用包内主机再跑一轮 448 项端到端测试。逐一比对工作区、干净源码与包内主机的用例标识，三轮一致，各 448 项通过，0 失败、0 跳过、0 重试。包内主机和引擎另行通过浏览器操作、隔离桌面点击和运行中升级检查。
+从上述 AppImage 直接解出 `proverd`、`prover` 和 `rover-engine`，逐一比对代码段、只读数据和重定位后只读数据。用包内主机再跑一轮 452 项端到端测试。逐一比对工作区、干净源码与包内主机的用例标识，三轮一致，各 452 项通过，0 失败、0 跳过、0 重试。包内主机和引擎另行通过浏览器操作、隔离桌面点击和运行中升级检查。
 
 在全新 Android 16 模拟器上安装上述签名 APK，直接连接从 AppImage 解出的主机。29 项检查全部通过，包含正确和错误的证书指纹、同名会话草稿、中文输入、指令、文件审查、审批、终端、通知拒绝与实时撤权。Keystore 故障注入另用一次性签名的应用副本和同签名的[独立测试探针](../../scripts/smoke-android-vault.sh)，不对交付 APK 注入故障。
 
-[提交 317b721 的 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52632351412)另在 GitHub 的隔离运行器完成 Linux WebKitGTK、Android 15 模拟器、全栈测试、BI 和资源释放检查。平台验证包与本地交付包分别构建。
+上一轮[提交 d46de78 的 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52654297402)已在 GitHub 的隔离运行器完成 Linux WebKitGTK、Android 15 模拟器、全栈测试、BI 和资源释放检查。平台验证包与本地交付包分别构建。
 
 ### 验收边界
 
