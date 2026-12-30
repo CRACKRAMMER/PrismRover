@@ -91,6 +91,8 @@ No automatic retries or network traces are enabled. Treat screenshots and local 
 
 Use a clean build of the desktop app with matching sidecars. On Linux the WebDriver test needs WebKitWebDriver, tauri-driver, Xvfb, xauth, dbus-run-session, gnome-keyring-daemon and secret-tool. The wrapper creates its own home, runtime, D-Bus and X display. The DEB and AppImage checks extract trusted, freshly built packages into private directories. They run the actual executables and WebKit view. The optional `PRISM_TEST_KWIN=1` pass requires a working `kwin_wayland --virtual`. Its native Wayland window test and the separate mock global-shortcut portal test cover different behavior. The virtual display integration also requires Xvfb or KWin with rootful Xwayland, Python GI and GTK 3.
 
+For the Linux Secret Service round trip, use a disposable session in which the [system helper](../crates/rover-crypto/src/vault.rs) is executable, owned by UID 0 and writable only by its owner. A rootless user namespace that maps just the test user can report the helper's owner as UID 65534. In that environment the app correctly rejects the helper. Check `stat -Lc '%u %a' /usr/bin/secret-tool` inside the test environment. Keep the private D-Bus, temporary home and test keyring. Do not change system ownership or select the file backend to make the test pass.
+
 ```bash
 NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1 npm --prefix apps/native run build -- --bundles deb,appimage
 cargo test --locked --manifest-path apps/native/src-tauri/Cargo.toml --lib
