@@ -214,3 +214,37 @@ test.describe("tablet model browsing",()=>{
     });
   });
 });
+
+test("44 · reselecting a session cannot reclaim keyboard focus from its model menu on the next frame", async ({ page }) => {
+  await withChat(page, async ({ api }) => {
+    const box = page.getByRole("textbox", {name:"Message", exact:true});
+    const session = page.locator(".session-row").getByText("Interaction tests", {exact:true});
+    const menu = page.locator(".runtime-picker");
+    await expect(page.locator("button.agent-choice")).toContainText("fixture");
+    await box.fill("Keep this draft");
+    // Deliver both user actions before the next paint. A deferred composer
+    // refocus used to dismiss the newly opened menu on that frame.
+    const now = Date.now();
+    await page.clock.install({ time: new Date(now) });
+    await page.clock.pauseAt(new Date(now + 2000));
+    await session.click();
+    await box.press("Control+Shift+m");
+    await expect(menu).toBeVisible();
+    await page.clock.runFor(64);
+    await expect(menu.getByRole("button", {name:"fixture api/Primary", exact:true})).toBeVisible({ timeout: 2500 });
+    await expect(menu.locator(".catalog-items [aria-pressed=true]")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(box).toHaveText("Keep this draft");
+    // Reselecting by itself must still put the caret at the end.
+    await box.press("Home");
+    await session.click();
+    await page.clock.runFor(64);
+    await expect(box).toBeFocused();
+    await page.keyboard.insertText("!");
+    await expect(box).toHaveText("Keep this draft!");
+    expect(api.requests).toHaveLength(0);
+    await page.clock.resume();
+  });
+});

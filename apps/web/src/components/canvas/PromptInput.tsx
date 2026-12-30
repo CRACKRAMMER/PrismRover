@@ -88,6 +88,18 @@ import {
 import { isSoftwareKeyboardOpen } from "@/lib/softwareKeyboard";
 import { platform } from "@/platform";
 import { Modal } from "../ui/Modal";
+// Session navigation and edit shortcuts run in the same frame as the
+// user's next action. Tiptap commands.focus() defers focus to the next
+// paint, which can dismiss a newly opened menu or collapse a new selection.
+function focusEndNow(ed: Editor) {
+  if (ed.isDestroyed || !ed.isEditable) return;
+  const end = Selection.atEnd(ed.state.doc);
+  const tr = ed.state.tr;
+  if (!end.eq(tr.selection)) tr.setSelection(end);
+  ed.view.dispatch(tr.scrollIntoView());
+  ed.view.focus();
+}
+
 type Props = {
   autoFocus?: boolean;
   value: Message;
@@ -1040,11 +1052,7 @@ export function PromptInput({
     setMounted(ed);
     const saved = threadId && value.doc ? draftSelections.get(value.doc) : undefined;
     if (autoFocus && !disabled) {
-      // Tiptap schedules commands.focus() on the next animation frame. In a
-      // newly mounted draft that can collapse an already selected range,
-      // turning the first replacement into an append (or stealing focus).
-      ed.view.dispatch(ed.state.tr.setSelection(Selection.atEnd(ed.state.doc)));
-      ed.view.focus();
+      focusEndNow(ed);
     }
     else if (saved && saved.scope === draftScope && saved.to <= ed.state.doc.content.size) {
       ed.commands.setTextSelection({from:saved.from, to:saved.to});
@@ -1153,9 +1161,9 @@ export function PromptInput({
       editor.current = null;
     };
   }, [zh, threadId, worktree, draftScope]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onRefocus = () => {
-      if (!disabled) editor.current?.commands.focus("end");
+      if (!disabled && editor.current) focusEndNow(editor.current);
     };
     window.addEventListener("rover-focus-composer", onRefocus);
     return () => window.removeEventListener("rover-focus-composer", onRefocus);
@@ -1174,7 +1182,7 @@ export function PromptInput({
         wasFocusedBeforeDisableRef.current = false;
         const active = typeof document !== "undefined" ? document.activeElement : null;
         if (!active || active === document.body) {
-          ed.commands.focus("end");
+          focusEndNow(ed);
         }
       }
     }
