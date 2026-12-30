@@ -537,6 +537,32 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(unix)]
+    #[test]
+    fn profile_writes_require_the_owner_and_reject_a_linked_lock() {
+        let root = tempdir().unwrap();
+        let profile = root.path().join(API_PROFILES_FILE);
+        let lock = profile.with_extension("lock");
+        let mut revision = None;
+        let writer = crate::settings_lock::SettingsLock::acquire(&lock).unwrap();
+        let duplicate = writer.duplicate_descriptor().unwrap();
+        assert!(credentials::replace(&profile, &mut revision, b"[]").is_err());
+        assert!(revision.is_none() && !profile.exists());
+        drop(writer);
+        credentials::replace(&profile, &mut revision, b"[]").unwrap();
+        drop(duplicate);
+
+        let saved = revision;
+        let unrelated = root.path().join("unrelated");
+        std::fs::write(&unrelated, b"unchanged").unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &lock).unwrap();
+        assert!(credentials::replace(&profile, &mut revision, b"[]\n").is_err());
+        assert_eq!(saved, revision);
+        assert_eq!(std::fs::read(&profile).unwrap(), b"[]");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"unchanged");
+    }
+
     #[test]
     fn vault_backed_profiles_never_write_plaintext_and_migrate_legacy() {
         let dir = tempdir().unwrap();

@@ -23,6 +23,7 @@ pub mod providers;
 pub mod observed_quota;
 pub mod rate_limit_guard;
 pub mod sandbox_tools;
+mod settings_lock;
 mod tool_catalog;
 pub use tool_catalog::tool_catalog;
 pub mod session_adopt;

@@ -2,6 +2,7 @@
 //! publish metadata atomically, and only then retire the previous slot.
 //! A failed save or interruption cannot silently reassign an existing key.
 use super::{is_env_var_ref, rand_hex, validate_endpoint, vault_secret_key, StoredApiProfile};
+use crate::settings_lock::SettingsLock;
 use rover_crypto::DeviceVault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,15 +45,10 @@ pub(super) fn replace(path: &Path, prev: &mut Revision, data: &[u8]) -> Result<(
     if data.len() > 4 * 1024 * 1024 {
         return Err("Profile metadata too large".into());
     }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))
-        .map_err(|_| LOCKED)?;
-    lock.try_lock()
-        .map_err(|_| "Another profile change is in progress. Try again.")?;
+    let _lock = SettingsLock::acquire(&path.with_extension("lock")).map_err(|e| match e {
+        fs::TryLockError::WouldBlock => "Another profile change is in progress. Try again.",
+        fs::TryLockError::Error(_) => LOCKED,
+    })?;
     if read(path)?.1 != *prev {
         return Err("Profile metadata changed on disk. Reopen the host before saving.".into());
     }

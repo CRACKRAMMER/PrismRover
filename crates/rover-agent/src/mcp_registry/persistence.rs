@@ -2,8 +2,9 @@
 //! upgrade. A partial write must never attach one service's keys to another.
 //! The private map retains its v1 shape. Its reserved key cannot be a valid id.
 use super::*;
+use crate::settings_lock::SettingsLock;
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::fs::TryLockError;
 
 type Secrets = BTreeMap<String, BTreeMap<String, String>>;
 const BINDINGS: &str = "__prism_bindings_v1";
@@ -57,13 +58,13 @@ fn bytes(value: &impl Serialize) -> Result<Vec<u8>, String> {
 }
 
 impl McpRegistry {
-    fn file_lock(&self) -> Result<File, String> {
+    fn file_lock(&self) -> Result<SettingsLock, String> {
         atomic::prepare_private_dir(self.registry_path.parent().ok_or(LOCKED)?)
             .map_err(|_| LOCKED)?;
-        let lock = atomic::open_private_lock(&self.registry_path.with_extension("lock"))
-            .map_err(|_| LOCKED)?;
-        lock.try_lock().map_err(|_| BUSY)?;
-        Ok(lock)
+        SettingsLock::acquire(&self.registry_path.with_extension("lock")).map_err(|e| match e {
+            TryLockError::WouldBlock => BUSY.into(),
+            TryLockError::Error(_) => LOCKED.into(),
+        })
     }
 
     fn read_pair(&self) -> Result<RegistryState, String> {
@@ -167,5 +168,39 @@ impl McpRegistry {
             return Err("Cannot save MCP registry".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn helper_descriptor_cannot_keep_the_registry_locked() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = McpRegistry::open(dir.path());
+        registry
+            .upsert(UpsertManagedMcpServerInput {
+                id: "one".into(),
+                command: "original".into(),
+                transport: "stdio".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let owner = registry.file_lock().unwrap();
+        // Model a helper between fork and exec without forking the test runner.
+        let duplicate = owner.duplicate_descriptor().unwrap();
+        assert_eq!(registry.refresh(None).unwrap_err(), BUSY);
+        assert!(registry.get("one").is_none());
+        drop(owner);
+        assert!(McpRegistry::open(dir.path()).get("one").is_some());
+        assert_eq!(registry.refresh(None).unwrap().len(), 1);
+
+        let replacement = registry.file_lock().unwrap();
+        drop(duplicate);
+        assert_eq!(registry.refresh(None).unwrap_err(), BUSY);
+        drop(replacement);
+        assert!(registry.refresh(None).is_ok());
     }
 }
