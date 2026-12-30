@@ -2,7 +2,7 @@
 
 [打开实测图册](index.html#chat-reply) · [设计约定](README.md) · [设置](settings.md) · [编排](orchestration.md) · [A01–A20 验收标准](delivery.md)
 
-**本地构建 0.2.0**　应用源码 `434bc3b70e36`，主机构建号 `1798596193000`。此次交付覆盖 Linux x86_64 AppImage 与 Android 通用 APK。保留原版本号，不发 GitHub Release。
+**本地构建 0.2.0**　应用源码 `434bc3b70e36`，主机构建号 `1798596193000`。最终验收用例对应 `4795f5667bef`，较应用源码只更新测试和文档。此次交付覆盖 Linux x86_64 AppImage 与 Android 通用 APK。保留原版本号，不发 GitHub Release。
 
 ## 先试这四件事
 
@@ -65,6 +65,8 @@
 | 发出终止请求后，仍运行的终端提前消失 | 在 [E2E](../../e2e/fullstack/22-terminal-control.spec.ts) 中让真实 shell 接收信号后继续运行，复现旧界面立即丢失终端。[等待主机确认退出](../../apps/web/src/store/terminalStop.logic.ts)期间保留终端并阻止重复请求。退出时按最新的固定偏好收起标签或保留日志。5 秒仍未确认时显示提示，保留手动重试。覆盖延迟退出、等待中固定和超时，另单独连续运行 3 轮，9 次通过。 |
 | Intel Mac 偶发终端清理断言失败 | [原测试](../../crates/rover-agent/src/manager.rs)固定等 120 毫秒就检查活动进程数。在本地临时延迟 320 毫秒复现。改为等待退出完成通知，最多等 5 秒，再一起核对状态和活动数量。移除故障注入后，用两个 Rust 版本各连续验证 100 次。 |
 | 重新选择当前会话后，快捷键打开的模型列表偶发消失 | 终端修复后的一轮全量测试中[模型目录隔离](../../e2e/fullstack/52-catalog-isolation.spec.ts)有 1 项失败。重新选择当前会话会让编辑器在下一帧抢回焦点，关闭刚打开的菜单。[输入框](../../apps/web/src/components/canvas/PromptInput.tsx)改为同步恢复焦点与光标。[固定操作顺序的回归](../../e2e/fullstack/44-picker-keys.spec.ts)在同一帧点选会话和按下快捷键，确认下一帧焦点仍在生效模型上，返回后能在原草稿末尾继续输入。修复前稳定复现，修复后与原用例各单独验证 10 次，再重跑完整测试。另在 AppImage 的 WebKitGTK 窗口里模拟组合键，连续 5 次核对 3 帧后菜单可见且焦点仍在其中。 |
+| 定时任务校验恢复时，远端测试偶发找不到「重试」 | 用真实主机和隔离网络复现。测试在点击前解除故障，迟到的 `cache_refresh` 触发一次只读校验，界面已进入「确认当前目标」。[分别控制恢复顺序](../../e2e/fullstack/130-automation-drafts.spec.ts)，覆盖用户先重试、缓存通知先到和旧标签迟到。三种场景各验证 16 次。任何路径在用户确认前都不允许保存或调用模型。 |
+| 重建期间临时预览缺失样式 | 并行构建替换了预览正在使用的 CSS，导致一次专项测试未加载编辑器。固定构建完成后再启动测试，每份预览在测试期间独占对应的构建目录。上面的 48 次专项检查和下面的三轮完整验收均使用固定产物。 |
 
 ## 验收结果
 
@@ -72,9 +74,9 @@
 |---|---|
 | 协议与架构 | 276 个 RPC 分为 77 个配对可读、99 个控制、100 个主机专属，43 种事件。6 条检出保护路径。12 个 PrismDesign 1.1.0 归档校验通过。SDK、打包脚本和隔离设施的 25 项单测及平台检查均通过。 |
 | Rust | 工作区 531 项，Tauri 28 项。另由 [WebRTC 专用脚本](../../scripts/smoke-rtc.py) 在隔离主机执行 `rtc::native_interop`。Rust 1.93.1 和 1.101.0 各完成一次。工作区和原生端在 1.93.1、1.100.1、1.101.0 均通过严格 Clippy。 |
-| Web | TypeScript、生产构建、122 个测试文件共 550 项 Vitest。设置布局共 408 次检查，12 页 × 17 档宽度 × 两种场景。英文浅色鼠标与中文深色触屏分别覆盖 320–1920 像素。另从 Git 提交导出干净源码，复用离线依赖独立重建。独立构建的 Web 产物与当前工作区逐字节一致。两份源码都通过了 550 项 Vitest 和 452 项端到端测试，逐项核对了测试标识。 |
+| Web | TypeScript、生产构建、122 个测试文件共 550 项 Vitest。设置布局共 408 次检查，12 页 × 17 档宽度 × 两种场景。英文浅色鼠标与中文深色触屏分别覆盖 320–1920 像素。另从 Git 提交导出干净源码，复用离线依赖独立重建。独立构建的 Web 产物与当前工作区逐字节一致。两份源码都通过了 550 项 Vitest 和 453 项端到端测试，逐项核对了测试标识。 |
 | 补充走查 | 在 11 种低高度窗口检查设置页滚动末端，逐一核对 12 页、两种语言、折叠与展开状态，共 528 组。折叠时检查展开入口，展开后检查最后一个可见控件。模型高级设置另加[横竖屏命中回归](../../e2e/fullstack/132-settings-layout.spec.ts)。20 像素大字下，鼠标与触摸各检查 10 种矮窗口的聊天和模型菜单。另用 axe 检查 21 个界面状态，未检出违规。补充走查在本地验收环境运行，不计入下方的仓库 E2E 数量。 |
-| UI 与全栈 | UI 与主机共 452 项通过，0 失败，0 跳过，未重试。其中 3 项为 UI 测试组，449 项为全栈用例。本轮在 `61e0b1b` 基础上新增 13 个全栈测试文件，更新 44 个已有文件。Playwright 加载生产前端和本次构建的 Rust 主机，独立回环端口、临时仓库、本地模型夹具。 |
+| UI 与全栈 | UI 与主机共 453 项通过，0 失败，0 跳过，未重试。其中 3 项为 UI 测试组，450 项为全栈用例。本轮在 `61e0b1b` 基础上新增 13 个全栈测试文件，更新 44 个已有文件。Playwright 加载生产前端和本次构建的 Rust 主机，独立回环端口、临时仓库、本地模型夹具。 |
 | BI | 23 项契约测试通过。使用真实 CLI、临时 BI 宿主和本地服务夹具，覆盖图表引用、页级读取、审批、变更、导出和断点恢复。普通版不捆绑独立的 BI 生产服务。 |
 | 升级与辅助程序 | 从上次 AppImage 的主机切换到本次主机，验证活动终端、模型执行、问题、审批、拒绝和定时任务保护。空 PATH 启动、独占控制、浏览器与隔离桌面操作、回放与断开恢复通过。 |
 | 原生 Linux | AppImage 实际启动 WebKitGTK。核对启动器、图标、3 个辅助程序的代码和只读数据，内嵌 141 个本次 JS/CSS 文件名，桌面前端目录与测试构建逐字节一致。KWin Wayland 窗口最大化、托盘恢复与 8 项待办同步、工作保护、XDG 文件与快捷键门户、SSH、Secret Service 失效处理和 WSS 指纹校验通过。另用 AT-SPI 找到 12 项设置并实际打开总用量。 |
@@ -94,7 +96,7 @@
 
 ## 场景索引
 
-编号沿用 [A01–A20](delivery.md)。下表链接代表性测试。对照 Playwright 的 JUnit 报告，20 行中引用的 63 个 UI 与全栈测试文件都实际运行，去重后共 223 项，计入上述 452 项。手机和桌面原生流程另由上方脚本验证。
+编号沿用 [A01–A20](delivery.md)。下表链接代表性测试。对照 Playwright 的 JUnit 报告，20 行中引用的 63 个 UI 与全栈测试文件都实际运行，去重后共 224 项，计入上述 453 项。手机和桌面原生流程另由上方脚本验证。
 
 | 编号 | 场景 | 检查重点 | 代表性测试 |
 |---|---|---|---|
@@ -121,7 +123,7 @@
 
 ## 如何复验
 
-在上述应用源码上，用干净的临时配置、配对夹具和仅回环网络运行。依赖、浏览器和离线构建缓存应在测试前准备。基础命令见 [AGENTS.md](../../AGENTS.md)，具体隔离方法见 [E2E 说明](../../e2e/README.md)。测试使用独立端口和临时项目，不连接个人主机、账户或付费模型。
+在验收提交 `4795f5667bef` 上，用干净的临时配置、配对夹具和仅回环网络运行。依赖、浏览器和离线构建缓存应在测试前准备。基础命令见 [AGENTS.md](../../AGENTS.md)，具体隔离方法见 [E2E 说明](../../e2e/README.md)。测试使用独立端口和临时项目，不连接个人主机、账户或付费模型。
 
 ```bash
 npm run protocol:check
@@ -150,13 +152,16 @@ npm run test:timeline -- --soak
 PRISM_TEST_PYTHON=/usr/bin/python3 PRISM_SOAK=1 npm run test:stability
 ```
 
-只复查本轮的两个交互问题时，保留同样的临时环境与 `PROVERD`，可在仓库根目录单独运行下列用例。两条命令都使用固定次数重复执行，任何一次失败都会保留失败结果。
+只复查本轮的终端、焦点与定时任务问题时，保留同样的临时环境与 `PROVERD`，可在仓库根目录单独运行下列用例。三条命令都使用固定次数重复执行，任何一次失败都会保留失败结果。
 
 ```bash
 node_modules/.bin/playwright test -c e2e/playwright.config.ts 22-terminal-control \
   --workers=1 -g 'independent handoff' --repeat-each=3 --timeout 30000 --reporter=line
 node_modules/.bin/playwright test -c e2e/playwright.config.ts 44-picker-keys 52-catalog-isolation \
   --workers=1 -g 'reselecting a session|CLI discovery never' --repeat-each=10 --timeout 30000 --reporter=line
+node_modules/.bin/playwright test -c e2e/playwright.config.ts 130-automation-drafts \
+  --workers=2 -g 'rotated profile|delayed catalog notification|fresh schedule review' \
+  --repeat-each=16 --timeout 48000 --reporter=line
 ```
 
 有可执行的前一版主机时，用 [升级脚本](../../scripts/upgrade-engine.mjs) 在临时目录验证保护运行中工作和空闲接续。Linux 原生包与 Android 测试签名的步骤见[构建指南](../build-guide.md#3-native-packages-desktop--android)。运行 Android 测试只使用可清空的专用模拟器。
@@ -172,11 +177,11 @@ node_modules/.bin/playwright test -c e2e/playwright.config.ts 44-picker-keys 52-
 
 ### 交付包联测
 
-从上述 AppImage 直接解出 `proverd`、`prover` 和 `rover-engine`，逐一比对代码段、只读数据和重定位后只读数据。用包内主机再跑一轮 452 项端到端测试。逐一比对工作区、干净源码与包内主机的用例标识，三轮一致，各 452 项通过，0 失败、0 跳过、0 重试。包内主机和引擎另行通过浏览器操作、隔离桌面点击和运行中升级检查。
+从上述 AppImage 直接解出 `proverd`、`prover` 和 `rover-engine`，逐一比对代码段、只读数据和重定位后只读数据。用包内主机再跑一轮 453 项端到端测试。逐一比对工作区、干净源码与包内主机的用例标识，三轮一致，各 453 项通过，0 失败、0 跳过、0 重试。包内主机和引擎另行通过浏览器操作、隔离桌面点击和运行中升级检查。
 
 在全新 Android 16 模拟器上安装上述签名 APK，直接连接从 AppImage 解出的主机。29 项检查全部通过，包含正确和错误的证书指纹、同名会话草稿、中文输入、指令、文件审查、审批、终端、通知拒绝与实时撤权。Keystore 故障注入另用一次性签名的应用副本和同签名的[独立测试探针](../../scripts/smoke-android-vault.sh)，不对交付 APK 注入故障。
 
-上一轮[提交 d46de78 的 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52654297402)已在 GitHub 的隔离运行器完成 Linux WebKitGTK、Android 15 模拟器、全栈测试、BI 和资源释放检查。平台验证包与本地交付包分别构建。
+[提交 2ffdd20 的 CI](https://github.com/CRACKRAMMER/PrismRover/actions/runs/52665034218)在 GitHub 的隔离运行器上通过了 Linux WebKitGTK 和 Android 15 模拟器检查，同时暴露了上文的定时任务测试时序问题。平台验证包与本地交付包分别构建，后续运行见[主分支 CI](https://github.com/CRACKRAMMER/PrismRover/actions/workflows/ci.yml?query=branch%3Amain)。
 
 ### 验收边界
 
