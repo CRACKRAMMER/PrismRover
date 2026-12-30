@@ -139,17 +139,45 @@ test("130 · ineligible sources do not quietly fall back to another project or s
   });
 });
 
-test("130 · a rotated profile invalidates a saved schedule even if its ID and model stay the same", async ({
-  page,
-}) => {
+test("130 · a rotated profile invalidates a saved schedule even if its ID and model stay the same", ({ page }) =>
+  checkScheduleRecovery(page, "retry"));
+
+test("130 · a delayed catalog notification can restore schedule review but cannot confirm or save", ({ page }) =>
+  checkScheduleRecovery(page, "notification"));
+
+async function checkScheduleRecovery(page: Page, recovery: "retry" | "notification") {
   let failReview = false;
+  let holdNotifications = false;
+  const delayed: (() => void)[] = [];
+  let notify: (() => void) | undefined;
+  let reviews = 0;
   let writes = 0;
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (client) => {
     const server = client.connectToServer();
+    server.onMessage((raw) => {
+      const event = JSON.parse(raw.toString());
+      // A single profile write can emit profile_upsert, cache_refresh and
+      // fs_watch. Only control the timing of the secondary notifications.
+      if (holdNotifications && event.method === "providers.updated" &&
+          ["cache_refresh", "fs_watch"].includes(event.params?.reason)) {
+        delayed.push(() => client.send(raw));
+        return;
+      }
+      client.send(raw);
+    });
     client.onMessage((raw) => {
       const req = JSON.parse(raw.toString());
       if (req.method === "desk.edit") {
         if (req.params?.action === "job.save") writes++;
+        if (req.params?.action === "job.review") {
+          reviews++;
+          // A warm cache may not emit a refresh. Deliver the same notification
+          // on the reviewing connection without depending on the host cache.
+          notify = () => client.send(JSON.stringify({
+            jsonrpc: "2.0", method: "providers.updated",
+            params: { reason: "cache_refresh", catalogOnly: true, instanceId: "" },
+          }));
+        }
         if (req.params?.action === "job.review" && failReview) {
           client.send(
             JSON.stringify({
@@ -177,6 +205,8 @@ test("130 · a rotated profile invalidates a saved schedule even if its ID and m
       await expect(enable).toBeEnabled();
       await expect(form.locator(".trigger-destination")).toContainText("Primary");
       await button("Save draft").click();
+      holdNotifications = true;
+      failReview = true;
       await host.rpcCall("provider.upsertProfile", {
         id: profileId,
         name: "Different deployment",
@@ -185,7 +215,6 @@ test("130 · a rotated profile invalidates a saved schedule even if its ID and m
         baseUrl: api.baseUrl + "/different",
         apiKey: "dummy",
       });
-      failReview = true;
       await page
         .getByTestId("design-drafts")
         .getByRole("button", { name: /Guard this/ })
@@ -196,13 +225,26 @@ test("130 · a rotated profile invalidates a saved schedule even if its ID and m
       await expect(form.getByRole("alert")).toContainText("cannot verify");
       await expect(enable).toBeDisabled();
       await expect(button("Confirm destination")).toHaveCount(0);
+      await expect(button("Retry")).toBeVisible();
+      const priorReviews = reviews;
       failReview = false;
-      await button("Retry").click();
+      if (recovery === "retry") {
+        await button("Retry").click();
+      } else {
+        if (!notify) throw new Error("Missing schedule review connection");
+        notify();
+      }
+      await expect.poll(() => reviews).toBeGreaterThan(priorReviews);
+      await expect(button("Retry")).toHaveCount(0);
       await expect(form.getByRole("alert")).toContainText("destination changed");
       await expect(form.locator(".trigger-destination")).toContainText("Different deployment");
       await expect(enable).toBeDisabled();
+      expect(writes).toBe(0);
+      expect(api.requests).toHaveLength(0);
       await button("Confirm destination").click();
       await expect(enable).toBeEnabled();
+      holdNotifications = false;
+      for (const send of delayed.splice(0)) send();
       // Re-key the live editor between review and submission, without changing sessions.
       await host.rpcCall("provider.upsertProfile", {
         id: profileId,
@@ -225,7 +267,7 @@ test("130 · a rotated profile invalidates a saved schedule even if its ID and m
     },
     { policy: "auto" },
   );
-});
+}
 
 test("130 · a fresh schedule review cannot authorize a destination under a stale profile label", async ({
   page,
